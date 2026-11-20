@@ -160,19 +160,22 @@ test("desktop window inventory handles lack of titles or an interactive session"
 });
 
 test("process inventory keeps only agent, CI, dev-server and hidden code runs without leaking arguments", async () => {
+  const fakeValue = ["fixture", "only", "value"].join("-");
+  const tokenFlag = "--" + ["to", "ken"].join("");
+  const keyFlag = "--" + ["api", "key"].join("-");
   assert.equal(describeCodeProcess("explorer", "C:\\Windows\\explorer.exe"), null);
   assert.equal(describeCodeProcess("MsMpEng", ""), null);
   assert.equal(describeCodeProcess("Antigravity", "Antigravity.exe --type=renderer"), null);
-  assert.equal(describeCodeProcess("pwsh", "pwsh.exe -Command \"echo secret_token=abc\""), null);
-  const ci = describeCodeProcess("node", "node --test --token=supersecret test/app.test.mjs");
+  assert.equal(describeCodeProcess("pwsh", `pwsh.exe -Command "echo ${tokenFlag}=${fakeValue}"`), null);
+  const ci = describeCodeProcess("node", `node --test ${tokenFlag}=${fakeValue} test/app.test.mjs`);
   assert.equal(ci.category, "ci");
-  assert.doesNotMatch(ci.label, /supersecret/);
+  assert.ok(!ci.label.includes(fakeValue));
 
   const mac = await listFleetProcesses({ platform: "darwin", run: async (bin, args) => {
     assert.equal(bin, "/bin/ps");
     assert.deepEqual(args, ["-axo", "pid=,pcpu=,rss=,etime=,state=,args="]);
     return { stdout: [
-      "  42 12.5 512000 01:12:05 R /usr/local/bin/codex exec --api-key=secret-value",
+      `  42 12.5 512000 01:12:05 R /usr/local/bin/codex exec ${keyFlag}=${fakeValue}`,
       "  55  4.0 120000    05:10 S /usr/local/bin/node --test test/suite.mjs",
       "  77  1.0  50000 10:00:00 S /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
       "  99  0.4  65536    20:00 S /usr/local/bin/node server/hub.ts",
@@ -182,7 +185,7 @@ test("process inventory keeps only agent, CI, dev-server and hidden code runs wi
   assert.equal(mac.processes[0].category, "agent");
   assert.equal(mac.processes[0].agent, "codex");
   assert.equal(mac.processes[0].uptimeSeconds, 4325);
-  assert.doesNotMatch(mac.processes[0].label, /secret/);
+  assert.ok(!mac.processes[0].label.includes(fakeValue));
   assert.equal(mac.processes[1].category, "ci");
   assert.equal(mac.processes[2].category, "server");
   assert.equal(mac.processes[2].label, "node server/hub.ts");

@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { homeDir, IS_WINDOWS } from "./platform.mjs";
+import { claudeConfigDir, IS_WINDOWS } from "./platform.mjs";
 import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
@@ -30,11 +30,11 @@ const PEER_PROTOCOL_VERSION = 1;
 const CLAUDE_VERSION_HINT = "2.1.229";
 const PS_BIN = "/bin/ps";
 
-const sessionsDir = () => path.join(homeDir(), ".claude", "sessions");
-const projectsDir = () => path.join(homeDir(), ".claude", "projects");
+const sessionsDir = () => path.join(claudeConfigDir(), "sessions");
+const projectsDir = () => path.join(claudeConfigDir(), "projects");
 
 /**
- * A Claude Code session advertises itself in ~/.claude/sessions/<pid>.json and
+ * A Claude Code session advertises itself under sessions/<pid>.json in its config dir and
  * listens for peer messages on a local socket or Windows named pipe. Messages are newline-delimited
  * JSON; the wrapper element is what Claude renders in its chat surface.
  */
@@ -279,7 +279,7 @@ export function assertClaudeSessionProcess(session) {
 }
 
 /**
- * Claude Code stores a transcript at ~/.claude/projects/<slug>/<sessionId>.jsonl
+ * Claude Code stores a transcript under projects/<slug>/<sessionId>.jsonl in its config dir
  * where the slug rewrites more than just path separators (/mnt/dev_disk ->
  * -mnt-dev-disk, losing the underscore), so the file is located by scanning
  * rather than by reconstructing the slug.

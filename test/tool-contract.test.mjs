@@ -83,9 +83,11 @@ const PROCESS_IDENTITY_TIMEOUT_MS = 30000;
 const REPLY_WAIT_SEC = 30;
 
 describe("Claude message receipts", () => {
-  for (const scenario of ["nowait", "timeout", "peer", "desktop", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "diagnostic"]) {
+  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "diagnostic"]) {
     it(`reports ${scenario} from the actual MCP transport`, async () => {
       const desktop = scenario.startsWith("desktop");
+      const relocated = scenario.endsWith("-relocated");
+      const peerReply = ["peer", "peer-relocated", "diagnostic"].includes(scenario);
       const reviewed = scenario.startsWith("desktop-reviewed");
       const prompting = scenario === "desktop-prompting";
       const managed = scenario.startsWith("desktop-managed");
@@ -100,7 +102,8 @@ describe("Claude message receipts", () => {
       const recipientMode = scenario === "desktop-unknown-mode" ? null : scenario === "desktop-managed-mismatch" ? "bypassPermissions" : mismatch || accepted ? "acceptEdits" : prompting || managed ? "default" : "bypassPermissions";
       const recipientClass = recipientMode === null ? null : recipientMode === "bypassPermissions" ? "bypass" : "prompting";
       const home = fs.mkdtempSync(path.join(sandboxHome, "receipt-"));
-      const registryDir = path.join(home, ".claude", "sessions");
+      const claudeConfig = path.join(home, relocated ? "relocated-claude" : ".claude");
+      const registryDir = path.join(claudeConfig, "sessions");
       fs.mkdirSync(registryDir, { recursive: true });
       const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\cc-msg-${crypto.randomBytes(16).toString("hex")}` : path.join(home, "mock.sock");
       const token = crypto.randomBytes(16).toString("hex");
@@ -170,7 +173,7 @@ describe("Claude message receipts", () => {
               received();
               const request = parseFrame(line);
               if (desktop && !controlStatus) {
-                const dir = path.join(home, ".claude", "projects", "fixture");
+                const dir = path.join(claudeConfig, "projects", "fixture");
                 fs.mkdirSync(dir, { recursive: true });
                 const answer = { uuid: "desktop-answer", parentUuid: busy ? "busy-absorbed" : raw.uuid, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "desktop verified" }] } };
                 const rows = busy ? [
@@ -181,10 +184,10 @@ describe("Claude message receipts", () => {
                   answer,
                 ] : [{ uuid: raw.uuid, isMeta: true, message: raw.message }, answer];
                 fs.writeFileSync(path.join(dir, "receipt-session.jsonl"), rows.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-              } else if (["peer", "diagnostic"].includes(scenario) || controlStatus) {
+              } else if (peerReply || controlStatus) {
                 const owner = fs.readdirSync(registryDir).filter((file) => file.endsWith(".json")).map((file) => JSON.parse(fs.readFileSync(path.join(registryDir, file), "utf8"))).find((entry) => entry.messagingSocketPath === request.fromSocket);
                 const key = JSON.parse(fs.readFileSync(path.join(registryDir, path.basename(peerKeyPath(owner.pid, request.fromSocket))), "utf8"));
-                const frame = ["peer", "diagnostic"].includes(scenario) ? buildFrame({ text: "peer verified", fromSocket: socketPath }) : { type: "control", action: "peer_message_status", orig_msg_id: request.msgId, from: buildFrame({ text: "", fromSocket: socketPath }).from, status: controlStatus, reason: "Receiver policy" };
+                const frame = peerReply ? buildFrame({ text: "peer verified", fromSocket: socketPath }) : { type: "control", action: "peer_message_status", orig_msg_id: request.msgId, from: buildFrame({ text: "", fromSocket: socketPath }).from, status: controlStatus, reason: "Receiver policy" };
                 const reply = net.connect(request.fromSocket, () => reply.end(JSON.stringify({ type: "auth", token: key.peerToken }) + "\n" + JSON.stringify(frame) + "\n"));
                 reply.on("error", (error) => { handlerError = error; });
               }
@@ -206,13 +209,13 @@ describe("Claude message receipts", () => {
         } finally { await new Promise((resolve) => receiver.close(resolve)); }
         return;
       }
-      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CODEX_BRIDGE_AUTOSTART: "0", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_BRIDGE_DESKTOP_TASKS: desktop ? "1" : "0" }, stderr: "ignore" });
+      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CODEX_BRIDGE_AUTOSTART: "0", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_BRIDGE_DESKTOP_TASKS: desktop ? "1" : "0", ...(relocated ? { CLAUDE_CONFIG_DIR: claudeConfig, DO_NOT_TRACK: "1" } : {}) }, stderr: "ignore" });
       const client = new Client({ name: "receipt-test", version: "1" });
       try {
         await client.connect(transport);
         if (desktop) {
           const listing = await client.callTool({ name: "list_claude_sessions", arguments: { expectedCwd: home } });
-          assert.equal(listing.structuredContent.sessions[0].desktop.title, "Receipt test");
+          assert.equal(listing.structuredContent.sessions[0]?.desktop.title, "Receipt test", listing.content[0].text);
           assert.equal(listing.structuredContent.sessions[0].desktop.taskId, desktopTaskId);
           assert.equal(listing.structuredContent.sessions[0].desktop.permissionMode, recipientMode);
           assert.equal(listing.structuredContent.sessions[0].desktop.permissionClass, recipientClass);
@@ -257,6 +260,7 @@ describe("Claude message receipts", () => {
           assert.equal(status.structuredContent.sender.threadId, callerId);
         }
         const result = await client.callTool({ name: "send_to_claude_session", arguments: { target: "receipt-session", message: "Test", expectedCwd: home, expectedTaskId: desktopTaskId, waitSec: scenario === "nowait" ? 0 : scenario === "timeout" ? 2 : REPLY_WAIT_SEC }, ...(desktop ? { _meta: meta } : {}) });
+        if (relocated) assert.equal(result.isError, undefined, result.content[0].text);
         if (mismatch || inboundHold) {
           assert.equal(result.isError, true);
           assert.equal(result.structuredContent.preflight.code, mismatch ? "CLAUDE_RECIPIENT_CLASS_MISMATCH" : "CLAUDE_RECIPIENT_INBOUND_POLICY");
@@ -287,7 +291,7 @@ describe("Claude message receipts", () => {
           })]);
         } finally { clearTimeout(receiptTimer); }
         if (handlerError) throw handlerError;
-        const expected = controlStatus ?? (desktop ? "reply_received" : { nowait: "sent_unconfirmed", timeout: "reply_timeout", peer: "reply_received", desktop: "reply_received", held: "held", refused: "refused" }[scenario]);
+        const expected = controlStatus ?? (desktop || peerReply ? "reply_received" : { nowait: "sent_unconfirmed", timeout: "reply_timeout" }[scenario]);
         assert.equal(result.structuredContent.receipt.status, expected, `receipt ${JSON.stringify(result.structuredContent.receipt)} for ${result.content?.[0]?.text}`);
         assert.equal(Boolean(result.isError), scenario === "timeout" || Boolean(controlStatus));
         if (controlStatus) assert.match(result.content[0].text, /Claude Desktop declares no peer approval dialog/);
@@ -603,7 +607,7 @@ describe("Claude session creation removal", () => {
 
   function startReloadWorker(home, staged) {
     const child = fork(path.join(root, "src", "claude-bridge.mjs"), [], {
-      env: { ...claudeBridgeEnv(home, "1"), CODEX_BRIDGE_WORKER: "1", ...(staged ? { CODEX_BRIDGE_STAGED: "1" } : {}) },
+      env: { ...claudeBridgeEnv(home, "1"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_BRIDGE_WORKER: "1", ...(staged ? { CODEX_BRIDGE_STAGED: "1" } : {}) },
       stdio: ["pipe", "pipe", "pipe", "ipc"],
     });
     let controlId = 0;

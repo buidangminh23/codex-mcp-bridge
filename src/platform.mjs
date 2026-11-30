@@ -41,6 +41,26 @@ const remapEnabled = () => process.env.CODEX_BRIDGE_REMAP !== "0";
  */
 export const homeDir = () => process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
 
+let windowsUserClaudeConfigDir;
+
+function readWindowsUserClaudeConfigDir(env) {
+  const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+    + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
+  windowsUserClaudeConfigDir ??= execFileSync(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", query], {
+    encoding: "utf8", timeout: 10000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  });
+  return windowsUserClaudeConfigDir;
+}
+
+export function claudeConfigDir({ env = process.env, home = homeDir(), platform = process.platform, readWindowsUserSetting = readWindowsUserClaudeConfigDir } = {}) {
+  let configured = env.CLAUDE_CONFIG_DIR;
+  // MCP hosts may omit custom environment variables when starting the supervisor.
+  if (configured === undefined && platform === "win32" && env.CODEX_BRIDGE_WORKER === "1") {
+    configured = readWindowsUserSetting(env);
+  }
+  return configured || path.join(home, ".claude");
+}
+
 /**
  * A path that names a drive letter or an attached volume was almost certainly
  * written on the other machine - that is the whole signal, and it needs no

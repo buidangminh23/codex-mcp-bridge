@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   IS_WINDOWS,
   PLATFORM_LABEL,
+  claudeConfigDir,
   claudeDesktopConfigPath,
   codexDesktopListed,
   codexThreadUrl,
@@ -234,6 +235,27 @@ describe("platform facts", () => {
       }
     },
   );
+});
+
+describe("Claude Code config directory", () => {
+  const options = { home: sandbox, platform: "win32" };
+  const defaultDir = path.join(sandbox, ".claude");
+  const relocatedDir = path.join(sandbox, "relocated profile");
+  const worker = { CODEX_BRIDGE_WORKER: "1" };
+
+  it("prefers an explicit process setting and keeps the default for an empty setting", () => {
+    const readWindowsUserSetting = () => assert.fail("must not read the Windows setting");
+    assert.equal(claudeConfigDir({ ...options, env: { ...worker, CLAUDE_CONFIG_DIR: relocatedDir }, readWindowsUserSetting }), relocatedDir);
+    assert.equal(claudeConfigDir({ ...options, env: { ...worker, CLAUDE_CONFIG_DIR: "" }, readWindowsUserSetting }), defaultDir);
+  });
+
+  it("consults the Windows user setting only for supervised Windows workers when the process setting is absent", () => {
+    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: () => relocatedDir }), relocatedDir);
+    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: () => "" }), defaultDir);
+    const readWindowsUserSetting = () => assert.fail("must not read the Windows setting");
+    assert.equal(claudeConfigDir({ ...options, env: {}, readWindowsUserSetting }), defaultDir);
+    assert.equal(claudeConfigDir({ ...options, platform: "linux", env: worker, readWindowsUserSetting }), defaultDir);
+  });
 });
 
 describe("packaged Codex binary discovery", () => {

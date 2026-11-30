@@ -38,6 +38,18 @@ it("honours the user's explicit accept and lets project or local files only tigh
   assert.deepEqual(f.read(), { value: "refuse", source: "project" });
 });
 
+it("uses the relocated Claude profile's inbound settings", () => {
+  const f = fixture();
+  const configDir = path.join(f.home, "relocated profile");
+  fs.mkdirSync(configDir);
+  f.write(f.user, { crossSessionInbound: "accept" });
+  f.write(path.join(configDir, "settings.json"), { crossSessionInbound: "refuse" });
+  const options = { home: f.home, managedFile: f.managedFile, env: { CLAUDE_CONFIG_DIR: configDir } };
+  assert.deepEqual(readClaudeInboundPolicy(f.cwd, options), { value: "refuse", source: "user" });
+  f.write(f.managedFile, { crossSessionInbound: "hold" });
+  assert.deepEqual(readClaudeInboundPolicy(f.cwd, options), { value: "hold", source: "managed" });
+});
+
 it("treats an unrecognised value as hold and managed settings as authoritative", () => {
   const f = fixture();
   f.write(f.user, { crossSessionInbound: "yes" });

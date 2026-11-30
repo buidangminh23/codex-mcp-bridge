@@ -104,7 +104,7 @@ async function desktopCallerFixture(home, env) {
   fs.mkdirSync(env.CODEX_HOME, { recursive: true });
   const token = [Buffer.from("{}").toString("base64url"), Buffer.from(JSON.stringify({ sub: "fixture-user", "https://api.openai.com/auth": { chatgpt_account_id: "fixture-codex" } })).toString("base64url"), "fixture"].join(".");
   fs.writeFileSync(path.join(env.CODEX_HOME, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "fixture-codex", id_token: token } }));
-  const registry = path.join(home, ".claude", "sessions");
+  const registry = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "sessions");
   fs.mkdirSync(registry, { recursive: true });
   const endpoint = path.join(home, "unused-peer-endpoint");
   fs.writeFileSync(endpoint, "");
@@ -170,7 +170,7 @@ async function additionalBridgeProcess({ home, env }) {
   return { client, pid: transport.pid };
 }
 
-async function withDesktopReceiptBridge(dispatch, run) {
+async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({})) {
   let relay;
   const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
   const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-receipts-${randomUUID()}` : path.join(socketRoot, "d.sock");
@@ -178,7 +178,7 @@ async function withDesktopReceiptBridge(dispatch, run) {
     await withBridge(() => { throw new Error("Desktop receipt operations must not reach an external app-server"); }, run, async (home) => {
       relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async (request) => ({ success: true, contentItems: [{ type: "inputText", text: JSON.stringify(await dispatch(request, home)) }] }) });
       await relay.start();
-      return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint", CODEX_BRIDGE_OPEN_IN_APP: "" };
+      return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint", CODEX_BRIDGE_OPEN_IN_APP: "", ...extraEnv(home) };
     });
   } finally {
     relay?.stop();
@@ -502,24 +502,46 @@ describe("Desktop task MCP integration", () => {
     }
   });
 
-  it("reports an unavailable response explicitly without resending a completed native turn", async () => {
+  it("accepts one native send from a relocated Claude session and reports an unavailable response without resending", async () => {
     const calls = [];
     let sent = false;
     await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
       calls.push(operation);
       if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: sent ? "new-turn" : "old-turn" }] };
-      if (operation === "send_message_to_thread") { sent = true; return { threadId: args.threadId, status: "accepted" }; }
+      if (operation === "send_message_to_thread") {
+        assert.equal(args.threadId, "target");
+        assert.equal(args.prompt, "one native send");
+        sent = true;
+        return { threadId: args.threadId, status: "accepted" };
+      }
       if (operation === "wait_threads") return { polls: [{ thread: { id: args.targets[0].threadId, hostId: "local", status: { type: "idle" } }, latestTurn: { id: "new-turn", status: "completed" }, latestAssistantMessage: null }] };
       throw new Error(`Unexpected operation ${operation}`);
-    }, async ({ client }) => {
-      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "target", prompt: "one native send", openInApp: false } });
+    }, async ({ client, desktopFixture }) => {
+      const call = () => client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "target", prompt: "one native send", openInApp: false } });
+      const { registryFile } = desktopFixture;
+      const entry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+      const identityField = process.platform === "win32" ? "procStartFt" : "procStart";
+      fs.writeFileSync(registryFile, JSON.stringify({ ...entry, [identityField]: "1" }));
+      const wrong = await call();
+      assert.equal(wrong.isError, true);
+      assert.match(wrong.content[0].text, /registered process identity changed/);
+      fs.unlinkSync(registryFile);
+      const missing = await call();
+      assert.equal(missing.isError, true);
+      assert.match(missing.content[0].text, /no registered Claude Desktop Code session/);
+      assert.deepEqual(calls, []);
+      fs.writeFileSync(registryFile, JSON.stringify(entry));
+      const result = await call();
       assert.equal(result.isError, undefined, JSON.stringify(result.content));
+      assert.equal(result.structuredContent.threadId, "target");
+      assert.equal(result.structuredContent.deliveryStatus, "accepted");
+      assert.match(result.structuredContent.deliveryId, /^[0-9a-f-]{36}$/);
       assert.match(result.content[0].text, /response observation: unavailable/);
       assert.match(result.content[0].text, /assistant response unavailable.*do not resend/i);
       assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, 1);
       assert.equal(calls.includes("create_thread"), false);
       assert.deepEqual(calls, ["read_thread", "read_thread", "send_message_to_thread", "wait_threads", "read_thread", "read_thread"]);
-    });
+    }, (home) => ({ CLAUDE_CONFIG_DIR: path.join(home, "relocated-claude"), DO_NOT_TRACK: "1" }));
   });
 
   it("withholds a delayed reply when the account changes after the explicit task was dispatched", async () => {

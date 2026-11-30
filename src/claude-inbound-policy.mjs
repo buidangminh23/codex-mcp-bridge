@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { homeDir } from "./platform.mjs";
+import { claudeConfigDir, homeDir } from "./platform.mjs";
 
 const VALUES = new Set(["accept", "hold", "refuse"]);
 
@@ -38,7 +38,7 @@ export function readClaudeInboundPolicy(cwd, { platform = process.platform, env 
   const managed = readValue(managedFile);
   if (managed !== undefined) return { value: managed === "invalid" ? "refuse" : managed, source: "managed" };
   const sources = [
-    ["user", readValue(path.join(home, ".claude", "settings.json"))],
+    ["user", readValue(path.join(claudeConfigDir({ env, home, platform }), "settings.json"))],
     ...(typeof cwd === "string" && path.isAbsolute(cwd)
       ? [["project", readValue(path.join(cwd, ".claude", "settings.json"))], ["local", readValue(path.join(cwd, ".claude", "settings.local.json"))]]
       : []),

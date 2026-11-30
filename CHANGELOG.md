@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.6] - 2026-11-30
+
+### Fixed
+
+- The Claude bridge now respects `CLAUDE_CONFIG_DIR`. Peer registrations, peer keys, transcripts and the user-level `crossSessionInbound` setting are read from the same Claude Code profile instead of always from `~/.claude`, so senders on a relocated profile are verified, recipients are found and replies are observed. Supervised Windows workers fall back to the user-scope `CLAUDE_CONFIG_DIR` when the MCP host omits it; without any override the default stays `~/.claude` ([#222](https://github.com/buidangminh23/codex-mcp-bridge/pull/222), thanks @jamesmendax).
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then restart the MCP clients.
+
 ## [2.7.5] - 2026-11-25
 
 ### Fixed

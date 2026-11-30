@@ -46,9 +46,15 @@ let windowsUserClaudeConfigDir;
 function readWindowsUserClaudeConfigDir(env) {
   const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
     + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
-  windowsUserClaudeConfigDir ??= execFileSync(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", query], {
-    encoding: "utf8", timeout: 10000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-  });
+  if (windowsUserClaudeConfigDir === undefined) {
+    try {
+      windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", query], {
+        encoding: "utf8", timeout: 10000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      windowsUserClaudeConfigDir = "";
+    }
+  }
   return windowsUserClaudeConfigDir;
 }
 

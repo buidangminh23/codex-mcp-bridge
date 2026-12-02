@@ -16,6 +16,7 @@ Every archived source day is listed below, newest first. Active installations co
 
 | Date (UTC) | Views | Unique visitors | Clones | Unique cloners | npm downloads | Active installations |
 |---|---:|---:|---:|---:|---:|---:|
+| 2026-12-01 | Unavailable | Unavailable | Unavailable | Unavailable | 254 | Unavailable |
 | 2026-11-30 | Unavailable | Unavailable | Unavailable | Unavailable | 829 | Unavailable |
 | 2026-11-29 | Unavailable | Unavailable | Unavailable | Unavailable | 198 | Unavailable |
 | 2026-11-28 | Unavailable | Unavailable | Unavailable | Unavailable | 144 | Unavailable |

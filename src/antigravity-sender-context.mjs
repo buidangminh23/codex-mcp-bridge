@@ -83,20 +83,21 @@ function permissions(global, project) {
   if (settings.permissionGrantsV2Migrated !== true || (wrapper.v2Migrated !== undefined && wrapper.v2Migrated !== true)) fail("Native permission migration state is unsupported");
   const globalGrants = grants(settings.globalPermissionGrants);
   const projectGrants = grants(wrapper.permissionGrants);
-  const preset = local.permissionPreset ?? settings.permissionPreset;
+  const preset = Object.hasOwn(local, "permissionPreset") ? local.permissionPreset : settings.permissionPreset;
   const execution = local.autoExecutionPolicy ?? settings.autoExecutionPolicy;
   const sandbox = local.sandboxMode ?? settings.enableTerminalSandbox;
   const fileAccess = local.fileAccessPolicy ?? settings.nonWorkspaceFileAccessPolicy;
-  const artifact = local.artifactReviewMode ?? settings.artifactReviewMode;
+  const artifact = Object.hasOwn(local, "artifactReviewMode") ? local.artifactReviewMode : settings.artifactReviewMode;
   const browser = local.browserJsExecutionPolicy ?? settings.browserJsExecutionPolicy;
   const knownPresets = ["AGENT_PERMISSION_PRESET_TURBO", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW", "AGENT_PERMISSION_PRESET_DEFAULT", "AGENT_PERMISSION_PRESET_AUTO"];
   if (preset !== undefined && !knownPresets.includes(preset)) fail("Native permission preset is unsupported");
+  const presetControlsReview = artifact === undefined && preset !== undefined;
   if (!['CASCADE_COMMANDS_AUTO_EXECUTION_EAGER', 'CASCADE_COMMANDS_AUTO_EXECUTION_OFF', 'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO', 'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX'].includes(execution)
     || typeof sandbox !== "boolean" || !["AGENT_SETTING_POLICY_ALLOW", "AGENT_SETTING_POLICY_ASK", "AGENT_SETTING_POLICY_DENY"].includes(fileAccess)
-    || !["ARTIFACT_REVIEW_MODE_ALWAYS", "ARTIFACT_REVIEW_MODE_TURBO", "ARTIFACT_REVIEW_MODE_AUTO"].includes(artifact)
+    || (!presetControlsReview && !["ARTIFACT_REVIEW_MODE_ALWAYS", "ARTIFACT_REVIEW_MODE_TURBO", "ARTIFACT_REVIEW_MODE_AUTO"].includes(artifact))
     || !["BROWSER_JS_EXECUTION_POLICY_DISABLED", "BROWSER_JS_EXECUTION_POLICY_ALWAYS_ASK", "BROWSER_JS_EXECUTION_POLICY_MODEL_DECIDES", "BROWSER_JS_EXECUTION_POLICY_TURBO"].includes(browser)) fail("Native permission settings are incomplete or unsupported");
   const restricted = globalGrants.ask.length + globalGrants.deny.length + projectGrants.ask.length + projectGrants.deny.length > 0;
-  const unrestricted = (!preset || preset === "AGENT_PERMISSION_PRESET_TURBO") && execution === "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER" && sandbox === false && fileAccess === "AGENT_SETTING_POLICY_ALLOW" && artifact === "ARTIFACT_REVIEW_MODE_TURBO" && browser === "BROWSER_JS_EXECUTION_POLICY_TURBO" && !restricted;
+  const unrestricted = (!preset || preset === "AGENT_PERMISSION_PRESET_TURBO") && execution === "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER" && sandbox === false && fileAccess === "AGENT_SETTING_POLICY_ALLOW" && (presetControlsReview || artifact === "ARTIFACT_REVIEW_MODE_TURBO") && browser === "BROWSER_JS_EXECUTION_POLICY_TURBO" && !restricted;
   const mode = unrestricted ? "bypass" : "prompting";
   return { mode, fingerprint: hash({ preset, execution, sandbox, fileAccess, artifact, browser, globalGrants, projectGrants, globalMigration: settings.permissionGrantsV2Migrated, projectMigration: wrapper.v2Migrated }) };
 }

@@ -205,6 +205,43 @@ test("project settings override global settings and denial or ask always prevent
   assert.equal((await f.resolve()).mode, "bypass");
 });
 
+test("verifies migrated presets without an explicit artifact review mode", async () => {
+  const f = fixture();
+  const settings = f.global.userSettings;
+  delete settings.artifactReviewMode;
+  delete settings.globalPermissionGrants;
+  settings.permissionPreset = "AGENT_PERMISSION_PRESET_TURBO";
+  assert.equal((await f.resolve()).mode, "bypass");
+  for (const preset of ["AGENT_PERMISSION_PRESET_DEFAULT", "AGENT_PERMISSION_PRESET_AUTO", "AGENT_PERMISSION_PRESET_REQUEST_REVIEW"]) {
+    f.project.settings.permissionPreset = preset;
+    assert.equal((await f.resolve()).mode, "prompting");
+  }
+  delete f.project.settings.permissionPreset;
+  f.project.settings.artifactReviewMode = "ARTIFACT_REVIEW_MODE_ALWAYS";
+  assert.equal((await f.resolve()).mode, "prompting");
+  delete f.project.settings.artifactReviewMode;
+  f.project.permissionGrants.permissionGrants = { deny: ["shell(*)"] };
+  assert.equal((await f.resolve()).mode, "prompting");
+});
+
+test("requires a known migrated preset for omitted artifact review and rejects malformed explicit modes", async () => {
+  for (const change of [
+    (f) => { delete f.global.userSettings.permissionPreset; },
+    (f) => { f.global.userSettings.permissionGrantsV2Migrated = false; },
+    (f) => { f.project.settings.permissionPreset = "unknown"; },
+    (f) => { f.project.settings.permissionPreset = null; },
+    (f) => { f.global.userSettings.artifactReviewMode = "unknown"; },
+    (f) => { f.project.settings.artifactReviewMode = null; },
+    (f) => { delete f.global.userSettings.autoExecutionPolicy; },
+  ]) {
+    const f = fixture();
+    delete f.global.userSettings.artifactReviewMode;
+    f.global.userSettings.permissionPreset = "AGENT_PERMISSION_PRESET_TURBO";
+    change(f);
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
 test("blocks missing, unmigrated, future or malformed permission schemas", async () => {
   for (const change of [
     (f) => { delete f.global.userSettings.enableTerminalSandbox; },

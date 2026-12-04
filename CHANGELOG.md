@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.7] - 2026-12-04
+
+### Fixed
+
+- Antigravity Desktop 2.38 can verify senders when a migrated permission preset replaces the explicit artifact review setting. Turbo permits unattended handoffs only when the other native policies also allow them. Default, Auto and Request Review use prompting ([#223](https://github.com/buidangminh23/codex-mcp-bridge/issues/223)).
+
 ## [2.7.6] - 2026-11-30
 
 ### Fixed

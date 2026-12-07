@@ -11,32 +11,55 @@ export function readBridgeAccounts() {
   return { claude: readClaudeAccountContext(), codex: readCodexAccountContext() };
 }
 
-export function accountIdentity(accounts) {
-  if (["claude", "codex"].some((provider) => accounts?.[provider]?.status !== "verified"
-    || typeof accounts[provider].fingerprint !== "string" || !accounts[provider].fingerprint)) return null;
-  return Object.freeze({ claude: accounts.claude.fingerprint, codex: accounts.codex.fingerprint });
+const PROVIDERS = Object.freeze(["claude", "codex"]);
+const LABEL = Object.freeze({ claude: "Claude", codex: "Codex" });
+
+function requiredProviders(providers = PROVIDERS) {
+  if (!Array.isArray(providers) || !providers.length || providers.some((provider) => !PROVIDERS.includes(provider))
+    || new Set(providers).size !== providers.length) throw new TypeError("Account providers must be a non-empty subset of claude and codex");
+  return PROVIDERS.filter((provider) => providers.includes(provider));
+}
+
+function verifiedAccount(accounts, provider) {
+  return accounts?.[provider]?.status === "verified" && typeof accounts[provider].fingerprint === "string" && Boolean(accounts[provider].fingerprint);
+}
+
+function identityProviders(identity) {
+  if (!identity || typeof identity !== "object") return null;
+  const keys = Object.keys(identity);
+  if (!keys.length || keys.some((key) => !PROVIDERS.includes(key) || typeof identity[key] !== "string" || !identity[key])) return null;
+  return PROVIDERS.filter((provider) => keys.includes(provider));
+}
+
+export function accountIdentity(accounts, providers = PROVIDERS) {
+  const required = requiredProviders(providers);
+  if (required.some((provider) => !verifiedAccount(accounts, provider))) return null;
+  return Object.freeze(Object.fromEntries(required.map((provider) => [provider, accounts[provider].fingerprint])));
 }
 
 export function sameAccountIdentity(expected, accounts) {
-  const current = accountIdentity(accounts);
-  return Boolean(expected?.claude && expected?.codex && current
-    && expected.claude === current.claude && expected.codex === current.codex);
+  const providers = identityProviders(expected);
+  if (!providers) return false;
+  const current = accountIdentity(accounts, providers);
+  return Boolean(current && providers.every((provider) => expected[provider] === current[provider]));
 }
 
-export function requireBridgeAccounts(accounts) {
-  for (const provider of ["claude", "codex"]) {
-    if (accounts?.[provider]?.status !== "verified" || typeof accounts[provider].fingerprint !== "string" || !accounts[provider].fingerprint) {
-      throw preflightFailure("BRIDGE_ACCOUNT_UNVERIFIED", `${provider === "claude" ? "Claude" : "Codex"} account is ${accounts?.[provider]?.status ?? "unavailable"}: ${accounts?.[provider]?.reason ?? "No current account evidence"}. Finish signing in; the next call will discover the account again.`);
+export function requireBridgeAccounts(accounts, { providers = PROVIDERS } = {}) {
+  for (const provider of requiredProviders(providers)) {
+    if (!verifiedAccount(accounts, provider)) {
+      throw preflightFailure("BRIDGE_ACCOUNT_UNVERIFIED", `${LABEL[provider]} account is ${accounts?.[provider]?.status ?? "unavailable"}: ${accounts?.[provider]?.reason ?? "No current account evidence"}. Finish signing in; the next call will discover the account again.`);
     }
   }
-  return accountIdentity(accounts);
+  return accountIdentity(accounts, providers);
 }
 
 export function assertAccountIdentity(expected, accounts = readBridgeAccounts()) {
   if (!sameAccountIdentity(expected, accounts)) {
-    const unverified = ["claude", "codex"].filter((provider) => accounts?.[provider]?.status !== "verified")
-      .map((provider) => `${provider === "claude" ? "Claude" : "Codex"} is ${accounts?.[provider]?.status ?? "unavailable"}: ${accounts?.[provider]?.reason ?? "No account evidence"}`);
-    const error = preflightFailure("BRIDGE_ACCOUNT_CHANGED", `The Claude or Codex account changed or signed out while this operation was pending.${unverified.length ? ` ${unverified.join("; ")}` : ""} Its original destination was preserved; discover the current account before sending new work.`);
+    const providers = identityProviders(expected) ?? PROVIDERS;
+    const unverified = providers.filter((provider) => accounts?.[provider]?.status !== "verified")
+      .map((provider) => `${LABEL[provider]} is ${accounts?.[provider]?.status ?? "unavailable"}: ${accounts?.[provider]?.reason ?? "No account evidence"}`);
+    const names = providers.map((provider) => LABEL[provider]).join(" or ");
+    const error = preflightFailure("BRIDGE_ACCOUNT_CHANGED", `The ${names} account changed or signed out while this operation was pending.${unverified.length ? ` ${unverified.join("; ")}` : ""} Its original destination was preserved; discover the current account before sending new work.`);
     error.code = "BRIDGE_ACCOUNT_CHANGED";
     throw error;
   }

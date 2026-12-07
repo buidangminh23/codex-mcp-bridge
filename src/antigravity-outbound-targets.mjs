@@ -55,14 +55,14 @@ export function createAntigravityOutboundTargets(options = {}) {
   let paused = false;
   let closed = false;
 
-  function operation(sender, beforeSend, required = false) {
+  function operation(sender, beforeSend, required = false, target) {
     if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
     if (required && typeof beforeSend !== "function") throw blocked("A live Antigravity sender revalidation callback is required");
     const identity = senderIdentity(sender);
     const cwd = captureDirectory(identity.cwd);
     const root = roots.capture(cwd.path, "Antigravity sender project");
     const accounts = readAccounts();
-    const accountContext = requireBridgeAccounts(accounts);
+    const accountContext = requireBridgeAccounts(accounts, { providers: target === "codex" ? ["codex"] : ["claude", "codex"] });
     const check = async () => {
       if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
       assertAccounts(accountContext);
@@ -150,7 +150,7 @@ export function createAntigravityOutboundTargets(options = {}) {
   }
 
   async function list({ target, sender, beforeSend } = {}) {
-    const context = operation(sender, beforeSend);
+    const context = operation(sender, beforeSend, false, target);
     await context.check();
     if (target === "codex") {
       const project = await projects(context);
@@ -189,7 +189,7 @@ export function createAntigravityOutboundTargets(options = {}) {
   }
 
   async function send({ target, threadId, sessionId, taskId, cwd, prompt, sender, beforeSend } = {}) {
-    const context = operation(sender, beforeSend, true);
+    const context = operation(sender, beforeSend, true, target);
     if (!sameDirectory(captureDirectory(cwd).path, context.cwd)) throw blocked("Destination directory must match the verified Antigravity sender project");
     if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 65536) throw blocked("Prompt must contain between 1 and 65536 UTF-8 bytes");
     await context.check();
@@ -246,7 +246,7 @@ export function createAntigravityOutboundTargets(options = {}) {
   }
 
   async function read({ target, threadId, sessionId, taskId, cwd, msgId, sender, beforeSend } = {}) {
-    const context = operation(sender, beforeSend);
+    const context = operation(sender, beforeSend, false, target);
     if (cwd !== undefined && !sameDirectory(captureDirectory(cwd).path, context.cwd)) throw blocked("Destination directory must match the verified Antigravity sender project");
     await context.check();
     if (target === "codex") {

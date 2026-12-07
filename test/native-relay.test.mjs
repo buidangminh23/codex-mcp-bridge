@@ -2442,3 +2442,12 @@ describe("companion under a real MCP client", () => {
     }
   });
 });
+
+it("relay account context accepts Codex-only bindings and rejects Claude-only ones", async () => {
+  const { relayAccountContext } = await import("../src/native-relay.mjs");
+  assert.deepEqual(relayAccountContext({ codex: "a".repeat(64) }), { codex: "a".repeat(64) });
+  assert.deepEqual(relayAccountContext({ claude: "b".repeat(64), codex: "a".repeat(64) }), { claude: "b".repeat(64), codex: "a".repeat(64) });
+  for (const bad of [{ claude: "b".repeat(64) }, {}, { codex: "x" }, { codex: "a".repeat(64), extra: "a".repeat(64) }, null, []]) {
+    assert.throws(() => relayAccountContext(bad), (error) => error.code === "RELAY_BAD_REQUEST" && error.sent === false);
+  }
+});

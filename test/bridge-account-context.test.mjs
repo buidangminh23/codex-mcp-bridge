@@ -176,3 +176,18 @@ it("names the provider and reason when an account became unreadable instead of o
     && /Claude is unavailable: Claude Desktop account state is unavailable/.test(error.message));
   assert.throws(() => assertAccountIdentity(identity, signedIn("claude-b")), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED" && !/ is unavailable/.test(error.message));
 });
+
+it("Codex-only requirement ignores an unavailable Claude account and still binds Codex", () => {
+  const accounts = { claude: { status: "unavailable", fingerprint: null, reason: "not signed in" }, codex: { status: "verified", fingerprint: "c".repeat(64) } };
+  assert.throws(() => requireBridgeAccounts(accounts), (error) => error.preflight.code === "BRIDGE_ACCOUNT_UNVERIFIED");
+  const identity = requireBridgeAccounts(accounts, { providers: ["codex"] });
+  assert.deepEqual(identity, { codex: "c".repeat(64) });
+  assert.equal(sameAccountIdentity(identity, accounts), true);
+  assertAccountIdentity(identity, accounts);
+  const changed = { ...accounts, codex: { status: "verified", fingerprint: "d".repeat(64) } };
+  assert.equal(sameAccountIdentity(identity, changed), false);
+  assert.throws(() => assertAccountIdentity(identity, changed), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED" && /The Codex account changed/.test(error.message));
+  assert.throws(() => requireBridgeAccounts(accounts, { providers: ["gemini"] }), TypeError);
+  assert.equal(sameAccountIdentity({}, accounts), false);
+  assert.equal(sameAccountIdentity({ codex: "c".repeat(64), other: "x" }, accounts), false);
+});

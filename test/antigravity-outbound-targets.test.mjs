@@ -45,7 +45,8 @@ function fixture(t) {
     env: {},
     readAccounts: () => accounts,
     assertAccounts(identity) {
-      assert.deepEqual(identity, { codex: accounts.codex.fingerprint, claude: accounts.claude.fingerprint });
+      assert.equal(identity.codex, accounts.codex.fingerprint);
+      if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
     listSessions: () => { state.onListSessions?.(); return state.sessions; },
@@ -91,7 +92,7 @@ test("Codex list and read use current-account native saved-project metadata", as
   assert.equal(read.result.turns[0].text, "fixture turn");
   assert.equal(read.result.thread.projectId, undefined);
   assert.deepEqual(read.result.thread.status, { type: "idle", activeFlags: [] });
-  for (const call of f.state.nativeCalls) assert.deepEqual(call.options.accountContext, { codex: "a".repeat(64), claude: "b".repeat(64) });
+  for (const call of f.state.nativeCalls) assert.deepEqual(call.options.accountContext, { codex: "a".repeat(64) });
   assert.equal(f.state.nativeCalls.some((call) => call.name === "send_message_to_thread"), false);
 });
 
@@ -114,7 +115,7 @@ test("Codex sends only to the exact existing task and retains native settings", 
   const receipt = await f.codexSend();
   assert.equal(receipt.status, "accepted");
   assert.equal(receipt.completed, false);
-  assert.deepEqual(receipt.accountContext, { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint });
+  assert.deepEqual(receipt.accountContext, { codex: f.accounts.codex.fingerprint });
   const sends = f.state.nativeCalls.filter((call) => call.name === "send_message_to_thread");
   assert.equal(sends.length, 1);
   assert.deepEqual(Object.keys(sends[0].args).sort(), ["prompt", "threadId"]);
@@ -148,8 +149,28 @@ test("native final preflight detects moved Codex tasks and changed accounts", as
 test("post-send account change leaves Codex delivery unknown", async (t) => {
   const f = fixture(t);
   f.state.afterNative = () => { f.state.accountChanged = true; };
-  await assert.rejects(f.codexSend(), { deliveryState: "unknown", accountContext: { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint } });
+  await assert.rejects(f.codexSend(), { deliveryState: "unknown", accountContext: { codex: f.accounts.codex.fingerprint } });
   assert.equal(f.state.nativeCalls.filter((call) => call.name === "send_message_to_thread").length, 1);
+});
+
+test("Codex targets work without a signed-in Claude Desktop account (issue #226)", async (t) => {
+  const f = fixture(t);
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Claude Desktop account state is unavailable" };
+  const listed = await f.backend.list({ target: "codex", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(listed[0].threadId, f.thread.id);
+  const read = await f.backend.read({ target: "codex", threadId: f.thread.id, cwd: f.cwd, sender: f.sender });
+  assert.equal(read.result.turns[0].text, "fixture turn");
+  const receipt = await f.codexSend();
+  assert.equal(receipt.status, "accepted");
+  assert.deepEqual(receipt.accountContext, { codex: f.accounts.codex.fingerprint });
+  await assert.rejects(f.backend.list({ target: "claude", sender: f.sender }), (error) => error.preflight?.code === "BRIDGE_ACCOUNT_UNVERIFIED" && /Claude account is unavailable/.test(error.message));
+});
+
+test("Codex targets still require a verified Codex account", async (t) => {
+  const f = fixture(t);
+  f.accounts.codex = { status: "unavailable", fingerprint: null, reason: "Codex signed out" };
+  await assert.rejects(f.backend.list({ target: "codex", sender: f.sender }), (error) => error.preflight?.code === "BRIDGE_ACCOUNT_UNVERIFIED" && /Codex account is unavailable/.test(error.message));
+  assert.equal(f.state.nativeCalls.length, 0);
 });
 
 test("Claude list and read expose only exact native Desktop metadata", async (t) => {

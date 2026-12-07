@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.8] - 2026-12-07
+
+### Fixed
+
+- Antigravity Desktop can list, read and send to Codex Desktop tasks through `agent-bridge` when Claude Desktop is not signed in on the machine. Codex destinations now require only a verified Codex account, and the native relay binds those operations to the Codex account alone. Claude destinations still require both accounts. Before this release, every Codex operation failed with `BRIDGE_ACCOUNT_UNVERIFIED` naming the Claude account ([#226](https://github.com/buidangminh23/codex-mcp-bridge/issues/226)).
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then restart Codex Desktop and Antigravity Desktop so the relay and `agent-bridge` load the new version.
+
 ## [2.7.7] - 2026-12-04
 
 ### Fixed

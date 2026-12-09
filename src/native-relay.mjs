@@ -229,9 +229,10 @@ export function validateDesktopOperation(operation, args) {
         nonempty(args.threadId) && nonempty(args.prompt) && modelSettings();
       break;
     case "read_thread":
-      valid = exactObject(args, ["threadId", "hostId", "cursor", "turnLimit", "includeOutputs", "maxOutputCharsPerItem"]) &&
+      valid = exactObject(args, ["threadId", "hostId", "cursor", "turnLimit", "includeTurns", "includeOutputs", "maxOutputCharsPerItem"]) &&
         nonempty(args.threadId) && (args.hostId === undefined || args.hostId === "local") &&
         optionalText(args.cursor) && optionalInteger(args.turnLimit, 1, 10) &&
+        (args.includeTurns === undefined || typeof args.includeTurns === "boolean") &&
         (args.includeOutputs === undefined || typeof args.includeOutputs === "boolean") &&
         optionalInteger(args.maxOutputCharsPerItem, 1, 16000);
       break;
@@ -831,15 +832,15 @@ export class NativeDesktopRelay {
     return this.#request(request, timeoutMs, beforeSend);
   }
 
-  async requestDesktop(operation, args, { timeoutMs = this.timeoutMs, beforeSend, accountContext, creationReceiptId } = {}) {
+  async requestDesktop(operation, args, { timeoutMs = this.timeoutMs, ackTimeoutMs, beforeSend, beforeWrite, accountContext, creationReceiptId } = {}) {
     validateDesktopOperation(operation, args);
     const accounts = relayAccountContext(accountContext);
     if (hardenedBridgeEnabled(this.env) && !accounts) throw beforeWriteError(new NativeRelayError("Hardened relay requires protocol 2 account context", "RELAY_BAD_REQUEST"));
     if (creationReceiptId !== undefined && (operation !== "create_thread" || !accounts || !creationIdValid(creationReceiptId))) throw beforeWriteError(new NativeRelayError("Invalid creation receipt binding", "RELAY_BAD_REQUEST"));
-    return this.#request({ v: accounts ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, operation, arguments: args, ...(accounts ? { accountContext: accounts } : {}), ...(creationReceiptId ? { creationReceiptId } : {}) }, timeoutMs, beforeSend);
+    return this.#request({ v: accounts ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, operation, arguments: args, ...(accounts ? { accountContext: accounts } : {}), ...(creationReceiptId ? { creationReceiptId } : {}) }, timeoutMs, beforeSend, beforeWrite, ackTimeoutMs);
   }
 
-  async #request(request, timeoutMs, beforeSend) {
+  async #request(request, timeoutMs, beforeSend, beforeWrite, ackTimeoutMs) {
     validateBeforeSend(beforeSend);
     const line = `${JSON.stringify(request)}\n`;
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_FRAME_BYTES) {
@@ -849,7 +850,7 @@ export class NativeDesktopRelay {
       );
     }
 
-    const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath);
+    const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);
     if (response?.ok === true && response.v === request.v) {
       if (request.operation && response.operation !== request.operation) throw new NativeRelayError("The relay answered a different Desktop operation; do not retry this request", "RELAY_BAD_RESPONSE", { reachedCompanion: true });
       return response;
@@ -863,17 +864,19 @@ export class NativeDesktopRelay {
     throw error;
   }
 
-  #roundTrip(line, timeoutMs, beforeSend, socketPath) {
+  #roundTrip(line, timeoutMs, beforeSend, socketPath, beforeWrite, ackTimeoutMs) {
     return new Promise((resolve, reject) => {
       let buffer = Buffer.alloc(0);
       let settled = false;
       let dispatched = false;
+      let ackTimer;
       const socket = net.connect({ path: socketPath });
 
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(timer);
+        globalThis.clearTimeout(ackTimer);
         socket.destroy();
         fn(value);
       };
@@ -899,8 +902,15 @@ export class NativeDesktopRelay {
             if (checked && typeof checked.then === "function") await checked;
             if (settled) return;
             if (socket.destroyed) throw new NativeRelayError("The relay socket closed before dispatch", "RELAY_UNREACHABLE");
+            beforeWrite?.();
             dispatched = true;
             socket.write(line);
+            if (ackTimeoutMs < timeoutMs) {
+              ackTimer = globalThis.setTimeout(() => finish(reject, new NativeRelayError(
+                `The Codex Desktop relay did not acknowledge the dispatch within ${ackTimeoutMs}ms`,
+                "RELAY_TIMEOUT", { reachedCompanion: true },
+              )), ackTimeoutMs);
+            }
           } catch (error) {
             finish(reject, dispatched ? new NativeRelayError(`Relay write failed: ${error.message}`, "RELAY_DELIVERY_UNCONFIRMED", { reachedCompanion: true }) : beforeWriteError(error));
           }

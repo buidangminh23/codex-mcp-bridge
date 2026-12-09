@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.10] - 2026-12-10
+
+### Fixed
+
+- Sending a follow-up to a busy Codex Desktop chat now gives sender and project verification the full bounded dispatch budget. A short reply wait starts after verification. The relay checks task identity without loading conversation history and distinguishes a deadline before writing from a missing acknowledgement after writing.
+
 ## [2.7.9] - 2026-12-10
 
 ### Fixed

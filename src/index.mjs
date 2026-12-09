@@ -48,7 +48,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.7.9";
+const VERSION = "2.7.10";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -492,7 +492,8 @@ function registerTool(name, definition, handler) {
         return result;
       }
       if (desktopTasksEnabled) {
-        const deadline = Date.now() + Math.min((args[0]?.timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
+        const callBudgetMs = name === "send_to_codex_thread" ? DESKTOP_TOOL_BUDGET_MS : Math.min((args[0]?.timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
+        const deadline = Date.now() + callBudgetMs;
         const accounts = readBridgeAccounts();
         const identity = requireBridgeAccounts(accounts);
         const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude }));
@@ -665,7 +666,7 @@ registerTool(
         .min(10)
         .max(3600)
         .optional()
-        .describe("How long to observe the task (Desktop caps the entire call at 40s; the task continues and its threadId is returned)"),
+        .describe("How long to wait for the send acknowledgement and observe a reply. Desktop gives verification its own time within the overall 40s operation budget."),
       cwd: z.string().optional().describe("Expected destination directory; Desktop always checks the verified sender's project and cannot change the task's workspace"),
       model: z.string().optional().describe("Override the model for this turn"),
       effort: z
@@ -690,9 +691,12 @@ registerTool(
     },
   },
   async ({ threadId, prompt, timeoutSec, cwd, model, effort, name, openInApp, releaseAfterTurn }) => {
-    const deadline = desktopTasksEnabled ? desktopOperation.getStore()?.deadline ?? Date.now() + Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS) : undefined;
+    const deadline = desktopTasksEnabled ? desktopOperation.getStore()?.deadline ?? Date.now() + DESKTOP_TOOL_BUDGET_MS : undefined;
+    const replyBudgetMs = Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
+    let replyDeadline;
     let acceptedDelivery;
     let deliveryId;
+    let sendExpired = false;
     return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async () => {
       const notes = [];
       const shouldOpen = openInApp ?? DEFAULT_OPEN_IN_APP;
@@ -701,8 +705,10 @@ registerTool(
         if (desktopTasksEnabled) {
           const workspace = cwd ? resolveWorkspacePath(cwd) : null;
           if (workspace) security.assertCwd(workspace.path);
-          const delivered = await desktopTasks.send({ threadId, prompt, cwd: workspace?.path, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name, deadline, onPrepared: (prepared) => {
+          const delivered = await desktopTasks.send({ threadId, prompt, cwd: workspace?.path, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name, deadline, ackTimeoutMs: replyBudgetMs, onPrepared: (prepared) => {
+            if (sendExpired) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
             deliveryId = replyReceipts.create(prepared, desktopOperation.getStore());
+            replyDeadline = Math.min(deadline, Date.now() + replyBudgetMs);
             acceptedDelivery = prepared;
           } });
           acceptedDelivery = delivered;
@@ -718,7 +724,7 @@ registerTool(
             }
           }
           try {
-            const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, deadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
+            const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, replyDeadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
             return replyResult(delivered, deliveryId, result, notes);
           } catch (err) {
             return textResult([...notes, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, `Task was accepted; observation failed: ${err.message}. Do not resend. Use wait_codex_reply only after resolving the observation error.`].join("\n"), true);
@@ -782,7 +788,12 @@ registerTool(
     }, {
       deadline,
       onDeadline(error) {
-        if (!acceptedDelivery) throw error;
+        sendExpired = true;
+        if (!acceptedDelivery) {
+          const timeout = new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent.", { cause: error });
+          timeout.code = "DESKTOP_RESPONSE_DEADLINE";
+          return failure(timeout, { deliveryState: "not_sent" });
+        }
         return replyResult(acceptedDelivery, deliveryId, { threadId, status: "timeout", responseStatus: "unavailable", text: "" });
       },
     }).catch(failure);

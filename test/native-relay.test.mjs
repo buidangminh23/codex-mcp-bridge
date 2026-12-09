@@ -1193,6 +1193,7 @@ describe("account-bound relay dispatch", () => {
 
   it("never writes after an asynchronous first-leg guard exceeds its deadline", async () => {
     let calls = 0;
+    let writes = 0;
     let release;
     let guardFinished;
     const gate = new Promise((resolve) => { release = resolve; });
@@ -1201,13 +1202,47 @@ describe("account-bound relay dispatch", () => {
     await server.start();
     const relay = new NativeDesktopRelay({ socketPath: server.socketPath, timeoutMs: 30 });
     try {
-      await assert.rejects(() => relay.requestDesktop("list_projects", {}, { beforeSend: async () => { await gate; guardFinished(); } }), (error) => error.sent === false && error.reachedCompanion === false);
+      await assert.rejects(() => relay.requestDesktop("list_projects", {}, {
+        beforeSend: async () => { await gate; guardFinished(); },
+        beforeWrite: () => { writes++; },
+      }), (error) => error.sent === false && error.reachedCompanion === false);
       release();
       await guarded;
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(calls, 0);
+      assert.equal(writes, 0);
     } finally {
       release();
+      server.stop();
+    }
+  });
+
+  for (const preflightMs of [30, 90]) it(`starts the acknowledgement timer at the write and keeps the total deadline after ${preflightMs}ms of checks`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const received = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const server = new RelaySocketServer({
+      socketPath: tempSocket(), resolveExecutor: stubExecutor,
+      dispatchDesktop: () => { received.resolve(); return reply.promise; },
+    });
+    await server.start();
+    try {
+      const relay = new NativeDesktopRelay({ socketPath: server.socketPath, timeoutMs: 100 });
+      const result = relay.requestDesktop("list_projects", {}, {
+        ackTimeoutMs: 20, beforeSend: () => { entered.resolve(); return release.promise; },
+      });
+      const rejected = assert.rejects(result, error => error.code === "RELAY_TIMEOUT" && error.reachedCompanion === true);
+      await entered.promise;
+      t.mock.timers.tick(preflightMs);
+      release.resolve();
+      await received.promise;
+      t.mock.timers.tick(Math.min(20, 100 - preflightMs));
+      await rejected;
+    } finally {
+      release.resolve();
+      reply.resolve({ projects: [] });
       server.stop();
     }
   });

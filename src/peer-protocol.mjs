@@ -456,13 +456,22 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
       || !Array.isArray(allIds) || !allIds.length || allIds.length > 65536
       || allIds.some((id) => typeof id !== "string" || !id.trim()) || new Set(allIds).size !== allIds.length
       || !ids.includes(root.uuid) || segment?.headUuid !== ids[0]
-      || segment.tailUuid !== ids.at(-1) || segment.tailUuid !== entry.logicalParentUuid
+      || segment.tailUuid !== ids.at(-1)
+      || (segment.tailUuid !== entry.logicalParentUuid
+        && (transcriptIds.has(entry.logicalParentUuid) || allIds.at(-1) !== entry.logicalParentUuid))
       || typeof segment.anchorUuid !== "string" || preserved.anchorUuid !== segment.anchorUuid) return null;
   const persistedIds = allIds.filter((id) => transcriptIds.has(id));
   if (persistedIds.length !== ids.length || ids.some((id, index) => persistedIds[index] !== id)) return null;
-  if (ids.some((id, index) => !sameIdentity(entriesById.get(id))
-      || index > 0 && entriesById.get(id).parentUuid !== ids[index - 1])
-      || ids.includes(entriesById.get(ids[0]).parentUuid)) return null;
+  if (ids.includes(entriesById.get(ids[0])?.parentUuid)) return null;
+  for (const [index, id] of ids.entries()) {
+    const record = entriesById.get(id);
+    if (!sameIdentity(record)) return null;
+    if (index === 0 || record.parentUuid === ids[index - 1]) continue;
+    const notice = entriesById.get(record.parentUuid);
+    if (!sameIdentity(notice) || notice.type !== "system" || notice.subtype !== "informational"
+        || notice.tag !== "auto_compact_window" || notice.origin != null || notice.message != null
+        || notice.parentUuid !== ids[index - 1]) return null;
+  }
   const summary = entriesById.get(segment.anchorUuid);
   if (!sameIdentity(summary) || summary.type !== "user" || summary.message?.role !== "user"
       || summary.isCompactSummary !== true || summary.isVisibleInTranscriptOnly !== true
@@ -543,11 +552,11 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
   for (const entry of orderedEntries) {
     if (entry === root) { descendants.set(entry.uuid, new Map()); monitorTasksByEntry.set(entry.uuid, new Set()); openLeaves.add(entry.uuid); continue; }
     let parentUuid = entry.parentUuid;
-    if (!ambiguous && !interruptions.length && descendants.has(entry.logicalParentUuid)
-        && openLeaves.has(entry.logicalParentUuid)) {
+    const preservedTail = entry.compactMetadata?.preservedSegment?.tailUuid;
+    if (!ambiguous && !interruptions.length && descendants.has(preservedTail) && openLeaves.has(preservedTail)) {
       const summaryId = compactContinuation(entry, root, entriesById, transcriptIds, sessionId, cwd);
       if (summaryId) {
-        parentUuid = entry.logicalParentUuid;
+        parentUuid = preservedTail;
         compactSummaries.add(summaryId);
       }
     }

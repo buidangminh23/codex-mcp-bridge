@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.9] - 2026-12-10
+
+### Fixed
+
+- A Claude Desktop reply can now settle its original delivery after automatic context compaction records an in-memory logical parent after the last saved message or omits an informational window-size notice from the preserved list. The bridge follows the verified saved ancestry and still requires a final reply before admitting a separate follow-up.
+
 ## [2.7.8] - 2026-12-07
 
 ### Fixed

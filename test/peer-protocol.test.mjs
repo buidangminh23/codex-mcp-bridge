@@ -1257,6 +1257,28 @@ describe("peer endpoint", () => {
     assert.equal(readTranscriptOutcome("compacted", sandbox, "request"), null);
     write(rows);
     assert.equal(readTranscriptReply("compacted", sandbox, "request")?.text, "verified reply");
+    const split = structuredClone(rows);
+    const windowNotice = { ...identity, type: "system", subtype: "informational", tag: "auto_compact_window",
+      uuid: "window-notice", parentUuid: "request" };
+    split[1].parentUuid = windowNotice.uuid;
+    split[2].logicalParentUuid = "volatile-last";
+    split[2].compactMetadata.preservedMessages.allUuids.push("volatile-last");
+    split.splice(1, 0, windowNotice);
+    write(split);
+    assert.equal(readTranscriptReply("compacted", sandbox, "request")?.text, "verified reply");
+    for (const alter of [
+      (records) => { records[3].logicalParentUuid = "missing"; },
+      (records) => { records[3].compactMetadata.preservedMessages.allUuids.push("different-last"); },
+      (records) => { records[1].tag = "different-event"; },
+      (records) => { records[1].cwd = "other"; },
+      (records) => { records[1].parentUuid = "tail"; },
+      (records) => { records.push({ ...identity, uuid: "volatile-last", type: "attachment" }); },
+    ]) {
+      const invalid = structuredClone(split);
+      alter(invalid);
+      write(invalid);
+      assert.equal(readTranscriptOutcome("compacted", sandbox, "request"), null);
+    }
     const expanded = structuredClone(rows);
     expanded[2].compactMetadata.preservedMessages.allUuids = ["request", "unpersisted-1", "unpersisted-2", "tail"];
     write(expanded);

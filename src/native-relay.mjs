@@ -617,8 +617,10 @@ export class NativeToolsClient {
         failed = true;
         globalThis.clearTimeout(timer);
         if (!connected) reject(err);
-        if (this.socket === socket) this.socket = null;
-        if (!this.explicitSocketPath && this.connectionGeneration === generation) this.socketPath = null;
+        if (this.socket === socket || this.connectingSocket === socket) {
+          if (this.socket === socket) this.socket = null;
+          if (!this.explicitSocketPath && this.connectionGeneration === generation) this.socketPath = null;
+        }
         for (const pending of this.pending.values()) {
           if (pending.socket === socket) pending.reject(err);
         }
@@ -683,10 +685,19 @@ export class NativeToolsClient {
   }
 
   async dispatchDesktop(args, options) {
-    return this.#request(nativeDesktopOperationParams(args), options);
+    const params = nativeDesktopOperationParams(args);
+    if (!this.socket || !["list_projects", "read_thread"].includes(args.operation)) return this.#request(params, options);
+    const generation = this.connectionGeneration;
+    const deadline = Date.now() + this.timeoutMs;
+    try {
+      return await this.#request(params, options, { deadline, retryRead: true });
+    } catch (error) {
+      if (error.code !== "NATIVE_READ_TIMEOUT" || generation !== this.connectionGeneration || Date.now() >= deadline) throw error;
+      return this.#request(nativeDesktopOperationParams(args), options, { deadline });
+    }
   }
 
-  async #request(params, { beforeSend, accountContext } = {}) {
+  async #request(params, { beforeSend, accountContext } = {}, { deadline, retryRead = false } = {}) {
     validateBeforeSend(beforeSend);
     const accounts = relayAccountContext(accountContext);
     const id = this.nextId++;
@@ -704,6 +715,8 @@ export class NativeToolsClient {
     } catch (error) {
       throw beforeWriteError(error);
     }
+    const remaining = deadline === undefined ? this.timeoutMs : deadline - Date.now();
+    if (remaining <= 0) throw beforeWriteError(new NativeRelayError("Native Desktop read deadline elapsed before dispatch", "NATIVE_PIPE_UNAVAILABLE"));
     const header = Buffer.alloc(4);
     header.writeUInt32LE(payload.length);
     return new Promise((resolve, reject) => {
@@ -712,13 +725,22 @@ export class NativeToolsClient {
       const finish = (fn, value) => {
         if (!this.pending.delete(id)) return;
         globalThis.clearTimeout(timer);
+        if (socket && socket !== this.socket && ![...this.pending.values()].some((entry) => entry.socket === socket)) socket.destroy();
         fn(value);
       };
       const timer = globalThis.setTimeout(() => {
+        if (dispatched && this.socket === socket) {
+          this.socket = null;
+          if (!this.explicitSocketPath) this.socketPath = null;
+        }
+        if (dispatched && retryRead) {
+          finish(reject, new NativeRelayError("Codex Desktop metadata read timed out on the existing connection", "NATIVE_READ_TIMEOUT"));
+          return;
+        }
         finish(reject, dispatched
           ? new NativeRelayError("Codex Desktop native dispatch timed out; delivery may have occurred", "NATIVE_DELIVERY_UNCONFIRMED")
           : beforeWriteError(new NativeRelayError("Codex Desktop native send deadline elapsed before dispatch", "NATIVE_PIPE_UNAVAILABLE")));
-      }, this.timeoutMs);
+      }, retryRead ? Math.max(1, Math.floor(remaining / 3)) : remaining);
       this.pending.set(id, {
         socket,
         resolve: (value) => finish(resolve, value),

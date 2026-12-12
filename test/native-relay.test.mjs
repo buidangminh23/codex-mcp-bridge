@@ -1900,6 +1900,55 @@ describe("native tools pipe protocol", () => {
     }
   });
 
+  it("recovers a follow-up metadata check from a silent connection while an earlier send finishes once", async () => {
+    const reply = (socket, id) => socket.write(nativeFrame({ jsonrpc: "2.0", id, result: { success: true } }));
+    let finishMessage;
+    const original = [];
+    const first = await nativePipe((request, socket) => {
+      original.push(request.params.tool);
+      if (original.length === 1) reply(socket, request.id);
+      if (request.params.tool === "send_message_to_thread") finishMessage = () => reply(socket, request.id);
+    });
+    const replacement = [];
+    const second = await nativePipe((request, socket) => {
+      replacement.push(request.params.tool);
+      reply(socket, request.id);
+      finishMessage();
+    });
+    const client = new NativeToolsClient({ env: { CODEX_APP_TOOLS_PIPE_PATH: first.socketPath }, timeoutMs: 1500, resolveSocketPath: async () => second.socketPath });
+    const list = () => client.dispatchDesktop({ executorThreadId: "executor", operation: "list_projects", arguments: {} });
+    try {
+      await list();
+      await Promise.all([client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "first turn" }), list()]);
+      assert.deepEqual(original, ["list_projects", "send_message_to_thread", "list_projects"]);
+      assert.deepEqual(replacement, ["list_projects"]);
+      assert.equal(client.socketPath, second.socketPath);
+      assert.equal(client.pending.size, 0);
+    } finally {
+      client.close();
+      await first.close();
+      await second.close();
+    }
+  });
+
+  it("reconnects a pinned pipe after a silent send without replaying the message", async () => {
+    const calls = [];
+    const native = await nativePipe((request, socket) => {
+      calls.push(request.params.tool);
+      if (request.params.tool === "read_thread") socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true } }));
+    });
+    const client = new NativeToolsClient({ socketPath: native.socketPath, timeoutMs: 300, resolveSocketPath: () => assert.fail("pinned pipe") });
+    try {
+      await assert.rejects(client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "uncertain" }), { code: "NATIVE_DELIVERY_UNCONFIRMED" });
+      await client.dispatchDesktop({ executorThreadId: "executor", operation: "read_thread", arguments: { threadId: "target", turnLimit: 1 } });
+      assert.deepEqual(calls, ["send_message_to_thread", "read_thread"]);
+      assert.equal(native.connectionCount, 2);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
   it("re-discovers a changed Desktop endpoint after the old handshake fails", async () => {
     let discoveries = 0;
     let requests = 0;

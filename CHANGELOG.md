@@ -2,11 +2,19 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [2.7.10] - 2026-12-10
+## [2.7.12] - 2026-12-12
 
 ### Fixed
 
 - Sending a follow-up to a busy Codex Desktop chat now gives sender and project verification the full bounded dispatch budget. A short reply wait starts after verification. The relay checks task identity without loading conversation history and distinguishes a deadline before writing from a missing acknowledgement after writing.
+
+## [2.7.11] - 2026-12-11
+
+### Fixed
+
+- Follow-ups to an open Codex Desktop thread can recover when a previously working native connection stops answering. The bridge retries a project or thread lookup once on a fresh connection and lets earlier sends finish on their original connection. A send whose delivery is uncertain is never replayed.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
 
 ## [2.7.9] - 2026-12-10
 

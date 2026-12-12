@@ -43,7 +43,7 @@ import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } fro
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.7.11";
+const VERSION = "2.7.12";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function errorResponse(code, message, sent, details) {
@@ -113,7 +113,7 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
   };
   const threadFor = async (executorThreadId, threadId, accountContext, projects) => {
     if (typeof threadId !== "string" || !threadId) fail("Operation has no target task");
-    const result = await call(executorThreadId, "read_thread", { threadId, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, accountContext);
+    const result = await call(executorThreadId, "read_thread", { threadId, hostId: "local", includeTurns: false }, accountContext);
     return validateThread(result?.thread, threadId, projects);
   };
   const targetIds = (operation, args, targetThreadId) => {

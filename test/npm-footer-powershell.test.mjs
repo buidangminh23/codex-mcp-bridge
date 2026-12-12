@@ -24,39 +24,37 @@ for (let index = 0; index < args.length; index++) {
   else if (args[index].startsWith("--prefix=")) prefix = args[index].slice(9);
 }
 const root = prefix ? path.join(prefix, "npm-root") : process.env.BRIDGE_FOOTER_ROOT;
+function probe(value, failed, code) {
+  if (failed) {
+    console.error("internal " + args[0] + " error");
+    process.exitCode = code;
+  } else {
+    console.log(value);
+  }
+}
 if (args[0] === "root") {
-  if (process.env.BRIDGE_FOOTER_ROOT_ERROR) {
-    console.error("internal root error");
-    process.exit(42);
+  probe(root, process.env.BRIDGE_FOOTER_ROOT_ERROR, 42);
+} else if (args[0] === "config") {
+  probe(process.env.BRIDGE_FOOTER_DRY_RUN || "false", process.env.BRIDGE_FOOTER_CONFIG_ERROR, 41);
+} else {
+  console.log(process.env.BRIDGE_FOOTER_NATIVE_STDOUT || "npm native stdout");
+  console.error("npm native stderr");
+  const exitCode = Number(process.env.BRIDGE_FOOTER_EXIT || 0);
+  let dryRun = process.env.BRIDGE_FOOTER_DRY_RUN === "true";
+  for (const argument of args) {
+    if (["--dry-run", "--dry-run=true"].includes(argument)) dryRun = true;
+    if (["--no-dry-run", "--dry-run=false"].includes(argument)) dryRun = false;
   }
-  console.log(root);
-  process.exit(0);
-}
-if (args[0] === "config") {
-  if (process.env.BRIDGE_FOOTER_CONFIG_ERROR) {
-    console.error("internal config error");
-    process.exit(41);
+  if (exitCode === 0 && !dryRun && ["install", "i"].includes(args[0])) {
+    const metadata = path.join(root, "@minhspark", "codex-mcp-bridge", "package.json");
+    const after = process.env.BRIDGE_FOOTER_AFTER || "1.13.2";
+    fs.mkdirSync(path.dirname(metadata), { recursive: true });
+    if (after === "missing") fs.rmSync(metadata, { force: true });
+    else if (after === "invalid") fs.writeFileSync(metadata, "{");
+    else fs.writeFileSync(metadata, JSON.stringify({ name: "@minhspark/codex-mcp-bridge", version: after }));
   }
-  console.log(process.env.BRIDGE_FOOTER_DRY_RUN || "false");
-  process.exit(0);
+  process.exitCode = exitCode;
 }
-console.log(process.env.BRIDGE_FOOTER_NATIVE_STDOUT || "npm native stdout");
-console.error("npm native stderr");
-const exitCode = Number(process.env.BRIDGE_FOOTER_EXIT || 0);
-let dryRun = process.env.BRIDGE_FOOTER_DRY_RUN === "true";
-for (const argument of args) {
-  if (["--dry-run", "--dry-run=true"].includes(argument)) dryRun = true;
-  if (["--no-dry-run", "--dry-run=false"].includes(argument)) dryRun = false;
-}
-if (exitCode === 0 && !dryRun && ["install", "i"].includes(args[0])) {
-  const metadata = path.join(root, "@minhspark", "codex-mcp-bridge", "package.json");
-  const after = process.env.BRIDGE_FOOTER_AFTER || "1.13.2";
-  fs.mkdirSync(path.dirname(metadata), { recursive: true });
-  if (after === "missing") fs.rmSync(metadata, { force: true });
-  else if (after === "invalid") fs.writeFileSync(metadata, "{");
-  else fs.writeFileSync(metadata, JSON.stringify({ name: "@minhspark/codex-mcp-bridge", version: after }));
-}
-process.exit(exitCode);
 `;
 
 function runFooter({ args = ["install", "-g", target], before, env = {}, application = false, prefix = false, chain = "" } = {}) {
@@ -193,8 +191,10 @@ describe("PowerShell npm installation footer", { skip: missingPwsh ? "pwsh is no
     });
   }
 
-  it("honors dry-run configuration without a command-line flag", () => {
-    assertFooter(runFooter({ before: "1.13.2", env: { BRIDGE_FOOTER_DRY_RUN: "true" } }), `Dry run completed: ${packageName} (no changes applied).`);
+  for (const application of [false, true]) it(`honors dry-run configuration without a command-line flag (${application ? "application" : "script"})`, () => {
+    const result = runFooter({ application, before: "1.13.2", env: { BRIDGE_FOOTER_DRY_RUN: "true" } });
+    assert.deepEqual(result.calls, [["config", "get", "dry-run", "--global"], ["root", "--global"], result.effectiveArgs]);
+    assertFooter(result, `Dry run completed: ${packageName} (no changes applied).`);
   });
 
   for (const dryRun of ["--dry-run=false", "--no-dry-run"]) {

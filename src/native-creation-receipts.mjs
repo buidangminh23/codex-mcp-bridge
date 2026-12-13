@@ -97,7 +97,18 @@ export class NativeCreationReceipts {
   }
   #assertWindowsPrivate(file, directory) {
     const encodedPath = Buffer.from(file, "utf8").toString("base64");
-    const script = `$ErrorActionPreference='Stop';$a=Get-Acl -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')));$s=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;if(${directory ? "$true" : "$false"} -and !$a.AreAccessRulesProtected){throw 'Unprotected native authority'};if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s){throw 'Unexpected native authority owner'};foreach($r in $a.Access){if($r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $s -or $r.AccessControlType -ne 'Allow'){throw 'Unexpected native authority access'}};if($a.Access.Count -ne 1){throw 'Ambiguous native authority access'}`;
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      $acl = Get-Acl -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')))
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      if (${directory ? "$true" : "$false"} -and !$acl.AreAccessRulesProtected) { throw 'Unprotected native authority' }
+      if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'Unexpected native authority owner' }
+      $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+      foreach ($rule in $rules) {
+        if ($rule.IdentityReference.Value -ne $sid -or $rule.AccessControlType -ne 'Allow') { throw 'Unexpected native authority access' }
+      }
+      if ($rules.Count -ne 1) { throw 'Ambiguous native authority access' }
+    `;
     this.#runWindowsAclScript(script);
   }
   #runWindowsAclScript(script) {

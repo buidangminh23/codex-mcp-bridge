@@ -9,7 +9,7 @@ import { EventEmitter, once } from "node:events";
 import { it } from "node:test";
 
 import { probeRelayDispatch, RelaySocketServer, createNativeRelayLifecycle, createNativeScopeAuthorizer, startRelayWhenAvailable } from "../src/native-relay-companion.mjs";
-import { NativeDesktopRelay, responseTooLargeError, MAX_RESPONSE_FRAME_BYTES } from "../src/native-relay.mjs";
+import { NativeDesktopRelay, responseTooLargeError, MAX_RESPONSE_FRAME_BYTES, validateDesktopOperation } from "../src/native-relay.mjs";
 import { createReloadControl, exitWhenClientCloses } from "../src/reload-control.mjs";
 
 function fixture(t) {
@@ -35,7 +35,7 @@ function relayOptions(socketPath) {
   return { socketPath, resolveExecutor: () => ({ threadId: "executor", source: "test" }), dispatch: async () => ({ success: true }) };
 }
 
-it("bounds scope metadata reads while requiring exact task and account identity", async () => {
+it("authorizes the exact task and account without loading turn history", async () => {
   const root = fs.realpathSync.native(process.cwd());
   const accountContext = { claude: "a".repeat(64), codex: "b".repeat(64) };
   const reads = [];
@@ -53,7 +53,7 @@ it("bounds scope metadata reads while requiring exact task and account identity"
         projects: [{ projectId: "project", projectKind: "local", hostId: "local", path: root }],
       } };
       assert.equal(operation, "read_thread");
-      reads.push(args);
+      reads.push(validateDesktopOperation(operation, args));
       return { success: true, structuredContent: { thread: {
         id: wrongTarget && args.threadId === "target" ? "other" : args.threadId,
         kind: "codex", hostId: "local", cwd: root, projectId: "project",
@@ -65,8 +65,9 @@ it("bounds scope metadata reads while requiring exact task and account identity"
   assert.equal(result.executor.threadId, "executor");
   assert.equal(result.targets[0].threadId, "target");
   assert.deepEqual(reads, ["executor", "target"].map((threadId) => ({
-    threadId, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1,
+    threadId, hostId: "local", includeTurns: false,
   })));
+  assert.throws(() => validateDesktopOperation("read_thread", { threadId: "target", includeTurns: "false" }), { code: "RELAY_BAD_REQUEST" });
   wrongTarget = true;
   await assert.rejects(() => authorize(request), { code: "NATIVE_SCOPE_UNVERIFIED" });
 });

@@ -229,6 +229,32 @@ describe("Desktop task MCP integration", () => {
     });
   });
 
+  it("dispatches once to a busy chat when verification exceeds the requested reply wait", { timeout: 55000 }, async () => {
+    const threadId = "busy-task";
+    const thread = { id: threadId, hostId: "local", status: { type: "active" } };
+    const turn = { id: "existing-turn", status: "inProgress" };
+    let reads = 0;
+    let sends = 0;
+    await withDesktopReceiptBridge(async ({ operation }, home) => {
+      if (operation === "read_thread") {
+        if (++reads === 1) await new Promise(resolve => setTimeout(resolve, 10500));
+        return { thread: { ...thread, cwd: home }, turns: [turn] };
+      }
+      if (operation === "send_message_to_thread") {
+        sends++;
+        return { threadId, status: "accepted" };
+      }
+      if (operation === "wait_threads") return { polls: [{ thread, latestTurn: turn }] };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client }) => {
+      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt: "Busy delivery", timeoutSec: 10 } });
+      assert.equal(sends, 1, JSON.stringify(result));
+      assert.equal(result.structuredContent.deliveryStatus, "accepted", JSON.stringify(result));
+      assert.equal(result.structuredContent.status, "timeout");
+      assert.equal(result.structuredContent.nextAction, "wait_codex_reply");
+    });
+  });
+
   it("withholds a completed wait result after an account change and keeps the no-resend guidance", { timeout: 30000 }, async () => {
     const calls = [];
     let changeAccount = null;

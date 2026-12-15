@@ -161,7 +161,7 @@ export class DesktopTaskDelivery {
     return inspected.projectScope;
   }
 
-  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope } = {}) {
+  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope, beforeWrite, ackTimeoutMs } = {}) {
     try {
       await this.beforeRequest?.({ operation, args });
       if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
@@ -173,6 +173,13 @@ export class DesktopTaskDelivery {
         if (remaining !== undefined && remaining <= 0) throw Object.assign(new Error("The bridge's response deadline has elapsed; this operation was not sent"), { code: "DESKTOP_RESPONSE_DEADLINE" });
         return this.relay.requestDesktop(operation, args, {
           ...(remaining === undefined ? {} : { timeoutMs: remaining }),
+          ...(ackTimeoutMs === undefined ? {} : { ackTimeoutMs }),
+          ...(beforeWrite ? { beforeWrite: () => {
+            if (deadline !== undefined && this.now() >= deadline) {
+              throw Object.assign(new Error("The Desktop response deadline elapsed before the prompt was dispatched. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
+            }
+            beforeWrite();
+          } } : {}),
           ...(this.beforeRequest || projectScope || scopeBinding ? { beforeSend: async () => {
             await this.beforeRequest?.({ operation, args, phase: "write" });
             if (projectScope) {
@@ -524,7 +531,7 @@ export class DesktopTaskDelivery {
     }
   }
 
-  async send({ threadId, prompt, cwd, model, effort, name, deadline, onPrepared }) {
+  async send({ threadId, prompt, cwd, model, effort, name, deadline, onPrepared, ackTimeoutMs }) {
     const inspected = await this.inspect(threadId, cwd, { deadline });
     const scopeBinding = this.security.hardenedRoots?.mode === "project-policy" ? this.security.hardenedRoots.capture(inspected.thread.cwd) : undefined;
     if (name) await this.request("set_thread_title", { threadId, title: name.trim().slice(0, 200) }, { deadline, projectScope: inspected.projectScope, scopeBinding });
@@ -542,13 +549,14 @@ export class DesktopTaskDelivery {
         accountContext: accountContext ? { ...accountContext } : null, watermark,
       },
     };
-    onPrepared?.(delivered);
     let envelope;
     try { envelope = await this.request("send_message_to_thread", {
       threadId, prompt,
       ...(model ? { model } : {}),
       ...(effort ? { thinking: effort } : {}),
-    }, { deadline, includeRelayContext: true, projectScope: inspected.projectScope, scopeBinding });
+    }, { deadline, includeRelayContext: true, projectScope: inspected.projectScope, scopeBinding, ackTimeoutMs,
+      beforeWrite: () => onPrepared?.(delivered),
+    });
     } catch (error) {
       const cause = error.cause ?? error;
       if (onPrepared && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {

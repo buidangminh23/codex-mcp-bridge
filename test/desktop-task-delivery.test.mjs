@@ -33,6 +33,7 @@ function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrit
       await beforeWrite?.({ operation, args });
       await options.beforeSend?.();
     }
+    options.beforeWrite?.();
     calls.push({ operation, args, options });
     const override = await dispatch?.({ operation, args, options, cwd, calls });
     if (override !== undefined) return { result: override, executorThreadId: "executor-thread" };
@@ -598,6 +599,23 @@ describe("Desktop creation receipts and deadlines", () => {
     assert.equal(result.deliveryStatus, "unconfirmed");
     assert.deepEqual(result.responseObservation, prepared.responseObservation);
     assert.equal(f.calls.filter(({ operation }) => operation === "send_message_to_thread").length, 1);
+  });
+
+  it("leaves no prepared receipt when verification uses up the send deadline", async (t) => {
+    let time = 0;
+    let prepared = false;
+    const f = fixture(t, {
+      now: () => time,
+      senderContext: () => ({ status: "verified", cwd: f.cwd }),
+      beforeRequest({ operation, phase }) {
+        if (operation === "send_message_to_thread" && phase === "dispatch") time = 20;
+      },
+    });
+    await assert.rejects(f.delivery.send({
+      threadId: "task", prompt: "busy", deadline: 20, onPrepared() { prepared = true; },
+    }), /No prompt was sent/);
+    assert.equal(prepared, false);
+    assert.equal(f.calls.some(({ operation }) => operation === "send_message_to_thread"), false);
   });
 
   for (const operation of ["create_thread", "send_message_to_thread"]) {

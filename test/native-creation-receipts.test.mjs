@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { it } from "node:test";
 import { NativeCreationReceipts, creationRequestHash } from "../src/native-creation-receipts.mjs";
 import { handleRelayRequest, RelaySocketServer } from "../src/native-relay-companion.mjs";
@@ -150,6 +151,31 @@ it("isolates native authority ACL checks from inherited PowerShell modules", { s
     delete process.env.PSModulePath;
     for (const [key, value] of inherited) process.env[key] = value;
   }
+});
+
+it("verifies Windows receipt ownership when account names cannot be resolved", { skip: process.platform !== "win32" }, async t => {
+  const f = fixture(t);
+  const run = childProcess.execFileSync;
+  const unavailableNames = `
+    foreach ($type in 'DirectorySecurity','FileSecurity') {
+      Update-TypeData -TypeName "System.Security.AccessControl.$type" -MemberType ScriptProperty -MemberName Access -Force -Value {
+        [pscustomobject]@{IdentityReference=[Security.Principal.NTAccount]::new('unmapped-receipt-user'); AccessControlType='Allow'}
+      }
+    }
+  `;
+  childProcess.execFileSync = (file, argv, options) => {
+    if (argv.at(-2) !== "-EncodedCommand") return run(file, argv, options);
+    const script = Buffer.from(argv.at(-1), "base64").toString("utf16le");
+    return run(file, [...argv.slice(0, -1), Buffer.from(unavailableNames + script, "utf16le").toString("base64")], options);
+  };
+  syncBuiltinESMExports();
+  try {
+    const created = await handleRelayRequest(f.create, f.deps);
+    assert.equal(created.ok, true, created.error?.message);
+    const restarted = new NativeCreationReceipts({ directory: f.store.directory });
+    assert.equal(restarted.read(f.id, accounts, f.hash).result.threadId, "new-thread");
+    assert.equal(f.calls(), 1);
+  } finally { childProcess.execFileSync = run; syncBuiltinESMExports(); }
 });
 
 it("initializes Windows authority with only the current user despite explicit default access", { skip: process.platform !== "win32" }, async t => {

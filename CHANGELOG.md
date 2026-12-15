@@ -2,11 +2,20 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [2.7.12] - 2026-12-12
+## [2.7.14] - 2026-12-15
 
 ### Fixed
 
 - Sending a follow-up to a busy Codex Desktop chat now gives sender and project verification the full bounded dispatch budget. A short reply wait starts after verification. The relay checks task identity without loading conversation history and distinguishes a deadline before writing from a missing acknowledgement after writing.
+
+## [2.7.13] - 2026-12-13
+
+### Fixed
+
+- On Windows, creating a Codex Desktop task could fail with `IdentityNotMappedException` before dispatch even when the signing key belonged to the current user. The bridge now verifies the owner and access rules directly by SID. It still rejects access granted to another user and never resends an earlier request.
+- Windows tests cover an unavailable account name, reading a signed receipt after restart, and rejecting extra permissions. To verify the upgrade, check the relay version and use a new task with a distinct title.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
 
 ## [2.7.11] - 2026-12-11
 

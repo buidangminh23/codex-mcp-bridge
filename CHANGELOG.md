@@ -2,6 +2,15 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.15] - 2026-12-15
+
+### Fixed
+
+- Background Codex workers now let the CLI reconnect or switch transports within the original turn. The bridge sends the prompt once and still requires a completed turn and a successful process exit. Authentication, permission and configuration failures still stop the worker immediately.
+- Failure receipts now include a short, redacted CLI diagnostic when available. Each startup check has 30 seconds to finish, reducing false authentication failures on busy machines.
+
+Verify with `node --test test/background-codex-worker.test.mjs` in the source checkout. The tests simulate CLI events, including exhausted retries. The worker deadline still applies during reconnects.
+
 ## [2.7.14] - 2026-12-15
 
 ### Fixed

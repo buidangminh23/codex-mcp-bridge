@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 
 import { resolveCodexBin } from "./platform.mjs";
+import { diagnosticText } from "./recipient-preflight.mjs";
 
 const execFileAsync = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -38,8 +39,16 @@ const ERRORS = {
   EVENT_HANDLER_FAILED: "Codex worker event could not be recorded",
 };
 
-function failure(code, phase, deliveryState = "not-sent", sent = false) {
-  return Object.assign(new Error(ERRORS[code]), { code, phase, deliveryState, sent });
+function failure(code, phase, deliveryState = "not-sent", sent = false, detail = "") {
+  const message = detail ? `${ERRORS[code]}: ${detail}` : ERRORS[code];
+  return Object.assign(new Error(message), { code, phase, deliveryState, sent });
+}
+
+function workerDiagnostic(text, env, prompt) {
+  for (const secret of [env.AGENT_RELAY_TOKEN, env.OPENAI_API_KEY, env.CODEX_API_KEY, prompt]) {
+    if (secret) text = text.replaceAll(secret, "[redacted]");
+  }
+  return diagnosticText(text.slice(0, 4096)).trim().slice(0, 600);
 }
 
 function object(value) {
@@ -48,7 +57,7 @@ function object(value) {
 
 function diagnosticCode(value, fallback) {
   const text = String(value ?? "").slice(0, MAX_STDERR);
-  if (/\b(?:not logged in|not authenticated|authentication (?:is )?required|authentication failed|login required|please run codex login|unauthenticated|unauthorized|invalid_api_key|invalid authentication|token expired|token has expired|refresh_token_reused)\b|\b401\b/i.test(text)) return "AUTH_REQUIRED";
+  if (/\b(?:not logged in|not authenticated|authentication (?:is )?required|authentication failed|login required|please run codex login|please sign in again|unauthenticated|unauthorized|invalid_api_key|invalid authentication|token expired|token has expired|refresh_token_reused)\b|\b401\b/i.test(text)) return "AUTH_REQUIRED";
   if (/\b(?:permission denied|access denied|approval required|approval denied|sandbox denied|not allowed by|disallowed by|violates.*requirements|allowed_sandbox_modes|allowed_approval_policies)\b/i.test(text)) return "PERMISSION_DENIED";
   if (/error loading config|failed to load config|invalid.*(?:config|toml)|unknown feature flag|unexpected argument/i.test(text)) return "CONFIG_INVALID";
   return fallback;
@@ -84,7 +93,7 @@ async function inspectCodexWorkerAttempt({ env, executable, platform, run, retry
     if (retryMissing && missingExecutable(error)) throw error;
     return { ...result, code: error.code, reason: error.message };
   }
-  const options = { env: workerEnv(env), windowsHide: true, shell: false, timeout: 10000, maxBuffer: MAX_CAPTURE, encoding: "utf8" };
+  const options = { env: workerEnv(env), windowsHide: true, shell: false, timeout: 30000, maxBuffer: MAX_CAPTURE, encoding: "utf8" };
   try {
     const version = await run(selected, ["--version"], options);
     const match = /^codex-cli ([A-Za-z0-9][A-Za-z0-9.+_-]{0,95})\s*$/m.exec(String(version.stdout ?? ""));
@@ -252,6 +261,7 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
     let stderrBytes = 0;
     let buffer = "";
     let diagnostic = "";
+    let lastErrorMessage = null;
     let output = "";
     let usage;
     let pendingEvents = Promise.resolve();
@@ -268,7 +278,10 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         reject(error);
       } else resolve({ agent: "codex", output, sessionId: workerSessionId, requestId, deliveryState: "sent", sent: true, ...(usage ? { usage } : {}) });
     };
-    const fail = (code, phase = "run") => finish(failure(code, phase, state(), accepted));
+    const fail = (code, phase = "run", detail) => {
+      const reason = detail ? workerDiagnostic(detail, childEnv, prompt) : "";
+      finish(failure(code, phase, state(), accepted, reason));
+    };
     const abort = () => fail("ABORTED");
     const timer = setTimeout(() => fail("TIMEOUT"), remaining);
     const notify = (event) => {
@@ -294,10 +307,16 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         if (entries.some(([name, count]) => !/^[a-z_]{1,64}$/.test(name) || !Number.isSafeInteger(count) || count < 0)) return fail("INVALID_PROTOCOL");
         usage = Object.fromEntries(entries);
         completed = true;
-      } else if (value.type === "turn.failed" || value.type === "error") {
-        const message = value.type === "turn.failed" ? value.error?.message : value.message;
+        lastErrorMessage = null;
+      } else if (value.type === "turn.failed") {
+        const message = value.error?.message;
         if (typeof message !== "string") return fail("INVALID_PROTOCOL");
-        fail(diagnosticCode(message, "TURN_FAILED"));
+        fail(diagnosticCode(message, "TURN_FAILED"), "run", message);
+      } else if (value.type === "error") {
+        if (completed || typeof value.message !== "string") return fail("INVALID_PROTOCOL");
+        const code = diagnosticCode(value.message, null);
+        if (code) return fail(code, "run", value.message);
+        lastErrorMessage = value.message.slice(0, MAX_STDERR);
       } else if (/^item\.(?:started|updated|completed)$/.test(value.type)) {
         if (completed || !object(value.item) || typeof value.item.type !== "string") return fail("INVALID_PROTOCOL");
         if (!accepted) {
@@ -355,7 +374,12 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
           consume(Buffer.from("\n"));
           if (settled) return;
         }
-        if (code !== 0) return fail(diagnosticCode(diagnostic, "PROCESS_EXIT"), "result");
+        if (code !== 0 || lastErrorMessage !== null) {
+          const cause = diagnosticCode(diagnostic, null);
+          if (cause) return fail(cause, "result", diagnostic);
+          if (lastErrorMessage !== null) return fail("TURN_FAILED", "result", lastErrorMessage || diagnostic);
+          return fail("PROCESS_EXIT", "result", diagnostic);
+        }
         if (!completed || !accepted) return fail("INVALID_PROTOCOL", "result");
         pendingEvents.then(() => finish(), () => fail("EVENT_HANDLER_FAILED"));
       });

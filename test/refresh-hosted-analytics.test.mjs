@@ -10,13 +10,14 @@ const repo = 'buidangminh23/codex-mcp-bridge';
 const previous = { schemaVersion: 1, repo, package: '@minhspark/codex-mcp-bridge', snapshots: [], daily: { views: {}, clones: {}, npm: {} } };
 const usage = { collectedAt: '2026-09-30T00:00:00Z', active: { day: 1, week: 2, month: 3 }, daily: [{ day: '2026-09-30', installations: 1 }], platforms: [{ platform: 'windows', installations: 3 }], versions: [{ version: '1.19.2', installations: 3 }] };
 
-function fakeGithub({ verifiedSha = 'new-sha' } = {}) {
+function fakeGithub({ verifiedSha = 'new-sha', file, blob } = {}) {
   const calls = [];
   let published = false;
   const api = async (endpoint, options = {}) => {
     const method = options.method ?? 'GET';
     calls.push({ endpoint, method, token: options.token });
-    if (endpoint === `repos/${repo}/contents/data.json?ref=analytics`) return { content: Buffer.from(JSON.stringify(previous)).toString('base64') };
+    if (endpoint === `repos/${repo}/contents/data.json?ref=analytics`) return file ?? { content: Buffer.from(JSON.stringify(previous)).toString('base64') };
+    if (blob && endpoint === `repos/${repo}/git/blobs/${file.sha}`) return blob;
     if (endpoint === `repos/${repo}/git/ref/heads/analytics`) return { object: { sha: published ? verifiedSha : 'old-sha' } };
     if (endpoint === `repos/${repo}/git/trees`) return { sha: 'tree-sha' };
     if (endpoint === `repos/${repo}/git/commits`) return { sha: 'new-sha' };
@@ -89,6 +90,29 @@ test('hosted refresh keeps the default gh credentials when no branch token is se
   assert.equal(result.sha, 'new-sha');
   assert.equal(calls.length, 6);
   assert.ok(calls.every(call => call.token === undefined));
+});
+
+test('hosted refresh preserves history above 1 MiB using the exact blob from the Contents response', async t => {
+  const prior = { collectedAt: '2026-09-29T00:00:00.000Z', repository: { stars: 12, forks: 2, subscribers: 1 } };
+  const bytes = Buffer.from(JSON.stringify({ ...previous, snapshots: [prior] }) + ' '.repeat(1024 * 1024));
+  const file = { sha: 'a'.repeat(40), encoding: 'none', content: '', size: bytes.length };
+  const blob = { ...file, encoding: 'base64', content: bytes.toString('base64') };
+  const { directory, calls } = await refresh(t, { ANALYTICS_BRANCH_TOKEN: 'bot-token' }, fakeGithub({ file, blob }));
+  assert.deepEqual(calls[1], { endpoint: `repos/${repo}/git/blobs/${file.sha}`, method: 'GET', token: 'bot-token' });
+  const history = JSON.parse(await readFile(path.join(directory, 'data.json'), 'utf8'));
+  assert.equal(history.snapshots.length, 2);
+  assert.deepEqual(history.snapshots[0].repository, prior.repository);
+});
+
+test('hosted refresh never overwrites history when the blob is incomplete or invalid', async t => {
+  const bytes = Buffer.from(JSON.stringify(previous));
+  const file = { sha: 'b'.repeat(40), encoding: 'none', content: '', size: bytes.length };
+  for (const [data, size] of [['', 0], ['null', 4], ['{', 1], [bytes, bytes.length + 1]]) {
+    const blob = { encoding: 'base64', content: Buffer.from(data).toString('base64') };
+    const github = fakeGithub({ file: { ...file, size }, blob });
+    await assert.rejects(refresh(t, {}, github), /analytics history/);
+    assert.ok(github.calls.every(call => call.method === 'GET'));
+  }
 });
 
 test('hosted refresh fails when the analytics branch moves during verification', async t => {

@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import { inspectCodexWorker, runCodexWorker } from "../src/background-codex-worker.mjs";
+import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 
 const SESSION_ID = "12345678-1234-4234-8234-123456789abc";
 const PROVIDER_ID = "87654321-4321-4321-8321-cba987654321";
@@ -117,6 +118,7 @@ test("inspection verifies installed options and stored authentication without ex
   assert.equal(result.version, "0.166.0-alpha.5.1");
   assert.equal(JSON.stringify(result).includes(TOKEN), false);
   assert.deepEqual(calls.map(({ args }) => args), [["--version"], ["exec", "--help"], ["login", "status"]]);
+  assert.deepEqual(calls.map(({ options }) => options.timeout), [30000, 30000, 30000]);
   assert.ok(calls.every(({ options }) => options.shell === false && options.windowsHide === true && options.maxBuffer > 0));
 });
 
@@ -299,6 +301,7 @@ test("requires turn completion and successful process exit", async () => {
   const f = fixture();
   const { pending } = await launched(f);
   f.job.start();
+  f.job.event({ type: "error", message: "Reconnecting... 1/5" });
   f.job.complete();
   f.job.close(9);
   await assert.rejects(pending, { code: "PROCESS_EXIT", deliveryState: "unknown", sent: true });
@@ -319,6 +322,87 @@ test("handles split UTF-8 and a final JSON frame without a newline", async () =>
   f.job.stderr.write("A harmless warning\n");
   f.job.close();
   assert.equal((await pending).output, "Tiếng Việt 🛰️");
+});
+
+test("stream errors allow the same CLI turn to recover without replaying the prompt", async () => {
+  const f = fixture();
+  const { pending } = await launched(f);
+  f.job.start();
+  for (const message of ["stream disconnected before completion", "Reconnecting... 1/5", "Falling back from WebSockets to HTTPS transport"]) {
+    f.job.event({ type: "error", message });
+  }
+  f.job.complete("recovered");
+  f.job.close();
+  const result = await pending;
+  assert.equal(result.output, "recovered");
+  assert.equal(result.usage.output_tokens, 3);
+  assert.equal(f.job.killed, false);
+  assert.deepEqual(f.job.writes, [f.settings.prompt]);
+  assert.deepEqual(f.events.map(event => event.type), ["session", "accepted"]);
+});
+
+test("authentication, policy and configuration errors stop the CLI immediately", async () => {
+  for (const [message, code] of [["Unauthorized 401", "AUTH_REQUIRED"], ["Permission denied", "PERMISSION_DENIED"], ["Error loading config", "CONFIG_INVALID"]]) {
+    const f = fixture();
+    const { pending } = await launched(f);
+    f.job.event({ type: "error", message: `${message} ${TOKEN}` });
+    assert.equal(f.job.killed, true);
+    await assert.rejects(pending, error => error.code === code && !error.sent && !error.message.includes(TOKEN));
+  }
+});
+
+test("incomplete turns report the last stream error even on a clean exit", async () => {
+  for (const code of [0, 1]) {
+    const f = fixture();
+    const { pending } = await launched(f);
+    f.job.start();
+    f.job.event({ type: "error", message: "Reconnecting... 1/5" });
+    f.job.stdout.write(JSON.stringify({ type: "error", message: `Reconnecting... 5/5 ${TOKEN}` }));
+    f.job.close(code);
+    await assert.rejects(pending, error => {
+      assert.equal(error.code, "TURN_FAILED");
+      assert.equal(error.phase, "result");
+      assert.equal(error.sent, true);
+      assert.match(error.message, /Reconnecting\.\.\. 5\/5/);
+      assert.doesNotMatch(error.message, /1\/5/);
+      assert.equal(error.message.includes(TOKEN), false);
+      return true;
+    });
+  }
+});
+
+test("a classified stderr failure takes precedence over an earlier retry", async () => {
+  const f = fixture();
+  const { pending } = await launched(f);
+  f.job.start();
+  f.job.event({ type: "error", message: "Reconnecting... 1/5" });
+  f.job.stderr.write("Unauthorized 401");
+  f.job.close(1);
+  await assert.rejects(pending, { code: "AUTH_REQUIRED", message: /401/, sent: true });
+});
+
+test("terminal turn errors and process diagnostics retain bounded, redacted context", async () => {
+  for (const terminal of [true, false]) {
+    const f = fixture();
+    const { pending } = await launched(f);
+    f.job.start();
+    const message = `HTTP 503 unavailable ${TOKEN} ${f.settings.env.OPENAI_API_KEY} ${f.settings.prompt} Bearer private-key https://example.test/private /Users/private/file\n${"x".repeat(2000)}`;
+    if (terminal) {
+      f.job.event({ type: "error", message: "Reconnecting... 1/5" });
+      f.job.event({ type: "turn.failed", error: { message } });
+    } else {
+      f.job.stderr.write(message);
+      f.job.close(1);
+    }
+    await assert.rejects(pending, error => {
+      assert.equal(error.code, terminal ? "TURN_FAILED" : "PROCESS_EXIT");
+      assert.match(bridgeDiagnostic(error).reason, /HTTP 503 unavailable/);
+      assert.doesNotMatch(error.message, /Reconnecting|private|example\.test|preserved-user-auth|Authorized prompt|\n/);
+      assert.equal(error.message.includes(TOKEN), false);
+      assert.ok(error.message.length < 700);
+      return true;
+    });
+  }
 });
 
 test("reports typed sanitized auth and policy failures without replaying", async () => {
@@ -343,6 +427,8 @@ test("rejects malformed or out-of-order terminal protocol data", async () => {
   for (const send of [
     (job) => job.stdout.write(`${TOKEN}\n`),
     (job) => job.event({ type: "turn.started" }),
+    (job) => job.event({ type: "error", message: {} }),
+    (job) => job.event({ type: "turn.failed", error: {} }),
     (job) => job.event({ type: "item.completed", item: { id: "item_0", type: "error", message: TOKEN } }),
     (job) => {
       job.event({ type: "thread.started", thread_id: PROVIDER_ID });

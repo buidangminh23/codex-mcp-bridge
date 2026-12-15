@@ -393,7 +393,7 @@ test("terminal turn errors and process diagnostics retain bounded, redacted cont
     const f = fixture();
     const { pending } = await launched(f);
     f.job.start();
-    const message = `HTTP 503 unavailable ${TOKEN} ${f.settings.env.OPENAI_API_KEY} ${f.settings.prompt} Bearer private-key https://example.test/private /Users/private/file\n${"x".repeat(2000)}`;
+    const message = `HTTP 503 unavailable ${TOKEN} ${f.settings.env.OPENAI_API_KEY} ${f.settings.prompt} Bearer private-key https://example.test/private /tmp/private-file\n${"x".repeat(2000)}`;
     if (terminal) {
       f.job.event({ type: "error", message: "Reconnecting... 1/5" });
       f.job.event({ type: "turn.failed", error: { message } });

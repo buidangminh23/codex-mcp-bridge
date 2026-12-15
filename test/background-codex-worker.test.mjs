@@ -342,12 +342,19 @@ test("stream errors allow the same CLI turn to recover without replaying the pro
 });
 
 test("authentication, policy and configuration errors stop the CLI immediately", async () => {
-  for (const [message, code] of [["Unauthorized 401", "AUTH_REQUIRED"], ["Permission denied", "PERMISSION_DENIED"], ["Error loading config", "CONFIG_INVALID"]]) {
+  for (const [message, code] of [
+    ["Unauthorized 401", "AUTH_REQUIRED"],
+    ["Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.", "AUTH_REQUIRED"],
+    ["Permission denied", "PERMISSION_DENIED"],
+    ["Error loading config", "CONFIG_INVALID"],
+  ]) {
     const f = fixture();
     const { pending } = await launched(f);
     f.job.event({ type: "error", message: `${message} ${TOKEN}` });
-    assert.equal(f.job.killed, true);
+    const stopped = f.job.killed;
+    f.job.close(1);
     await assert.rejects(pending, error => error.code === code && !error.sent && !error.message.includes(TOKEN));
+    assert.equal(stopped, true);
   }
 });
 

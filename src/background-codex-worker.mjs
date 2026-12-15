@@ -57,7 +57,7 @@ function object(value) {
 
 function diagnosticCode(value, fallback) {
   const text = String(value ?? "").slice(0, MAX_STDERR);
-  if (/\b(?:not logged in|not authenticated|authentication (?:is )?required|authentication failed|login required|please run codex login|unauthenticated|unauthorized|invalid_api_key|invalid authentication|token expired|token has expired|refresh_token_reused)\b|\b401\b/i.test(text)) return "AUTH_REQUIRED";
+  if (/\b(?:not logged in|not authenticated|authentication (?:is )?required|authentication failed|login required|please run codex login|please sign in again|unauthenticated|unauthorized|invalid_api_key|invalid authentication|token expired|token has expired|refresh_token_reused)\b|\b401\b/i.test(text)) return "AUTH_REQUIRED";
   if (/\b(?:permission denied|access denied|approval required|approval denied|sandbox denied|not allowed by|disallowed by|violates.*requirements|allowed_sandbox_modes|allowed_approval_policies)\b/i.test(text)) return "PERMISSION_DENIED";
   if (/error loading config|failed to load config|invalid.*(?:config|toml)|unknown feature flag|unexpected argument/i.test(text)) return "CONFIG_INVALID";
   return fallback;

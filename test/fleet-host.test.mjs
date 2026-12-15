@@ -154,6 +154,24 @@ test("Linux window inventory parses wmctrl and reports compositor/session limits
   assert.match(headless.note, /DISPLAY/);
 });
 
+test("Windows inventory uses system PowerShell independently of the caller environment", async () => {
+  const env = { SystemRoot: "D:\\caller", PSModulePath: "D:\\caller\\Modules" };
+  const root = process.platform === "win32" ? process.env.SystemRoot : "C:\\Windows";
+  const expected = path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  for (const inspect of [listFleetWindows, listFleetProcesses]) {
+    const calls = [];
+    await inspect({ platform: "win32", env, run: async (...args) => {
+      calls.push(args);
+      return { stdout: "[]" };
+    } });
+    assert.equal(calls.length, 1);
+    const [[executable, args, options]] = calls;
+    assert.equal(executable.toLowerCase(), expected.toLowerCase());
+    assert.ok(args.includes("-NoProfile"));
+    assert.equal(options.env, undefined);
+  }
+});
+
 test("desktop window inventory handles lack of titles or an interactive session", async () => {
   const mac = await listFleetWindows({ platform: "darwin", run: async () => ({ stdout: '[{"app":"Editor","title":""}]' }) });
   assert.deepEqual(mac.windows, [{ app: "Editor", title: "" }]);

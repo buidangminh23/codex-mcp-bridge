@@ -41,14 +41,20 @@ const remapEnabled = () => process.env.CODEX_BRIDGE_REMAP !== "0";
  */
 export const homeDir = () => process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
 
+export function windowsPowerShell() {
+  const executable = String.raw`System32\WindowsPowerShell\v1.0\powershell.exe`;
+  if (!IS_WINDOWS) return path.win32.join("C:\\Windows", executable);
+  return realpathSync.native(path.win32.join(String.raw`\\?\GLOBALROOT\SystemRoot`, executable));
+}
+
 let windowsUserClaudeConfigDir;
 
-function readWindowsUserClaudeConfigDir(env) {
+function readWindowsUserClaudeConfigDir() {
   const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
     + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
   if (windowsUserClaudeConfigDir === undefined) {
     try {
-      windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(env), ["-NoProfile", "-NonInteractive", "-Command", query], {
+      windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", query], {
         encoding: "utf8", timeout: 10000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       }).trim();
     } catch {
@@ -62,7 +68,7 @@ export function claudeConfigDir({ env = process.env, home = homeDir(), platform 
   let configured = env.CLAUDE_CONFIG_DIR;
   // MCP hosts may omit custom environment variables when starting the supervisor.
   if (configured === undefined && platform === "win32" && env.CODEX_BRIDGE_WORKER === "1") {
-    configured = readWindowsUserSetting(env);
+    configured = readWindowsUserSetting();
   }
   return configured || path.join(home, ".claude");
 }
@@ -538,12 +544,11 @@ export function codexDesktopListed(executablePaths) {
     .some((line) => line.trim() && CODEX_DESKTOP_EXE_WINDOWS.test(path.win32.normalize(line.trim())));
 }
 
-export async function isCodexDesktopRunning({ platform = process.platform, env = process.env, run = execFileAsync, macos = isDesktopAppServerRunning } = {}) {
+export async function isCodexDesktopRunning({ platform = process.platform, run = execFileAsync, macos = isDesktopAppServerRunning } = {}) {
   if (platform === "darwin") return macos();
   if (platform !== "win32") return false;
-  const shell = windowsPowerShell(env);
   try {
-    const { stdout } = await run(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
       "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout: 5000 });
     return codexDesktopListed(stdout);
   } catch {
@@ -557,23 +562,18 @@ export async function isCodexDesktopRunning({ platform = process.platform, env =
  * Windows registers the `codex://` scheme through the packaged Codex app, and
  * macOS registers it through /Applications/ChatGPT.app.
  */
-function windowsPowerShell(env) {
-  return path.win32.join(env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-}
-
-function windowsOpenUrlCommand(url, env) {
-  const shell = windowsPowerShell(env);
+function windowsOpenUrlCommand(url) {
   const encodedUrl = Buffer.from(url, "utf8").toString("base64");
   const script = `$ErrorActionPreference='Stop'; Start-Process -FilePath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedUrl}')))`;
-  return [shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]];
+  return [windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]];
 }
 
-export async function openThreadInCodexApp(threadId, { activate = true, platform = process.platform, env = process.env, run = execFileAsync } = {}) {
+export async function openThreadInCodexApp(threadId, { activate = true, platform = process.platform, run = execFileAsync } = {}) {
   if (typeof threadId !== "string" || !threadId) throw new Error("A Codex thread id is required");
   const url = codexThreadUrl(encodeURIComponent(threadId));
   if (platform === "win32") {
     if (!activate) throw Object.assign(new Error("Windows cannot open a Codex task without activating its window; background navigation is disabled"), { code: "BACKGROUND_NAVIGATION_UNAVAILABLE" });
-    const [shell, args] = windowsOpenUrlCommand(url, env);
+    const [shell, args] = windowsOpenUrlCommand(url);
     await run(shell, args, { windowsHide: true, timeout: 10000 });
     return url;
   }

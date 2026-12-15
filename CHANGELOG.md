@@ -2,6 +2,18 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.7.16] - 2026-12-15
+
+### Security
+
+- On Windows, Claude configuration discovery, Codex Desktop detection and navigation, and fleet inventory now resolve PowerShell through the operating system. Caller-supplied environment settings cannot select the executable. Windows inventory also stops forwarding the caller's environment to PowerShell.
+
+### Fixed
+
+- The hosted analytics refresh reads large histories by Git blob SHA when GitHub omits the file contents. An incomplete or invalid response stops publication before any existing history is overwritten.
+
+Run `node --test test/platform.test.mjs test/fleet-host.test.mjs test/refresh-hosted-analytics.test.mjs` in the checkout to verify the changes. Windows probes require Windows PowerShell. Analytics still reports unavailable upstream sources separately.
+
 ## [2.7.15] - 2026-12-15
 
 ### Fixed

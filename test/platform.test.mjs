@@ -70,9 +70,10 @@ describe("Codex Desktop links on Windows", () => {
   it("opens a task through Start-Process so a successful launch is not reported as a failure", async () => {
     const threadId = "01a15bb7-0f83-7e60-9e06-08b4be53c66a";
     let call;
-    const url = await openThreadInCodexApp(threadId, { activate: true, platform: "win32", env: { SystemRoot: String.raw`C:\Windows` }, run: async (...args) => { call = args; } });
+    const url = await openThreadInCodexApp(threadId, { activate: true, platform: "win32", env: { SystemRoot: "D:\\caller" }, run: async (...args) => { call = args; } });
     assert.equal(url, codexThreadUrl(threadId));
-    assert.equal(call[0], String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`);
+    const root = IS_WINDOWS ? process.env.SystemRoot : "C:\\Windows";
+    assert.equal(call[0].toLowerCase(), path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe").toLowerCase());
     assert.equal(call[1].at(-2), "-EncodedCommand");
     const script = Buffer.from(call[1].at(-1), "base64").toString("utf16le");
     assert.match(script, /\$ErrorActionPreference='Stop'; Start-Process -FilePath/);
@@ -250,7 +251,10 @@ describe("Claude Code config directory", () => {
   });
 
   it("consults the Windows user setting only for supervised Windows workers when the process setting is absent", () => {
-    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: () => relocatedDir }), relocatedDir);
+    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: (...args) => {
+      assert.deepEqual(args, []);
+      return relocatedDir;
+    } }), relocatedDir);
     assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: () => "" }), defaultDir);
     const readWindowsUserSetting = () => assert.fail("must not read the Windows setting");
     assert.equal(claudeConfigDir({ ...options, env: {}, readWindowsUserSetting }), defaultDir);

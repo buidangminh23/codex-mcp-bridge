@@ -10,6 +10,7 @@ import { RELAY_FRAME_LIMIT, RELAY_REPLY_LIMIT } from "./background-relay-protoco
 import { createProjectScope } from "./project-policy.mjs";
 import { repositoryIdentity } from "./remote-codex.mjs";
 import { listFleetSessions } from "./fleet-sessions.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 const commands = new Map([
   ["win32", "worker-relay.cmd fleet-host"],
@@ -257,12 +258,12 @@ function parsePosixEtime(raw) {
 }
 
 export async function listFleetProcesses({ platform = process.platform, env = process.env, run = runFile } = {}) {
-  const options = { timeout: 6500, windowsHide: true, maxBuffer: 1024 * 1024, encoding: "utf8", env };
+  const options = { timeout: 6500, windowsHide: true, maxBuffer: 1024 * 1024, encoding: "utf8" };
   let rows = [];
   let note;
   try {
     if (platform === "win32") {
-      const ps = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const ps = windowsPowerShell();
       const script = Buffer.from(windowsProcessList, "utf16le").toString("base64");
       const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
       const parsed = JSON.parse(stdout || "[]");
@@ -401,24 +402,24 @@ export async function listFleetActivity({ relay = callBackgroundRelay, processes
 }
 
 export async function listFleetWindows({ platform = process.platform, env = process.env, run = runFile } = {}) {
-  const options = { timeout: 6500, windowsHide: true, maxBuffer: 512 * 1024, encoding: "utf8", env };
+  const options = { timeout: 6500, windowsHide: true, maxBuffer: 512 * 1024, encoding: "utf8" };
   let rows;
   let note;
   try {
     if (platform === "win32") {
-      const ps = path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const ps = windowsPowerShell();
       const script = Buffer.from(windowsWindowList, "utf16le").toString("base64");
       const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
       rows = JSON.parse(stdout);
       if (!rows.length) note = "Windows chỉ hiển thị cửa sổ trong phiên đăng nhập tương tác đang truy vấn.";
     } else if (platform === "darwin") {
-      const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", macWindowList], options);
+      const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", macWindowList], { ...options, env });
       rows = JSON.parse(stdout);
       if (!rows.length) note = "Màn hình macOS hiện tại chưa có cửa sổ ứng dụng hiển thị. Kiểm tra phiên đăng nhập và trạng thái khóa màn hình.";
       else if (rows.some(row => !row.title)) note = "macOS có thể ẩn tiêu đề cửa sổ khi tiến trình chưa có quyền Ghi màn hình.";
     } else if (platform === "linux") {
       if (!env.DISPLAY) return { windows: [], note: "Cần phiên X11 có DISPLAY để đọc cửa sổ. Wayland giới hạn danh sách cửa sổ theo ứng dụng." };
-      const { stdout } = await run("wmctrl", ["-l", "-x"], options);
+      const { stdout } = await run("wmctrl", ["-l", "-x"], { ...options, env });
       rows = stdout.split(/\r?\n/).flatMap(line => {
         const match = /^0x[0-9a-f]+\s+-?\d+\s+(\S+)\s+\S+\s*(.*)$/i.exec(line);
         return match ? [{ app: match[1], title: match[2] }] : [];

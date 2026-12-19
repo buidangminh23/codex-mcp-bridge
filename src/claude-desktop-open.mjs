@@ -39,13 +39,24 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
   } else {
     const args = ["-l", "JavaScript", helper("cjs"), cwd, nonce];
     await verify();
-    const ready = await call("/usr/bin/osascript", [...args, "preflight"]);
+    const ready = await call("/usr/bin/osascript", [...args, resume ? "resume" : "preflight"]);
     if (ready.status === "blocked") return ready;
-    if (ready.status !== "ready") throw new Error("Claude Desktop preflight was not confirmed.");
-    await verify();
-    const link = "claude://code/new?q=" + encodeURIComponent(marker) + "&folder=" + encodeURIComponent(cwd);
-    await run("/usr/bin/open", ["-a", "/Applications/Claude.app", link], { shell: false, timeout: 8000, maxBuffer: 4096 });
-    submit = () => call("/usr/bin/osascript", [...args, "trust"]);
+    if (ready.status === "ready") {
+      await verify();
+      const link = "claude://code/new?q=" + encodeURIComponent(marker);
+      await run("/usr/bin/open", ["-a", "/Applications/Claude.app", link], { shell: false, timeout: 8000, maxBuffer: 4096 });
+    } else if (!resume || ready.status !== "opened" || !["existing_handshake", "existing_trust_dialog"].includes(ready.reason)) {
+      throw new Error("Claude Desktop preflight was not confirmed.");
+    }
+    if (ready.status !== "opened" || ready.reason !== "existing_trust_dialog") {
+      await verify();
+      const selected = await call("/usr/bin/osascript", [...args, "select"], 36000);
+      if (selected.status === "blocked") return selected;
+      if (selected.status !== "opened" || selected.reason !== "folder_selected") {
+        throw new Error("Claude Desktop folder selection was not confirmed.");
+      }
+    }
+    submit = () => call("/usr/bin/osascript", [...args, "trust"], 26000);
   }
   await verify();
   try {

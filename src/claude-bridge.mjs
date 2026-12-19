@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.0";
+const VERSION = "2.8.1";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -440,7 +440,7 @@ registerTool(
       if (mayStart && (expectedCwd || target === "new")) {
         originalSender = await assertSender(extra?._meta);
         started = await prepareClaudeDesktopStart({
-          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy,
+          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy, signal: extra?.signal,
           verifyCurrent() { runtime.assertCurrent(); assertAccountIdentity(selectedAccounts); },
           async verifySender() {
             if (JSON.stringify(await assertSender(extra?._meta)) !== JSON.stringify(originalSender)) {

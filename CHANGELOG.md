@@ -2,6 +2,19 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.1] - 2026-12-19
+
+### Fixed
+
+- On macOS, the Claude Desktop handshake opens the directory through File → Open Folder so Code can honor saved trust on first use. It verifies the native file URL, the local Code draft and the foreground window. Unrelated dialogs and drafts are left alone.
+- Claude records the exact child folder even if the Git checkout is already trusted. A delayed acknowledgement retains the original trust result and a matching interrupted draft can resume under the same request ID.
+- Mac handoffs allow up to two minutes for a cold Claude Code startup or creation of a missing Codex workspace. The macOS Desktop installer adds a 360-second timeout for the Claude bridge if none was configured.
+- A cancelled MCP request no longer prevents an idle worker from updating. A confirmed local failure before a Codex creation was dispatched can be retried with the same request ID and prompt. An uncertain write continues to block duplicate creation.
+
+### Verification and limits
+
+Live macOS checks confirmed workspace creation and delivery in both Desktop apps. The apps were signed in and running, with no destination folder or session prepared. The folder picker may appear briefly. The Claude handoff requires macOS Accessibility access for the sending app.
+
 ## [2.8.0] - 2026-12-19
 
 ### Added

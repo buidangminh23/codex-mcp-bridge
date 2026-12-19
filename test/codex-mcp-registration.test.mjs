@@ -118,6 +118,26 @@ function codexStub(t, contents) {
   return { configPath, calls, run, entry };
 }
 
+it("adds the Desktop startup timeout to new and existing entries only when no timeout was configured", t => {
+  for (const mode of ["add", "retarget", "custom"]) {
+    const custom = mode === "custom";
+    const original = '[mcp_servers.r]\r\ncommand = "/old"\r\nargs = []\r\n' + (custom ? 'tool_timeout_sec = 90 # keep\r\n' : '');
+    const stub = codexStub(t, mode === "add" ? "" : original);
+    const previous = mode === "add" ? null : { ...stub.entry, tool_timeout_sec: custom ? 90 : null };
+    const registration = stdioMcpRegistration({ ...defaults, name: "r", existing: previous });
+    const run = args => {
+      if (args[1] === "add") { fs.writeFileSync(stub.configPath, original); return ""; }
+      const saved = fs.readFileSync(stub.configPath, "utf8");
+      return JSON.stringify({ ...stub.entry, tool_timeout_sec: Number(/^tool_timeout_sec = (\d+)/m.exec(saved)?.[1]) || null,
+        transport: { ...stub.entry.transport, command: JSON.parse(/^command = (.+)$/m.exec(saved)[1]), args: JSON.parse(/^args = (.+)$/m.exec(saved)[1]) } });
+    };
+    applyStdioMcpRegistration({ name: "r", registration, existing: previous, run, configPath: stub.configPath, defaultToolTimeoutSec: 360 });
+    const result = fs.readFileSync(stub.configPath, "utf8");
+    assert.equal(result.match(/tool_timeout_sec/g)?.length, 1);
+    assert.ok(result.includes(custom ? "tool_timeout_sec = 90 # keep\r\n" : "tool_timeout_sec = 360\r\n"));
+  }
+});
+
 it("falls back to codex mcp add for an inline-table entry and reports env_vars it could not add", (t) => {
   const stub = codexStub(t, 'mcp_servers.r = { command = "/runtime/node", args = ["/bridge/native-relay-companion.mjs"] }\n');
   const registration = stdioMcpRegistration({ ...defaults, name: "r", entryArgs: ["native-relay-companion.mjs"], existing: { ...stub.entry } });

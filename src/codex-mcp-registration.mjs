@@ -100,7 +100,7 @@ function writeConfigAtomically(snapshot, next) {
   }
 }
 
-function verificationErrors(before, after, registration, ensureEnvVars) {
+function verificationErrors(before, after, registration, ensureEnvVars, timeout) {
   const errors = [];
   const transport = after?.transport ?? {};
   if (transport.type !== "stdio") errors.push("transport is no longer stdio");
@@ -111,16 +111,18 @@ function verificationErrors(before, after, registration, ensureEnvVars) {
   for (const variable of [...(before?.transport?.env_vars ?? []), ...ensureEnvVars]) {
     if (!envVars.includes(variable)) errors.push(`env_vars lost ${variable}`);
   }
+  if (timeout != null && after?.tool_timeout_sec !== timeout) errors.push("tool timeout was not registered");
   if (before) {
     if ((transport.cwd ?? null) !== (before.transport?.cwd ?? null)) errors.push("cwd changed");
     for (const field of PRESERVED_FIELDS) {
+      if (field === "tool_timeout_sec" && timeout != null) continue;
       if (JSON.stringify(after[field] ?? null) !== JSON.stringify(before[field] ?? null)) errors.push(`${field} changed`);
     }
   }
   return errors;
 }
 
-export function applyStdioMcpRegistration({ name, registration, existing, run, configPath, ensureEnvVars = [] }) {
+export function applyStdioMcpRegistration({ name, registration, existing, run, configPath, ensureEnvVars = [], defaultToolTimeoutSec }) {
   const original = readConfigSnapshot(configPath);
   let backedUp = false;
   const ensureBackup = () => {
@@ -128,7 +130,8 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
     backupRegularConfigFile(original.path, `${original.path}.backup-${randomUUID()}`, original.contents, 16 * 1024 * 1024);
     backedUp = true;
   };
-  const target = { command: registration.command, args: registration.commandArgs, ensureEnvVars };
+  const timeout = existing?.tool_timeout_sec == null ? defaultToolTimeoutSec : undefined;
+  const target = { command: registration.command, args: registration.commandArgs, ensureEnvVars, defaultToolTimeoutSec: timeout };
   const editInPlace = () => {
     const current = readConfigSnapshot(configPath);
     if (!current) throw new Error("The Codex configuration file does not exist");
@@ -158,16 +161,17 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
       ensureBackup();
       run(registration.args);
       mutated = true;
-      if (!envVarsAdded) {
+      if (!envVarsAdded || timeout != null) {
         try {
           edited = editInPlace() || edited;
           envVarsAdded = true;
         } catch (error) {
+          if (timeout != null) throw error;
           notice = `Add env_vars = ${JSON.stringify(ensureEnvVars)} to the ${name} entry by hand (${error.message}).`;
         }
       }
     }
-    const errors = verificationErrors(existing, JSON.parse(run(["mcp", "get", name, "--json"])), registration, envVarsAdded ? ensureEnvVars : []);
+    const errors = verificationErrors(existing, JSON.parse(run(["mcp", "get", name, "--json"])), registration, envVarsAdded ? ensureEnvVars : [], timeout);
     if (errors.length) throw new Error(`Codex did not read back the expected ${name} entry (${errors.join("; ")})`);
   } catch (error) {
     if (!mutated) throw error;

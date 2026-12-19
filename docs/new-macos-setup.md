@@ -78,11 +78,40 @@ The native Codex relay needs the trusted app-bundled Node runtime selected by
 setup; do not substitute an arbitrary Homebrew/nvm Node. Pipe forwarding saves
 only the `CODEX_APP_TOOLS_PIPE_PATH` variable name, never its temporary value.
 
-On macOS the relay runs only while Codex Desktop is open and showing a task,
-because Codex refuses any process it did not launch. Keep Codex Desktop running
-with a task open, for example as a login item, if Claude must reach it at any
-time. On launch it restores its last task, which brings the relay up without a
-click (measured at 22 seconds). Nothing here works while Codex Desktop is closed.
+For a [first handoff](daily-handoffs.md), give the bridge the absolute path
+inside the sender's project. Neither direction requires a conversation in the
+destination folder. The bridge can create that folder and record its trust.
+
+Claude Desktop Code can start an installed Codex Desktop for a new project
+when relay wake is enabled (the default). Codex Desktop must start its own
+native relay before delivery can finish. Keeping it running avoids that startup
+delay. On Mac, creating a missing local folder gets up to two minutes for
+project registration and delivery. Omit `timeoutSec` to use this default.
+If the bridge confirms that no creation was dispatched, keep the same
+`requestId` and prompt for the retry. If it returns a pending `deliveryId`,
+use `wait_codex_reply` to observe that delivery.
+
+For the reverse direction, grant the sending app Accessibility permission
+once in **System Settings → Privacy & Security → Accessibility**. On machines
+where Codex is installed as `/Applications/ChatGPT.app`, look for that app.
+The bridge opens a new Code draft with a random handshake and chooses the
+directory through Claude's **File → Open Folder** command. The native folder
+picker can appear briefly. Claude checks the saved trust entry for that path
+before sending. Passing a new folder directly in an external link can trigger
+a separate workspace prompt even after trust has been saved.
+
+The bridge verifies the selected folder's full file URL, the local Code draft
+and the sender again before it submits the marker. If Claude still asks for
+workspace trust, only a matching **Trust this workspace?** dialog for that
+exact directory can be accepted. Other dialogs and unsent messages are left
+alone. The work brief travels over the verified relay.
+
+The bridge waits up to two minutes for a new Claude Code session to return
+`READY`. The macOS Desktop installer sets `tool_timeout_sec = 360` for the
+Claude bridge when no timeout is configured, so startup and the default
+reply wait fit in one tool call. It preserves an explicit timeout. After
+an interrupted first send, keep the original `requestId` and check the
+[existing handshake or receipt](daily-handoffs.md).
 
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open

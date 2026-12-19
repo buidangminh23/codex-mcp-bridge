@@ -509,9 +509,14 @@ export async function runSupervisor(entry, options = {}) {
       return;
     }
     if (message.method === "notifications/cancelled") {
-      const pending = requests.get(idKey(message.params?.requestId));
-      if (pending) pending.worker.write({ ...message, params: { ...message.params, requestId: pending.workerId } });
-      else {
+      const key = idKey(message.params?.requestId);
+      const pending = requests.get(key);
+      if (pending) {
+        if (pending.worker.clientPending.get(pending.workerId)?.method === "initialize") return;
+        pending.worker.write({ ...message, params: { ...message.params, requestId: pending.workerId } });
+        pending.worker.clientPending.delete(pending.workerId);
+        requests.delete(key);
+      } else {
         const index = queue.findIndex((queued) => hasId(queued) && idKey(queued.id) === idKey(message.params?.requestId));
         if (index !== -1) { const [cancelled] = queue.splice(index, 1); output({ jsonrpc: "2.0", id: cancelled.id, error: { code: -32800, message: "Request cancelled before dispatch" } }); }
       }

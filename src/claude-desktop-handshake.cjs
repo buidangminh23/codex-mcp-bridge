@@ -1,14 +1,93 @@
 function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
+  const transientRead = new Error("accessibility_busy");
+
   function readAttribute(element, name) {
     const value = Ref();
     const result = $.AXUIElementCopyAttributeValue(element, name, value);
     if (result === -25205 || result === -25212) return null;
+    if (result === -25202 || result === -25204) throw transientRead;
     if (result !== 0) throw new Error("accessibility_read_failed");
     return value[0].js;
   }
 
+  function inspectWhenReady(inspect, deadline) {
+    for (;;) {
+      try { return inspect(); }
+      catch (error) {
+        if (error !== transientRead || Date.now() + 200 >= deadline) throw error;
+        delay(0.2);
+      }
+    }
+  }
+
   function label(element) {
     return readAttribute(element, "AXTitle") || readAttribute(element, "AXDescription") || "";
+  }
+
+  function geometry(element, name, kind) {
+    const value = Ref();
+    if ($.AXUIElementCopyAttributeValue(element, name, value) !== 0) return null;
+    const data = $.NSMutableData.dataWithLength(16);
+    if (!$.AXValueGetValue(value[0], kind, data.mutableBytes)) return null;
+    return kind === 1 ? $.NSValue.valueWithBytesObjCType(data.bytes, "{CGPoint=dd}").pointValue
+      : $.NSValue.valueWithBytesObjCType(data.bytes, "{CGSize=dd}").sizeValue;
+  }
+
+  function buttonClick(button, pid) {
+    const origin = geometry(button, "AXPosition", 1);
+    const size = geometry(button, "AXSize", 2);
+    if (!origin || !size || ![origin.x, origin.y, size.width, size.height].every(Number.isFinite)
+        || size.width <= 0 || size.height <= 0) return null;
+    const point = $.CGPointMake(origin.x + size.width / 2, origin.y + size.height / 2);
+    const options = Number($.kCGWindowListOptionOnScreenOnly) | Number($.kCGWindowListExcludeDesktopElements);
+    const windows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(options, 0)).filter(w => {
+      if (w.kCGWindowOwnerPID !== pid || w.kCGWindowLayer !== 0 || !w.kCGWindowBounds) return false;
+      const { X, Y, Width, Height } = w.kCGWindowBounds;
+      return point.x >= X && point.x < X + Width && point.y >= Y && point.y < Y + Height;
+    });
+    if (windows.length !== 1 || !Number.isSafeInteger(windows[0].kCGWindowNumber) || windows[0].kCGWindowNumber <= 0) return null;
+    const events = [$.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp].map(type => {
+      const event = $.CGEventCreateMouseEvent(null, type, point, $.kCGMouseButtonLeft);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventClickState, 1);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventWindowUnderMousePointer, windows[0].kCGWindowNumber);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, windows[0].kCGWindowNumber);
+      return event;
+    });
+    const hit = Ref();
+    if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), point.x, point.y, hit) !== 0) return null;
+    if (!$.CFEqual(hit[0], button)) {
+      const parent = Ref();
+      if (readAttribute(hit[0], "AXRole") !== "AXStaticText" || $.AXUIElementCopyAttributeValue(hit[0], "AXParent", parent) !== 0
+          || !$.CFEqual(parent[0], button)) return null;
+    }
+    return events;
+  }
+
+  function clickReady(pid, deadline) {
+    return !$.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
+      && $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier === pid && Date.now() < deadline;
+  }
+
+  function sameControls(before, after) {
+    const keys = before.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
+    return !after.reason && keys.every(key => after[key] && $.CFEqual(before[key], after[key]));
+  }
+
+  function verifiedClick(target, pid, deadline, inspect) {
+    const limit = Math.min(deadline, Date.now() + 2500);
+    let current = target;
+    for (;;) {
+      if (!clickReady(pid, deadline) || !sameControls(target, current)) return null;
+      try {
+        const events = buttonClick(current.trust || current.send, pid);
+        if (events) return events;
+      } catch (error) {
+        if (error !== transientRead) throw error;
+      }
+      if (Date.now() + 150 >= limit) return null;
+      delay(0.15);
+      current = inspect();
+    }
   }
 
   function checked(element) {
@@ -16,6 +95,19 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (value === true || value === 1) return true;
     if (value === false || value === 0) return false;
     return value === null ? readAttribute(element, "AXSelected") : null;
+  }
+
+  function codeSelected(code, controls) {
+    const selected = checked(code.element);
+    if (selected !== null) return selected === true;
+    const group = code.parent;
+    if (group?.role !== "AXRadioGroup" || label(group.element) !== "Mode") return false;
+    const modes = controls.filter(node => node.parent === group && node.role === "AXRadioButton");
+    const claude = modes.find(node => node.label === "Claude");
+    return modes.length === 2 && !!claude
+      && modes.every(node => readAttribute(node.element, "AXValue") === "" && readAttribute(node.element, "AXSelected") === false)
+      && readAttribute(code.element, "AXKeyShortcutsValue") === null
+      && readAttribute(claude.element, "AXKeyShortcutsValue") === "Alt+Meta+ArrowLeft";
   }
 
   function inspectClaudeWindow(app, deadline) {
@@ -55,13 +147,24 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return false;
   }
 
+  function draftText(element) {
+    const value = readAttribute(element, "AXValue");
+    if (typeof value === "string" && value.endsWith("\n") && readAttribute(element, "AXRole") === "AXTextArea" && label(element) === "Prompt") {
+      return value.slice(0, -1);
+    }
+    return value;
+  }
+
   function checkDraftText(controls, expected) {
     const edits = controls.filter(node => node.role === "AXTextArea" || node.role === "AXTextField" && node.label === "Prompt");
+    let matched = false;
     for (const edit of edits) {
-      const value = readAttribute(edit.element, "AXValue");
-      if (value !== "" && !(expected && edit.label === "Prompt" && value === expected)) return "existing_unsent_draft";
+      const value = draftText(edit.element);
+      if (value === "") continue;
+      if (matched || !expected || edit.label !== "Prompt" || value !== expected) return { reason: "existing_unsent_draft" };
+      matched = true;
     }
-    return null;
+    return { matched };
   }
 
   function inspectTrustDialog(view, cwd, expected) {
@@ -73,17 +176,19 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const title = label(dialog.element);
     if (title ? title !== heading : text.filter(node => node.value === heading).length !== 1) return { reason: "dialog_present" };
     const paths = text.filter(node => typeof node.value === "string" && node.value.startsWith("/"));
-    if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified" };
+    if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified", loading: paths.length === 0 };
     const buttons = contents.filter(node => node.role === "AXButton");
     const trust = buttons.find(node => node.label === "Trust workspace");
-    if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) return { reason: "trust_controls_unverified" };
+    if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) {
+      return { reason: "trust_controls_unverified", loading: buttons.length < 2 && contents.length === text.length + buttons.length };
+    }
     if (readAttribute(trust.element, "AXEnabled") !== true) return { reason: "trust_button_disabled" };
-    const reason = checkDraftText(controls, expected);
+    const { reason } = checkDraftText(controls, expected);
     if (reason) return { reason };
     return { window, dialog: dialog.element, path: paths[0].element, trust: trust.element };
   }
 
-  function inspectClaudeDraft(app, cwd, expected, deadline, allowTrust) {
+  function inspectClaudeDraft(app, cwd, expected, deadline, allowTrust, choosing = false) {
     const view = inspectClaudeWindow(app, deadline);
     if (view.reason) return view;
     if (view.dialog) return allowTrust ? inspectTrustDialog(view, cwd, expected) : { reason: "dialog_present" };
@@ -91,69 +196,192 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
     if (prompts.length !== 1) return { reason: "prompt_unavailable" };
     const prompt = prompts[0].element;
-    if (readAttribute(prompt, "AXValue") !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
+    if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
+    if (checkDraftText(controls, expected).reason) return { reason: "existing_unsent_draft" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length !== 1 || checked(code[0].element) !== true) return { reason: "code_not_selected" };
+    if (code.length !== 1 || !codeSelected(code[0], controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
     const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
     const sends = buttons.filter(node => node.role === "AXButton" && node.label === "Send");
-    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified" };
-    if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch" };
-    for (const name of ["AXHelp", "AXDescription", "AXValue", "AXFilename"]) {
-      const value = readAttribute(folders[0].element, name);
-      if (typeof value === "string" && value.startsWith("/") && value !== cwd) return { reason: "folder_mismatch" };
+    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified", loading: locations.length === 0 };
+    if (folders.length > 1) return { reason: "folder_mismatch" };
+    if (!choosing) {
+      if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
+      for (const name of ["AXHelp", "AXDescription", "AXValue", "AXFilename"]) {
+        const value = readAttribute(folders[0].element, name);
+        if (typeof value === "string" && value.startsWith("/") && value !== cwd) return { reason: "folder_mismatch" };
+      }
     }
     if (sends.length !== 1 || readAttribute(sends[0].element, "AXEnabled") !== true) return { reason: "send_unavailable" };
     const worktrees = controls.filter(node => /\bworktree\b/i.test(node.label));
     if (worktrees.length > 1 || worktrees.length && checked(worktrees[0].element) !== false) return { reason: "worktree_unverified" };
     for (let pane = prompts[0].parent; pane && !["AXWindow", "AXWebArea"].includes(pane.role); pane = pane.parent) {
-      if ([sends[0], locations[0], folders[0]].every(node => contains(pane, node))) {
+      if ([sends[0], locations[0], ...folders].every(node => contains(pane, node))) {
         return { prompt, send: sends[0].element, window: view.window };
       }
     }
     return { reason: "draft_scope_unverified" };
   }
 
+  function openFolderItem(app) {
+    const bar = Ref();
+    if ($.AXUIElementCopyAttributeValue(app, "AXMenuBar", bar) !== 0) return null;
+    const files = (readAttribute(bar[0], "AXChildren") || []).filter(item => label(item) === "File");
+    const menus = files.length === 1 && readAttribute(files[0], "AXChildren");
+    if (!menus || menus.length !== 1 || readAttribute(menus[0], "AXRole") !== "AXMenu") return null;
+    const items = (readAttribute(menus[0], "AXChildren") || []).filter(item =>
+      readAttribute(item, "AXRole") === "AXMenuItem" && label(item) === "Open Folder…"
+      && readAttribute(item, "AXMenuItemCmdChar") === "O" && readAttribute(item, "AXEnabled") === true);
+    return items.length === 1 ? items[0] : null;
+  }
+
+  function localPanel(app, draft, pid, deadline) {
+    const windows = readAttribute(app, "AXWindows") || [];
+    if (windows.length !== 1 || !$.CFEqual(windows[0], draft.window) || !clickReady(pid, deadline)
+        || readAttribute(draft.window, "AXMinimized") !== false || draftText(draft.prompt) !== expected) return false;
+    const sheets = (readAttribute(draft.window, "AXChildren") || []).filter(child => readAttribute(child, "AXRole") === "AXSheet");
+    if (!sheets.length) return null;
+    if (sheets.length !== 1 || readAttribute(sheets[0], "AXIdentifier") !== "open-panel"
+        || label(sheets[0]).toLowerCase() !== "select folder for local session") return false;
+    return sheets[0];
+  }
+
+  function folderPath(element) {
+    const ref = Ref();
+    if ($.AXUIElementCopyAttributeValue(element, "AXURL", ref) !== 0 || !ref[0].isFileURL) return null;
+    const path = ref[0].path?.js;
+    return typeof path === "string" && path.length > 1 && path[0] === "/" && (path === cwd || cwd.startsWith(path + "/")) ? path : null;
+  }
+
+  function folderRow(sheet, deadline) {
+    const stack = [{ element: sheet }];
+    let best, ambiguous = false, count = 0;
+    while (stack.length) {
+      if (++count > 4096 || Date.now() >= deadline) return { reason: "inspection_limit" };
+      const node = stack.pop();
+      const { element, parent } = node;
+      node.role = readAttribute(element, "AXRole");
+      if (["AXSheet", "AXDialog", "AXPopover", "AXMenu"].includes(node.role) && parent) return { reason: "dialog_present" };
+      if (node.role === "AXTextField" && parent?.role === "AXGroup" && parent.parent?.role === "AXList") {
+        const path = folderPath(element);
+        if (!path || readAttribute(element, "AXValue") !== path.slice(path.lastIndexOf("/") + 1)) continue;
+        if (!best || path.length > best.path.length) {
+          best = { element, path, row: parent.element, list: parent.parent.element };
+          ambiguous = false;
+        } else if (path === best.path) ambiguous = true;
+        continue;
+      }
+      if (["AXOutline", "AXToolbar", "AXButton", "AXImage", "AXStaticText", "AXTextField"].includes(node.role)) continue;
+      const children = readAttribute(element, "AXChildren") || [];
+      if (children.length + count + stack.length > 4096) return { reason: "inspection_limit" };
+      for (const child of children) stack.push({ element: child, parent: node });
+    }
+    return ambiguous ? { reason: "folder_ambiguous" } : best;
+  }
+
+  function selectLocalFolder(app, draft, pid, deadline) {
+    const item = openFolderItem(app);
+    if (!item) return blocked("folder_menu_unavailable");
+    const current = inspectClaudeDraft(app, cwd, expected, deadline, false, true);
+    if (!sameControls(draft, current) || !clickReady(pid, deadline)) return blocked("draft_changed");
+    if ($.AXUIElementPerformAction(item, "AXPress") !== 0) return blocked("folder_menu_unconfirmed");
+    let panel, previous, opened = false;
+    const inspect = () => localPanel(app, draft, pid, deadline);
+    while (Date.now() < deadline) {
+      delay(0.1);
+      const sheet = inspectWhenReady(inspect, deadline);
+      if (sheet === false || sheet && panel && !$.CFEqual(panel, sheet)) return blocked("folder_panel_changed");
+      if (!sheet) {
+        if (!panel) continue;
+        if (!opened) return blocked("folder_selection_cancelled");
+        const target = inspectWhenReady(() => inspectClaudeDraft(app, cwd, expected, deadline, true), deadline);
+        if (!target.reason) return $.CFEqual(draft.window, target.window) ? result("opened", "folder_selected") : blocked("draft_changed");
+        if (target.loading || ["folder_mismatch", "prompt_unavailable", "send_unavailable"].includes(target.reason)) continue;
+        return blocked(target.reason);
+      }
+      panel = sheet;
+      if (opened) continue;
+      const choice = inspectWhenReady(() => folderRow(sheet, deadline), deadline);
+      if (choice?.reason) return blocked(choice.reason);
+      if (!choice || choice.path === previous) continue;
+      if (previous && !choice.path.startsWith(previous + "/")) return blocked("folder_panel_changed");
+      const again = inspect();
+      if (!again || !$.CFEqual(again, panel) || folderPath(choice.element) !== choice.path || !clickReady(pid, deadline)) return blocked("folder_panel_changed");
+      if (choice.path === cwd) {
+        const actions = Ref();
+        if ($.AXUIElementCopyActionNames(choice.element, actions) !== 0 || !ObjC.deepUnwrap(actions[0]).includes("AXOpen")) return blocked("folder_open_unavailable");
+        const status = $.AXUIElementPerformAction(choice.element, "AXOpen");
+        if (![0, -25205, -25202, -25204].includes(status)) return blocked("folder_open_failed");
+        opened = true;
+      } else {
+        const selected = $.NSArray.arrayWithObject(choice.row);
+        if ($.AXUIElementSetAttributeValue(choice.list, "AXSelectedChildren", selected) !== 0) return blocked("folder_navigation_failed");
+        previous = choice.path;
+      }
+    }
+    return blocked(opened ? "folder_open_unconfirmed" : "folder_path_unavailable");
+  }
+
   const result = (status, reason) => JSON.stringify({ status, reason });
   const blocked = reason => result("blocked", reason);
   const cwd = argv[0], nonce = argv[1], mode = argv[2];
-  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight"].includes(mode))
+  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight", "resume", "select"].includes(mode))
       || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
   const expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
   let attempted;
   try {
     ObjC.import("Cocoa");
+    ObjC.import("CoreGraphics");
     ObjC.bindFunction("AXIsProcessTrusted", ["unsigned char", []]);
     ObjC.bindFunction("AXUIElementCreateApplication", ["id", ["int"]]);
+    ObjC.bindFunction("AXUIElementCreateSystemWide", ["id", []]);
+    ObjC.bindFunction("AXUIElementCopyElementAtPosition", ["int", ["id", "float", "float", "id*"]]);
+    ObjC.bindFunction("CGWindowListCopyWindowInfo", ["id", ["unsigned int", "unsigned int"]]);
     ObjC.bindFunction("AXUIElementCopyAttributeValue", ["int", ["id", "id", "id*"]]);
+    ObjC.bindFunction("AXUIElementSetAttributeValue", ["int", ["id", "id", "id"]]);
+    ObjC.bindFunction("AXUIElementCopyActionNames", ["int", ["id", "id*"]]);
     ObjC.bindFunction("AXUIElementPerformAction", ["int", ["id", "id"]]);
     if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
     const bundle = "com.anthropic.claudefordesktop";
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundle);
-    if (mode === "preflight" && Number(apps.count) === 0) return result("ready", "desktop_not_running");
+    const preflight = mode === "preflight" || mode === "resume";
+    if (preflight && Number(apps.count) === 0) return result("ready", "desktop_not_running");
     if (Number(apps.count) !== 1 || apps.firstObject.bundleIdentifier.js !== bundle
         || apps.firstObject.bundleURL.path.js !== "/Applications/Claude.app") return blocked("app_unverified");
     const pid = apps.firstObject.processIdentifier;
     const app = $.AXUIElementCreateApplication(pid);
-    const deadline = Date.now() + 10000;
-    if (mode === "preflight") {
-      const view = inspectClaudeWindow(app, deadline);
-      if (view.reason) return blocked(view.reason);
-      if (view.dialog) return blocked("dialog_present");
-      const reason = checkDraftText(view.controls);
-      return reason ? blocked(reason) : result("ready", "no_unsent_draft");
+    const choosing = mode === "select";
+    const deadline = Date.now() + (preflight ? 10000 : choosing ? 30000 : 20000);
+    if (preflight) {
+      return inspectWhenReady(() => {
+        const view = inspectClaudeWindow(app, deadline);
+        if (view.reason) return blocked(view.reason);
+        if (view.dialog) {
+          if (mode !== "resume") return blocked("dialog_present");
+          const dialog = inspectTrustDialog(view, cwd, expected);
+          return dialog.trust ? result("opened", "existing_trust_dialog") : blocked(dialog.reason);
+        }
+        const { reason, matched } = checkDraftText(view.controls, mode === "resume" ? expected : null);
+        if (matched) return result("opened", "existing_handshake");
+        return reason ? blocked(reason) : result("ready", "no_unsent_draft");
+      }, deadline);
     }
     const allowTrust = mode === "trust";
-    let accepted;
+    const inspect = () => inspectWhenReady(() => inspectClaudeDraft(app, cwd, expected, deadline, allowTrust, choosing), deadline);
+    let accepted, lastReason;
     do {
-      const draft = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      const draft = inspect();
       if (draft.reason) {
-        if (!["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
+        if (!((allowTrust || choosing) && draft.loading)
+            && !["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
+        lastReason = draft.reason;
         delay(0.2);
         continue;
       }
+      if (choosing) return selectLocalFolder(app, draft, pid, deadline);
+      lastReason = null;
       if (accepted && !$.CFEqual(accepted.window, draft.window)) return blocked("draft_changed");
       if (accepted && draft.trust) {
         if (!$.CFEqual(accepted.dialog, draft.dialog)) return blocked("dialog_present");
@@ -161,29 +389,46 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         continue;
       }
       delay(0.15);
-      const current = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
-      const keys = draft.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
-      if (current.reason || !keys.every(key => current[key] && $.CFEqual(draft[key], current[key]))
+      const current = inspect();
+      if (allowTrust && !draft.trust && current.loading) {
+        lastReason = current.reason;
+        continue;
+      }
+      if (current.trust && !draft.trust && !accepted && $.CFEqual(draft.window, current.window)) continue;
+      if (!sameControls(draft, current)
           || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
           || Date.now() >= deadline) return blocked("draft_changed");
       if (current.trust) {
         if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
             || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
+        const events = verifiedClick(current, pid, deadline, inspect);
+        if (!events || !clickReady(pid, deadline)) return blocked("trust_target_unverified");
         attempted = "trust_unconfirmed";
-        if ($.AXUIElementPerformAction(current.trust, "AXPress") !== 0) return result("uncertain", attempted);
+        for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
         attempted = null;
         accepted = current;
         delay(0.2);
         continue;
       }
-      if (readAttribute(current.send, "AXEnabled") !== true || readAttribute(current.prompt, "AXValue") !== expected) return blocked("draft_changed");
+      const actions = Ref();
+      if ($.AXUIElementCopyActionNames(current.send, actions) !== 0) return blocked("send_unavailable");
+      const press = ObjC.deepUnwrap(actions[0]).includes("AXPress");
+      const events = press ? null : verifiedClick(current, pid, deadline, inspect);
+      if (!press && (readAttribute(current.send, "AXKeyShortcutsValue") !== "Enter"
+          || !events || !clickReady(pid, deadline))) return blocked("send_target_unverified");
+      if (label(current.send) !== "Send" || readAttribute(current.send, "AXEnabled") !== true || draftText(current.prompt) !== expected
+          || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid || Date.now() >= deadline) return blocked("draft_changed");
       attempted = "send_unconfirmed";
-      if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
+      if (press) {
+        if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
+      } else {
+        for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
+      }
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
     } while (Date.now() < deadline);
-    return blocked("handshake_timeout");
-  } catch (_) {
-    return attempted ? result("uncertain", attempted) : blocked("accessibility_unavailable");
+    return blocked(lastReason || (accepted ? "trust_dialog_still_open" : "handshake_timeout"));
+  } catch (error) {
+    return attempted ? result("uncertain", attempted) : blocked(error === transientRead ? "accessibility_busy" : "accessibility_unavailable");
   }
 }
 

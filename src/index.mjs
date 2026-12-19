@@ -26,7 +26,7 @@ import {
 import { runTurn } from "./turn.mjs";
 import { BridgeSecurityPolicy } from "./security-policy.mjs";
 import { enableCodexFullAccess, fullAccessEnabled } from "./codex-full-access.mjs";
-import { DesktopTaskDelivery, DESKTOP_TOOL_BUDGET_MS, OBSERVATION_UNAVAILABLE_GUIDANCE } from "./thread-delivery.mjs";
+import { DesktopTaskDelivery, DESKTOP_TOOL_BUDGET_MS, desktopCreationBudgetMs, OBSERVATION_UNAVAILABLE_GUIDANCE } from "./thread-delivery.mjs";
 import { desktopTasksConfigured } from "./native-relay.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
@@ -52,7 +52,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.0";
+const VERSION = "2.8.1";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -103,6 +103,7 @@ async function wakeDesktop(options) {
 
 async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   if (!context || context.diagnostic) return;
+  context.signal?.throwIfAborted();
   runtime.assertCurrent();
   const accounts = readBridgeAccounts();
   assertAccountIdentity(context.accounts, accounts);
@@ -110,6 +111,7 @@ async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
     account: accounts.claude,
     ...(!verifyProcess ? { readAncestry: async () => context.caller.lineage } : {}),
   });
+  context.signal?.throwIfAborted();
   // Provisioning an explicitly selected new project must work before its grant
   // exists. Only these setup calls omit the scope check; identity/account checks
   // and every message/file operation retain their existing checks.
@@ -297,11 +299,12 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
 
 async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
   const context = desktopOperation.getStore();
-  const deadline = context.deadline ?? Date.now() + Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
   if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
   const rootPolicy = security.hardenedRoots;
   prepareProject &&= !rootPolicy.enabled || rootPolicy.mode === "project-policy";
   const missingLocal = prepareProject && path.isAbsolute(cwd) && !existsSync(cwd);
+  const deadline = (context.startedAt ?? Date.now()) + desktopCreationBudgetMs({ missingLocal, timeoutSec });
+  context.deadline = deadline;
   const workspace = missingLocal ? { path: cwd } : resolveWorkspacePath(cwd);
   if (prepareProject) {
     const plan = planDesktopWorkspace({ cwd: workspace.path, senderCwd: context.caller.cwd, rootPolicy, assertCwd: (candidate) => security.assertCwd(candidate) });
@@ -550,12 +553,13 @@ function registerTool(name, definition, handler) {
       }
       if (desktopTasksEnabled) {
         const callBudgetMs = name === "send_to_codex_thread" ? DESKTOP_TOOL_BUDGET_MS : Math.min((args[0]?.timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
-        const deadline = Date.now() + callBudgetMs;
+        const startedAt = Date.now();
+        const deadline = startedAt + callBudgetMs;
         const accounts = readBridgeAccounts();
         const identity = requireBridgeAccounts(accounts);
         const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude }));
         const readOnly = definition.annotations?.readOnlyHint === true;
-        const context = { name, accounts: identity, caller, dispatched: false, deadline, readOnly, projectSetup: PROJECT_SETUP_TOOLS.has(name) };
+        const context = { name, accounts: identity, caller, dispatched: false, startedAt, deadline, signal: args.at(-1)?.signal, readOnly, projectSetup: PROJECT_SETUP_TOOLS.has(name) };
         const guidance = deliveryReadGuidance(name, args[0]);
         return await desktopOperation.run(context, async () => {
           let completed = false;
@@ -628,7 +632,7 @@ registerTool(
         .min(10)
         .max(3600)
         .optional()
-        .describe("How long to observe the task (Desktop caps the entire call, including creation, at 40s; the task continues and its threadId is returned)"),
+        .describe("Time for creation and observation. Desktop defaults to a 40s cap, or 120s when creating a missing local folder on macOS. A shorter explicit timeout is respected. An accepted task continues after timeout."),
       model: z.string().optional().describe("Model override, e.g. gpt-5.6-luna"),
       effort: z
         .enum(["minimal", "low", "medium", "high", "xhigh", "ultra"])

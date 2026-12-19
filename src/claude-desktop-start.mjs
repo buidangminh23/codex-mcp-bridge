@@ -54,13 +54,13 @@ function receiptInfo(record, requestId) {
 }
 
 export async function prepareClaudeDesktopStart({
-  target, cwd, message, requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender,
+  target, cwd, message, requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender, signal,
 }, {
   receipts = claudeStartReceipts(), platform = process.platform, open = openClaudeDesktop, trust = trustDesktopWorkspace,
   sessions = () => listClaudeSessions({ includeActivity: true }), tasks = () => readClaudeDesktopTasks({ account }),
   context = session => readClaudeDesktopContext(session, { account }), transcript = readTranscript,
   checkProcess = assertClaudeSessionProcess, inbound = readClaudeInboundPolicy, now = Date.now,
-  pause = sleep, timeoutMs = 35000,
+  pause = sleep, timeoutMs = platform === "darwin" ? 120000 : 35000,
 } = {}) {
   if (!["auto", "new"].includes(target) || !string(cwd) || !path.isAbsolute(cwd) || !message?.trim() ||
       (requestId !== undefined && !uuid.test(requestId))) {
@@ -80,6 +80,7 @@ export async function prepareClaudeDesktopStart({
   if (prior && (plan.missing || path.relative(prior.cwd, plan.cwd))) throw new Error("The original Claude Desktop workspace is missing or changed. Inspect the existing request.");
   let workspace;
   const recheck = () => {
+    signal?.throwIfAborted();
     verifyCurrent();
     workspace?.recheck();
     assertRecipientClass({ inbound: inbound(plan.cwd) }, sender);
@@ -117,9 +118,18 @@ export async function prepareClaudeDesktopStart({
         state: "pending", startedAt: now(), created: Boolean(workspace.created || prior?.created), trusted: Boolean(result.changed || prior?.trusted) };
       await receipts.write(key, record);
       const launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(prior ? { resume: true } : {}) });
-      record.trusted ||= launch.trustConfirmed === true;
-      if (launch.status === "blocked") {
-        await receipts.write(key, { ...record, state: "blocked" });
+      const blocked = launch.status === "blocked";
+      if (blocked || (!record.trusted && launch.trustConfirmed === true)) {
+        await receipts.withLock(key, async () => {
+          const current = await receipts.read(key);
+          if (current?.state !== "pending" || current.nonce !== record.nonce || current.binding !== binding || current.identity !== workspace.identity) {
+            throw new Error("The Claude Desktop request was already reserved or changed. Inspect its original receipt.");
+          }
+          record = { ...current, state: blocked ? "blocked" : "pending", trusted: current.trusted || launch.trustConfirmed === true };
+          await receipts.write(key, record);
+        });
+      }
+      if (blocked) {
         throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_BLOCKED", "Claude Desktop could not submit the new project handshake (" + launch.reason + "). The work message was withheld.");
       }
       return true;
@@ -157,12 +167,12 @@ export async function prepareClaudeDesktopStart({
             throw new Error("The Claude Desktop request was already reserved or changed. Inspect its original receipt.");
           }
           assertReady();
-          await receipts.write(key, { ...record, state: "reserved", msgId, sessionId: session.sessionId, taskId: session.desktop.taskId });
+          await receipts.write(key, { ...record, trusted: record.trusted || current.trusted, state: "reserved", msgId, sessionId: session.sessionId, taskId: session.desktop.taskId });
         }),
       };
     }
     if (now() >= deadline) break;
-    await pause(Math.min(650, deadline - now()));
+    await pause(Math.min(now() - record.startedAt > 35000 ? 1500 : 650, deadline - now()));
   } while (now() <= deadline);
   throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_PENDING", "Claude Desktop has not confirmed the new account, project, session and READY acknowledgement. Retry the same requestId to recheck the existing handshake without starting another session.");
 }

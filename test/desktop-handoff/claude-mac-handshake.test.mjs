@@ -15,28 +15,73 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   const folder = { AXRole: "AXPopUpButton", AXDescription: "Folder: Project One" };
   const local = { AXRole: "AXButton", AXTitle: "Runs on: Local" };
   const prompt = { AXRole: "AXTextArea", AXDescription: "Prompt", AXEnabled: true, AXValue: handshake };
-  const send = { AXRole: "AXButton", AXTitle: "Send", AXEnabled: true };
+  const send = { AXRole: "AXButton", AXTitle: "Send", AXEnabled: true,
+    AXPosition: { x: 240, y: 72 }, AXSize: { width: 38, height: 34 } };
   const pane = { AXRole: "AXGroup", AXChildren: [folder, local, prompt, send] };
   const web = { AXRole: "AXWebArea", AXChildren: [code, pane] };
   const window = { AXRole: "AXWindow", AXMinimized: false, AXChildren: [web] };
   const app = { AXWindows: [window] };
   const process = { processIdentifier: 457, bundleIdentifier: { js: bundle }, bundleURL: { path: { js: "/Applications/Claude.app" } } };
   const actions = [];
+  const events = [];
   const state = { code, folder, local, prompt, send, pane, web, window, app, process, trusted: true, actionResult: () => 0 };
   modify(state);
   let time = 0;
   const raw = executeHandshake(argv, {
-    ObjC: { import() {}, bindFunction() {} }, Ref: () => [],
+    ObjC: { import() {}, bindFunction() {}, deepUnwrap: value => value }, Ref: () => [],
     Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
     $: {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
       NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
-      NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: state.frontmost ?? process.processIdentifier } } },
+      NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
+      NSArray: { arrayWithObject: row => [row] },
+      AXUIElementSetAttributeValue(element, name, value) {
+        assert.equal(name, "AXSelectedChildren");
+        assert.equal(element, state.list);
+        assert.deepEqual(value, [state.parentRow]);
+        return state.navigate();
+      },
       AXUIElementCopyAttributeValue(element, name, output) {
+        const error = state.readError?.(element, name);
+        if (error) return error;
         if (!(name in element)) return -25205;
-        output[0] = { js: element[name] };
+        output[0] = ["AXParent", "AXMenuBar", "AXURL"].includes(name) ? element[name] : { js: element[name] };
         return 0;
+      },
+      NSMutableData: { dataWithLength() { const bytes = {}; return { bytes, mutableBytes: bytes }; } },
+      NSValue: { valueWithBytesObjCType: bytes => bytes },
+      AXValueGetValue(value, kind, bytes) {
+        if (!value.js) return false;
+        bytes[kind === 1 ? "pointValue" : "sizeValue"] = value.js;
+        return true;
+      },
+      AXUIElementCreateSystemWide: () => ({}),
+      AXUIElementCopyElementAtPosition(root, x, y, output) {
+        output[0] = state.hit ?? (x === 92 ? state.trustButton : send);
+        return state.hitError ?? 0;
+      },
+      AXUIElementCopyActionNames(element, output) {
+        output[0] = element === state.leaf ? state.leafActions ?? ["AXOpen"]
+          : element === send && state.sendActions ? state.sendActions : ["AXPress"];
+        return 0;
+      },
+      CGPointMake: (x, y) => ({ x, y }),
+      CGWindowListCopyWindowInfo: () => state.windows ?? [
+        { kCGWindowOwnerPID: 457, kCGWindowNumber: 671, kCGWindowLayer: 0, kCGWindowBounds: { X: 0, Y: 0, Width: 300, Height: 120 } },
+      ],
+      kCGSessionEventTap: 1, kCGEventLeftMouseDown: 1, kCGEventLeftMouseUp: 2, kCGMouseButtonLeft: 0, kCGMouseEventClickState: 1,
+      CGEventSourceButtonState: () => Boolean(state.mouseDown),
+      kCGMouseEventWindowUnderMousePointer: 91, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent: 92,
+      CGEventCreateMouseEvent: (source, type, point, button) => ({ type, point, button }),
+      CGEventSetIntegerValueField(event, field, value) { event[field] = value; },
+      CGEventPost(tap, event) {
+        events.push({ tap, ...event });
+        if (event.type === 2) {
+          const element = event.point.x === 92 ? state.trustButton : send;
+          actions.push({ element, action: "buttonClick" });
+          if (state.actionResult(element)) throw new Error("unconfirmed");
+        }
       },
       AXUIElementPerformAction(element, action) {
         actions.push({ element, action });
@@ -45,16 +90,25 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
     },
   });
   for (const [index, action] of actions.entries()) {
+    if (argv[2] === "select") {
+      assert.equal(action.element, index ? state.leaf : state.openItem);
+      assert.equal(action.action, index ? "AXOpen" : "AXPress");
+      assert.ok(index < 2);
+      continue;
+    }
     assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
-    assert.equal(action.action, "AXPress");
+    assert.equal(action.action, action.element === state.trustButton || state.sendActions && !state.sendActions.includes("AXPress") ? "buttonClick" : "AXPress");
   }
+  assert.deepEqual(events, actions.filter(a => a.action === "buttonClick").flatMap(a =>
+    [1, 2].map(type => ({ tap: 1, type, point: a.element === send ? { x: 259, y: 89 } : { x: 92, y: 37 }, button: 0, 1: 1, 91: 671, 92: 671 }))));
   assert.doesNotMatch(raw, /Project One|private|Codex Bridge/i);
   return { ...JSON.parse(raw), actions: actions.length };
 }
 
 function workspaceDialog(state) {
   state.directory = { AXRole: "AXStaticText", AXValue: cwd };
-  state.trustButton = { AXRole: "AXButton", AXTitle: "Trust workspace", AXEnabled: true };
+  state.trustButton = { AXRole: "AXButton", AXTitle: "Trust workspace", AXEnabled: true,
+    AXPosition: { x: 12, y: 20 }, AXSize: { width: 160, height: 34 } };
   state.cancel = { AXRole: "AXButton", AXTitle: "Cancel", AXEnabled: true };
   state.dialog = {
     AXRole: "AXGroup", AXSubrole: "AXApplicationDialog", AXTitle: "Trust this workspace?",
@@ -67,11 +121,142 @@ function workspaceDialog(state) {
   };
 }
 
+function macModeGroup(s) {
+  s.claude = { AXRole: "AXRadioButton", AXTitle: "Claude", AXValue: "", AXSelected: false, AXKeyShortcutsValue: "Alt+Meta+ArrowLeft" };
+  s.code.AXValue = "";
+  s.code.AXSelected = false;
+  s.mode = { AXRole: "AXRadioGroup", AXTitle: "Mode", AXChildren: [s.claude, s.code] };
+  s.web.AXChildren = [s.mode, s.pane];
+  s.prompt.AXValue += "\n";
+  s.send.AXKeyShortcutsValue = "Enter";
+  s.sendActions = ["AXShowMenu", "AXScrollToVisible"];
+}
+
+function folderPicker(s) {
+  macModeGroup(s);
+  s.folder.AXDescription = "Folder: Previous";
+  s.openItem = { AXRole: "AXMenuItem", AXTitle: "Open Folder…", AXMenuItemCmdChar: "O", AXEnabled: true };
+  s.fileMenu = { AXRole: "AXMenu", AXChildren: [s.openItem] };
+  s.app.AXMenuBar = { AXChildren: [{ AXTitle: "File", AXChildren: [s.fileMenu] }] };
+  const row = el => ({ AXRole: "AXGroup", AXChildren: [el] });
+  const cell = path => ({ AXRole: "AXTextField", AXValue: path.split("/").pop(), AXURL: { isFileURL: true, path: { js: path } } });
+  s.parentRow = row(cell("/tmp"));
+  s.leaf = cell(cwd);
+  s.list = { AXRole: "AXList", AXChildren: [row(cell("/tmp-other")), s.parentRow, row(cell("/other/Project One"))] };
+  s.sheet = { AXRole: "AXSheet", AXIdentifier: "open-panel", AXTitle: "select folder for local session",
+    AXChildren: [{ AXRole: "AXBrowser", AXChildren: [s.list] }] };
+  s.navigate = () => { s.list.AXChildren.push(row(s.leaf)); return 0; };
+  s.actionResult = element => {
+    if (element === s.openItem) {
+      s.window.AXChildren.push(s.sheet);
+      return 0;
+    }
+    s.window.AXChildren = [s.web];
+    s.folder.AXDescription = "Folder: Project One";
+    return -25205;
+  };
+}
+
+it("selects the exact file URL in the native local folder sheet without clicking Trust or Send", () => {
+  const argv = [cwd, nonce, "select"];
+  const result = { status: "opened", reason: "folder_selected", actions: 2 };
+  assert.deepEqual(simulate(folderPicker, argv), result);
+  assert.deepEqual(simulate(s => { folderPicker(s); s.navigate(); }, argv), result);
+  assert.deepEqual(simulate(s => {
+    folderPicker(s);
+    s.pane.AXChildren = s.pane.AXChildren.filter(c => c !== s.folder);
+    const act = s.actionResult;
+    s.actionResult = el => { if (el === s.leaf) s.pane.AXChildren.push(s.folder); return act(el); };
+  }, argv), result);
+});
+
+it("does not open a picker for unverified drafts or a different File menu command", () => {
+  for (const change of [
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.openItem.AXTitle = "Open File…"; },
+    s => { s.openItem.AXEnabled = false; },
+    s => { s.openItem.AXMenuItemCmdChar = "F"; },
+    s => { s.fileMenu.AXChildren.push({ ...s.openItem }); },
+    s => { s.app.AXMenuBar.AXChildren[0].AXTitle = "Other"; },
+    s => { s.frontmost = 5; },
+    s => { s.mouseDown = true; },
+    workspaceDialog,
+  ]) {
+    const outcome = simulate(s => { folderPicker(s); change(s); }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 0);
+  }
+});
+
+it("refuses unrelated panels, ambiguous rows, changed paths, focus loss and cancellation", () => {
+  for (const change of [
+    s => { s.sheet.AXIdentifier = "save-panel"; },
+    s => { s.sheet.AXTitle = "Select folder"; },
+    s => { s.sheet.AXChildren.push({ AXRole: "AXSheet" }); },
+    s => { s.leaf.AXURL.isFileURL = false; },
+    s => { s.leaf.AXURL.path.js = "/other/Project One"; },
+    s => { s.leaf.AXValue = "Other"; },
+    s => { s.leafActions = ["AXPress"]; },
+    s => { s.navigate = () => 1; },
+    s => { const step = s.navigate; s.navigate = () => { step(); return step(); }; },
+    s => { s.navigate = () => { s.window.AXChildren = [s.web]; return 0; }; },
+    s => { s.onDelay = () => { s.frontmost = 777; }; },
+    s => { s.onDelay = () => { s.prompt.AXValue = "private"; }; },
+    s => { s.onDelay = () => { s.window.AXChildren = [s.web, { ...s.sheet }]; }; },
+    s => { s.onDelay = () => { s.app.AXWindows = [{ ...s.window }]; }; },
+    s => { s.onDelay = () => { s.window.AXChildren.push({ ...s.sheet }); }; },
+  ]) {
+    const outcome = simulate(s => { folderPicker(s); change(s); }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 1, change.toString());
+  }
+});
+
+it("requires the picker to close and the marked local draft to match after one AXOpen", () => {
+  for (const change of [
+    s => { s.window.AXChildren.push(s.sheet); },
+    s => { s.folder.AXDescription = "Folder: Previous"; },
+    s => { s.folder.AXHelp = "/other/Project One"; },
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.local.AXTitle = "Runs on: Remote"; },
+    s => { s.window.AXChildren.push({ AXRole: "AXDialog", AXTitle: "Other" }); },
+  ]) {
+    const outcome = simulate(s => {
+      folderPicker(s);
+      const act = s.actionResult;
+      s.actionResult = el => { const status = act(el); if (el === s.leaf) change(s); return status; };
+    }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 2);
+  }
+});
+
+it("binds a Mac Code mode with empty radio values to its exact mode-switch shortcut and marked composer", () => {
+  assert.deepEqual(simulate(macModeGroup), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+  assert.deepEqual(simulate(s => { macModeGroup(s); workspaceDialog(s); }, [cwd, nonce, "trust"]),
+    { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  for (const change of [
+    s => { s.mode.AXTitle = "Other"; }, s => { s.code.AXValue = 0; },
+    s => { s.code.AXKeyShortcutsValue = "Alt+Meta+ArrowRight"; },
+    s => { delete s.claude.AXKeyShortcutsValue; }, s => { s.claude.AXSelected = true; },
+    s => { s.mode.AXChildren.push({ ...s.claude }); }, s => { s.claude.AXTitle = "Other"; },
+    s => { s.prompt.AXValue += "private"; }, s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.hit = s.folder; }, s => { s.send.AXKeyShortcutsValue = "Other"; },
+    s => { s.frontmost = 55; }, s => { s.mouseDown = true; },
+  ]) {
+    const outcome = simulate(s => { macModeGroup(s); change(s); });
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 0);
+  }
+});
+
 it("preflights before opening a new draft without changing any user input or modal", () => {
   const argv = [cwd, nonce, "preflight"];
   const ready = { status: "ready", reason: "no_unsent_draft", actions: 0 };
   assert.deepEqual(simulate(s => { s.appCount = "0"; }, argv), { ...ready, reason: "desktop_not_running" });
   assert.deepEqual(simulate(s => { s.prompt.AXValue = ""; }, argv), ready);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv), ready);
   assert.deepEqual(simulate(s => { s.web.AXChildren = [s.code]; }, argv), ready);
   for (const change of [
     workspaceDialog,
@@ -80,6 +265,10 @@ it("preflights before opening a new draft without changing any user input or mod
     s => { s.window.AXMinimized = true; },
     s => { s.prompt.AXValue = "private"; },
     s => { s.prompt.AXValue = " "; },
+    s => { s.prompt.AXValue = " \n"; },
+    s => { s.prompt.AXValue = "\n\n"; },
+    s => { s.prompt.AXValue = "\n"; s.prompt.AXDescription = "Other"; },
+    s => { s.prompt.AXValue = "\n"; s.prompt.AXRole = "AXTextField"; },
     s => { delete s.prompt.AXValue; },
     s => { s.prompt.AXDescription = "Message"; },
   ]) {
@@ -89,10 +278,143 @@ it("preflights before opening a new draft without changing any user input or mod
   }
 });
 
+it("recognizes only its own previously blocked marker when resuming a Mac composer", () => {
+  const argv = [cwd, nonce, "resume"];
+  const opened = { status: "opened", reason: "existing_handshake", actions: 0 };
+  assert.deepEqual(simulate(undefined, argv), opened);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue += "\n"; }, argv), opened);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv),
+    { status: "ready", reason: "no_unsent_draft", actions: 0 });
+  for (const change of [
+    s => { s.prompt.AXValue += " private"; },
+    s => { s.prompt.AXValue = handshake.replace(nonce, nonce.replace(/^5/, "7")); },
+    s => { s.pane.AXChildren.push({ ...s.prompt }); },
+    s => { s.pane.AXChildren.push({ ...s.prompt, AXValue: "private" }); },
+    s => { s.prompt.AXDescription = "Other"; },
+    s => { workspaceDialog(s); s.directory.AXValue = "/other/Project One"; },
+  ]) {
+    const result = simulate(change, argv);
+    assert.equal(result.status, "blocked", change.toString());
+    assert.equal(result.actions, 0);
+  }
+});
+
+it("resumes an exact Mac workspace alert and waits for delayed Trust on a new local draft", () => {
+  const show = s => {
+    workspaceDialog(s);
+    s.dialog.AXSubrole = "AXApplicationAlertDialog";
+  };
+  assert.deepEqual(simulate(show, [cwd, nonce, "resume"]), { status: "opened", reason: "existing_trust_dialog", actions: 0 });
+  assert.equal(simulate(show, [cwd, nonce, "preflight"]).reason, "dialog_present");
+  const result = simulate(s => {
+    s.code.AXValue = 0;
+    s.onDelay = () => {
+      s.onDelay = null;
+      show(s);
+      s.code.AXValue = 1;
+    };
+  }, [cwd, nonce, "trust"]);
+  assert.deepEqual(result, { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  const unselected = simulate(s => { s.code.AXValue = 0; }, [cwd, nonce, "trust"]);
+  assert.deepEqual(unselected, { status: "blocked", reason: "code_not_selected", actions: 0 });
+});
+
+it("waits for a late Trust dialog when the marked composer arrives before the local destination controls", () => {
+  const argv = [cwd, nonce, "trust"];
+  const complete = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
+  for (const element of ["local", "folder"]) {
+    for (const initial of [true, false]) {
+      const result = simulate(s => {
+        macModeGroup(s);
+        const children = s.pane.AXChildren;
+        const hide = () => { s.pane.AXChildren = children.filter(child => child !== s[element]); };
+        if (initial) hide();
+        let ticks = 0;
+        s.onDelay = () => {
+          if (++ticks === 1) hide();
+          if (ticks === 4) {
+            workspaceDialog(s);
+            s.dialog.AXChildren = [];
+          }
+          if (ticks === 5) s.dialog.AXChildren = [s.directory];
+          if (ticks === 6) s.dialog.AXChildren = [s.directory, s.trustButton, s.cancel];
+          if (ticks === 10) s.pane.AXChildren = children;
+        };
+      }, argv);
+      assert.deepEqual(result, complete);
+    }
+  }
+  for (const mode of ["local", "folder"]) {
+    const missing = simulate(s => { s.pane.AXChildren = s.pane.AXChildren.filter(child => child !== s[mode]); }, argv);
+    assert.equal(missing.status, "blocked");
+    assert.equal(missing.actions, 0);
+  }
+  const remote = simulate(s => {
+    s.local.AXTitle = "Runs on: Cloud";
+    s.onDelay = () => workspaceDialog(s);
+  }, argv);
+  assert.deepEqual(remote, { status: "blocked", reason: "local_mode_unverified", actions: 0 });
+});
+
+it("rescans transient Mac accessibility failures without repeating Trust or Send", () => {
+  const argv = [cwd, nonce, "trust"];
+  const success = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
+  for (const code of [-25202, -25204]) {
+    assert.deepEqual(simulate(s => {
+      macModeGroup(s);
+      workspaceDialog(s);
+      const stale = new Set([s.directory, s.prompt]);
+      s.readError = element => stale.delete(element) ? code : 0;
+    }, argv), success);
+    assert.deepEqual(simulate(s => { s.readError = () => code; }, argv),
+      { status: "blocked", reason: "accessibility_busy", actions: 0 });
+  }
+  assert.deepEqual(simulate(s => {
+    s.prompt.AXValue = "";
+    let busy = true;
+    s.readError = () => busy ? -25204 : 0;
+    s.onDelay = () => { busy = false; };
+  }, [cwd, nonce, "preflight"]), { status: "ready", reason: "no_unsent_draft", actions: 0 });
+  assert.deepEqual(simulate(s => { s.readError = () => -25211; }, argv),
+    { status: "blocked", reason: "accessibility_unavailable", actions: 0 });
+});
+
+it("waits for the same Mac button to become hittable and stops if its identity or context changes", () => {
+  const argv = [cwd, nonce, "trust"];
+  const late = (s, change) => {
+    macModeGroup(s);
+    workspaceDialog(s);
+    s.hitError = -25204;
+    let ticks = 0;
+    s.onDelay = () => {
+      if (++ticks === 2) {
+        s.hitError = 0;
+        change?.(s);
+      }
+    };
+  };
+  assert.deepEqual(simulate(s => late(s), argv),
+    { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  for (const change of [
+    s => { s.directory.AXValue = "/wrong"; },
+    s => { s.dialog.AXChildren[1] = { ...s.trustButton }; },
+    s => { s.window.AXChildren = [s.web]; },
+    s => { s.frontmost = 42; },
+  ]) {
+    const result = simulate(s => late(s, change), argv);
+    assert.equal(result.status, "blocked", change.toString());
+    assert.equal(result.actions, 0);
+  }
+});
+
 it("only trusts one exact workspace dialog when requested and rechecks the resulting draft", () => {
   const argv = [cwd, nonce, "trust"];
   const expected = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
   assert.deepEqual(simulate(workspaceDialog, argv), expected);
+  assert.deepEqual(simulate(s => {
+    workspaceDialog(s);
+    s.hit = { AXRole: "AXStaticText", AXParent: s.trustButton };
+  }, argv), expected);
   assert.deepEqual(simulate(s => {
     workspaceDialog(s);
     s.trustButton.AXEnabled = false;
@@ -116,6 +438,17 @@ it("only trusts one exact workspace dialog when requested and rechecks the resul
     s => { s.dialog.AXChildren.pop(); },
     s => { s.trustButton.AXEnabled = false; },
     s => { s.trustButton.AXTitle = "Trust all"; },
+    s => { s.hit = s.cancel; },
+    s => { s.hit = { ...s.trustButton }; },
+    s => { s.hit = { AXRole: "AXStaticText", AXParent: s.cancel }; },
+    s => { s.hit = { AXRole: "AXGroup", AXParent: s.trustButton }; },
+    s => { s.hitError = -25204; },
+    s => { s.mouseDown = true; },
+    s => { s.windows = []; },
+    s => { s.windows = [{ kCGWindowOwnerPID: 77, kCGWindowNumber: 671, kCGWindowLayer: 0, kCGWindowBounds: { X: 0, Y: 0, Width: 300, Height: 200 } }]; },
+    s => { delete s.trustButton.AXPosition; },
+    s => { s.trustButton.AXSize.width = 0; },
+    s => { s.trustButton.AXPosition.y = NaN; },
     s => { s.window.AXChildren.push({ ...s.dialog }); },
     s => { s.window.AXChildren.push(s.dialog.AXChildren.shift()); },
     s => { s.window.AXChildren.push(s.prompt); s.prompt.AXValue = "private"; },
@@ -145,6 +478,7 @@ it("only trusts one exact workspace dialog when requested and rechecks the resul
 it("only invokes the marked local Claude Code draft's own Send control once", () => {
   const expected = { status: "submitted", reason: "handshake_invoked", actions: 1 };
   assert.deepEqual(simulate(), expected);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue += "\n"; }), expected);
   assert.deepEqual(simulate(s => {
     s.folder.AXHelp = cwd;
     s.pane.AXChildren.push({ AXRole: "AXCheckBox", AXTitle: "Worktree", AXValue: 0 });
@@ -168,6 +502,8 @@ it("refuses invalid input, ambiguous or changed controls and unverified apps", (
     s => { s.web.AXChildren.push({ AXRole: "AXGroup", AXSubrole: "AXDialog" }); },
     s => { s.code.AXValue = 0; },
     s => { s.prompt.AXValue += " private"; },
+    s => { s.prompt.AXValue += " \n"; },
+    s => { s.prompt.AXValue += "\n\n"; },
     s => { s.pane.AXChildren.push({ ...s.prompt }); },
     s => { s.pane.AXChildren.push({ ...s.send }); },
     s => { s.pane.AXChildren.push({ ...s.folder }); },

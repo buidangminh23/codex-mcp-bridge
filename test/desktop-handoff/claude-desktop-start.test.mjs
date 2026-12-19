@@ -104,12 +104,47 @@ describe("Claude Desktop handshake", () => {
     await assert.rejects(late.onPrepared(randomUUID()), { code: "CLAUDE_DESKTOP_HANDSHAKE_CHANGED" });
   });
 
+  it("lets a cold Mac Desktop finish startup during the original request", async t => {
+    const { start, state, connect } = fixture(t);
+    const began = state.clock;
+    state.launch = input => {
+      connect(input, { activity: "busy" });
+      state.tick = () => { if (state.clock - began >= 75000) state.live[0].activity = "idle"; };
+      return { status: "submitted" };
+    };
+    const first = await start({}, { platform: "darwin", timeoutMs: undefined });
+    assert.equal(first.session.sessionId, state.live[0].sessionId);
+    assert.equal(state.opened.length, 1);
+    assert.ok(state.clock - began >= 75000);
+  });
+
+  it("stops before reserving a first message when a slow Desktop request is cancelled", async t => {
+    const { start, state } = fixture(t);
+    const controller = new AbortController();
+    state.launch = () => ({ status: "submitted" });
+    state.tick = () => controller.abort();
+    await assert.rejects(start({ signal: controller.signal }), { name: "AbortError" });
+    assert.equal(state.opened.length, 1);
+  });
+
   it("retains a request without an explicit UUID in the same sending turn", async t => {
     const { start, state } = fixture(t);
     const result = await start({ requestId: undefined });
     const msgId = randomUUID();
     await result.onPrepared(msgId);
     assert.equal((await start({ requestId: undefined })).duplicate.msgId, msgId);
+    assert.equal(state.opened.length, 1);
+  });
+
+  it("preserves a Desktop trust confirmation across a delayed READY and a new sending turn", async t => {
+    const { start, state, connect, args } = fixture(t);
+    state.launch = () => ({ status: "submitted", trustConfirmed: true });
+    await assert.rejects(start({}, { trust: () => ({ changed: false }) }), { code: "CLAUDE_DESKTOP_HANDSHAKE_PENDING" });
+    connect(state.opened[0]);
+    const retry = await start({ sender: { ...args.sender, turnId: randomUUID() } });
+    assert.equal(retry.info.workspaceTrustUpdated, true);
+    await retry.onPrepared(randomUUID());
+    assert.equal((await start()).duplicate.workspaceTrustUpdated, true);
     assert.equal(state.opened.length, 1);
   });
 

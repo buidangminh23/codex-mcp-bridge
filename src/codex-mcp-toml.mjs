@@ -210,7 +210,7 @@ function appendToStringArray(contents, statement, array, missing, newline) {
   return edits;
 }
 
-export function retargetMcpServerToml(contents, name, { command, args, ensureEnvVars = [] }) {
+export function retargetMcpServerToml(contents, name, { command, args, ensureEnvVars = [], defaultToolTimeoutSec }) {
   const statements = scanTomlStatements(contents);
   const serverPath = ["mcp_servers", name];
   const headers = statements.filter((statement) => statement.kind !== "value");
@@ -223,7 +223,7 @@ export function retargetMcpServerToml(contents, name, { command, args, ensureEnv
     if (statement.kind !== "value" || section.includes(statement)) continue;
     const owner = headers.filter((candidate) => candidate.start < statement.start).at(-1);
     const fullPath = [...(owner?.kind === "table" ? owner.path : []), ...statement.path];
-    if (samePath(fullPath, serverPath) || ["command", "args", "env_vars"].some((key) => samePath(fullPath, [...serverPath, key]))) {
+    if (samePath(fullPath, serverPath) || ["command", "args", "env_vars", "tool_timeout_sec"].some((key) => samePath(fullPath, [...serverPath, key]))) {
       throw new Error(`The ${name} MCP entry is also defined outside its table; it was not changed`);
     }
   }
@@ -237,6 +237,11 @@ export function retargetMcpServerToml(contents, name, { command, args, ensureEnv
   if (!commandStatement) throw new Error(`The ${name} MCP entry has no command; it was not changed`);
   const newline = contents.includes("\r\n") ? "\r\n" : "\n";
   const edits = [{ start: commandStatement.valueStart, end: commandStatement.valueEnd, text: tomlString(command) }];
+  if (defaultToolTimeoutSec != null && !find("tool_timeout_sec")) {
+    if (!Number.isSafeInteger(defaultToolTimeoutSec) || defaultToolTimeoutSec < 1) throw new Error("Invalid default tool timeout");
+    const start = contents.lastIndexOf("\n", commandStatement.start - 1) + 1;
+    edits.push({ start, end: start, text: "tool_timeout_sec = " + defaultToolTimeoutSec + newline });
+  }
   if (argsStatement) edits.push({ start: argsStatement.valueStart, end: argsStatement.valueEnd, text: tomlArray(args) });
   else edits.push({ start: commandStatement.end, end: commandStatement.end, text: `${contents.slice(commandStatement.end - 1, commandStatement.end) === "\n" ? "" : newline}args = ${tomlArray(args)}${newline}` });
   if (ensureEnvVars.length) {

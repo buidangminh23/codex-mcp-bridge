@@ -440,7 +440,7 @@ registerTool(
       if (mayStart && (expectedCwd || target === "new")) {
         originalSender = await assertSender(extra?._meta);
         started = await prepareClaudeDesktopStart({
-          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy,
+          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy, signal: extra?.signal,
           verifyCurrent() { runtime.assertCurrent(); assertAccountIdentity(selectedAccounts); },
           async verifySender() {
             if (JSON.stringify(await assertSender(extra?._meta)) !== JSON.stringify(originalSender)) {

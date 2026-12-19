@@ -104,6 +104,29 @@ describe("Claude Desktop handshake", () => {
     await assert.rejects(late.onPrepared(randomUUID()), { code: "CLAUDE_DESKTOP_HANDSHAKE_CHANGED" });
   });
 
+  it("lets a cold Mac Desktop finish startup during the original request", async t => {
+    const { start, state, connect } = fixture(t);
+    const began = state.clock;
+    state.launch = input => {
+      connect(input, { activity: "busy" });
+      state.tick = () => { if (state.clock - began >= 75000) state.live[0].activity = "idle"; };
+      return { status: "submitted" };
+    };
+    const first = await start({}, { platform: "darwin", timeoutMs: undefined });
+    assert.equal(first.session.sessionId, state.live[0].sessionId);
+    assert.equal(state.opened.length, 1);
+    assert.ok(state.clock - began >= 75000);
+  });
+
+  it("stops before reserving a first message when a slow Desktop request is cancelled", async t => {
+    const { start, state } = fixture(t);
+    const controller = new AbortController();
+    state.launch = () => ({ status: "submitted" });
+    state.tick = () => controller.abort();
+    await assert.rejects(start({ signal: controller.signal }), { name: "AbortError" });
+    assert.equal(state.opened.length, 1);
+  });
+
   it("retains a request without an explicit UUID in the same sending turn", async t => {
     const { start, state } = fixture(t);
     const result = await start({ requestId: undefined });

@@ -95,6 +95,13 @@ The bridge checks the exact folder in that dialog before accepting it. It
 leaves other dialogs and unsent messages alone. Only the random handshake
 goes into the composer.
 
+The bridge waits up to two minutes for a new Claude Code session to return
+`READY`. The macOS Desktop installer sets `tool_timeout_sec = 360` for the
+Claude bridge when no timeout is configured, so startup and the default
+reply wait fit in one tool call. It preserves an explicit timeout. After
+an interrupted first send, keep the original `requestId` and check the
+[existing handshake or receipt](daily-handoffs.md).
+
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open
 or create chats, restart apps or interrupt active work to load a relay. When the

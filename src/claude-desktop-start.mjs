@@ -54,13 +54,13 @@ function receiptInfo(record, requestId) {
 }
 
 export async function prepareClaudeDesktopStart({
-  target, cwd, message, requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender,
+  target, cwd, message, requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender, signal,
 }, {
   receipts = claudeStartReceipts(), platform = process.platform, open = openClaudeDesktop, trust = trustDesktopWorkspace,
   sessions = () => listClaudeSessions({ includeActivity: true }), tasks = () => readClaudeDesktopTasks({ account }),
   context = session => readClaudeDesktopContext(session, { account }), transcript = readTranscript,
   checkProcess = assertClaudeSessionProcess, inbound = readClaudeInboundPolicy, now = Date.now,
-  pause = sleep, timeoutMs = 35000,
+  pause = sleep, timeoutMs = platform === "darwin" ? 120000 : 35000,
 } = {}) {
   if (!["auto", "new"].includes(target) || !string(cwd) || !path.isAbsolute(cwd) || !message?.trim() ||
       (requestId !== undefined && !uuid.test(requestId))) {
@@ -80,6 +80,7 @@ export async function prepareClaudeDesktopStart({
   if (prior && (plan.missing || path.relative(prior.cwd, plan.cwd))) throw new Error("The original Claude Desktop workspace is missing or changed. Inspect the existing request.");
   let workspace;
   const recheck = () => {
+    signal?.throwIfAborted();
     verifyCurrent();
     workspace?.recheck();
     assertRecipientClass({ inbound: inbound(plan.cwd) }, sender);
@@ -162,7 +163,7 @@ export async function prepareClaudeDesktopStart({
       };
     }
     if (now() >= deadline) break;
-    await pause(Math.min(650, deadline - now()));
+    await pause(Math.min(now() - record.startedAt > 35000 ? 1500 : 650, deadline - now()));
   } while (now() <= deadline);
   throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_PENDING", "Claude Desktop has not confirmed the new account, project, session and READY acknowledgement. Retry the same requestId to recheck the existing handshake without starting another session.");
 }

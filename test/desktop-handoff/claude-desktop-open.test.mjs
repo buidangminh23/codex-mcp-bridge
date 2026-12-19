@@ -28,7 +28,7 @@ function fixture(platform, overrides = {}) {
     order.push("run");
     calls.push({ file, args, options });
     const reply = calls.length === 1 ? overrides.initial ?? (windows ? opened : ready)
-      : !windows && calls.length === 2 ? overrides.launch ?? ""
+      : file === "/usr/bin/open" ? overrides.launch ?? ""
       : overrides.final ?? (windows ? { ...submitted, windowId } : submitted);
     if (reply instanceof Error) throw reply;
     return { stdout: typeof reply === "string" ? reply : JSON.stringify(reply) + "\r\n" };
@@ -93,6 +93,28 @@ it("does not submit when macOS refuses the deep link", async () => {
   const { open, calls } = fixture("darwin", { launch: new Error("Open failed") });
   await assert.rejects(open());
   assert.equal(calls.length, 2);
+});
+
+it("resumes a blocked macOS handshake without reopening the marked draft", async () => {
+  const existing = { status: "opened", reason: "existing_handshake" };
+  const { open, calls, order } = fixture("darwin", { initial: existing });
+  assert.deepEqual(await open({ resume: true }), submitted);
+  assert.deepEqual(calls.map(c => [c.file, c.args.at(-1)]), [
+    ["/usr/bin/osascript", "resume"],
+    ["/usr/bin/osascript", "trust"],
+  ]);
+  assert.deepEqual(order, ["verify", "run", "verify", "run"]);
+  const empty = fixture("darwin");
+  assert.deepEqual(await empty.open({ resume: true }), submitted);
+  assert.equal(empty.calls[1].file, "/usr/bin/open");
+  const changed = fixture("darwin", { initial: existing, stopBefore: 1 });
+  await assert.rejects(changed.open({ resume: true }), /Workspace changed/);
+  assert.equal(changed.calls.length, 1);
+  for (const initial of [existing, { ...existing, reason: "unexpected" }]) {
+    const attempt = fixture("darwin", { initial });
+    await assert.rejects(attempt.open({ resume: initial !== existing }), /preflight/);
+    assert.equal(attempt.calls.length, 1);
+  }
 });
 
 for (const platform of ["darwin", "win32"]) {

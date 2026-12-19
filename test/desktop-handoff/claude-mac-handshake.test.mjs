@@ -72,6 +72,7 @@ it("preflights before opening a new draft without changing any user input or mod
   const ready = { status: "ready", reason: "no_unsent_draft", actions: 0 };
   assert.deepEqual(simulate(s => { s.appCount = "0"; }, argv), { ...ready, reason: "desktop_not_running" });
   assert.deepEqual(simulate(s => { s.prompt.AXValue = ""; }, argv), ready);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv), ready);
   assert.deepEqual(simulate(s => { s.web.AXChildren = [s.code]; }, argv), ready);
   for (const change of [
     workspaceDialog,
@@ -80,11 +81,36 @@ it("preflights before opening a new draft without changing any user input or mod
     s => { s.window.AXMinimized = true; },
     s => { s.prompt.AXValue = "private"; },
     s => { s.prompt.AXValue = " "; },
+    s => { s.prompt.AXValue = " \n"; },
+    s => { s.prompt.AXValue = "\n\n"; },
+    s => { s.prompt.AXValue = "\n"; s.prompt.AXDescription = "Other"; },
+    s => { s.prompt.AXValue = "\n"; s.prompt.AXRole = "AXTextField"; },
     s => { delete s.prompt.AXValue; },
     s => { s.prompt.AXDescription = "Message"; },
   ]) {
     const result = simulate(change, argv);
     assert.equal(result.status, "blocked");
+    assert.equal(result.actions, 0);
+  }
+});
+
+it("recognizes only its own previously blocked marker when resuming a Mac composer", () => {
+  const argv = [cwd, nonce, "resume"];
+  const opened = { status: "opened", reason: "existing_handshake", actions: 0 };
+  assert.deepEqual(simulate(undefined, argv), opened);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue += "\n"; }, argv), opened);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv),
+    { status: "ready", reason: "no_unsent_draft", actions: 0 });
+  for (const change of [
+    s => { s.prompt.AXValue += " private"; },
+    s => { s.prompt.AXValue = handshake.replace(nonce, nonce.replace(/^5/, "7")); },
+    s => { s.pane.AXChildren.push({ ...s.prompt }); },
+    s => { s.pane.AXChildren.push({ ...s.prompt, AXValue: "private" }); },
+    s => { s.prompt.AXDescription = "Other"; },
+    workspaceDialog,
+  ]) {
+    const result = simulate(change, argv);
+    assert.equal(result.status, "blocked", change.toString());
     assert.equal(result.actions, 0);
   }
 });
@@ -145,6 +171,7 @@ it("only trusts one exact workspace dialog when requested and rechecks the resul
 it("only invokes the marked local Claude Code draft's own Send control once", () => {
   const expected = { status: "submitted", reason: "handshake_invoked", actions: 1 };
   assert.deepEqual(simulate(), expected);
+  assert.deepEqual(simulate(s => { s.prompt.AXValue += "\n"; }), expected);
   assert.deepEqual(simulate(s => {
     s.folder.AXHelp = cwd;
     s.pane.AXChildren.push({ AXRole: "AXCheckBox", AXTitle: "Worktree", AXValue: 0 });
@@ -168,6 +195,8 @@ it("refuses invalid input, ambiguous or changed controls and unverified apps", (
     s => { s.web.AXChildren.push({ AXRole: "AXGroup", AXSubrole: "AXDialog" }); },
     s => { s.code.AXValue = 0; },
     s => { s.prompt.AXValue += " private"; },
+    s => { s.prompt.AXValue += " \n"; },
+    s => { s.prompt.AXValue += "\n\n"; },
     s => { s.pane.AXChildren.push({ ...s.prompt }); },
     s => { s.pane.AXChildren.push({ ...s.send }); },
     s => { s.pane.AXChildren.push({ ...s.folder }); },

@@ -55,13 +55,24 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return false;
   }
 
+  function draftText(element) {
+    const value = readAttribute(element, "AXValue");
+    if (typeof value === "string" && value.endsWith("\n") && readAttribute(element, "AXRole") === "AXTextArea" && label(element) === "Prompt") {
+      return value.slice(0, -1);
+    }
+    return value;
+  }
+
   function checkDraftText(controls, expected) {
     const edits = controls.filter(node => node.role === "AXTextArea" || node.role === "AXTextField" && node.label === "Prompt");
+    let matched = false;
     for (const edit of edits) {
-      const value = readAttribute(edit.element, "AXValue");
-      if (value !== "" && !(expected && edit.label === "Prompt" && value === expected)) return "existing_unsent_draft";
+      const value = draftText(edit.element);
+      if (value === "") continue;
+      if (matched || !expected || edit.label !== "Prompt" || value !== expected) return { reason: "existing_unsent_draft" };
+      matched = true;
     }
-    return null;
+    return { matched };
   }
 
   function inspectTrustDialog(view, cwd, expected) {
@@ -78,7 +89,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const trust = buttons.find(node => node.label === "Trust workspace");
     if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) return { reason: "trust_controls_unverified" };
     if (readAttribute(trust.element, "AXEnabled") !== true) return { reason: "trust_button_disabled" };
-    const reason = checkDraftText(controls, expected);
+    const { reason } = checkDraftText(controls, expected);
     if (reason) return { reason };
     return { window, dialog: dialog.element, path: paths[0].element, trust: trust.element };
   }
@@ -91,7 +102,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
     if (prompts.length !== 1) return { reason: "prompt_unavailable" };
     const prompt = prompts[0].element;
-    if (readAttribute(prompt, "AXValue") !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
+    if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
     if (code.length !== 1 || checked(code[0].element) !== true) return { reason: "code_not_selected" };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
@@ -118,7 +129,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   const result = (status, reason) => JSON.stringify({ status, reason });
   const blocked = reason => result("blocked", reason);
   const cwd = argv[0], nonce = argv[1], mode = argv[2];
-  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight"].includes(mode))
+  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight", "resume"].includes(mode))
       || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
   const expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
@@ -132,17 +143,19 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
     const bundle = "com.anthropic.claudefordesktop";
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundle);
-    if (mode === "preflight" && Number(apps.count) === 0) return result("ready", "desktop_not_running");
+    const preflight = mode === "preflight" || mode === "resume";
+    if (preflight && Number(apps.count) === 0) return result("ready", "desktop_not_running");
     if (Number(apps.count) !== 1 || apps.firstObject.bundleIdentifier.js !== bundle
         || apps.firstObject.bundleURL.path.js !== "/Applications/Claude.app") return blocked("app_unverified");
     const pid = apps.firstObject.processIdentifier;
     const app = $.AXUIElementCreateApplication(pid);
     const deadline = Date.now() + 10000;
-    if (mode === "preflight") {
+    if (preflight) {
       const view = inspectClaudeWindow(app, deadline);
       if (view.reason) return blocked(view.reason);
       if (view.dialog) return blocked("dialog_present");
-      const reason = checkDraftText(view.controls);
+      const { reason, matched } = checkDraftText(view.controls, mode === "resume" ? expected : null);
+      if (matched) return result("opened", "existing_handshake");
       return reason ? blocked(reason) : result("ready", "no_unsent_draft");
     }
     const allowTrust = mode === "trust";
@@ -176,7 +189,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         delay(0.2);
         continue;
       }
-      if (readAttribute(current.send, "AXEnabled") !== true || readAttribute(current.prompt, "AXValue") !== expected) return blocked("draft_changed");
+      if (readAttribute(current.send, "AXEnabled") !== true || draftText(current.prompt) !== expected) return blocked("draft_changed");
       attempted = "send_unconfirmed";
       if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");

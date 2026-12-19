@@ -85,7 +85,11 @@ destination folder. The bridge can create that folder and record its trust.
 Claude Desktop Code can start an installed Codex Desktop for a new project
 when relay wake is enabled (the default). Codex Desktop must start its own
 native relay before delivery can finish. Keeping it running avoids that startup
-delay.
+delay. On Mac, creating a missing local folder gets up to two minutes for
+project registration and delivery. Omit `timeoutSec` to use this default.
+If the bridge confirms that no creation was dispatched, keep the same
+`requestId` and prompt for the retry. If it returns a pending `deliveryId`,
+use `wait_codex_reply` to observe that delivery.
 
 For the reverse direction, grant the sending app Accessibility permission
 once in **System Settings → Privacy & Security → Accessibility**. On machines

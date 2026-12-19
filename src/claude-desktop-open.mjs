@@ -37,7 +37,7 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
     windowId = opened.windowId;
     submit = () => call(shell, [...args, "Submit", "-WindowId", String(opened.windowId), "-TrustWorkspace"]);
   } else {
-    const args = ["-l", "JavaScript", helper("mjs"), cwd, nonce];
+    const args = ["-l", "JavaScript", helper("cjs"), cwd, nonce];
     await verify();
     const ready = await call("/usr/bin/osascript", [...args, "preflight"]);
     if (ready.status === "blocked") return ready;

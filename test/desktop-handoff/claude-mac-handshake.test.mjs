@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
-import vm from "node:vm";
+import executeHandshake from "../../src/claude-desktop-handshake.cjs";
 
-const script = fileURLToPath(new URL("../../src/claude-desktop-handshake.mjs", import.meta.url));
-const program = new vm.Script(readFileSync(script, "utf8") + "\nrun(argv)");
+const script = fileURLToPath(new URL("../../src/claude-desktop-handshake.cjs", import.meta.url));
 const cwd = "/tmp/Project One";
 const nonce = "52bb6b69-23a9-4e4a-89a6-ef8ebcb0fbb0";
 const handshake = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
@@ -27,8 +25,8 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   const state = { code, folder, local, prompt, send, pane, web, window, app, process, trusted: true, actionResult: () => 0 };
   modify(state);
   let time = 0;
-  const raw = program.runInNewContext({
-    argv, ObjC: { import() {}, bindFunction() {} }, Ref: () => [],
+  const raw = executeHandshake(argv, {
+    ObjC: { import() {}, bindFunction() {} }, Ref: () => [],
     Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
     $: {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
@@ -45,7 +43,7 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
         return state.actionResult(element);
       },
     },
-  }, { timeout: 3000 });
+  });
   for (const [index, action] of actions.entries()) {
     assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
     assert.equal(action.action, "AXPress");

@@ -156,6 +156,16 @@ for (const app of ["claude", "codex"]) {
     assert.equal(fs.existsSync(path.join(dir, path.basename(f.file))), true);
     assert.equal(fs.existsSync(f.file), false);
   });
+
+  test(app + " rejects ambiguous settings roots before creating files or directories", t => {
+    const f = fixture(t, app);
+    const variable = app === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+    const original = fs.readdirSync(f.home);
+    for (const dir of [path.parse(f.home).root, "relative", f.home + "/other/../redirect", f.home + "/./nested", f.home + "/new\nline"]) {
+      assert.throws(() => f.trust({ env: { ...f.env, [variable]: dir } }), /directory|path/);
+    }
+    assert.deepEqual(fs.readdirSync(f.home), original);
+  });
 }
 
 test("Claude preserves unrelated JSON bytes and extends the exact project", t => {

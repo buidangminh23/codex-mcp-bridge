@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { scanTomlStatements, tomlString } from "./codex-mcp-toml.mjs";
+import { desktopDirectory } from "./desktop-workspace.mjs";
 import { sameFileIdentity } from "./file-identity.mjs";
 import { onboardingPaths } from "./project-onboarding.mjs";
 import { backupRegularConfigFile, directoryBinding, readRegularConfigFile, repositoryBinding } from "./project-policy.mjs";
@@ -154,9 +155,12 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
   if (samePath(project.path, path.parse(project.path).root) || samePath(project.path, directoryBinding(home).path)) {
     throw new Error("Cannot grant workspace trust to a drive root or user home");
   }
-  const file = app === "claude" ? configFile : path.join(env.CODEX_HOME ?? path.join(home, ".codex"), "config.toml");
-  if (!path.isAbsolute(file) || (policyFile && samePath(file, policyFile))) throw new Error("Invalid workspace configuration path");
-  const parent = path.dirname(file);
+  const parent = desktopDirectory(app === "claude" ? env.CLAUDE_CONFIG_DIR || home : env.CODEX_HOME ?? path.join(home, ".codex"));
+  const filename = app === "claude" ? ".claude.json" : "config.toml";
+  const selected = path.join(parent, filename);
+  if ((app === "claude" && !samePath(selected, configFile)) || (policyFile && samePath(selected, policyFile))) {
+    throw new Error("Invalid workspace configuration path");
+  }
   const edit = app === "claude" ? claudeTrust : codexTrust;
   const result = { app, cwd: project.path, changed: false };
   const check = () => {
@@ -169,6 +173,8 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (!stat(parent)?.isDirectory()) throw new Error("Workspace settings require a regular configuration directory");
   const boundary = directoryBinding(parent);
+  const file = path.join(boundary.path, filename);
+  if (policyFile && samePath(file, policyFile)) throw new Error("Invalid workspace configuration path");
   const verify = () => {
     check();
     const current = directoryBinding(parent);

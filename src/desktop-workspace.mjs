@@ -3,22 +3,24 @@ import os from "node:os";
 import path from "node:path";
 import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
 
-function validatePath(cwd) {
+export function desktopDirectory(cwd, { project = false } = {}) {
   const windows = process.platform === "win32";
-  if (typeof cwd !== "string" || !path.isAbsolute(cwd) || cwd.trim() !== cwd || /[\x00-\x1f\x7f]/.test(cwd) ||
-      (windows && !/^[a-z]:[\\/]/i.test(cwd))) {
-    throw new Error("Desktop preparation requires an absolute local project directory.");
+  if (typeof cwd !== "string" || cwd.trim() !== cwd || !path.isAbsolute(cwd) ||
+      !/^(?:[a-z]:[\\/]|\/(?!\/))[^\x00-\x1f\x7f]*$/i.test(cwd) || (windows && !/^[a-z]:[\\/]/i.test(cwd))) {
+    throw new Error("Desktop preparation requires an absolute local directory.");
   }
-  const components = cwd.slice(path.parse(cwd).root.length).split(windows ? /[\\/]/ : "/");
-  if (components.some(name => ["..", ".", ".git"].includes(name.toLowerCase()) ||
+  const root = path.parse(cwd).root;
+  const components = cwd.slice(root.length).split(windows ? /[\\/]/ : "/").filter(Boolean);
+  if ((!project && !components.length) || components.some(name => name === ".." || name === "." || (project && name.toLowerCase() === ".git") ||
       (windows && (/[<>:"|?*]|[ .]$/.test(name) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name))))) {
-    throw new Error("Unsafe Desktop project path. Use an exact local directory without traversal or reserved names.");
+    throw new Error("Unsafe Desktop path. Use an exact local directory without traversal or reserved names.");
   }
+  return path.join(root, ...components);
 }
 
 function nearest(cwd) {
   const missing = [];
-  for (let candidate = path.resolve(cwd); ; candidate = path.dirname(candidate)) {
+  for (let candidate = desktopDirectory(cwd, { project: true }); ; candidate = path.dirname(candidate)) {
     const entry = fs.lstatSync(candidate, { throwIfNoEntry: false });
     if (entry) {
       if (!fs.statSync(candidate).isDirectory()) throw new Error("A Desktop project path component is not a directory.");
@@ -30,15 +32,13 @@ function nearest(cwd) {
 }
 
 export function planDesktopWorkspace({ cwd, senderCwd, rootPolicy, assertCwd = () => {} }) {
-  validatePath(cwd);
   const { candidate, missing } = nearest(cwd);
   if (missing.length && rootPolicy?.enabled && rootPolicy.mode !== "project-policy") {
     throw new Error("Pinned roots require an existing project directory.");
   }
   const scope = captureDesktopProjectScope(senderCwd, candidate);
   const parent = scope.recipient.path;
-  const destination = path.join(parent, ...missing);
-  validatePath(destination);
+  const destination = desktopDirectory(path.join(parent, ...missing), { project: true });
   const restricted = rootPolicy?.enabled;
   const bindings = restricted ? [rootPolicy.capture(senderCwd), rootPolicy.capture(candidate)] : [];
   if (missing.length && (parent === path.parse(parent).root || !path.relative(fs.realpathSync.native(os.homedir()), parent))) {

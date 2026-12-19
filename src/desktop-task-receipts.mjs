@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { homeDir } from "./platform.mjs";
+import { desktopDirectory } from "./desktop-workspace.mjs";
 
 const HASH = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -44,7 +45,7 @@ function validateReceipt(key, receipt) {
 
 export class DesktopReceiptStore {
   constructor(directory, validate) {
-    this.directory = path.resolve(directory);
+    this.directory = desktopDirectory(directory);
     this.validate = validate;
   }
 
@@ -156,7 +157,7 @@ export class DesktopReceiptStore {
 }
 
 export class DesktopTaskReceipts extends DesktopReceiptStore {
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-task-receipts") } = {}) {
+  constructor({ directory = path.join(desktopDirectory(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex")), "bridge-task-receipts") } = {}) {
     super(directory, validateReceipt);
   }
 

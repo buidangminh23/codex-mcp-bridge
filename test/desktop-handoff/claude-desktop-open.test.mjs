@@ -40,14 +40,14 @@ function fixture(platform, overrides = {}) {
 it("keeps the inert marker identical in Node, PowerShell and JXA", () => {
   assert.equal(handshakeText(nonce), marker);
   assert.ok(readFileSync(helper("ps1"), "utf8").includes(marker.replace(nonce, "$Nonce")));
-  assert.ok(readFileSync(helper("mjs"), "utf8").includes(marker.replace(nonce, '" + nonce + "')));
+  assert.ok(readFileSync(helper("cjs"), "utf8").includes(marker.replace(nonce, '" + nonce + "')));
 });
 
 it("opens a macOS Code draft with just the encoded handshake and exact folder", async () => {
   const { open, calls, order } = fixture("darwin");
   assert.deepEqual(await open(), submitted);
   assert.deepEqual(order, ["verify", "run", "verify", "run", "verify", "run"]);
-  const args = ["-l", "JavaScript", helper("mjs"), macCwd, nonce];
+  const args = ["-l", "JavaScript", helper("cjs"), macCwd, nonce];
   const url = "claude://code/new?q=" + encodeURIComponent(marker) + "&folder=" + encodeURIComponent(macCwd);
   assert.deepEqual(calls.map(({ file, args }) => [file, ...args]), [
     ["/usr/bin/osascript", ...args, "preflight"],

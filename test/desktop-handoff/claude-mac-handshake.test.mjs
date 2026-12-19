@@ -15,7 +15,8 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   const folder = { AXRole: "AXPopUpButton", AXDescription: "Folder: Project One" };
   const local = { AXRole: "AXButton", AXTitle: "Runs on: Local" };
   const prompt = { AXRole: "AXTextArea", AXDescription: "Prompt", AXEnabled: true, AXValue: handshake };
-  const send = { AXRole: "AXButton", AXTitle: "Send", AXEnabled: true };
+  const send = { AXRole: "AXButton", AXTitle: "Send", AXEnabled: true,
+    AXPosition: { x: 240, y: 72 }, AXSize: { width: 38, height: 34 } };
   const pane = { AXRole: "AXGroup", AXChildren: [folder, local, prompt, send] };
   const web = { AXRole: "AXWebArea", AXChildren: [code, pane] };
   const window = { AXRole: "AXWindow", AXMinimized: false, AXChildren: [web] };
@@ -48,8 +49,12 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
       },
       AXUIElementCreateSystemWide: () => ({}),
       AXUIElementCopyElementAtPosition(root, x, y, output) {
-        output[0] = state.hit ?? state.trustButton;
+        output[0] = state.hit ?? (x === 92 ? state.trustButton : send);
         return state.hitError ?? 0;
+      },
+      AXUIElementCopyActionNames(element, output) {
+        output[0] = element === send && state.sendActions ? state.sendActions : ["AXPress"];
+        return 0;
       },
       CGPointMake: (x, y) => ({ x, y }),
       CGWindowListCopyWindowInfo: () => state.windows ?? [
@@ -63,8 +68,9 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
       CGEventPost(tap, event) {
         events.push({ tap, ...event });
         if (event.type === 2) {
-          actions.push({ element: state.trustButton, action: "workspaceClick" });
-          if (state.actionResult(state.trustButton)) throw new Error("unconfirmed");
+          const element = event.point.x === 92 ? state.trustButton : send;
+          actions.push({ element, action: "buttonClick" });
+          if (state.actionResult(element)) throw new Error("unconfirmed");
         }
       },
       AXUIElementPerformAction(element, action) {
@@ -75,10 +81,10 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   });
   for (const [index, action] of actions.entries()) {
     assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
-    assert.equal(action.action, action.element === state.trustButton ? "workspaceClick" : "AXPress");
+    assert.equal(action.action, action.element === state.trustButton || state.sendActions && !state.sendActions.includes("AXPress") ? "buttonClick" : "AXPress");
   }
-  assert.deepEqual(events, actions.some(a => a.action === "workspaceClick")
-    ? [1, 2].map(type => ({ tap: 1, type, point: { x: 92, y: 37 }, button: 0, 1: 1, 91: 671, 92: 671 })) : []);
+  assert.deepEqual(events, actions.filter(a => a.action === "buttonClick").flatMap(a =>
+    [1, 2].map(type => ({ tap: 1, type, point: a.element === send ? { x: 259, y: 89 } : { x: 92, y: 37 }, button: 0, 1: 1, 91: 671, 92: 671 }))));
   assert.doesNotMatch(raw, /Project One|private|Codex Bridge/i);
   return { ...JSON.parse(raw), actions: actions.length };
 }
@@ -98,6 +104,36 @@ function workspaceDialog(state) {
     return 0;
   };
 }
+
+function macModeGroup(s) {
+  s.claude = { AXRole: "AXRadioButton", AXTitle: "Claude", AXValue: "", AXSelected: false, AXKeyShortcutsValue: "Alt+Meta+ArrowLeft" };
+  s.code.AXValue = "";
+  s.code.AXSelected = false;
+  s.mode = { AXRole: "AXRadioGroup", AXTitle: "Mode", AXChildren: [s.claude, s.code] };
+  s.web.AXChildren = [s.mode, s.pane];
+  s.prompt.AXValue += "\n";
+  s.send.AXKeyShortcutsValue = "Enter";
+  s.sendActions = ["AXShowMenu", "AXScrollToVisible"];
+}
+
+it("binds a Mac Code mode with empty radio values to its exact mode-switch shortcut and marked composer", () => {
+  assert.deepEqual(simulate(macModeGroup), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+  assert.deepEqual(simulate(s => { macModeGroup(s); workspaceDialog(s); }, [cwd, nonce, "trust"]),
+    { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  for (const change of [
+    s => { s.mode.AXTitle = "Other"; }, s => { s.code.AXValue = 0; },
+    s => { s.code.AXKeyShortcutsValue = "Alt+Meta+ArrowRight"; },
+    s => { delete s.claude.AXKeyShortcutsValue; }, s => { s.claude.AXSelected = true; },
+    s => { s.mode.AXChildren.push({ ...s.claude }); }, s => { s.claude.AXTitle = "Other"; },
+    s => { s.prompt.AXValue += "private"; }, s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.hit = s.folder; }, s => { s.send.AXKeyShortcutsValue = "Other"; },
+    s => { s.frontmost = 55; }, s => { s.mouseDown = true; },
+  ]) {
+    const outcome = simulate(s => { macModeGroup(s); change(s); });
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 0);
+  }
+});
 
 it("preflights before opening a new draft without changing any user input or modal", () => {
   const argv = [cwd, nonce, "preflight"];

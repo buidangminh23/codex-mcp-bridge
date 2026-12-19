@@ -20,7 +20,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       : $.NSValue.valueWithBytesObjCType(data.bytes, "{CGSize=dd}").sizeValue;
   }
 
-  function workspaceClick(button, pid) {
+  function buttonClick(button, pid) {
     const origin = geometry(button, "AXPosition", 1);
     const size = geometry(button, "AXSize", 2);
     if (!origin || !size || ![origin.x, origin.y, size.width, size.height].every(Number.isFinite)
@@ -50,11 +50,29 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return events;
   }
 
+  function clickReady(events, pid, deadline) {
+    return events && !$.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
+      && $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier === pid && Date.now() < deadline;
+  }
+
   function checked(element) {
     const value = readAttribute(element, "AXValue");
     if (value === true || value === 1) return true;
     if (value === false || value === 0) return false;
     return value === null ? readAttribute(element, "AXSelected") : null;
+  }
+
+  function codeSelected(code, controls) {
+    const selected = checked(code.element);
+    if (selected !== null) return selected === true;
+    const group = code.parent;
+    if (group?.role !== "AXRadioGroup" || label(group.element) !== "Mode") return false;
+    const modes = controls.filter(node => node.parent === group && node.role === "AXRadioButton");
+    const claude = modes.find(node => node.label === "Claude");
+    return modes.length === 2 && !!claude
+      && modes.every(node => readAttribute(node.element, "AXValue") === "" && readAttribute(node.element, "AXSelected") === false)
+      && readAttribute(code.element, "AXKeyShortcutsValue") === null
+      && readAttribute(claude.element, "AXKeyShortcutsValue") === "Alt+Meta+ArrowLeft";
   }
 
   function inspectClaudeWindow(app, deadline) {
@@ -143,7 +161,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const prompt = prompts[0].element;
     if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length !== 1 || checked(code[0].element) !== true) return { reason: "code_not_selected" };
+    if (code.length !== 1 || !codeSelected(code[0], controls)) return { reason: "code_not_selected" };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
     const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
@@ -182,6 +200,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     ObjC.bindFunction("AXUIElementCopyElementAtPosition", ["int", ["id", "float", "float", "id*"]]);
     ObjC.bindFunction("CGWindowListCopyWindowInfo", ["id", ["unsigned int", "unsigned int"]]);
     ObjC.bindFunction("AXUIElementCopyAttributeValue", ["int", ["id", "id", "id*"]]);
+    ObjC.bindFunction("AXUIElementCopyActionNames", ["int", ["id", "id*"]]);
     ObjC.bindFunction("AXUIElementPerformAction", ["int", ["id", "id"]]);
     if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
     const bundle = "com.anthropic.claudefordesktop";
@@ -233,10 +252,8 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (current.trust) {
         if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
             || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
-        const events = workspaceClick(current.trust, pid);
-        if (!events || $.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
-            || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
-            || Date.now() >= deadline) return blocked("trust_target_unverified");
+        const events = buttonClick(current.trust, pid);
+        if (!clickReady(events, pid, deadline)) return blocked("trust_target_unverified");
         attempted = "trust_unconfirmed";
         for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
         attempted = null;
@@ -244,9 +261,20 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         delay(0.2);
         continue;
       }
-      if (readAttribute(current.send, "AXEnabled") !== true || draftText(current.prompt) !== expected) return blocked("draft_changed");
+      const actions = Ref();
+      if ($.AXUIElementCopyActionNames(current.send, actions) !== 0) return blocked("send_unavailable");
+      const press = ObjC.deepUnwrap(actions[0]).includes("AXPress");
+      const events = press ? null : buttonClick(current.send, pid);
+      if (!press && (readAttribute(current.send, "AXKeyShortcutsValue") !== "Enter"
+          || !clickReady(events, pid, deadline))) return blocked("send_target_unverified");
+      if (label(current.send) !== "Send" || readAttribute(current.send, "AXEnabled") !== true || draftText(current.prompt) !== expected
+          || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid || Date.now() >= deadline) return blocked("draft_changed");
       attempted = "send_unconfirmed";
-      if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
+      if (press) {
+        if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
+      } else {
+        for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
+      }
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
     } while (Date.now() < deadline);
     return blocked(lastReason || (accepted ? "trust_dialog_still_open" : "handshake_timeout"));

@@ -48,7 +48,7 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
     } else if (!resume || ready.status !== "opened" || ready.reason !== "existing_handshake") {
       throw new Error("Claude Desktop preflight was not confirmed.");
     }
-    submit = () => call("/usr/bin/osascript", [...args, "trust"]);
+    submit = () => call("/usr/bin/osascript", [...args, "trust"], 26000);
   }
   await verify();
   try {

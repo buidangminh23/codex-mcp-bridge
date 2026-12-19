@@ -1,10 +1,23 @@
 function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
+  const transientRead = new Error("accessibility_busy");
+
   function readAttribute(element, name) {
     const value = Ref();
     const result = $.AXUIElementCopyAttributeValue(element, name, value);
     if (result === -25205 || result === -25212) return null;
+    if (result === -25202 || result === -25204) throw transientRead;
     if (result !== 0) throw new Error("accessibility_read_failed");
     return value[0].js;
+  }
+
+  function inspectWhenReady(inspect, deadline) {
+    for (;;) {
+      try { return inspect(); }
+      catch (error) {
+        if (error !== transientRead || Date.now() + 200 >= deadline) throw error;
+        delay(0.2);
+      }
+    }
   }
 
   function label(element) {
@@ -50,9 +63,31 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return events;
   }
 
-  function clickReady(events, pid, deadline) {
-    return events && !$.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
+  function clickReady(pid, deadline) {
+    return !$.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
       && $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier === pid && Date.now() < deadline;
+  }
+
+  function sameControls(before, after) {
+    const keys = before.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
+    return !after.reason && keys.every(key => after[key] && $.CFEqual(before[key], after[key]));
+  }
+
+  function verifiedClick(target, pid, deadline, inspect) {
+    const limit = Math.min(deadline, Date.now() + 2500);
+    let current = target;
+    for (;;) {
+      if (!clickReady(pid, deadline) || !sameControls(target, current)) return null;
+      try {
+        const events = buttonClick(current.trust || current.send, pid);
+        if (events) return events;
+      } catch (error) {
+        if (error !== transientRead) throw error;
+      }
+      if (Date.now() + 150 >= limit) return null;
+      delay(0.15);
+      current = inspect();
+    }
   }
 
   function checked(element) {
@@ -211,23 +246,26 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         || apps.firstObject.bundleURL.path.js !== "/Applications/Claude.app") return blocked("app_unverified");
     const pid = apps.firstObject.processIdentifier;
     const app = $.AXUIElementCreateApplication(pid);
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + (preflight ? 10000 : 20000);
     if (preflight) {
-      const view = inspectClaudeWindow(app, deadline);
-      if (view.reason) return blocked(view.reason);
-      if (view.dialog) {
-        if (mode !== "resume") return blocked("dialog_present");
-        const dialog = inspectTrustDialog(view, cwd, expected);
-        return dialog.trust ? result("opened", "existing_handshake") : blocked(dialog.reason);
-      }
-      const { reason, matched } = checkDraftText(view.controls, mode === "resume" ? expected : null);
-      if (matched) return result("opened", "existing_handshake");
-      return reason ? blocked(reason) : result("ready", "no_unsent_draft");
+      return inspectWhenReady(() => {
+        const view = inspectClaudeWindow(app, deadline);
+        if (view.reason) return blocked(view.reason);
+        if (view.dialog) {
+          if (mode !== "resume") return blocked("dialog_present");
+          const dialog = inspectTrustDialog(view, cwd, expected);
+          return dialog.trust ? result("opened", "existing_handshake") : blocked(dialog.reason);
+        }
+        const { reason, matched } = checkDraftText(view.controls, mode === "resume" ? expected : null);
+        if (matched) return result("opened", "existing_handshake");
+        return reason ? blocked(reason) : result("ready", "no_unsent_draft");
+      }, deadline);
     }
     const allowTrust = mode === "trust";
+    const inspect = () => inspectWhenReady(() => inspectClaudeDraft(app, cwd, expected, deadline, allowTrust), deadline);
     let accepted, lastReason;
     do {
-      const draft = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      const draft = inspect();
       if (draft.reason) {
         if (!(allowTrust && !accepted && draft.reason === "code_not_selected")
             && !["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
@@ -243,17 +281,16 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         continue;
       }
       delay(0.15);
-      const current = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      const current = inspect();
       if (current.trust && !draft.trust && !accepted && $.CFEqual(draft.window, current.window)) continue;
-      const keys = draft.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
-      if (current.reason || !keys.every(key => current[key] && $.CFEqual(draft[key], current[key]))
+      if (!sameControls(draft, current)
           || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
           || Date.now() >= deadline) return blocked("draft_changed");
       if (current.trust) {
         if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
             || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
-        const events = buttonClick(current.trust, pid);
-        if (!clickReady(events, pid, deadline)) return blocked("trust_target_unverified");
+        const events = verifiedClick(current, pid, deadline, inspect);
+        if (!events || !clickReady(pid, deadline)) return blocked("trust_target_unverified");
         attempted = "trust_unconfirmed";
         for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
         attempted = null;
@@ -264,9 +301,9 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       const actions = Ref();
       if ($.AXUIElementCopyActionNames(current.send, actions) !== 0) return blocked("send_unavailable");
       const press = ObjC.deepUnwrap(actions[0]).includes("AXPress");
-      const events = press ? null : buttonClick(current.send, pid);
+      const events = press ? null : verifiedClick(current, pid, deadline, inspect);
       if (!press && (readAttribute(current.send, "AXKeyShortcutsValue") !== "Enter"
-          || !clickReady(events, pid, deadline))) return blocked("send_target_unverified");
+          || !events || !clickReady(pid, deadline))) return blocked("send_target_unverified");
       if (label(current.send) !== "Send" || readAttribute(current.send, "AXEnabled") !== true || draftText(current.prompt) !== expected
           || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid || Date.now() >= deadline) return blocked("draft_changed");
       attempted = "send_unconfirmed";
@@ -278,8 +315,8 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
     } while (Date.now() < deadline);
     return blocked(lastReason || (accepted ? "trust_dialog_still_open" : "handshake_timeout"));
-  } catch (_) {
-    return attempted ? result("uncertain", attempted) : blocked("accessibility_unavailable");
+  } catch (error) {
+    return attempted ? result("uncertain", attempted) : blocked(error === transientRead ? "accessibility_busy" : "accessibility_unavailable");
   }
 }
 

@@ -33,9 +33,11 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
     $: {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
       NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
-      NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: state.frontmost ?? process.processIdentifier } } },
+      NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
       AXUIElementCopyAttributeValue(element, name, output) {
+        const error = state.readError?.(element, name);
+        if (error) return error;
         if (!(name in element)) return -25205;
         output[0] = name === "AXParent" ? element[name] : { js: element[name] };
         return 0;
@@ -201,6 +203,57 @@ it("resumes an exact Mac workspace alert and waits for delayed Trust on a new lo
   assert.deepEqual(result, { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
   const unselected = simulate(s => { s.code.AXValue = 0; }, [cwd, nonce, "trust"]);
   assert.deepEqual(unselected, { status: "blocked", reason: "code_not_selected", actions: 0 });
+});
+
+it("rescans transient Mac accessibility failures without repeating Trust or Send", () => {
+  const argv = [cwd, nonce, "trust"];
+  const success = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
+  for (const code of [-25202, -25204]) {
+    assert.deepEqual(simulate(s => {
+      macModeGroup(s);
+      workspaceDialog(s);
+      const stale = new Set([s.directory, s.prompt]);
+      s.readError = element => stale.delete(element) ? code : 0;
+    }, argv), success);
+    assert.deepEqual(simulate(s => { s.readError = () => code; }, argv),
+      { status: "blocked", reason: "accessibility_busy", actions: 0 });
+  }
+  assert.deepEqual(simulate(s => {
+    s.prompt.AXValue = "";
+    let busy = true;
+    s.readError = () => busy ? -25204 : 0;
+    s.onDelay = () => { busy = false; };
+  }, [cwd, nonce, "preflight"]), { status: "ready", reason: "no_unsent_draft", actions: 0 });
+  assert.deepEqual(simulate(s => { s.readError = () => -25211; }, argv),
+    { status: "blocked", reason: "accessibility_unavailable", actions: 0 });
+});
+
+it("waits for the same Mac button to become hittable and stops if its identity or context changes", () => {
+  const argv = [cwd, nonce, "trust"];
+  const late = (s, change) => {
+    macModeGroup(s);
+    workspaceDialog(s);
+    s.hitError = -25204;
+    let ticks = 0;
+    s.onDelay = () => {
+      if (++ticks === 2) {
+        s.hitError = 0;
+        change?.(s);
+      }
+    };
+  };
+  assert.deepEqual(simulate(s => late(s), argv),
+    { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  for (const change of [
+    s => { s.directory.AXValue = "/wrong"; },
+    s => { s.dialog.AXChildren[1] = { ...s.trustButton }; },
+    s => { s.window.AXChildren = [s.web]; },
+    s => { s.frontmost = 42; },
+  ]) {
+    const result = simulate(s => late(s, change), argv);
+    assert.equal(result.status, "blocked", change.toString());
+    assert.equal(result.actions, 0);
+  }
 });
 
 it("only trusts one exact workspace dialog when requested and rechecks the resulting draft", () => {

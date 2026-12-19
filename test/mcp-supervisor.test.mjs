@@ -30,6 +30,7 @@ let records = [];
 let pending = false;
 let reverseId = 0;
 const reverse = new Map();
+const cancellations = new Map();
 const reply = message => process.stdout.write(JSON.stringify(message) + '\\n');
 const control = createReloadControl({entry: ENTRY, inspect: () => pending ? 'Waiting for original reply' : null,
   activate: () => {
@@ -40,6 +41,15 @@ const control = createReloadControl({entry: ENTRY, inspect: () => pending ? 'Wai
 control.listen();
 readline.createInterface({input: process.stdin}).on('line', async line => {
   const msg = JSON.parse(line);
+  if (msg.method === 'notifications/cancelled') {
+    const id = msg.params.requestId;
+    if (cancellations.has(id)) {
+      fs.appendFileSync(process.env.TEST_LEDGER, 'cancelled\\n');
+      cancellations.get(id)();
+      cancellations.delete(id);
+    }
+    return;
+  }
   if (!msg.method) { const done = reverse.get(msg.id); if (done) { reverse.delete(msg.id); done(msg.result); } return; }
   if (!Object.hasOwn(msg, 'id')) return;
   try {
@@ -59,6 +69,13 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
 
       if (name === 'hold') pending = true;
       if (name === 'release') pending = false;
+      if (name === 'waitForCancel') {
+        await new Promise(resolve => {
+          cancellations.set(msg.id, resolve);
+          fs.appendFileSync(process.env.TEST_LEDGER, 'started\\n');
+        });
+        return;
+      }
       if (name === 'add' || name === 'slow' || name === 'crash') {
         records.push(msg.params.arguments.value);
         fs.appendFileSync(process.env.TEST_LEDGER, msg.params.arguments.value + '\\n');
@@ -71,7 +88,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
       });
       return {content:[{type:'text',text:VERSION}],structuredContent:{version:VERSION,desktopMode,records,pending,roots,meta:msg.params._meta}};
     });
-    reply({jsonrpc:'2.0',id:msg.id,result});
+    if (result !== undefined) reply({jsonrpc:'2.0',id:msg.id,result});
   } catch(error) { reply({jsonrpc:'2.0',id:msg.id,error:{code:-32603,message:error.message}}); }
 });
 process.on('disconnect', () => process.exit(0));
@@ -269,6 +286,28 @@ it("prunes unused runtimes while it runs and releases a retired worker's lease",
   await until(() => leases().length === 1 && leases()[0].startsWith(updated), () => `${leases()} ${api.stderr()}`);
   assert.equal(fs.existsSync(path.join(cache, initial)), true);
   assert.equal((await api.call()).structuredContent.version, "B");
+});
+
+it("releases a cancelled tool request even when the MCP worker sends no final response", async t => {
+  const fixture = installation(t, "claude-bridge.mjs");
+  const api = await connect(t, fixture);
+  const before = await api.call();
+  await api.call("hold");
+  const controller = new AbortController();
+  const ledger = () => fs.existsSync(fixture.ledger) ? fs.readFileSync(fixture.ledger, "utf8") : "";
+  const call = api.client.callTool({ name: "waitForCancel", arguments: {} }, undefined, { signal: controller.signal });
+  const cancelled = assert.rejects(call, /cancel handoff/);
+  await eventually(ledger, value => value === "started\n", api.stderr);
+  controller.abort(new Error("cancel handoff"));
+  await cancelled;
+  await eventually(ledger, value => value === "started\ncancelled\n", api.stderr);
+  fixture.update("B");
+  const held = await eventually(api.call, value => value.structuredContent.autoReload.reason === "Waiting for original reply", api.stderr);
+  assert.equal(held.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
+  await api.call("release");
+  const after = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(after.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.equal(ledger(), "started\ncancelled\n");
 });
 
 it("retains pending deliveries and waits until their original result is confirmed", async t => {

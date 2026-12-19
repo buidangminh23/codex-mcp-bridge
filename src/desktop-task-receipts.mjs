@@ -31,7 +31,8 @@ function validateReceipt(key, receipt) {
     && (receipt.deliveryId === undefined || typeof receipt.deliveryId === "string" && REQUEST_ID.test(receipt.deliveryId))
     && (receipt.requestId === undefined || typeof receipt.requestId === "string" && REQUEST_ID.test(receipt.requestId))
     && nonemptyString(receipt.cwd) && path.isAbsolute(receipt.cwd)
-    && ["pending", "unknown", "known"].includes(receipt.state)
+    && ["pending", "unknown", "known", "not_sent"].includes(receipt.state)
+    && (receipt.state !== "not_sent" || (receipt.requestId && receipt.accountContext && receipt.projectId && !receipt.threadId && !receipt.deliveryId))
     && Number.isSafeInteger(receipt.startedAt) && receipt.startedAt >= 0
     && (receipt.accountContext === undefined || receipt.accountContext && typeof receipt.accountContext === "object" && !Array.isArray(receipt.accountContext)
       && Object.keys(receipt.accountContext).length === 2 && ["claude", "codex"].every((provider) => typeof receipt.accountContext[provider] === "string" && HASH.test(receipt.accountContext[provider])))

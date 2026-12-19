@@ -1,4 +1,4 @@
-import { NativeDesktopRelay, accountRelaySocketPath, desktopTaskSocketPath, desktopTasksConfigured } from "./native-relay.mjs";
+import { NativeDesktopRelay, NativeRelayError, accountRelaySocketPath, desktopTaskSocketPath, desktopTasksConfigured } from "./native-relay.mjs";
 import { runTurn } from "./turn.mjs";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -301,12 +301,18 @@ export class DesktopTaskDelivery {
     return { rows, coverage: "Codex Desktop's recent/pinned snapshot; local Codex workspaces only. Agent-created tasks visible in the sidebar can be omitted; read a known task ID directly before assuming creation failed." };
   }
 
-  async reuseReceipt(receipt, { cwd, promptHash, deadline, accountContext, includeReplyReceipt }) {
+  async reuseReceipt(receipt, { cwd, promptHash, deadline, accountContext, includeReplyReceipt, projectId }) {
     if (!receipt) return null;
     if (accountContext && (!receipt.accountContext || ["claude", "codex"].some((provider) => receipt.accountContext[provider] !== accountContext[provider]))) {
       throw new Error(`The existing Desktop creation receipt ${receipt.threadId ? `for task ${receipt.threadId} ` : ""}${receipt.accountContext ? "belongs to different accounts" : "has no verified original account binding"}. Its receipt and task ID were retained. No creation or prompt resend was attempted; inspect the explicit existing task before continuing.`);
     }
     if (path.relative(cwd, realpathSync.native(receipt.cwd))) throw new Error("The stored Desktop creation receipt belongs to another workspace. No prompt was sent.");
+    if (receipt.state === "not_sent") {
+      if (!accountContext || receipt.promptHash !== promptHash || (projectId && receipt.projectId !== projectId)) {
+        throw new Error("The original unsent request requires the same accounts, prompt and project. No prompt was sent.");
+      }
+      return null;
+    }
     if (receipt.state === "unknown" && includeReplyReceipt && receipt.deliveryId) return {
       threadId: null, cwd, deliveryId: receipt.deliveryId, deliveryStatus: "unconfirmed", reused: true, name: receipt.name,
       projectId: receipt.projectId, projectName: receipt.projectName, promptChanged: receipt.promptHash !== promptHash,
@@ -438,7 +444,7 @@ export class DesktopTaskDelivery {
     if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
     const project = await this.#creationProject(cwd, { prepareProject, deadline, accountContext, projectScope, scopeBinding });
     return this.receipts.withLock(identity.key, async () => {
-      const existing = await this.reuseReceipt(await this.receipts.read(identity.key), options);
+      const existing = await this.reuseReceipt(await this.receipts.read(identity.key), { ...options, projectId: project.projectId });
       if (existing) return existing;
       if (this.now() >= deadline) throw new Error("The response deadline elapsed before Desktop creation. No task was created.");
       const receipt = { version: 1, ...identity, cwd, state: "pending", startedAt: this.now(), ...(accountContext ? { accountContext: { ...accountContext } } : {}), ...(dedupeName ? { name: dedupeName } : {}), projectId: project.projectId, ...(project.label ? { projectName: project.label } : {}) };
@@ -459,9 +465,10 @@ export class DesktopTaskDelivery {
       await this.receipts.write(identity.key, receipt);
       let threadId;
       let creationConfirmed = false;
+      let writeStarted = false;
       try {
         const envelope = await this.request("create_thread", creationArgs,
-          { deadline, projectScope, scopeBinding, creationReceiptId, includeRelayContext: true });
+          { deadline, projectScope, scopeBinding, creationReceiptId, includeRelayContext: true, beforeWrite: () => { writeStarted = true; } });
         const response = envelope.result;
         const confirmedId = response?.threadId ?? response?.conversationId;
         threadId = confirmedId;
@@ -485,8 +492,15 @@ export class DesktopTaskDelivery {
         }
         return created;
       } catch (err) {
-        if (!creationConfirmed) await this.receipts.write(identity.key, { ...receipt, state: "unknown", ...(typeof threadId === "string" && threadId ? { threadId } : {}) }).catch(() => {});
         const cause = err.cause ?? err;
+        if (!writeStarted && !creationConfirmed && !threadId && identity.requestId && accountContext &&
+            cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false) {
+          const unsent = { ...receipt, state: "not_sent" };
+          delete unsent.deliveryId;
+          await this.receipts.write(identity.key, unsent);
+          throw new Error(`${cause.message}. No creation was dispatched. Continue with the same requestId and prompt.`, { cause });
+        }
+        if (!creationConfirmed) await this.receipts.write(identity.key, { ...receipt, state: "unknown", ...(typeof threadId === "string" && threadId ? { threadId } : {}) }).catch(() => {});
         if (receipt.deliveryId && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {
           return { threadId: null, cwd, name, projectId: project.projectId, projectName: project.label, deliveryStatus: "unconfirmed", deliveryId: receipt.deliveryId };
         }

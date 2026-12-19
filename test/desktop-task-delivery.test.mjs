@@ -9,6 +9,7 @@ import { DesktopTaskDelivery, DESKTOP_TOOL_BUDGET_MS, desktopCreationBudgetMs, U
 import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
 import { NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 import { handleRelayRequest, createNativeScopeAuthorizer } from "../src/native-relay-companion.mjs";
+import { NativeRelayError } from "../src/native-relay.mjs";
 import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
 import { captureCodexRolloutWatermark } from "../src/codex-native-response.mjs";
 import { createProjectScope, editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
@@ -265,6 +266,52 @@ describe("Desktop project registration on first handoff", () => {
 });
 
 describe("Desktop creation receipts and deadlines", () => {
+  it("reuses an exact request only after a confirmed local preflight failure before the first write", async t => {
+    const accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
+    let blocked = true, projectId = "project";
+    const f = fixture(t, {
+      accountContext: () => accounts,
+      senderContext: () => ({ status: "verified", cwd: f.cwd }),
+      beforeWrite({ operation }) {
+        if (operation === "create_thread" && blocked) {
+          throw Object.assign(new NativeRelayError("Project list timed out", "RELAY_PREFLIGHT_FAILED"), { sent: false });
+        }
+      },
+      dispatch({ operation, cwd }) {
+        if (operation === "get_creation_receipt") return { status: "missing" };
+        if (operation === "list_projects") return { projects: [{ projectId, projectKind: "local", hostId: "local", path: cwd }] };
+      },
+    });
+    const args = { cwd: f.cwd, prompt: "Only once", requestId: randomUUID(), onPrepared: () => randomUUID() };
+    const { key } = f.receipts.key(args);
+    await assert.rejects(f.delivery.create(args), /same requestId and prompt/);
+    const initial = await f.receipts.read(key);
+    assert.equal(initial.state, "not_sent");
+    assert.equal(initial.deliveryId, undefined);
+    blocked = false;
+    await assert.rejects(f.delivery.create({ ...args, prompt: "Different" }), /same accounts, prompt and project/);
+    projectId = "replacement";
+    await assert.rejects(f.delivery.create(args), /same accounts, prompt and project/);
+    projectId = "project";
+    assert.equal((await f.createDelivery().create(args)).threadId, "task-1");
+    assert.equal((await f.receipts.read(key)).state, "known");
+    assert.equal(f.calls.filter(c => c.operation === "create_thread").length, 1);
+  });
+
+  it("retains uncertainty after the write boundary even if a reply claims a preflight error", async t => {
+    const f = fixture(t, {
+      accountContext: () => ({ claude: "a".repeat(64), codex: "b".repeat(64) }),
+      dispatch({ operation }) {
+        if (operation === "create_thread") throw Object.assign(new NativeRelayError("Late error", "RELAY_PREFLIGHT_FAILED"), { sent: false });
+      },
+    });
+    const args = { cwd: f.cwd, prompt: "Only once", requestId: randomUUID() };
+    await assert.rejects(f.delivery.create(args), /Do not resend/);
+    assert.equal((await f.receipts.read(f.receipts.key(args).key)).state, "unknown");
+    await assert.rejects(f.createDelivery().create(args), /may already have started/);
+    assert.equal(f.calls.filter(c => c.operation === "create_thread").length, 1);
+  });
+
   for (const nativeStatus of ["inProgress", "failed", "interrupted"]) it(`keeps unavailable observation separate from native task status: ${nativeStatus}`, async (t) => {
     const f = fixture(t, {
       resolveResponse: () => ({ status: "unavailable", turnId: "turn", reason: "Unrecognized native response record" }),

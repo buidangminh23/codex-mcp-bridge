@@ -11,6 +11,45 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return readAttribute(element, "AXTitle") || readAttribute(element, "AXDescription") || "";
   }
 
+  function geometry(element, name, kind) {
+    const value = Ref();
+    if ($.AXUIElementCopyAttributeValue(element, name, value) !== 0) return null;
+    const data = $.NSMutableData.dataWithLength(16);
+    if (!$.AXValueGetValue(value[0], kind, data.mutableBytes)) return null;
+    return kind === 1 ? $.NSValue.valueWithBytesObjCType(data.bytes, "{CGPoint=dd}").pointValue
+      : $.NSValue.valueWithBytesObjCType(data.bytes, "{CGSize=dd}").sizeValue;
+  }
+
+  function workspaceClick(button, pid) {
+    const origin = geometry(button, "AXPosition", 1);
+    const size = geometry(button, "AXSize", 2);
+    if (!origin || !size || ![origin.x, origin.y, size.width, size.height].every(Number.isFinite)
+        || size.width <= 0 || size.height <= 0) return null;
+    const point = $.CGPointMake(origin.x + size.width / 2, origin.y + size.height / 2);
+    const options = Number($.kCGWindowListOptionOnScreenOnly) | Number($.kCGWindowListExcludeDesktopElements);
+    const windows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(options, 0)).filter(w => {
+      if (w.kCGWindowOwnerPID !== pid || w.kCGWindowLayer !== 0 || !w.kCGWindowBounds) return false;
+      const { X, Y, Width, Height } = w.kCGWindowBounds;
+      return point.x >= X && point.x < X + Width && point.y >= Y && point.y < Y + Height;
+    });
+    if (windows.length !== 1 || !Number.isSafeInteger(windows[0].kCGWindowNumber) || windows[0].kCGWindowNumber <= 0) return null;
+    const events = [$.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp].map(type => {
+      const event = $.CGEventCreateMouseEvent(null, type, point, $.kCGMouseButtonLeft);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventClickState, 1);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventWindowUnderMousePointer, windows[0].kCGWindowNumber);
+      $.CGEventSetIntegerValueField(event, $.kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, windows[0].kCGWindowNumber);
+      return event;
+    });
+    const hit = Ref();
+    if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(), point.x, point.y, hit) !== 0) return null;
+    if (!$.CFEqual(hit[0], button)) {
+      const parent = Ref();
+      if (readAttribute(hit[0], "AXRole") !== "AXStaticText" || $.AXUIElementCopyAttributeValue(hit[0], "AXParent", parent) !== 0
+          || !$.CFEqual(parent[0], button)) return null;
+    }
+    return events;
+  }
+
   function checked(element) {
     const value = readAttribute(element, "AXValue");
     if (value === true || value === 1) return true;
@@ -136,8 +175,12 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   let attempted;
   try {
     ObjC.import("Cocoa");
+    ObjC.import("CoreGraphics");
     ObjC.bindFunction("AXIsProcessTrusted", ["unsigned char", []]);
     ObjC.bindFunction("AXUIElementCreateApplication", ["id", ["int"]]);
+    ObjC.bindFunction("AXUIElementCreateSystemWide", ["id", []]);
+    ObjC.bindFunction("AXUIElementCopyElementAtPosition", ["int", ["id", "float", "float", "id*"]]);
+    ObjC.bindFunction("CGWindowListCopyWindowInfo", ["id", ["unsigned int", "unsigned int"]]);
     ObjC.bindFunction("AXUIElementCopyAttributeValue", ["int", ["id", "id", "id*"]]);
     ObjC.bindFunction("AXUIElementPerformAction", ["int", ["id", "id"]]);
     if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
@@ -190,8 +233,12 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (current.trust) {
         if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
             || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
+        const events = workspaceClick(current.trust, pid);
+        if (!events || $.CGEventSourceButtonState($.kCGEventSourceStateCombinedSessionState, $.kCGMouseButtonLeft)
+            || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
+            || Date.now() >= deadline) return blocked("trust_target_unverified");
         attempted = "trust_unconfirmed";
-        if ($.AXUIElementPerformAction(current.trust, "AXPress") !== 0) return result("uncertain", attempted);
+        for (const event of events) $.CGEventPost($.kCGSessionEventTap, event);
         attempted = null;
         accepted = current;
         delay(0.2);
@@ -202,7 +249,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
     } while (Date.now() < deadline);
-    return blocked(lastReason || "handshake_timeout");
+    return blocked(lastReason || (accepted ? "trust_dialog_still_open" : "handshake_timeout"));
   } catch (_) {
     return attempted ? result("uncertain", attempted) : blocked("accessibility_unavailable");
   }

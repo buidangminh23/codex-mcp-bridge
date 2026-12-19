@@ -22,11 +22,12 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   const app = { AXWindows: [window] };
   const process = { processIdentifier: 457, bundleIdentifier: { js: bundle }, bundleURL: { path: { js: "/Applications/Claude.app" } } };
   const actions = [];
+  const events = [];
   const state = { code, folder, local, prompt, send, pane, web, window, app, process, trusted: true, actionResult: () => 0 };
   modify(state);
   let time = 0;
   const raw = executeHandshake(argv, {
-    ObjC: { import() {}, bindFunction() {} }, Ref: () => [],
+    ObjC: { import() {}, bindFunction() {}, deepUnwrap: value => value }, Ref: () => [],
     Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
     $: {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
@@ -35,8 +36,36 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
       AXUIElementCopyAttributeValue(element, name, output) {
         if (!(name in element)) return -25205;
-        output[0] = { js: element[name] };
+        output[0] = name === "AXParent" ? element[name] : { js: element[name] };
         return 0;
+      },
+      NSMutableData: { dataWithLength() { const bytes = {}; return { bytes, mutableBytes: bytes }; } },
+      NSValue: { valueWithBytesObjCType: bytes => bytes },
+      AXValueGetValue(value, kind, bytes) {
+        if (!value.js) return false;
+        bytes[kind === 1 ? "pointValue" : "sizeValue"] = value.js;
+        return true;
+      },
+      AXUIElementCreateSystemWide: () => ({}),
+      AXUIElementCopyElementAtPosition(root, x, y, output) {
+        output[0] = state.hit ?? state.trustButton;
+        return state.hitError ?? 0;
+      },
+      CGPointMake: (x, y) => ({ x, y }),
+      CGWindowListCopyWindowInfo: () => state.windows ?? [
+        { kCGWindowOwnerPID: 457, kCGWindowNumber: 671, kCGWindowLayer: 0, kCGWindowBounds: { X: 0, Y: 0, Width: 300, Height: 120 } },
+      ],
+      kCGSessionEventTap: 1, kCGEventLeftMouseDown: 1, kCGEventLeftMouseUp: 2, kCGMouseButtonLeft: 0, kCGMouseEventClickState: 1,
+      CGEventSourceButtonState: () => Boolean(state.mouseDown),
+      kCGMouseEventWindowUnderMousePointer: 91, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent: 92,
+      CGEventCreateMouseEvent: (source, type, point, button) => ({ type, point, button }),
+      CGEventSetIntegerValueField(event, field, value) { event[field] = value; },
+      CGEventPost(tap, event) {
+        events.push({ tap, ...event });
+        if (event.type === 2) {
+          actions.push({ element: state.trustButton, action: "workspaceClick" });
+          if (state.actionResult(state.trustButton)) throw new Error("unconfirmed");
+        }
       },
       AXUIElementPerformAction(element, action) {
         actions.push({ element, action });
@@ -46,15 +75,18 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
   });
   for (const [index, action] of actions.entries()) {
     assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
-    assert.equal(action.action, "AXPress");
+    assert.equal(action.action, action.element === state.trustButton ? "workspaceClick" : "AXPress");
   }
+  assert.deepEqual(events, actions.some(a => a.action === "workspaceClick")
+    ? [1, 2].map(type => ({ tap: 1, type, point: { x: 92, y: 37 }, button: 0, 1: 1, 91: 671, 92: 671 })) : []);
   assert.doesNotMatch(raw, /Project One|private|Codex Bridge/i);
   return { ...JSON.parse(raw), actions: actions.length };
 }
 
 function workspaceDialog(state) {
   state.directory = { AXRole: "AXStaticText", AXValue: cwd };
-  state.trustButton = { AXRole: "AXButton", AXTitle: "Trust workspace", AXEnabled: true };
+  state.trustButton = { AXRole: "AXButton", AXTitle: "Trust workspace", AXEnabled: true,
+    AXPosition: { x: 12, y: 20 }, AXSize: { width: 160, height: 34 } };
   state.cancel = { AXRole: "AXButton", AXTitle: "Cancel", AXEnabled: true };
   state.dialog = {
     AXRole: "AXGroup", AXSubrole: "AXApplicationDialog", AXTitle: "Trust this workspace?",
@@ -141,6 +173,10 @@ it("only trusts one exact workspace dialog when requested and rechecks the resul
   assert.deepEqual(simulate(workspaceDialog, argv), expected);
   assert.deepEqual(simulate(s => {
     workspaceDialog(s);
+    s.hit = { AXRole: "AXStaticText", AXParent: s.trustButton };
+  }, argv), expected);
+  assert.deepEqual(simulate(s => {
+    workspaceDialog(s);
     s.trustButton.AXEnabled = false;
     s.onDelay = () => { s.trustButton.AXEnabled = true; };
   }, argv), expected);
@@ -162,6 +198,17 @@ it("only trusts one exact workspace dialog when requested and rechecks the resul
     s => { s.dialog.AXChildren.pop(); },
     s => { s.trustButton.AXEnabled = false; },
     s => { s.trustButton.AXTitle = "Trust all"; },
+    s => { s.hit = s.cancel; },
+    s => { s.hit = { ...s.trustButton }; },
+    s => { s.hit = { AXRole: "AXStaticText", AXParent: s.cancel }; },
+    s => { s.hit = { AXRole: "AXGroup", AXParent: s.trustButton }; },
+    s => { s.hitError = -25204; },
+    s => { s.mouseDown = true; },
+    s => { s.windows = []; },
+    s => { s.windows = [{ kCGWindowOwnerPID: 77, kCGWindowNumber: 671, kCGWindowLayer: 0, kCGWindowBounds: { X: 0, Y: 0, Width: 300, Height: 200 } }]; },
+    s => { delete s.trustButton.AXPosition; },
+    s => { s.trustButton.AXSize.width = 0; },
+    s => { s.trustButton.AXPosition.y = NaN; },
     s => { s.window.AXChildren.push({ ...s.dialog }); },
     s => { s.window.AXChildren.push(s.dialog.AXChildren.shift()); },
     s => { s.window.AXChildren.push(s.prompt); s.prompt.AXValue = "private"; },

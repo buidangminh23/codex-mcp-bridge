@@ -176,10 +176,12 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const title = label(dialog.element);
     if (title ? title !== heading : text.filter(node => node.value === heading).length !== 1) return { reason: "dialog_present" };
     const paths = text.filter(node => typeof node.value === "string" && node.value.startsWith("/"));
-    if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified" };
+    if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified", loading: paths.length === 0 };
     const buttons = contents.filter(node => node.role === "AXButton");
     const trust = buttons.find(node => node.label === "Trust workspace");
-    if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) return { reason: "trust_controls_unverified" };
+    if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) {
+      return { reason: "trust_controls_unverified", loading: buttons.length < 2 && contents.length === text.length + buttons.length };
+    }
     if (readAttribute(trust.element, "AXEnabled") !== true) return { reason: "trust_button_disabled" };
     const { reason } = checkDraftText(controls, expected);
     if (reason) return { reason };
@@ -196,13 +198,13 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const prompt = prompts[0].element;
     if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length !== 1 || !codeSelected(code[0], controls)) return { reason: "code_not_selected" };
+    if (code.length !== 1 || !codeSelected(code[0], controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
     const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
     const sends = buttons.filter(node => node.role === "AXButton" && node.label === "Send");
-    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified" };
-    if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch" };
+    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified", loading: locations.length === 0 };
+    if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
     for (const name of ["AXHelp", "AXDescription", "AXValue", "AXFilename"]) {
       const value = readAttribute(folders[0].element, name);
       if (typeof value === "string" && value.startsWith("/") && value !== cwd) return { reason: "folder_mismatch" };
@@ -267,7 +269,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     do {
       const draft = inspect();
       if (draft.reason) {
-        if (!(allowTrust && !accepted && draft.reason === "code_not_selected")
+        if (!(allowTrust && draft.loading)
             && !["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
         lastReason = draft.reason;
         delay(0.2);
@@ -282,6 +284,10 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       }
       delay(0.15);
       const current = inspect();
+      if (allowTrust && !draft.trust && current.loading) {
+        lastReason = current.reason;
+        continue;
+      }
       if (current.trust && !draft.trust && !accepted && $.CFEqual(draft.window, current.window)) continue;
       if (!sameControls(draft, current)
           || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid

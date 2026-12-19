@@ -205,6 +205,43 @@ it("resumes an exact Mac workspace alert and waits for delayed Trust on a new lo
   assert.deepEqual(unselected, { status: "blocked", reason: "code_not_selected", actions: 0 });
 });
 
+it("waits for a late Trust dialog when the marked composer arrives before the local destination controls", () => {
+  const argv = [cwd, nonce, "trust"];
+  const complete = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
+  for (const element of ["local", "folder"]) {
+    for (const initial of [true, false]) {
+      const result = simulate(s => {
+        macModeGroup(s);
+        const children = s.pane.AXChildren;
+        const hide = () => { s.pane.AXChildren = children.filter(child => child !== s[element]); };
+        if (initial) hide();
+        let ticks = 0;
+        s.onDelay = () => {
+          if (++ticks === 1) hide();
+          if (ticks === 4) {
+            workspaceDialog(s);
+            s.dialog.AXChildren = [];
+          }
+          if (ticks === 5) s.dialog.AXChildren = [s.directory];
+          if (ticks === 6) s.dialog.AXChildren = [s.directory, s.trustButton, s.cancel];
+          if (ticks === 10) s.pane.AXChildren = children;
+        };
+      }, argv);
+      assert.deepEqual(result, complete);
+    }
+  }
+  for (const mode of ["local", "folder"]) {
+    const missing = simulate(s => { s.pane.AXChildren = s.pane.AXChildren.filter(child => child !== s[mode]); }, argv);
+    assert.equal(missing.status, "blocked");
+    assert.equal(missing.actions, 0);
+  }
+  const remote = simulate(s => {
+    s.local.AXTitle = "Runs on: Cloud";
+    s.onDelay = () => workspaceDialog(s);
+  }, argv);
+  assert.deepEqual(remote, { status: "blocked", reason: "local_mode_unverified", actions: 0 });
+});
+
 it("rescans transient Mac accessibility failures without repeating Trust or Send", () => {
   const argv = [cwd, nonce, "trust"];
   const success = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };

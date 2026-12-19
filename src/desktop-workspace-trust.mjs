@@ -60,8 +60,8 @@ function claudeTrust(raw, cwd, env) {
   };
   const exact = entry(cwd);
   const repository = repositoryBinding(cwd, { env, strict: true });
-  const primary = repository && !samePath(repository.primary.path, cwd) && entry(repository.primary.path);
-  if (exact?.trusted || primary?.trusted) return text;
+  if (repository && !samePath(repository.primary.path, cwd)) entry(repository.primary.path);
+  if (exact?.trusted) return text;
   if (exact) return insertField(text, exact.location, "hasTrustDialogAccepted", true);
   const key = cwd.split(path.sep).join("/");
   const trusted = { hasTrustDialogAccepted: true };

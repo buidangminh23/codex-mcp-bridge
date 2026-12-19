@@ -106,9 +106,9 @@ as the parent for a new project.
 | Codex Desktop | If the local project is absent, the bridge opens the exact folder and waits for one eligible match in the native project list. It never adds a linked Git worktree as a project. |
 | Claude Desktop Code | An unpinned `target: "auto"` can start a conversation only when none is running in `expectedCwd`. Use `target: "new"` for independent work. The bridge submits a one-time handshake and checks the session before relaying the brief. macOS requires Accessibility permission. |
 
-Automatic preparation records trust only for the exact new destination in
-the receiving app's settings. Claude can reuse trust already recorded for
-the primary Git checkout. Preparing a child never adds trust for its parent.
+The bridge writes trust for the exact destination in the receiving app's
+settings, even if Claude already trusts the primary Git checkout. Claude
+Desktop may also record the primary checkout when it starts a Code session.
 Existing settings are backed up before changes. Explicit trust refusals,
 revocations, ambiguous matches and changed directory identities block
 preparation. The bridge leaves communication grants, inbound message settings

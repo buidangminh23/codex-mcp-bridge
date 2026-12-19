@@ -195,13 +195,18 @@ test("Claude refuses ambiguous, invalid and explicitly declined project trust", 
   }
 });
 
-test("Claude recognizes existing Git root trust without ever adding a broader root", t => {
+test("Claude records exact child trust even under a trusted Git root and respects root denials", t => {
   const f = fixture(t, "claude");
   execFileSync("git", ["-C", f.cwd, "init", "-b", "main"], { env: f.env, stdio: "pipe", windowsHide: true });
   const nested = path.join(f.cwd, "nested");
   fs.mkdirSync(nested);
   const trustChild = () => trustDesktopWorkspace(nested, { app: f.app, env: f.env });
   f.write(JSON.stringify({ projects: { [f.key]: { hasTrustDialogAccepted: true } } }));
+  assert.equal(trustChild().changed, true);
+  assert.deepEqual(JSON.parse(f.read()).projects, {
+    [f.key]: { hasTrustDialogAccepted: true },
+    [f.key + "/nested"]: { hasTrustDialogAccepted: true },
+  });
   assert.equal(trustChild().changed, false);
   f.write("{}");
   assert.equal(trustChild().changed, true);

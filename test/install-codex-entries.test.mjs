@@ -37,7 +37,7 @@ if (sub === "get") {
   const entry = process.env.FAKE_CODEX_STALE_GET ? servers(fs.readFileSync(process.env.FAKE_CODEX_STALE_GET, "utf8"))[name] : all[name];
   if (!entry) { process.stderr.write("Error: No MCP server named '" + name + "' found.\\n"); process.exit(1); }
   const json = { name, enabled: entry.enabled ?? true, disabled_reason: null, transport: { type: "stdio", command: entry.command, args: entry.args ?? [], env: entry.env, env_vars: entry.env_vars ?? null, cwd: entry.cwd ?? null },
-    enabled_tools: entry.enabled_tools ?? null, disabled_tools: null, startup_timeout_sec: entry.startup_timeout_sec ?? null, tool_timeout_sec: null };
+    enabled_tools: entry.enabled_tools ?? null, disabled_tools: null, startup_timeout_sec: entry.startup_timeout_sec ?? null, tool_timeout_sec: entry.tool_timeout_sec ?? null };
   process.stdout.write(rest.includes("--json") ? JSON.stringify(json) : name + "\\n  command: " + entry.command + "\\n  args: " + (entry.args ?? []).join(" ") + "\\n");
   process.exit(0);
 }
@@ -131,9 +131,13 @@ it("retargets a directly registered claude-bridge to the supervisor and keeps it
   const result = await box.run("install-codex-mcp.mjs");
   assert.equal(result.code, 0, result.stderr);
   const after = box.config();
-  assert.equal(after, LIVE.replace('args = ["/old/src/claude-bridge.mjs"]', `args = [${JSON.stringify(supervisor)}, "claude-bridge.mjs"]`));
+  const expected = LIVE.replace('args = ["/old/src/claude-bridge.mjs"]', `args = [${JSON.stringify(supervisor)}, "claude-bridge.mjs"]`);
+  assert.equal(after, process.platform === "darwin" ? expected.replace("[mcp_servers.claude-bridge]\n", "[mcp_servers.claude-bridge]\ntool_timeout_sec = 360\n") : expected);
   assert.equal(box.calls().some((call) => call[1] === "add"), false);
   assert.match(result.stdout, /claude_bridge_status/);
+  const rerun = await box.run("install-codex-mcp.mjs");
+  assert.equal(rerun.code, 0, rerun.stderr);
+  assert.equal(box.config(), after);
 });
 
 it("registers a fresh native relay through the supervisor", { skip, timeout: 180000 }, async (t) => {

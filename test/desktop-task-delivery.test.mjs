@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { DesktopTaskDelivery, DESKTOP_TOOL_BUDGET_MS, UNASSIGNED_WORKSPACE_GRACE_MS } from "../src/thread-delivery.mjs";
+import { DesktopTaskDelivery, DESKTOP_TOOL_BUDGET_MS, desktopCreationBudgetMs, UNASSIGNED_WORKSPACE_GRACE_MS } from "../src/thread-delivery.mjs";
 import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
 import { NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 import { handleRelayRequest, createNativeScopeAuthorizer } from "../src/native-relay-companion.mjs";
@@ -54,6 +54,16 @@ function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrit
 }
 
 describe("Desktop project registration on first handoff", () => {
+  it("gives missing Mac folders a cold-start budget without overriding shorter limits or changing existing tasks", () => {
+    const mac = { platform: "darwin", missingLocal: true };
+    assert.equal(desktopCreationBudgetMs(mac), 120000);
+    assert.equal(desktopCreationBudgetMs({ ...mac, timeoutSec: 25 }), 25000);
+    assert.equal(desktopCreationBudgetMs({ ...mac, timeoutSec: 600 }), 120000);
+    assert.equal(desktopCreationBudgetMs({ ...mac, missingLocal: false }), 40000);
+    assert.equal(desktopCreationBudgetMs({ ...mac, platform: "win32" }), 40000);
+    assert.equal(desktopCreationBudgetMs({ ...mac, platform: "linux" }), 40000);
+  });
+
   const accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
   const project = (cwd) => ({ projectId: "project", projectKind: "local", hostId: "local", path: cwd });
   const absent = ({ operation }) => operation === "list_projects" ? { projects: [] } : undefined;

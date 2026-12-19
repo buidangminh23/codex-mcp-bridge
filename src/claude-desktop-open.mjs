@@ -43,10 +43,18 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
     if (ready.status === "blocked") return ready;
     if (ready.status === "ready") {
       await verify();
-      const link = "claude://code/new?q=" + encodeURIComponent(marker) + "&folder=" + encodeURIComponent(cwd);
+      const link = "claude://code/new?q=" + encodeURIComponent(marker);
       await run("/usr/bin/open", ["-a", "/Applications/Claude.app", link], { shell: false, timeout: 8000, maxBuffer: 4096 });
-    } else if (!resume || ready.status !== "opened" || ready.reason !== "existing_handshake") {
+    } else if (!resume || ready.status !== "opened" || !["existing_handshake", "existing_trust_dialog"].includes(ready.reason)) {
       throw new Error("Claude Desktop preflight was not confirmed.");
+    }
+    if (ready.status !== "opened" || ready.reason !== "existing_trust_dialog") {
+      await verify();
+      const selected = await call("/usr/bin/osascript", [...args, "select"], 36000);
+      if (selected.status === "blocked") return selected;
+      if (selected.status !== "opened" || selected.reason !== "folder_selected") {
+        throw new Error("Claude Desktop folder selection was not confirmed.");
+      }
     }
     submit = () => call("/usr/bin/osascript", [...args, "trust"], 26000);
   }

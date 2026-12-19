@@ -94,10 +94,17 @@ use `wait_codex_reply` to observe that delivery.
 For the reverse direction, grant the sending app Accessibility permission
 once in **System Settings → Privacy & Security → Accessibility**. On machines
 where Codex is installed as `/Applications/ChatGPT.app`, look for that app.
-Claude may still display **Trust this workspace?** while starting a session.
-The bridge checks the exact folder in that dialog before accepting it. It
-leaves other dialogs and unsent messages alone. Only the random handshake
-goes into the composer.
+The bridge opens a new Code draft with a random handshake and chooses the
+directory through Claude's **File → Open Folder** command. The native folder
+picker can appear briefly. Claude checks the saved trust entry for that path
+before sending. Passing a new folder directly in an external link can trigger
+a separate workspace prompt even after trust has been saved.
+
+The bridge verifies the selected folder's full file URL, the local Code draft
+and the sender again before it submits the marker. If Claude still asks for
+workspace trust, only a matching **Trust this workspace?** dialog for that
+exact directory can be accepted. Other dialogs and unsent messages are left
+alone. The work brief travels over the verified relay.
 
 The bridge waits up to two minutes for a new Claude Code session to return
 `READY`. The macOS Desktop installer sets `tool_timeout_sec = 360` for the

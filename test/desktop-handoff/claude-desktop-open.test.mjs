@@ -12,6 +12,7 @@ const macCwd = "/tmp/A & B + 50% #café?folder=other";
 const windowId = 4294967301;
 const opened = { status: "opened", reason: "new_code_draft_requested", windowId };
 const ready = { status: "ready", reason: "no_unsent_draft" };
+const selected = { status: "opened", reason: "folder_selected" };
 const submitted = { status: "submitted", reason: "handshake_invoked" };
 const uncertain = { status: "uncertain", reason: "handshake_result_unavailable" };
 const helper = extension => fileURLToPath(new URL("../../src/claude-desktop-handshake." + extension, import.meta.url));
@@ -29,6 +30,7 @@ function fixture(platform, overrides = {}) {
     calls.push({ file, args, options });
     const reply = calls.length === 1 ? overrides.initial ?? (windows ? opened : ready)
       : file === "/usr/bin/open" ? overrides.launch ?? ""
+      : args.at(-1) === "select" ? overrides.selection ?? selected
       : overrides.final ?? (windows ? { ...submitted, windowId } : submitted);
     if (reply instanceof Error) throw reply;
     return { stdout: typeof reply === "string" ? reply : JSON.stringify(reply) + "\r\n" };
@@ -43,18 +45,30 @@ it("keeps the inert marker identical in Node, PowerShell and JXA", () => {
   assert.ok(readFileSync(helper("cjs"), "utf8").includes(marker.replace(nonce, '" + nonce + "')));
 });
 
-it("opens a macOS Code draft with just the encoded handshake and exact folder", async () => {
+it("keeps the folder out of the external link and verifies before and after native selection", async () => {
   const { open, calls, order } = fixture("darwin");
   assert.deepEqual(await open(), submitted);
-  assert.deepEqual(order, ["verify", "run", "verify", "run", "verify", "run"]);
+  assert.deepEqual(order, ["verify", "run", "verify", "run", "verify", "run", "verify", "run"]);
   const args = ["-l", "JavaScript", helper("cjs"), macCwd, nonce];
-  const url = "claude://code/new?q=" + encodeURIComponent(marker) + "&folder=" + encodeURIComponent(macCwd);
+  const url = "claude://code/new?q=" + encodeURIComponent(marker);
   assert.deepEqual(calls.map(({ file, args }) => [file, ...args]), [
     ["/usr/bin/osascript", ...args, "preflight"],
     ["/usr/bin/open", "-a", "/Applications/Claude.app", url],
+    ["/usr/bin/osascript", ...args, "select"],
     ["/usr/bin/osascript", ...args, "trust"],
   ]);
-  assert.deepEqual([...new URL(calls[1].args[2]).searchParams], [["q", marker], ["folder", macCwd]]);
+  assert.deepEqual([...new URL(calls[1].args[2]).searchParams], [["q", marker]]);
+});
+
+it("never submits when native Mac folder selection fails or is not confirmed", async () => {
+  const blocked = { status: "blocked", reason: "folder_panel_changed" };
+  for (const selection of [blocked, { ...selected, reason: "existing_handshake" }, ready, submitted, uncertain]) {
+    const { open, calls } = fixture("darwin", { selection });
+    if (selection === blocked) assert.deepEqual(await open(), blocked);
+    else await assert.rejects(open(), /selection/);
+    assert.equal(calls.length, 3);
+    assert.equal(calls.at(-1).args.at(-1), "select");
+  }
 });
 
 it("passes the UTF-8 Windows directory separately and pins Submit to the opened window", async () => {
@@ -101,9 +115,13 @@ it("resumes a blocked macOS handshake without reopening the marked draft", async
   assert.deepEqual(await open({ resume: true }), submitted);
   assert.deepEqual(calls.map(c => [c.file, c.args.at(-1)]), [
     ["/usr/bin/osascript", "resume"],
+    ["/usr/bin/osascript", "select"],
     ["/usr/bin/osascript", "trust"],
   ]);
-  assert.deepEqual(order, ["verify", "run", "verify", "run"]);
+  assert.deepEqual(order, ["verify", "run", "verify", "run", "verify", "run"]);
+  const dialog = fixture("darwin", { initial: { ...existing, reason: "existing_trust_dialog" } });
+  assert.deepEqual(await dialog.open({ resume: true }), submitted);
+  assert.deepEqual(dialog.calls.map(c => c.args.at(-1)), ["resume", "trust"]);
   const empty = fixture("darwin");
   assert.deepEqual(await empty.open({ resume: true }), submitted);
   assert.equal(empty.calls[1].file, "/usr/bin/open");
@@ -118,7 +136,7 @@ it("resumes a blocked macOS handshake without reopening the marked draft", async
 });
 
 for (const platform of ["darwin", "win32"]) {
-  const count = platform === "darwin" ? 3 : 2;
+  const count = platform === "darwin" ? 4 : 2;
 
   it(platform + " keeps work out of process arguments and runs without a shell", async () => {
     const { open, calls } = fixture(platform);

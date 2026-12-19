@@ -35,11 +35,18 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
       NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
       NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
+      NSArray: { arrayWithObject: row => [row] },
+      AXUIElementSetAttributeValue(element, name, value) {
+        assert.equal(name, "AXSelectedChildren");
+        assert.equal(element, state.list);
+        assert.deepEqual(value, [state.parentRow]);
+        return state.navigate();
+      },
       AXUIElementCopyAttributeValue(element, name, output) {
         const error = state.readError?.(element, name);
         if (error) return error;
         if (!(name in element)) return -25205;
-        output[0] = name === "AXParent" ? element[name] : { js: element[name] };
+        output[0] = ["AXParent", "AXMenuBar", "AXURL"].includes(name) ? element[name] : { js: element[name] };
         return 0;
       },
       NSMutableData: { dataWithLength() { const bytes = {}; return { bytes, mutableBytes: bytes }; } },
@@ -55,7 +62,8 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
         return state.hitError ?? 0;
       },
       AXUIElementCopyActionNames(element, output) {
-        output[0] = element === send && state.sendActions ? state.sendActions : ["AXPress"];
+        output[0] = element === state.leaf ? state.leafActions ?? ["AXOpen"]
+          : element === send && state.sendActions ? state.sendActions : ["AXPress"];
         return 0;
       },
       CGPointMake: (x, y) => ({ x, y }),
@@ -82,6 +90,12 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
     },
   });
   for (const [index, action] of actions.entries()) {
+    if (argv[2] === "select") {
+      assert.equal(action.element, index ? state.leaf : state.openItem);
+      assert.equal(action.action, index ? "AXOpen" : "AXPress");
+      assert.ok(index < 2);
+      continue;
+    }
     assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
     assert.equal(action.action, action.element === state.trustButton || state.sendActions && !state.sendActions.includes("AXPress") ? "buttonClick" : "AXPress");
   }
@@ -117,6 +131,106 @@ function macModeGroup(s) {
   s.send.AXKeyShortcutsValue = "Enter";
   s.sendActions = ["AXShowMenu", "AXScrollToVisible"];
 }
+
+function folderPicker(s) {
+  macModeGroup(s);
+  s.folder.AXDescription = "Folder: Previous";
+  s.openItem = { AXRole: "AXMenuItem", AXTitle: "Open Folder…", AXMenuItemCmdChar: "O", AXEnabled: true };
+  s.fileMenu = { AXRole: "AXMenu", AXChildren: [s.openItem] };
+  s.app.AXMenuBar = { AXChildren: [{ AXTitle: "File", AXChildren: [s.fileMenu] }] };
+  const row = el => ({ AXRole: "AXGroup", AXChildren: [el] });
+  const cell = path => ({ AXRole: "AXTextField", AXValue: path.split("/").pop(), AXURL: { isFileURL: true, path: { js: path } } });
+  s.parentRow = row(cell("/tmp"));
+  s.leaf = cell(cwd);
+  s.list = { AXRole: "AXList", AXChildren: [row(cell("/tmp-other")), s.parentRow, row(cell("/other/Project One"))] };
+  s.sheet = { AXRole: "AXSheet", AXIdentifier: "open-panel", AXTitle: "select folder for local session",
+    AXChildren: [{ AXRole: "AXBrowser", AXChildren: [s.list] }] };
+  s.navigate = () => { s.list.AXChildren.push(row(s.leaf)); return 0; };
+  s.actionResult = element => {
+    if (element === s.openItem) {
+      s.window.AXChildren.push(s.sheet);
+      return 0;
+    }
+    s.window.AXChildren = [s.web];
+    s.folder.AXDescription = "Folder: Project One";
+    return -25205;
+  };
+}
+
+it("selects the exact file URL in the native local folder sheet without clicking Trust or Send", () => {
+  const argv = [cwd, nonce, "select"];
+  const result = { status: "opened", reason: "folder_selected", actions: 2 };
+  assert.deepEqual(simulate(folderPicker, argv), result);
+  assert.deepEqual(simulate(s => { folderPicker(s); s.navigate(); }, argv), result);
+  assert.deepEqual(simulate(s => {
+    folderPicker(s);
+    s.pane.AXChildren = s.pane.AXChildren.filter(c => c !== s.folder);
+    const act = s.actionResult;
+    s.actionResult = el => { if (el === s.leaf) s.pane.AXChildren.push(s.folder); return act(el); };
+  }, argv), result);
+});
+
+it("does not open a picker for unverified drafts or a different File menu command", () => {
+  for (const change of [
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.openItem.AXTitle = "Open File…"; },
+    s => { s.openItem.AXEnabled = false; },
+    s => { s.openItem.AXMenuItemCmdChar = "F"; },
+    s => { s.fileMenu.AXChildren.push({ ...s.openItem }); },
+    s => { s.app.AXMenuBar.AXChildren[0].AXTitle = "Other"; },
+    s => { s.frontmost = 5; },
+    s => { s.mouseDown = true; },
+    workspaceDialog,
+  ]) {
+    const outcome = simulate(s => { folderPicker(s); change(s); }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 0);
+  }
+});
+
+it("refuses unrelated panels, ambiguous rows, changed paths, focus loss and cancellation", () => {
+  for (const change of [
+    s => { s.sheet.AXIdentifier = "save-panel"; },
+    s => { s.sheet.AXTitle = "Select folder"; },
+    s => { s.sheet.AXChildren.push({ AXRole: "AXSheet" }); },
+    s => { s.leaf.AXURL.isFileURL = false; },
+    s => { s.leaf.AXURL.path.js = "/other/Project One"; },
+    s => { s.leaf.AXValue = "Other"; },
+    s => { s.leafActions = ["AXPress"]; },
+    s => { s.navigate = () => 1; },
+    s => { const step = s.navigate; s.navigate = () => { step(); return step(); }; },
+    s => { s.navigate = () => { s.window.AXChildren = [s.web]; return 0; }; },
+    s => { s.onDelay = () => { s.frontmost = 777; }; },
+    s => { s.onDelay = () => { s.prompt.AXValue = "private"; }; },
+    s => { s.onDelay = () => { s.window.AXChildren = [s.web, { ...s.sheet }]; }; },
+    s => { s.onDelay = () => { s.app.AXWindows = [{ ...s.window }]; }; },
+    s => { s.onDelay = () => { s.window.AXChildren.push({ ...s.sheet }); }; },
+  ]) {
+    const outcome = simulate(s => { folderPicker(s); change(s); }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 1, change.toString());
+  }
+});
+
+it("requires the picker to close and the marked local draft to match after one AXOpen", () => {
+  for (const change of [
+    s => { s.window.AXChildren.push(s.sheet); },
+    s => { s.folder.AXDescription = "Folder: Previous"; },
+    s => { s.folder.AXHelp = "/other/Project One"; },
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.local.AXTitle = "Runs on: Remote"; },
+    s => { s.window.AXChildren.push({ AXRole: "AXDialog", AXTitle: "Other" }); },
+  ]) {
+    const outcome = simulate(s => {
+      folderPicker(s);
+      const act = s.actionResult;
+      s.actionResult = el => { const status = act(el); if (el === s.leaf) change(s); return status; };
+    }, [cwd, nonce, "select"]);
+    assert.equal(outcome.status, "blocked", change.toString());
+    assert.equal(outcome.actions, 2);
+  }
+});
 
 it("binds a Mac Code mode with empty radio values to its exact mode-switch shortcut and marked composer", () => {
   assert.deepEqual(simulate(macModeGroup), { status: "submitted", reason: "handshake_invoked", actions: 1 });
@@ -190,7 +304,7 @@ it("resumes an exact Mac workspace alert and waits for delayed Trust on a new lo
     workspaceDialog(s);
     s.dialog.AXSubrole = "AXApplicationAlertDialog";
   };
-  assert.deepEqual(simulate(show, [cwd, nonce, "resume"]), { status: "opened", reason: "existing_handshake", actions: 0 });
+  assert.deepEqual(simulate(show, [cwd, nonce, "resume"]), { status: "opened", reason: "existing_trust_dialog", actions: 0 });
   assert.equal(simulate(show, [cwd, nonce, "preflight"]).reason, "dialog_present");
   const result = simulate(s => {
     s.code.AXValue = 0;

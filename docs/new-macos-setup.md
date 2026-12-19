@@ -78,11 +78,22 @@ The native Codex relay needs the trusted app-bundled Node runtime selected by
 setup; do not substitute an arbitrary Homebrew/nvm Node. Pipe forwarding saves
 only the `CODEX_APP_TOOLS_PIPE_PATH` variable name, never its temporary value.
 
-On macOS the relay runs only while Codex Desktop is open and showing a task,
-because Codex refuses any process it did not launch. Keep Codex Desktop running
-with a task open, for example as a login item, if Claude must reach it at any
-time. On launch it restores its last task, which brings the relay up without a
-click (measured at 22 seconds). Nothing here works while Codex Desktop is closed.
+For a [first handoff](daily-handoffs.md), give the bridge the absolute path
+inside the sender's project. Neither direction requires a conversation in the
+destination folder. The bridge can create that folder and record its trust.
+
+Claude Desktop Code can start an installed Codex Desktop for a new project
+when relay wake is enabled (the default). Codex Desktop must start its own
+native relay before delivery can finish. Keeping it running avoids that startup
+delay.
+
+For the reverse direction, grant the sending app Accessibility permission
+once in **System Settings → Privacy & Security → Accessibility**. On machines
+where Codex is installed as `/Applications/ChatGPT.app`, look for that app.
+Claude may still display **Trust this workspace?** while starting a session.
+The bridge checks the exact folder in that dialog before accepting it. It
+leaves other dialogs and unsent messages alone. Only the random handshake
+goes into the composer.
 
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open

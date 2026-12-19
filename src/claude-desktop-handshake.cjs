@@ -153,20 +153,27 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (preflight) {
       const view = inspectClaudeWindow(app, deadline);
       if (view.reason) return blocked(view.reason);
-      if (view.dialog) return blocked("dialog_present");
+      if (view.dialog) {
+        if (mode !== "resume") return blocked("dialog_present");
+        const dialog = inspectTrustDialog(view, cwd, expected);
+        return dialog.trust ? result("opened", "existing_handshake") : blocked(dialog.reason);
+      }
       const { reason, matched } = checkDraftText(view.controls, mode === "resume" ? expected : null);
       if (matched) return result("opened", "existing_handshake");
       return reason ? blocked(reason) : result("ready", "no_unsent_draft");
     }
     const allowTrust = mode === "trust";
-    let accepted;
+    let accepted, lastReason;
     do {
       const draft = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
       if (draft.reason) {
-        if (!["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
+        if (!(allowTrust && !accepted && draft.reason === "code_not_selected")
+            && !["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
+        lastReason = draft.reason;
         delay(0.2);
         continue;
       }
+      lastReason = null;
       if (accepted && !$.CFEqual(accepted.window, draft.window)) return blocked("draft_changed");
       if (accepted && draft.trust) {
         if (!$.CFEqual(accepted.dialog, draft.dialog)) return blocked("dialog_present");
@@ -175,6 +182,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       }
       delay(0.15);
       const current = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      if (current.trust && !draft.trust && !accepted && $.CFEqual(draft.window, current.window)) continue;
       const keys = draft.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
       if (current.reason || !keys.every(key => current[key] && $.CFEqual(draft[key], current[key]))
           || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
@@ -194,7 +202,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
       return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
     } while (Date.now() < deadline);
-    return blocked("handshake_timeout");
+    return blocked(lastReason || "handshake_timeout");
   } catch (_) {
     return attempted ? result("uncertain", attempted) : blocked("accessibility_unavailable");
   }

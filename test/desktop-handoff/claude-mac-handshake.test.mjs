@@ -107,12 +107,32 @@ it("recognizes only its own previously blocked marker when resuming a Mac compos
     s => { s.pane.AXChildren.push({ ...s.prompt }); },
     s => { s.pane.AXChildren.push({ ...s.prompt, AXValue: "private" }); },
     s => { s.prompt.AXDescription = "Other"; },
-    workspaceDialog,
+    s => { workspaceDialog(s); s.directory.AXValue = "/other/Project One"; },
   ]) {
     const result = simulate(change, argv);
     assert.equal(result.status, "blocked", change.toString());
     assert.equal(result.actions, 0);
   }
+});
+
+it("resumes an exact Mac workspace alert and waits for delayed Trust on a new local draft", () => {
+  const show = s => {
+    workspaceDialog(s);
+    s.dialog.AXSubrole = "AXApplicationAlertDialog";
+  };
+  assert.deepEqual(simulate(show, [cwd, nonce, "resume"]), { status: "opened", reason: "existing_handshake", actions: 0 });
+  assert.equal(simulate(show, [cwd, nonce, "preflight"]).reason, "dialog_present");
+  const result = simulate(s => {
+    s.code.AXValue = 0;
+    s.onDelay = () => {
+      s.onDelay = null;
+      show(s);
+      s.code.AXValue = 1;
+    };
+  }, [cwd, nonce, "trust"]);
+  assert.deepEqual(result, { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 });
+  const unselected = simulate(s => { s.code.AXValue = 0; }, [cwd, nonce, "trust"]);
+  assert.deepEqual(unselected, { status: "blocked", reason: "code_not_selected", actions: 0 });
 });
 
 it("only trusts one exact workspace dialog when requested and rechecks the resulting draft", () => {

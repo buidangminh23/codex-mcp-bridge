@@ -1,0 +1,188 @@
+function readAttribute(element, name) {
+  const value = Ref();
+  const result = $.AXUIElementCopyAttributeValue(element, name, value);
+  if (result === -25205 || result === -25212) return null;
+  if (result !== 0) throw new Error("accessibility_read_failed");
+  return value[0].js;
+}
+
+function label(element) {
+  return readAttribute(element, "AXTitle") || readAttribute(element, "AXDescription") || "";
+}
+
+function checked(element) {
+  const value = readAttribute(element, "AXValue");
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  return value === null ? readAttribute(element, "AXSelected") : null;
+}
+
+function inspectClaudeWindow(app, deadline) {
+  const windows = readAttribute(app, "AXWindows") || [];
+  if (windows.length !== 1 || readAttribute(windows[0], "AXMinimized") !== false) return { reason: "window_unavailable" };
+  const controls = [];
+  const dialogs = [];
+  const stack = [{ element: windows[0], parent: null }];
+  let count = 0;
+  while (stack.length) {
+    if (++count > 4096 || Date.now() >= deadline) return { reason: "inspection_limit" };
+    const node = stack.pop();
+    const element = node.element;
+    node.role = readAttribute(element, "AXRole");
+    if (readAttribute(element, "AXHidden") === true) continue;
+    if (["AXMenu", "AXPopover"].includes(node.role)) return { reason: "dialog_present" };
+    if (["AXDialog", "AXSheet"].includes(node.role)
+        || ["AXDialog", "AXSystemDialog", "AXAlertDialog", "AXApplicationDialog", "AXApplicationAlertDialog"].includes(readAttribute(element, "AXSubrole"))
+        || readAttribute(element, "AXModal") === true) {
+      if (dialogs.length) return { reason: "dialog_present" };
+      dialogs.push(node);
+    }
+    if (["AXButton", "AXPopUpButton", "AXMenuButton", "AXTextArea", "AXTextField", "AXRadioButton", "AXCheckBox", "AXSwitch"].includes(node.role)
+        || node.role === "AXStaticText" && dialogs.length && contains(dialogs[0], node)) {
+      node.label = label(element);
+      controls.push(node);
+    }
+    const children = readAttribute(element, "AXVisibleChildren") || readAttribute(element, "AXChildren") || [];
+    if (children.length + count + stack.length > 4096) return { reason: "inspection_limit" };
+    for (const child of children) stack.push({ element: child, parent: node });
+  }
+  return { window: windows[0], controls, dialog: dialogs[0] };
+}
+
+function contains(parent, child) {
+  for (let node = child.parent; node; node = node.parent) if (node === parent) return true;
+  return false;
+}
+
+function checkDraftText(controls, expected) {
+  const edits = controls.filter(node => node.role === "AXTextArea" || node.role === "AXTextField" && node.label === "Prompt");
+  for (const edit of edits) {
+    const value = readAttribute(edit.element, "AXValue");
+    if (value !== "" && !(expected && edit.label === "Prompt" && value === expected)) return "existing_unsent_draft";
+  }
+  return null;
+}
+
+function inspectTrustDialog(view, cwd, expected) {
+  const { window, controls, dialog } = view;
+  const contents = controls.filter(node => contains(dialog, node));
+  const text = contents.filter(node => node.role === "AXStaticText");
+  for (const node of text) node.value = readAttribute(node.element, "AXValue") || node.label;
+  const heading = "Trust this workspace?";
+  const title = label(dialog.element);
+  if (title ? title !== heading : text.filter(node => node.value === heading).length !== 1) return { reason: "dialog_present" };
+  const paths = text.filter(node => typeof node.value === "string" && node.value.startsWith("/"));
+  if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified" };
+  const buttons = contents.filter(node => node.role === "AXButton");
+  const trust = buttons.find(node => node.label === "Trust workspace");
+  if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) return { reason: "trust_controls_unverified" };
+  if (readAttribute(trust.element, "AXEnabled") !== true) return { reason: "trust_button_disabled" };
+  const reason = checkDraftText(controls, expected);
+  if (reason) return { reason };
+  return { window, dialog: dialog.element, path: paths[0].element, trust: trust.element };
+}
+
+function inspectClaudeDraft(app, cwd, expected, deadline, allowTrust) {
+  const view = inspectClaudeWindow(app, deadline);
+  if (view.reason) return view;
+  if (view.dialog) return allowTrust ? inspectTrustDialog(view, cwd, expected) : { reason: "dialog_present" };
+  const { controls } = view;
+  const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
+  if (prompts.length !== 1) return { reason: "prompt_unavailable" };
+  const prompt = prompts[0].element;
+  if (readAttribute(prompt, "AXValue") !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
+  const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
+  if (code.length !== 1 || checked(code[0].element) !== true) return { reason: "code_not_selected" };
+  const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
+  const folders = buttons.filter(node => node.label.startsWith("Folder: "));
+  const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
+  const sends = buttons.filter(node => node.role === "AXButton" && node.label === "Send");
+  if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified" };
+  if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch" };
+  for (const name of ["AXHelp", "AXDescription", "AXValue", "AXFilename"]) {
+    const value = readAttribute(folders[0].element, name);
+    if (typeof value === "string" && value.startsWith("/") && value !== cwd) return { reason: "folder_mismatch" };
+  }
+  if (sends.length !== 1 || readAttribute(sends[0].element, "AXEnabled") !== true) return { reason: "send_unavailable" };
+  const worktrees = controls.filter(node => /\bworktree\b/i.test(node.label));
+  if (worktrees.length > 1 || worktrees.length && checked(worktrees[0].element) !== false) return { reason: "worktree_unverified" };
+  for (let pane = prompts[0].parent; pane && !["AXWindow", "AXWebArea"].includes(pane.role); pane = pane.parent) {
+    if ([sends[0], locations[0], folders[0]].every(node => contains(pane, node))) {
+      return { prompt, send: sends[0].element, window: view.window };
+    }
+  }
+  return { reason: "draft_scope_unverified" };
+}
+
+function run(argv) {
+  const result = (status, reason) => JSON.stringify({ status, reason });
+  const blocked = reason => result("blocked", reason);
+  const cwd = argv[0], nonce = argv[1], mode = argv[2];
+  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight"].includes(mode))
+      || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
+      || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
+  const expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
+  let attempted;
+  try {
+    ObjC.import("Cocoa");
+    ObjC.bindFunction("AXIsProcessTrusted", ["unsigned char", []]);
+    ObjC.bindFunction("AXUIElementCreateApplication", ["id", ["int"]]);
+    ObjC.bindFunction("AXUIElementCopyAttributeValue", ["int", ["id", "id", "id*"]]);
+    ObjC.bindFunction("AXUIElementPerformAction", ["int", ["id", "id"]]);
+    if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
+    const bundle = "com.anthropic.claudefordesktop";
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundle);
+    if (mode === "preflight" && Number(apps.count) === 0) return result("ready", "desktop_not_running");
+    if (Number(apps.count) !== 1 || apps.firstObject.bundleIdentifier.js !== bundle
+        || apps.firstObject.bundleURL.path.js !== "/Applications/Claude.app") return blocked("app_unverified");
+    const pid = apps.firstObject.processIdentifier;
+    const app = $.AXUIElementCreateApplication(pid);
+    const deadline = Date.now() + 10000;
+    if (mode === "preflight") {
+      const view = inspectClaudeWindow(app, deadline);
+      if (view.reason) return blocked(view.reason);
+      if (view.dialog) return blocked("dialog_present");
+      const reason = checkDraftText(view.controls);
+      return reason ? blocked(reason) : result("ready", "no_unsent_draft");
+    }
+    const allowTrust = mode === "trust";
+    let accepted;
+    do {
+      const draft = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      if (draft.reason) {
+        if (!["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
+        delay(0.2);
+        continue;
+      }
+      if (accepted && !$.CFEqual(accepted.window, draft.window)) return blocked("draft_changed");
+      if (accepted && draft.trust) {
+        if (!$.CFEqual(accepted.dialog, draft.dialog)) return blocked("dialog_present");
+        delay(0.2);
+        continue;
+      }
+      delay(0.15);
+      const current = inspectClaudeDraft(app, cwd, expected, deadline, allowTrust);
+      const keys = draft.trust ? ["window", "dialog", "path", "trust"] : ["window", "prompt", "send"];
+      if (current.reason || !keys.every(key => current[key] && $.CFEqual(draft[key], current[key]))
+          || $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== pid
+          || Date.now() >= deadline) return blocked("draft_changed");
+      if (current.trust) {
+        if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
+            || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
+        attempted = "trust_unconfirmed";
+        if ($.AXUIElementPerformAction(current.trust, "AXPress") !== 0) return result("uncertain", attempted);
+        attempted = null;
+        accepted = current;
+        delay(0.2);
+        continue;
+      }
+      if (readAttribute(current.send, "AXEnabled") !== true || readAttribute(current.prompt, "AXValue") !== expected) return blocked("draft_changed");
+      attempted = "send_unconfirmed";
+      if ($.AXUIElementPerformAction(current.send, "AXPress") !== 0) return result("uncertain", attempted);
+      return accepted ? JSON.stringify({ status: "submitted", reason: "handshake_invoked", trustConfirmed: true }) : result("submitted", "handshake_invoked");
+    } while (Date.now() < deadline);
+    return blocked("handshake_timeout");
+  } catch (_) {
+    return attempted ? result("uncertain", attempted) : blocked("accessibility_unavailable");
+  }
+}

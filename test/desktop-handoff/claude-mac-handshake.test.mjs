@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { it } from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const script = fileURLToPath(new URL("../../src/claude-desktop-handshake.mjs", import.meta.url));
+const program = new vm.Script(readFileSync(script, "utf8") + "\nrun(argv)");
+const cwd = "/tmp/Project One";
+const nonce = "52bb6b69-23a9-4e4a-89a6-ef8ebcb0fbb0";
+const handshake = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
+const bundle = "com.anthropic.claudefordesktop";
+
+function simulate(modify = () => {}, argv = [cwd, nonce]) {
+  const code = { AXRole: "AXRadioButton", AXTitle: "Code", AXValue: 1 };
+  const folder = { AXRole: "AXPopUpButton", AXDescription: "Folder: Project One" };
+  const local = { AXRole: "AXButton", AXTitle: "Runs on: Local" };
+  const prompt = { AXRole: "AXTextArea", AXDescription: "Prompt", AXEnabled: true, AXValue: handshake };
+  const send = { AXRole: "AXButton", AXTitle: "Send", AXEnabled: true };
+  const pane = { AXRole: "AXGroup", AXChildren: [folder, local, prompt, send] };
+  const web = { AXRole: "AXWebArea", AXChildren: [code, pane] };
+  const window = { AXRole: "AXWindow", AXMinimized: false, AXChildren: [web] };
+  const app = { AXWindows: [window] };
+  const process = { processIdentifier: 457, bundleIdentifier: { js: bundle }, bundleURL: { path: { js: "/Applications/Claude.app" } } };
+  const actions = [];
+  const state = { code, folder, local, prompt, send, pane, web, window, app, process, trusted: true, actionResult: () => 0 };
+  modify(state);
+  let time = 0;
+  const raw = program.runInNewContext({
+    argv, ObjC: { import() {}, bindFunction() {} }, Ref: () => [],
+    Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
+    $: {
+      AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
+      NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
+      NSWorkspace: { sharedWorkspace: { frontmostApplication: { processIdentifier: state.frontmost ?? process.processIdentifier } } },
+      AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
+      AXUIElementCopyAttributeValue(element, name, output) {
+        if (!(name in element)) return -25205;
+        output[0] = { js: element[name] };
+        return 0;
+      },
+      AXUIElementPerformAction(element, action) {
+        actions.push({ element, action });
+        return state.actionResult(element);
+      },
+    },
+  }, { timeout: 3000 });
+  for (const [index, action] of actions.entries()) {
+    assert.equal(action.element, state.trustButton && !index ? state.trustButton : send);
+    assert.equal(action.action, "AXPress");
+  }
+  assert.doesNotMatch(raw, /Project One|private|Codex Bridge/i);
+  return { ...JSON.parse(raw), actions: actions.length };
+}
+
+function workspaceDialog(state) {
+  state.directory = { AXRole: "AXStaticText", AXValue: cwd };
+  state.trustButton = { AXRole: "AXButton", AXTitle: "Trust workspace", AXEnabled: true };
+  state.cancel = { AXRole: "AXButton", AXTitle: "Cancel", AXEnabled: true };
+  state.dialog = {
+    AXRole: "AXGroup", AXSubrole: "AXApplicationDialog", AXTitle: "Trust this workspace?",
+    AXChildren: [state.directory, state.trustButton, state.cancel],
+  };
+  state.window.AXChildren = [state.dialog];
+  state.actionResult = element => {
+    if (element === state.trustButton) state.window.AXChildren = [state.web];
+    return 0;
+  };
+}
+
+it("preflights before opening a new draft without changing any user input or modal", () => {
+  const argv = [cwd, nonce, "preflight"];
+  const ready = { status: "ready", reason: "no_unsent_draft", actions: 0 };
+  assert.deepEqual(simulate(s => { s.appCount = "0"; }, argv), { ...ready, reason: "desktop_not_running" });
+  assert.deepEqual(simulate(s => { s.prompt.AXValue = ""; }, argv), ready);
+  assert.deepEqual(simulate(s => { s.web.AXChildren = [s.code]; }, argv), ready);
+  for (const change of [
+    workspaceDialog,
+    s => { s.trusted = false; },
+    s => { s.appCount = "2"; },
+    s => { s.window.AXMinimized = true; },
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.prompt.AXValue = " "; },
+    s => { delete s.prompt.AXValue; },
+    s => { s.prompt.AXDescription = "Message"; },
+  ]) {
+    const result = simulate(change, argv);
+    assert.equal(result.status, "blocked");
+    assert.equal(result.actions, 0);
+  }
+});
+
+it("only trusts one exact workspace dialog when requested and rechecks the resulting draft", () => {
+  const argv = [cwd, nonce, "trust"];
+  const expected = { status: "submitted", reason: "handshake_invoked", trustConfirmed: true, actions: 2 };
+  assert.deepEqual(simulate(workspaceDialog, argv), expected);
+  assert.deepEqual(simulate(s => {
+    workspaceDialog(s);
+    s.trustButton.AXEnabled = false;
+    s.onDelay = () => { s.trustButton.AXEnabled = true; };
+  }, argv), expected);
+  assert.deepEqual(simulate(s => {
+    workspaceDialog(s);
+    s.dialog.AXRole = "AXSheet";
+    delete s.dialog.AXTitle;
+    s.dialog.AXChildren.push({ AXRole: "AXStaticText", AXValue: "Trust this workspace?" });
+  }, argv), expected);
+  assert.deepEqual(simulate(undefined, argv), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+  assert.deepEqual(simulate(workspaceDialog), { status: "blocked", reason: "dialog_present", actions: 0 });
+  for (const change of [
+    s => { s.dialog.AXTitle = "Trust another workspace?"; },
+    s => { s.directory.AXValue = "/other/Project One"; },
+    s => { s.directory.AXValue = cwd + "/subdirectory"; },
+    s => { s.directory.AXValue = "Project One"; },
+    s => { s.dialog.AXChildren.push({ ...s.directory }); },
+    s => { s.dialog.AXChildren.push({ ...s.trustButton }); },
+    s => { s.dialog.AXChildren.pop(); },
+    s => { s.trustButton.AXEnabled = false; },
+    s => { s.trustButton.AXTitle = "Trust all"; },
+    s => { s.window.AXChildren.push({ ...s.dialog }); },
+    s => { s.window.AXChildren.push(s.dialog.AXChildren.shift()); },
+    s => { s.window.AXChildren.push(s.prompt); s.prompt.AXValue = "private"; },
+    s => { s.onDelay = () => { s.directory.AXValue = "/other/Project One"; }; },
+    s => { s.onDelay = () => { s.dialog.AXChildren[1] = { ...s.trustButton }; }; },
+  ]) {
+    const result = simulate(s => { workspaceDialog(s); change(s); }, argv);
+    assert.equal(result.status, "blocked", change.toString());
+    assert.equal(result.actions, 0, change.toString());
+  }
+  for (const change of [
+    s => { s.prompt.AXValue = "private"; },
+    s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.actionResult = () => 0; },
+    s => { s.actionResult = () => { s.app.AXWindows = [{ ...s.window, AXChildren: [s.web] }]; return 0; }; },
+  ]) {
+    const result = simulate(s => { workspaceDialog(s); change(s); }, argv);
+    assert.equal(result.status, "blocked", change.toString());
+    assert.equal(result.actions, 1, change.toString());
+  }
+  for (const action of [() => -25204, () => { throw new Error("private"); }]) {
+    assert.deepEqual(simulate(s => { workspaceDialog(s); s.actionResult = action; }, argv),
+      { status: "uncertain", reason: "trust_unconfirmed", actions: 1 });
+  }
+});
+
+it("only invokes the marked local Claude Code draft's own Send control once", () => {
+  const expected = { status: "submitted", reason: "handshake_invoked", actions: 1 };
+  assert.deepEqual(simulate(), expected);
+  assert.deepEqual(simulate(s => {
+    s.folder.AXHelp = cwd;
+    s.pane.AXChildren.push({ AXRole: "AXCheckBox", AXTitle: "Worktree", AXValue: 0 });
+    s.send.AXEnabled = false;
+    s.onDelay = () => { s.send.AXEnabled = true; };
+  }), expected);
+});
+
+it("refuses invalid input, ambiguous or changed controls and unverified apps", () => {
+  for (const args of [["relative", nonce], ["/tmp/../other", nonce], [cwd, "bad"], [cwd, nonce, "private"]]) {
+    assert.deepEqual(simulate(undefined, args), { status: "blocked", reason: "invalid_arguments", actions: 0 });
+  }
+  for (const change of [
+    s => { s.trusted = false; },
+    s => { s.process.bundleIdentifier.js += ".helper"; },
+    s => { s.process.bundleURL.path.js = "/tmp/Claude.app"; },
+    s => { s.frontmost = 77; },
+    s => { s.app.AXWindows.push({ ...s.window }); },
+    s => { s.window.AXMinimized = true; },
+    s => { s.window.AXChildren.push({ AXRole: "AXSheet" }); },
+    s => { s.web.AXChildren.push({ AXRole: "AXGroup", AXSubrole: "AXDialog" }); },
+    s => { s.code.AXValue = 0; },
+    s => { s.prompt.AXValue += " private"; },
+    s => { s.pane.AXChildren.push({ ...s.prompt }); },
+    s => { s.pane.AXChildren.push({ ...s.send }); },
+    s => { s.pane.AXChildren.push({ ...s.folder }); },
+    s => { s.pane.AXChildren.push({ AXRole: "AXCheckBox", AXTitle: "Worktree", AXValue: 1 }); },
+    s => { s.pane.AXChildren.push({ AXRole: "AXCheckBox", AXTitle: "Worktree", AXValue: 2, AXSelected: false }); },
+    s => { s.local.AXTitle = "Runs on: Cloud"; },
+    s => { s.folder.AXDescription = "Folder: Other"; },
+    s => { s.folder.AXHelp = "/elsewhere/Project One"; },
+    s => { s.send.AXEnabled = false; },
+    s => { s.web.AXChildren.push(s.pane.AXChildren.pop()); },
+    s => { s.onDelay = () => { s.prompt.AXValue = "private"; }; },
+    s => { s.onDelay = () => { s.pane.AXChildren[3] = { ...s.send }; }; },
+  ]) {
+    const result = simulate(change);
+    assert.equal(result.actions, 0, change.toString());
+    assert.equal(result.status, "blocked", change.toString());
+  }
+});
+
+it("does not press again after an uncertain macOS accessibility result", () => {
+  for (const action of [() => -25204, () => { throw new Error("private"); }]) {
+    assert.deepEqual(simulate(s => { s.actionResult = action; }), { status: "uncertain", reason: "send_unconfirmed", actions: 1 });
+  }
+});
+
+it("loads via native osascript without inspecting apps for invalid input", { skip: process.platform !== "darwin" }, () => {
+  const raw = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", script, cwd, "invalid"], { encoding: "utf8", timeout: 10000 });
+  assert.deepEqual(JSON.parse(raw), { status: "blocked", reason: "invalid_arguments" });
+});

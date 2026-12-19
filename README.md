@@ -41,7 +41,7 @@ npx -y @minhspark/codex-mcp-bridge@latest
 
 Run the command directly in an interactive terminal. It installs the package, applies Claude/Codex/Antigravity settings, and verifies the background relay. Windows installs into `%APPDATA%\npm` without administrator rights. Existing permissions, project grants, custom settings, and disabled services are preserved.
 
-For native handoffs, sign in to the Desktop apps and open the same saved project in Codex Desktop and Claude Desktop's **Code tab**. The shared Claude chat connector is a separate local app-server route.
+For native handoffs on Windows and macOS, sign in to both Desktop apps. Send from your project in Codex Desktop or Claude Desktop's **Code tab**. The receiving conversation and folder can be created on the first send. Starting a Claude conversation on macOS requires Accessibility permission. The shared Claude chat connector uses a separate local app-server route.
 
 Setup supplies a missing Codex CLI. Install and authenticate Claude Code and `agy` separately for their workers; CLI authentication is separate from Desktop sign-in.
 
@@ -99,12 +99,14 @@ Confirm a reply on each route used. Saved configuration alone does not verify li
 
 ## Use
 
-- **Claude → Codex:** “Send this review to my Codex task in this project and wait for its reply.”
-- **Codex → Claude:** “Send this result to my Claude Desktop Code session in this project.”
+- **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
+- **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
 - **Background work:** “Send this task to a Claude worker in this project.”
 - **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send a brief to a session in the mapped project. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
-Native handoffs preserve the actual sender and destination permissions. Antigravity App replies stay in their App conversation; independent workers return separate delivery receipts.
+Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
+
+Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 
 Continue unfinished work in its original conversation. If delivery times out or is uncertain, inspect the original receipt before sending again. [Daily handoffs](docs/daily-handoffs.md)
 

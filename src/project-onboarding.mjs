@@ -102,14 +102,14 @@ const joinDetail = (...parts) => parts.filter(Boolean).join(" ");
 
 const LIVE_CHECKS = {
   "claude-code": {
-    senderDestination: "Each native Codex Desktop delivery separately requires the verified Claude sender and the destination to share a directory or registered Git repository. A project grant or allowed root does not replace this. Check codex_bridge_status with this cwd in the calling session.",
-    creationTarget: "Creating a new Codex Desktop task separately requires exactly one saved local project at this exact directory. Check codex_bridge_status with this cwd.",
+    senderDestination: "Each native Codex Desktop delivery separately requires the verified Claude sender and the destination to share a directory or registered Git repository, or use a subdirectory of the sender's non-Git project. A project grant or allowed root does not replace this. Check codex_bridge_status with this cwd in the calling session.",
+    creationTarget: "Desktop preparation can create, trust and register a missing local directory within the verified project. Creation verifies exactly one saved local project at the exact directory before sending.",
     existingTasks: "Sending to an existing task does not need this match.",
     pinnedExistingTasks: "In this hardened deployment, every native operation on an existing task needs the same match for that task's directory.",
   },
   codex: {
     senderDestination: "Each Claude delivery separately verifies the Codex sender, the recipient session, its permission class and the accounts. A project grant does not replace these checks. Check claude_bridge_status in the calling task.",
-    creationTarget: "The bridge does not create Claude sessions. The user opens a new session in Claude Desktop; this inspection does not open or check one.",
+    creationTarget: "For first contact, send_to_claude_session with target auto or new can prepare the directory and start a verified Claude Desktop session. This inspection does not open or check one.",
   },
 };
 

@@ -9,21 +9,59 @@ component uploads an entire local project. For initial installation see
 Workspace trust, project authorization and host tool permission are separate.
 Inspect the actual caller and destination with the status/onboarding tools.
 Seeing a tool in a list is not proof that it can send. Claude-to-Codex delivery
-also requires both tasks to belong to the same directory or registered Git
-repository, even when two unrelated projects are both authorized.
+also requires the sender and recipient to belong to the same project, even
+when two unrelated projects are both authorized.
 
-## Establish one collaboration conversation
+## First send
 
-The bridge does not create Claude conversations. It delivers only through the
-direct relay to a running session, and it never opens or prefills the Claude
-Desktop composer or presses Send. The user opens the conversation with the plus
-button next to its project in the Code sidebar.
+Sign in to both Desktop apps on Windows or macOS. For new work the bridge can start an installed Desktop app. Codex needs a responding native relay and Claude needs an accessible Code window.
+Start from the sending project's conversation. The recipient can be new.
+Use the exact absolute local folder for the work. With `prepareProject: true`
+(the default), the bridge can create missing folders inside the sender's
+verified project and save trust for the exact destination. It respects
+[existing permissions and refusals](project-onboarding.md#automatic-desktop-preparation).
+Set `prepareProject: false` to skip folder creation, trust changes and automatic
+project or session setup.
 
-Wait for project/branch selection to finish. First request only the actual cwd,
-session identity, Git root if applicable, and Remote Control state. Compare
-`list_claude_sessions` with the native task ID, CLI session ID, account and cwd.
-Pin `expectedCwd` and `expectedTaskId` before dispatching production work.
-Reuse this verified parent for subsequent handoffs.
+### Claude to Codex
+
+Call `start_codex_thread` with `cwd`, `prompt` and a fresh `requestId` UUID
+for independent work. Use `delegate_to_codex` with the same fields to wait
+for a reply. If the project is absent from Codex Desktop, the bridge opens
+the directory and waits for one exact local match in Desktop's project list
+before sending. It never adds a linked Git worktree as a project. Continue
+unfinished work with `send_to_codex_thread` and the original `threadId`.
+
+### Codex to Claude
+
+Call `send_to_claude_session` with `message` and `expectedCwd`. Choose the
+target according to the work.
+
+| Intent | Target | What happens |
+| --- | --- | --- |
+| Use the project's current conversation, or start one if needed | `target: "auto"` without `expectedTaskId` | Use the only running Code session in that exact folder. Start one if none is running. Multiple matches require an explicit choice. |
+| Start independent work | `target: "new"` without `expectedTaskId` | A new Code conversation starts even if another session is running there. |
+| Continue a specific task | `target: "auto"` with `expectedTaskId` | Only the selected task is eligible, including for queued delivery. |
+
+For a new conversation, the bridge automatically submits a one-time handshake
+asking Claude to reply `READY`. On macOS this requires Accessibility permission.
+The bridge verifies the reply, account, task, process and exact path before
+sending the work through the relay. The work message stays out of the URL
+and composer. A blocked handshake withholds the message.
+
+For session creation, supply a fresh UUID in the optional `requestId` field.
+If the handshake is pending or creation is uncertain, repeat the original
+call from the same sending task with the same ID, target, message and directory.
+This checks the original creation and can finish delivery after verification.
+Once a `msgId` is available, use `read_claude_delivery` with that ID.
+An ordinary send to an existing session has its own receipt. Never change
+the creation ID to retry uncertain work.
+
+## Continue an existing Claude task
+
+Use `list_claude_sessions` to verify the account, directory, task title,
+native task ID and session ID. Pin `expectedCwd` and `expectedTaskId` for
+follow-ups. The bridge never creates a replacement for a pinned task.
 
 If a saved Claude project's directory has moved, discovery reports a separate
 `relocatedProjects` candidate when the old directory is missing and the workspace
@@ -31,21 +69,19 @@ resolver finds one writable replacement authorized by the shared project policy.
 Revoked original paths, revoked targets, ambiguous replacements and existing old
 directories do not qualify. Hardened deployments do not remap projects.
 
-The candidate tells the user where to open a new Code conversation. It cannot
-resume the old task or authorize a live session: the new native task, account,
-process and actual cwd must still match before delivery.
+The candidate identifies a possible new folder. It cannot resume the old task
+or authorize a live session. The new native task, account, process and actual
+cwd must still match before delivery.
 Discovery does not rewrite Claude metadata, create grants or clear revocations.
 
-Use `send_to_claude_session` with a verified live task for every handoff. Without
-a running session in the project it returns `CLAUDE_SESSION_NOT_READY` with
-`sent: false`, for `target: "auto"` and for an exact identity; ask the user to open
-the session in Claude Desktop, then retry with `target: "auto"`. The exception is
-`target: "auto"` with the exact `expectedTaskId` when the recipient's
-`crossSessionInbound` is `accept`: the message is queued and delivered when the
-session next opens, so do not resend it. See
-[queued delivery](../REFERENCE.md#queued-delivery-to-a-dormant-session). An exact identity
-that no longer matches while another session runs in that project returns
-`CLAUDE_SESSION_NOT_FOUND`, and nothing is redirected to that other session.
+If the pinned task is dormant, `target: "auto"` with the exact `expectedTaskId`
+can return `status: "queued"` and `sent: false` when the recipient's
+`crossSessionInbound` is `accept` and queueing is enabled. Keep the `queueId`
+and [check the queue](../REFERENCE.md#queued-delivery-to-a-dormant-session).
+The message waits for the same task to open. Do not resend it.
+`CLAUDE_SESSION_NOT_READY` with `sent: false` means the requested endpoint
+is unavailable and the message was not queued. Reconnect that task before
+retrying. For `CLAUDE_SESSION_NOT_FOUND`, verify the exact identity again.
 
 Peer messages include the bridge's advertised name through Claude's supported
 `from-name` envelope field. Claude determines the native wording and verifies

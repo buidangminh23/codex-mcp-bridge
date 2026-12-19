@@ -98,7 +98,7 @@ function sameProject(left, right) {
   return sameBinding(left, right) || sameBinding(left.repository, right.repository);
 }
 
-export function captureProjectScope(senderCwd, recipientCwd) {
+function captureScope(senderCwd, recipientCwd, desktop) {
   let sender;
   let recipient;
   try {
@@ -110,14 +110,28 @@ export function captureProjectScope(senderCwd, recipientCwd) {
     throw error;
   }
   if (!sameProject(sender, recipient)) {
-    const error = new Error(`Project mismatch: the calling Claude task works in "${sender.path}", but the Codex destination works in "${recipient.path}". Select a task in the sender's project. No message was sent.`);
+    const relative = path.relative(sender.path, recipient.path);
+    if (desktop && !sender.repository && !recipient.repository &&
+        !samePath(sender.path, path.parse(sender.path).root) && !samePath(sender.path, fs.realpathSync.native(os.homedir())) &&
+        relative && !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`)) {
+      return { sender, recipient, desktopChild: true };
+    }
+    const error = new Error(`Project mismatch: the sending task works in "${sender.path}", but the destination works in "${recipient.path}". Select a task in the sender's project. No message was sent.`);
     error.code = "PROJECT_SCOPE_MISMATCH";
     throw error;
   }
   return { sender, recipient };
 }
 
-export function recheckProjectScope(expected, current = captureProjectScope(expected.sender.input, expected.recipient.input)) {
+export function captureProjectScope(senderCwd, recipientCwd) {
+  return captureScope(senderCwd, recipientCwd, false);
+}
+
+export function captureDesktopProjectScope(senderCwd, recipientCwd) {
+  return captureScope(senderCwd, recipientCwd, true);
+}
+
+export function recheckProjectScope(expected, current = captureScope(expected.sender.input, expected.recipient.input, expected.desktopChild === true)) {
   for (const side of ["sender", "recipient"]) {
     if (!sameBinding(expected[side], current[side]) ||
         Boolean(expected[side].repository) !== Boolean(current[side].repository) ||

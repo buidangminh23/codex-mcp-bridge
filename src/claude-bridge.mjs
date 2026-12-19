@@ -11,6 +11,7 @@ import { exitForVersionRequest } from "./cli-version.mjs";
 import { desktopTasksConfigured, NativeDesktopRelay, desktopTaskSocketPath, accountRelaySocketPath } from "./native-relay.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
 import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
+import { prepareClaudeDesktopStart } from "./claude-desktop-start.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, preflightFailure, withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { resolveCodexSenderContext } from "./codex-sender-context.mjs";
@@ -30,12 +31,13 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.7.16";
+const VERSION = "2.8.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
 const EXISTING_SESSION_ROUTING = "For an already-open Claude Code conversation, call list_claude_sessions with the intended expectedCwd, verify the returned title, cwd, sessionId and native taskId, then call send_to_claude_session with that exact session identity and expectedTaskId. Use read_claude_transcript when conversation context needs verification; no visual UI verification is required for a verified live session. ";
-const NO_UI_DELIVERY_FALLBACK = "Do not use Computer Use, browser automation, OS scripting, clipboard paste, or clicks and typing in Claude to select or deliver to an existing conversation. Never open an app or an old, new, empty or failed chat to load a relay. If bridge tools are unavailable or session, account, scope or permission checks block sending, report the exact unavailable tool or blocked reason and use bridge diagnostics; never fall back to submitting the prompt through the UI. Include the Bridge diagnostic block when reporting errors. ";
+const FIRST_CONTACT = "In Desktop mode, target auto with an exact expectedCwd and no expectedTaskId starts a new session when no live project endpoint exists. For independent new work use target new. Retain a fresh requestId UUID across retries. The bridge can create and trust the project directory, then open a visible Claude Code draft and submit only a random handshake. It sends work over the peer channel after the exact account, directory, task, session and READY reply match. Set prepareProject false to disable preparation. ";
+const NO_UI_DELIVERY_FALLBACK = "Do not use Computer Use, browser automation, OS scripting, clipboard paste, or clicks and typing in Claude to select or deliver to an existing conversation. Never open an app or an old, new, empty or failed chat to load a relay outside the bridge. If bridge tools are unavailable or session, account, scope or permission checks block sending, report the exact unavailable tool or blocked reason and use bridge diagnostics and never fall back to submitting the prompt through the UI. Include the Bridge diagnostic block when reporting errors. ";
 
 const log = (msg) => process.stderr.write(`[claude-bridge] ${msg}\n`);
 
@@ -122,6 +124,20 @@ function readReceipt(msgId) {
   return receipt ? { ...receipt, forwarding: replyForwarder.read(msgId) ?? receipt.forwardingError ?? null } : null;
 }
 
+function priorDesktopStart(previous, accounts) {
+  assertAccountIdentity(accounts);
+  const live = readReceipt(previous.msgId);
+  if (live && (live.sessionId !== previous.sessionId || live.taskId !== previous.taskId)) {
+    throw new Error("The saved message receipt does not match the original Claude Desktop request. Inspect that task before any follow-up.");
+  }
+  const outcome = live ? null : readTranscriptOutcome(previous.sessionId, previous.cwd, previous.msgId);
+  const reply = live?.reply ?? outcome?.reply?.text;
+  const status = live?.status ?? (reply ? "reply_received" : "delivery_unconfirmed");
+  const receipt = { ...previous, duplicate: true, status, ...(reply ? { reply } : {}) };
+  assertAccountIdentity(accounts);
+  return { ...textResult(`Existing Claude Desktop request in ${previous.cwd} (session ${previous.sessionId}, task ${previous.taskId}). No second message was sent.\nMessage id: ${previous.msgId}\nStatus: ${status}${reply ? "\n\n" + reply : "\nInspect read_claude_delivery before any follow-up."}`), structuredContent: { receipt } };
+}
+
 const queuedDeliveries = createQueuedDeliveryStore({ log });
 
 const queueBlockedByRoots = () => rootPolicy.enabled && rootPolicy.mode !== "project-policy";
@@ -172,7 +188,7 @@ const failure = (err) => withBridgeDiagnostic({
     : err?.preflight ? { structuredContent: { preflight: err.preflight } } : {}),
 }, err, { component: "claude-bridge" });
 
-const missingDesktopSession = "CLAUDE_SESSION_NOT_READY: No live Claude Desktop session with a native Code endpoint matches the intended task. Inspect claude_bridge_status. Silent cold-start is unavailable; do not open or create chats to load the relay or launch a replacement CLI session. Ask the user to open the session in Claude Desktop, then retry with target auto.";
+const missingDesktopSession = "CLAUDE_SESSION_NOT_READY: No live Claude Desktop session has a verified endpoint for the intended task. For first contact use target auto with expectedCwd and no task pin. To continue a particular dormant task, keep its expectedTaskId. If it cannot be queued, open the session in Claude Desktop and retry with target auto.";
 
 function formatSessionRow(s) {
   const started = s.startedAt ? new Date(s.startedAt).toISOString().replace("T", " ").slice(0, 16) : "?";
@@ -287,7 +303,8 @@ const server = new McpServer(
       NO_UI_DELIVERY_FALLBACK +
       "The host's current MCP turn metadata identifies the sender; unknown or stale permission context blocks sending. " +
       "Accounts and live session identities are rediscovered on every call. Use target auto with the exact expectedCwd to select the current account's only matching Desktop task; specify expectedTaskId when multiple tasks exist. " +
-      "list_claude_sessions includes saved tasks, but a saved task is not proof of a live receiving endpoint. target auto with expectedTaskId rediscovers only the exact task without opening an app or chat; an already-live session is sent directly without opening a composer. With the exact expectedTaskId and a recipient crossSessionInbound setting of accept, a dormant task returns status queued with sent false and the bridge in that session delivers it when the user next opens the session; do not resend. Otherwise a dormant task returns CLAUDE_SESSION_NOT_READY with sent false. There is no supported silent cold-start API. The bridge never creates a Claude session and never prefills the Desktop composer or presses Send: the user opens the session in Claude Desktop, then retry with target auto. " +
+      FIRST_CONTACT +
+      "A saved task is not proof of a live endpoint. target auto with expectedTaskId rediscovers only the exact task without opening an app or chat. An already-live session is sent directly without opening a composer. An exact dormant task with crossSessionInbound accept returns status queued with sent false and receives the message when it next opens. Otherwise a pinned dormant task returns CLAUDE_SESSION_NOT_READY with sent false. Never replace a pinned task. " +
       "The sender class follows the verified approval policy; automated review flags are reported but never change it. " +
       "A Desktop recipient whose settings refuse or hold inbound messages, or whose task metadata shows a different permission class without an explicit accept, is refused before sending, because Claude Desktop cannot show the approval dialog. " +
       "Never launch a CLI session or an external app-server as a substitute for an existing Desktop task. A receipt confirms a reply, not visual verification in the app. " +
@@ -382,14 +399,16 @@ registerTool(
       "Send a message to a running Claude Code session's peer transport and wait for its reply. " +
       EXISTING_SESSION_ROUTING +
       NO_UI_DELIVERY_FALLBACK +
-      "This tool only delivers to a running session; it never creates one. target new is refused with CLAUDE_SESSION_CREATION_REMOVED and sent false: the user opens the session in Claude Desktop, then retry with target auto. " +
+      FIRST_CONTACT +
       "A socket write alone does not confirm that Claude received the message. Set waitSec to 0 to send without confirmation. " +
       "Every send to a running session is refused while earlier messages to that session still await replies, including waitSec 0; " +
       "wait for those replies and read_claude_inbox before trying again. Desktop-only mode refuses CLI or unknown " +
       "entrypoints, partial names, ambiguous targets, and a missing or mismatched expectedCwd or expectedTaskId before sending. Use target auto and expectedCwd for automatic current-account discovery; expectedTaskId is optional only when auto finds exactly one matching task. " +
-      "target auto rediscovers the exact native endpoint without opening an app or chat. With target auto, the exact expectedTaskId and a recipient crossSessionInbound setting of accept, a dormant task returns status queued with sent false; it is delivered when the user next opens the session, expires after 7 days, and must not be resent. Inspect it with read_claude_delivery. Otherwise, with no running session in expectedCwd, target auto or an exact identity returns CLAUDE_SESSION_NOT_READY and sent false; there is no supported silent cold-start API. An exact identity that no longer matches while another session runs in that project returns CLAUDE_SESSION_NOT_FOUND; reinspect it. Report the diagnostic and ask the user to open the session in Claude Desktop instead of trying to load a relay through a chat. The sender's current permissions are verified per call; it never substitutes another task.",
+      "An exact identity or expectedTaskId never creates a replacement session. With target auto, expectedTaskId and crossSessionInbound accept, a dormant task returns status queued with sent false. Delivery waits for that session to reopen and expires after 7 days. Inspect read_claude_delivery and do not resend.",
     inputSchema: {
-      target: z.string().describe("Use auto for current-account discovery in expectedCwd, or an exact session identity"),
+      target: z.string().describe("Use auto for discovery and first contact, new for independent Desktop work, or an exact session identity to continue a task."),
+      prepareProject: z.boolean().optional().describe("For unpinned auto or new on Desktop, prepare and trust the exact directory and start Claude if needed (default true). Set false to require a live endpoint."),
+      requestId: z.string().uuid().optional().describe("Stable UUID for new Desktop session creation. Reuse it with the same message and path after a timeout. Use a fresh UUID for independent work."),
       message: z.string().describe(`The message text to deliver. ${PROMPT_FIELD_HINT}`),
       expectedCwd: z.string().optional().describe("Exact absolute project directory independently verified by the caller; required in Desktop-only mode"),
       expectedTaskId: z.string().optional().describe("Exact native Claude Desktop task ID from list_claude_sessions; verify its returned title and cwd, using read_claude_transcript for context when needed. No UI interaction is required."),
@@ -408,15 +427,32 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ target, message, waitSec, expectedCwd, expectedTaskId }, extra) => {
+  async ({ target, message, waitSec, expectedCwd, expectedTaskId, requestId, prepareProject = true }, extra) => {
     try {
-      if (String(target).trim().toLowerCase() === "new") throw preflightFailure("CLAUDE_SESSION_CREATION_REMOVED", "The bridge no longer creates Claude sessions; target new was removed in 2.0.0. Nothing was opened. Ask the user to open the session in Claude Desktop, then retry with target auto.");
+      const mayStart = desktopOnly && prepareProject && !queueBlockedByRoots() && expectedTaskId === undefined && ["auto", "new"].includes(target);
+      if (target.trim().toLowerCase() === "new" && !mayStart) throw preflightFailure("CLAUDE_DESKTOP_START_UNAVAILABLE", "Use exact lowercase target new in Desktop mode without expectedTaskId. Pinned tasks, disabled preparation and legacy routes cannot create a session.");
+      if (!message.trim()) throw preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Supply a nonempty message.");
       runtime.assertCurrent();
       const accounts = desktopOnly ? readBridgeAccounts() : null;
       const selectedAccounts = desktopOnly ? requireBridgeAccounts(accounts) : null;
+      let started = null;
+      let originalSender;
+      if (mayStart && (expectedCwd || target === "new")) {
+        originalSender = await assertSender(extra?._meta);
+        started = await prepareClaudeDesktopStart({
+          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy,
+          verifyCurrent() { runtime.assertCurrent(); assertAccountIdentity(selectedAccounts); },
+          async verifySender() {
+            if (JSON.stringify(await assertSender(extra?._meta)) !== JSON.stringify(originalSender)) {
+              throw preflightFailure("CODEX_SENDER_CONTEXT_CHANGED", "The active sender changed during Claude Desktop preparation.");
+            }
+          },
+        });
+        if (started?.duplicate) return priorDesktopStart(started.duplicate, selectedAccounts);
+      }
       let recoverySender = null;
       let recoveryBindings = null;
-      const resolved = desktopOnly ? await recoverClaudeDesktopSession({ target, expectedCwd, expectedTaskId,
+      const resolved = started ?? (desktopOnly ? await recoverClaudeDesktopSession({ target, expectedCwd, expectedTaskId,
         sessions: listClaudeSessions().filter((entry) => entry.pid !== process.pid), account: accounts.claude,
         readContext: (entry, account) => readClaudeDesktopContext(entry, { account }),
       }, {
@@ -437,19 +473,20 @@ registerTool(
         const queued = await queueDormantDelivery(error, { message, expectedCwd, sender: recoverySender, bindings: recoveryBindings, accounts, meta: extra?._meta });
         if (queued) return { queued };
         throw error;
-      }) : { session: findClaudeSession(target, { desktopOnly }) };
+      }) : { session: findClaudeSession(target, { desktopOnly }) });
       if (resolved.queued) return resolved.queued;
       const found = resolved.session;
       if (!found) return textResult(desktopOnly ? missingDesktopSession : `No live Claude session matches "${target}".`, true);
       const session = desktopOnly ? { ...found, inbound: readClaudeInboundPolicy(found.cwd) } : withDesktopContext(found);
       assertSessionRoot(session);
-      const selectedTaskId = target === "auto" ? session.desktop?.taskId : expectedTaskId;
+      const selectedTaskId = target === "auto" || started ? session.desktop?.taskId : expectedTaskId;
       if (desktopOnly || expectedCwd !== undefined) assertClaudeSessionCwd(session, expectedCwd);
       if (desktopOnly) {
         assertDesktopTask(session, selectedTaskId);
         assertClaudeSessionProcess(session);
       }
       const sender = desktopOnly ? await assertSender(extra?._meta) : null;
+      if (originalSender && JSON.stringify(sender) !== JSON.stringify(originalSender)) throw preflightFailure("CODEX_SENDER_CONTEXT_CHANGED", "The sending turn changed during Desktop preparation.");
       const scopeBindings = rootPolicy.enabled ? {
         sender: rootPolicy.capture(sender?.cwd, "Codex sender working directory"),
         recipient: rootPolicy.capture(session.cwd, "Claude recipient working directory"),
@@ -466,8 +503,10 @@ registerTool(
         ...(sender ? { permissionMode: sender.mode, replyThreadId: sender.threadId, senderReview: sender.review, senderApprovalPolicy: sender.approvalPolicy } : {}),
         ...(desktop ? { recipient: { permissionMode: session.desktop.permissionMode ?? null, permissionClass: session.desktop.permissionClass ?? null, inboundPolicy: session.inbound?.value ?? null } } : {}),
         ...(scopeBindings ? { scopeBindings } : {}),
+        ...(started ? { onPrepared: started.onPrepared } : {}),
         beforeSend: async () => {
           runtime.assertCurrent();
+          started?.assertReady();
           if (desktopOnly) assertAccountIdentity(selectedAccounts);
           const current = findClaudeSession(session.sessionId ?? String(session.pid), { desktopOnly });
           const destinationUnchanged = desktopOnly
@@ -493,12 +532,14 @@ registerTool(
             }
             assertRecipientClass(refreshed, active);
             assertAccountIdentity(selectedAccounts);
+            started?.assertReady();
           }
         },
         ...(desktop ? { transcriptSession: session } : {}),
       });
       const status = reply ? "reply_received" : delivery?.status ?? (wait === 0 ? "sent_unconfirmed" : "reply_timeout");
       const receipt = { status, msgId, target: session.name ?? String(session.pid), sessionId: session.sessionId, cwd: session.cwd, entrypoint: session.entrypoint, waitSec: wait,
+        ...started?.info,
         ...(delivery?.status === "interrupted" ? { pending: false, outcome: "unknown", waitEnded: true,
           taskCancelled: false, retrySafe: false, nextAction: "inspect_existing_task_then_follow_up",
           reason: delivery.reason, interruption: { reasonCode: delivery.reasonCode, source: delivery.source,
@@ -734,7 +775,7 @@ registerTool(
       ];
       const state = runtime.status();
       lines.push(`runtime pid:   ${state.pid}`, `loaded source: ${state.revision}`, `disk source:   ${state.diskRevision ?? "unreadable"}`, `runtime state: ${state.current ? "current" : `STALE - ${state.reason}; reconnect this MCP server in the existing task`}`);
-      const readiness = { receivingEndpoints: eligible.length, silentColdStartSupported: false, recoveryOpensChats: false, scope: "discovered-sessions-only", ready: state.current && !projectPolicy?.error && eligible.length > 0 };
+      const readiness = { receivingEndpoints: eligible.length, silentColdStartSupported: false, visibleProjectStartSupported: desktopOnly && !queueBlockedByRoots() && ["win32", "darwin"].includes(process.platform), recoveryOpensChats: false, scope: "discovered-sessions-only", ready: state.current && !projectPolicy?.error && eligible.length > 0 };
       const output = { ...textResult(lines.join("\n"), !state.current || Boolean(projectPolicy?.error)), structuredContent: { readiness, runtime: state, accounts: { claude: publicAccountState(accounts.claude), codex: publicAccountState(accounts.codex) }, discovery, replyForwarding: visibleForwarding, ...(projectPolicy ? { projectPolicy } : {}), ...(sender ? { sender } : {}) } };
       return eligible.length ? output : withBridgeDiagnostic(output, new Error(missingDesktopSession), { component: "claude-bridge", operation: "claude_bridge_status", code: "CLAUDE_SESSION_NOT_READY", readOnly: true });
     } catch (err) {

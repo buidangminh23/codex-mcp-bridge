@@ -42,20 +42,10 @@ function validateReceipt(key, receipt) {
   return receipt;
 }
 
-export class DesktopTaskReceipts {
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-task-receipts") } = {}) {
+export class DesktopReceiptStore {
+  constructor(directory, validate) {
     this.directory = path.resolve(directory);
-  }
-
-  key({ cwd, prompt, name, requestId }) {
-    if (!nonemptyString(cwd) || !path.isAbsolute(cwd) || typeof prompt !== "string" || (name !== undefined && typeof name !== "string")) {
-      throw new Error("Desktop task receipts require an absolute validated cwd, a prompt string, and an optional name string.");
-    }
-    if (requestId !== undefined && (typeof requestId !== "string" || !REQUEST_ID.test(requestId))) {
-      throw new Error("Desktop task creation requestId must be a stable UUID; use a fresh UUID only for independent new work.");
-    }
-    const promptHash = digest(prompt);
-    return { key: receiptKey({ cwd, name, promptHash, requestId }), promptHash, ...(requestId ? { requestId: requestId.toLowerCase() } : {}) };
+    this.validate = validate;
   }
 
   async ensureDirectory(create = false) {
@@ -93,7 +83,7 @@ export class DesktopTaskReceipts {
       const after = await handle.stat({ bigint: true });
       const current = await fs.lstat(file, { bigint: true });
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(opened, after) || !matches(after, current)) throw unsafeReceipt(key);
-      return validateReceipt(key, JSON.parse(data.toString("utf8")));
+      return this.validate(key, JSON.parse(data.toString("utf8")));
     } catch (err) {
       if (err.code === "ENOENT" && !handle) return null;
       throw unsafeReceipt(key, err);
@@ -104,7 +94,7 @@ export class DesktopTaskReceipts {
 
   async write(key, receipt) {
     assertKey(key);
-    validateReceipt(key, receipt);
+    this.validate(key, receipt);
     await this.ensureDirectory(true);
     await this.read(key);
     const temporary = path.join(this.directory, `${key}.${randomUUID()}.tmp`);
@@ -162,5 +152,22 @@ export class DesktopTaskReceipts {
         await handle.close();
       }
     }
+  }
+}
+
+export class DesktopTaskReceipts extends DesktopReceiptStore {
+  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-task-receipts") } = {}) {
+    super(directory, validateReceipt);
+  }
+
+  key({ cwd, prompt, name, requestId }) {
+    if (!nonemptyString(cwd) || !path.isAbsolute(cwd) || typeof prompt !== "string" || (name !== undefined && typeof name !== "string")) {
+      throw new Error("Desktop task receipts require an absolute validated cwd, a prompt string, and an optional name string.");
+    }
+    if (requestId !== undefined && (typeof requestId !== "string" || !REQUEST_ID.test(requestId))) {
+      throw new Error("Desktop task creation requestId must be a stable UUID; use a fresh UUID only for independent new work.");
+    }
+    const promptHash = digest(prompt);
+    return { key: receiptKey({ cwd, name, promptHash, requestId }), promptHash, ...(requestId ? { requestId: requestId.toLowerCase() } : {}) };
   }
 }

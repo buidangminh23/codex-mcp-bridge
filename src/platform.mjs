@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -539,21 +539,93 @@ export function isDesktopAppServerRunning() {
 
 const CODEX_DESKTOP_EXE_WINDOWS = /^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
 
+function windowsDesktopExecutables(executablePaths) {
+  const paths = new Map();
+  for (const line of String(executablePaths ?? "").split(/\r?\n/)) {
+    const executable = line.trim().replaceAll("/", "\\");
+    if (CODEX_DESKTOP_EXE_WINDOWS.test(executable)) paths.set(executable.toLowerCase(), executable);
+  }
+  return [...paths.values()];
+}
+
 export function codexDesktopListed(executablePaths) {
-  return String(executablePaths ?? "").split(/\r?\n/)
-    .some((line) => line.trim() && CODEX_DESKTOP_EXE_WINDOWS.test(path.win32.normalize(line.trim())));
+  return windowsDesktopExecutables(executablePaths).length > 0;
+}
+
+async function runningWindowsDesktops(run, timeout) {
+  const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout });
+  return windowsDesktopExecutables(stdout);
 }
 
 export async function isCodexDesktopRunning({ platform = process.platform, run = execFileAsync, macos = isDesktopAppServerRunning } = {}) {
   if (platform === "darwin") return macos();
   if (platform !== "win32") return false;
   try {
-    const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout: 5000 });
-    return codexDesktopListed(stdout);
+    return (await runningWindowsDesktops(run, 5000)).length > 0;
   } catch {
     return false;
   }
+}
+
+async function startDesktopProcess(executable) {
+  await new Promise((resolve, reject) => {
+    const child = spawn(executable, [], { detached: true, windowsHide: true, shell: false, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
+}
+
+export async function startCodexDesktopIfClosed({
+  platform = process.platform, run = execFileAsync, launch = startDesktopProcess,
+  installed = hasCodexDesktopApp, running = isDesktopAppServerRunning, beforeStart,
+} = {}) {
+  if (platform === "win32") {
+    if ((await runningWindowsDesktops(run, 4000)).length) return false;
+    const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "Get-AppxPackage -Name OpenAI.Codex | Where-Object { $_.PublisherId -ceq '2p2nqsd0c76g0' -and $_.Status -eq 'Ok' } | ForEach-Object { Join-Path $_.InstallLocation 'app\\ChatGPT.exe' }"],
+    { windowsHide: true, timeout: 4000 });
+    const paths = windowsDesktopExecutables(stdout);
+    if (paths.length !== 1) return false;
+    await beforeStart();
+    await launch(paths[0]);
+    return true;
+  }
+  if (platform !== "darwin" || !installed() || running()) return false;
+  await beforeStart();
+  await run("/usr/bin/open", ["-a", CODEX_DESKTOP_APP_MACOS], { shell: false, timeout: 4000 });
+  return true;
+}
+
+export async function openCodexDesktopProject(cwd, {
+  platform = process.platform, run = execFileAsync, macos = () => hasCodexDesktopApp() && isDesktopAppServerRunning(),
+  timeoutMs = 10000, beforeOpen,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (limit) => {
+    const ms = deadline - Date.now();
+    if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error("The Codex Desktop project opening deadline elapsed");
+    return Math.min(limit, ms);
+  };
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd) || path.resolve(cwd) !== cwd || cwd.trim() !== cwd || /[\u0000-\u001f]/.test(cwd)
+      || path.parse(cwd).root === cwd || (platform === "win32" && /^[\\/]{2}/.test(cwd))) {
+    throw new Error("Codex Desktop requires an exact local project directory");
+  }
+  let executable, args;
+  if (platform === "win32") {
+    const running = await runningWindowsDesktops(run, remaining(5000));
+    if (running.length !== 1) throw new Error("A single running packaged Codex Desktop installation is required to open a project");
+    executable = running[0];
+    args = ["--open-project", cwd];
+  } else if (platform === "darwin" && macos()) {
+    executable = "/usr/bin/open";
+    args = ["-a", CODEX_DESKTOP_APP_MACOS, cwd];
+  } else {
+    throw new Error("Opening a project requires a running Codex Desktop app on Windows or macOS");
+  }
+  await beforeOpen?.();
+  if (path.relative(cwd, realpathSync.native(cwd)) !== "" || !statSync(cwd).isDirectory()) throw new Error("The Codex Desktop project path changed before opening");
+  await run(executable, args, { windowsHide: true, shell: false, timeout: remaining(10000) });
 }
 
 /**

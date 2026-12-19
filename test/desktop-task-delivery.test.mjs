@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,7 +13,7 @@ import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
 import { captureCodexRolloutWatermark } from "../src/codex-native-response.mjs";
 import { createProjectScope, editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
 
-function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrite, accountContext, senderContext, captureResponse, readResponse, inspectResponse, resolveResponse, securityFactory } = {}) {
+function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrite, accountContext, senderContext, captureResponse, readResponse, inspectResponse, resolveResponse, securityFactory, openProject } = {}) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "desktop-receipt-delivery-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const cwd = path.join(directory, "project");
@@ -48,9 +49,210 @@ function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrit
     throw new Error(`Unexpected operation ${operation}`);
   } };
   const receipts = new DesktopTaskReceipts({ directory: path.join(directory, "receipts") });
-  const createDelivery = () => new DesktopTaskDelivery({ relay, security: securityFactory?.(cwd) ?? security, now, sleep, beforeRequest, accountContext, senderContext, captureResponse, readResponse, inspectResponse, resolveResponse, receipts: new DesktopTaskReceipts({ directory: receipts.directory }) });
+  const createDelivery = () => new DesktopTaskDelivery({ relay, security: securityFactory?.(cwd) ?? security, now, sleep, beforeRequest, accountContext, senderContext, captureResponse, readResponse, inspectResponse, resolveResponse, openProject, receipts: new DesktopTaskReceipts({ directory: receipts.directory }) });
   return { directory, cwd, calls, registered, receipts, createDelivery, delivery: createDelivery(), setState(nextStatus, nextTurn) { status = nextStatus; turnStatus = nextTurn; } };
 }
+
+describe("Desktop project registration on first handoff", () => {
+  const accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
+  const project = (cwd) => ({ projectId: "project", projectKind: "local", hostId: "local", path: cwd });
+  const absent = ({ operation }) => operation === "list_projects" ? { projects: [] } : undefined;
+  function pending(t, options = {}) {
+    const f = fixture(t, {
+      accountContext: () => accounts,
+      senderContext: () => ({ status: "verified", cwd: f.cwd }),
+      beforeRequest() {},
+      openProject: () => assert.fail("Must not open the project"),
+      dispatch: absent,
+      ...options,
+    });
+    return f;
+  }
+
+  it("opens only the selected directory, then sends once to the verified local ID after registration", async (t) => {
+    let time = 0, opened = 0;
+    const phases = [];
+    const f = pending(t, {
+      now: () => time, sleep: async (ms) => { time += ms; },
+      senderContext: () => ({ status: "verified", cwd: f.directory }),
+      beforeRequest({ operation, args, phase }) {
+        if (operation !== "open_project") return;
+        assert.deepEqual(args, { cwd: f.cwd });
+        phases.push(phase);
+      },
+      async openProject(cwd, options) {
+        assert.equal(cwd, f.cwd);
+        assert.deepEqual(Object.keys(options).sort(), ["beforeOpen", "timeoutMs"]);
+        assert.equal(options.timeoutMs, 9000);
+        await options.beforeOpen();
+        opened++;
+      },
+      dispatch({ operation, cwd }) {
+        if (operation === "list_projects" && (!opened || time < 500)) return { projects: [{ ...project(path.dirname(cwd)), projectId: "parent" }] };
+        if (operation === "create_thread") assert.ok(time >= 500);
+      },
+    });
+    const args = { cwd: f.cwd, prompt: "Private task brief", requestId: randomUUID(), deadline: 9000 };
+    const result = await f.delivery.create(args);
+    assert.equal(result.projectId, "project");
+    assert.equal(result.cwd, f.cwd);
+    assert.deepEqual(phases, ["write", "launch"]);
+    assert.equal((await f.createDelivery().create(args)).threadId, result.threadId);
+    assert.equal(opened, 1);
+    assert.deepEqual(f.calls.filter(call => call.operation === "create_thread").map(call => call.args), [
+      { prompt: args.prompt, title: undefined, target: { type: "project", projectId: "project", environment: { type: "local" } } },
+    ]);
+  });
+
+  it("uses an already registered project and skips registration when another caller just added it", async (t) => {
+    for (const race of [false, true]) {
+      let queries = 0;
+      const f = pending(t, { dispatch({ operation }) {
+        if (operation === "list_projects" && race && queries++ === 0) return { projects: [] };
+      } });
+      assert.equal((await f.delivery.create({ cwd: f.cwd, prompt: "Task" })).projectId, "project");
+    }
+  });
+
+  it("uses the primary folder of a multi-root project and refuses secondary or conflicting roots", async (t) => {
+    for (const mode of ["primary", "secondary", "conflict"]) {
+      const f = pending(t, { dispatch({ operation, cwd }) {
+        if (operation !== "list_projects") return;
+        const other = path.dirname(cwd);
+        const rootPaths = mode === "primary" ? [cwd, other] : [other, cwd];
+        return { projects: [{ ...project(mode === "secondary" ? other : cwd), rootPaths }] };
+      } });
+      const task = f.delivery.create({ cwd: f.cwd, prompt: "Task" });
+      if (mode === "primary") assert.equal((await task).projectId, "project");
+      else await assert.rejects(task, /primary root/);
+      assert.equal(f.calls.filter(call => call.operation === "create_thread").length, mode === "primary" ? 1 : 0);
+    }
+  });
+
+  it("serializes registration across independent local bridge processes sharing a receipt directory", async (t) => {
+    const launched = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let opens = 0, visible = false;
+    const f = pending(t, {
+      async openProject() {
+        opens++;
+        launched.resolve();
+        await release.promise;
+      },
+      sleep: async () => { visible = true; release.resolve(); },
+      dispatch: args => visible ? undefined : absent(args),
+    });
+    const first = f.delivery.create({ cwd: f.cwd, prompt: "One" });
+    await launched.promise;
+    const second = f.createDelivery().create({ cwd: f.cwd, prompt: "Two" });
+    const results = await Promise.all([first, second]);
+    assert.equal(opens, 1);
+    assert.equal(new Set(results.map(result => result.threadId)).size, 2);
+    assert.equal(f.calls.filter(call => call.operation === "create_thread").length, 2);
+  });
+
+  it("does not open on revoked policy, pinned roots, opt-out, missing authorization or ineligible projects", async (t) => {
+    for (const mode of ["pinned", "disabled", "no-sender", "no-account", "ambiguous", "remote", "missing-id", "revoked"]) {
+      const f = pending(t, {
+        ...(mode === "no-sender" ? { senderContext: undefined } : {}),
+        ...(mode === "no-account" ? { accountContext: undefined } : {}),
+        securityFactory(cwd) {
+          if (mode === "pinned") return new BridgeSecurityPolicy({ CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_THREAD_POLICY: "roots",
+            CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_ALLOWED_ROOTS: cwd });
+          if (mode === "revoked") {
+            const file = path.join(path.dirname(cwd), "policy.json");
+            updateProjectPolicy(file, policy => editProjectGrant(policy, "allow-project", cwd));
+            return new BridgeSecurityPolicy({ CODEX_BRIDGE_PROJECT_POLICY: file });
+          }
+        },
+        beforeRequest({ operation }) {
+          if (mode === "revoked" && operation === "open_project") {
+            updateProjectPolicy(path.join(f.directory, "policy.json"), policy => editProjectGrant(policy, "revoke", f.cwd));
+          }
+        },
+        dispatch({ operation, cwd }) {
+          if (operation !== "list_projects") return;
+          const item = project(cwd);
+          if (mode === "ambiguous") return { projects: [item, { ...item, projectId: "copy" }] };
+          if (mode === "remote") return { projects: [{ ...item, hostId: "remote" }] };
+          if (mode === "missing-id") return { projects: [{ ...item, projectId: " " }] };
+          return { projects: [] };
+        },
+      });
+      await assert.rejects(f.delivery.create({ cwd: f.cwd, prompt: "Task", prepareProject: mode !== "disabled" }),
+        mode === "revoked" ? /revoked/i : { code: "DESKTOP_PROJECT_UNMATCHED" });
+      assert.equal(f.calls.some(call => call.operation === "create_thread"), false);
+    }
+  });
+
+  it("refuses to register a linked worktree", async (t) => {
+    const f = pending(t);
+    const main = path.join(f.directory, "main");
+    const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+      "-c", "core.hooksPath=", ...args], { cwd: f.directory, windowsHide: true, stdio: "pipe", timeout: 30000,
+      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))) });
+    git("init", "--quiet", main);
+    git("-C", main, "commit", "--quiet", "--allow-empty", "-m", "Initial");
+    git("-C", main, "worktree", "add", "--quiet", "--detach", f.cwd, "HEAD");
+    await assert.rejects(f.delivery.create({ cwd: f.cwd, prompt: "Task" }), /linked Git worktree/);
+  });
+
+  it("withholds the brief if the account, sender, directory or project listing changes", async (t) => {
+    for (const mode of ["account", "sender", "directory", "invalid-list", "ambiguous", "late-duplicate", "late-replacement"]) {
+      let opening = false, creating = false;
+      const currentAccounts = { ...accounts };
+      const f = pending(t, {
+        accountContext: () => currentAccounts,
+        senderContext: () => ({ status: "verified", cwd: mode === "sender" && opening ? f.directory : f.cwd }),
+        async openProject(cwd, { beforeOpen }) {
+          opening = true;
+          if (mode === "account") currentAccounts.claude = "c".repeat(64);
+          if (mode === "directory") { fs.renameSync(cwd, cwd + "-old"); fs.mkdirSync(cwd); }
+          await beforeOpen();
+        },
+        beforeWrite({ operation }) { if (operation === "create_thread") creating = true; },
+        dispatch({ operation, cwd }) {
+          if (operation !== "list_projects") return;
+          if (!opening) return { projects: [] };
+          if (mode === "invalid-list") return {};
+          if (mode === "late-replacement" && creating) return { projects: [
+            { ...project(cwd), rootPaths: [path.dirname(cwd)] }, { ...project(cwd), projectId: "new" },
+          ] };
+          if (mode === "ambiguous" || creating) return { projects: [project(cwd), { ...project(cwd), projectId: "duplicate" }] };
+        },
+      });
+      await assert.rejects(f.delivery.create({ cwd: f.cwd, prompt: "Task" }), /account changed|project.*changed|no project list|multiple codex/i);
+      assert.equal(f.calls.some(call => call.operation === "create_thread"), false);
+    }
+  });
+
+  it("respects one registration deadline and never dispatches to an unconfirmed directory", async (t) => {
+    let time = 0, opens = 0;
+    const f = pending(t, { now: () => time, sleep: async ms => { time += ms; }, openProject() { opens++; } });
+    const args = { cwd: f.cwd, prompt: "Task", deadline: 755 };
+    await assert.rejects(f.delivery.create(args), { code: "DESKTOP_PROJECT_UNCONFIRMED", sent: false });
+    assert.equal(time, 755);
+    assert.equal(opens, 1);
+    assert.equal(await f.receipts.read(f.receipts.key(args).key), null);
+    assert.ok(f.calls.every(call => call.operation === "list_projects" && call.options.timeoutMs > 0));
+  });
+
+  it("never opens a replacement project after a known or uncertain creation", async (t) => {
+    for (const lost of [false, true]) {
+      let unavailable = false;
+      const f = pending(t, { dispatch({ operation }) {
+        if (operation === "create_thread" && lost) throw new Error("Lost acknowledgement");
+        if (operation === "list_projects" && unavailable) return { projects: [] };
+      } });
+      const args = { cwd: f.cwd, prompt: "Task", requestId: randomUUID() };
+      if (lost) await assert.rejects(f.delivery.create(args), /Lost acknowledgement/);
+      else await f.delivery.create(args);
+      unavailable = true;
+      await assert.rejects(f.createDelivery().create(args), /receipt|project|uncertain/i);
+      assert.equal(f.calls.filter(call => call.operation === "create_thread").length, 1);
+    }
+  });
+});
 
 describe("Desktop creation receipts and deadlines", () => {
   for (const nativeStatus of ["inProgress", "failed", "interrupted"]) it(`keeps unavailable observation separate from native task status: ${nativeStatus}`, async (t) => {

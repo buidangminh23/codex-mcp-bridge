@@ -2,11 +2,12 @@ import { NativeDesktopRelay, accountRelaySocketPath, desktopTaskSocketPath, desk
 import { runTurn } from "./turn.mjs";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { DesktopTaskReceipts } from "./desktop-task-receipts.mjs";
 import { captureCodexRolloutWatermark, inspectCodexNativeTurn, readCodexNativeTurnResponse, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
-import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
+import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
+import { repositoryBinding } from "./project-policy.mjs";
 import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -57,32 +58,42 @@ function sameAccountContext(expected, current) {
     typeof expected[provider] === "string" && expected[provider] === current[provider]));
 }
 
-const PROJECT_REJECTION_TEXT = { kind: "its project kind is not local", host: "its host is not local", metadata: "its project ID is missing" };
+const PROJECT_REJECTION_TEXT = {
+  kind: "its project kind is not local",
+  host: "its host is not local",
+  metadata: "its project ID is missing",
+  roots: "its saved path and primary root do not both match the selected directory",
+};
 
 const projectRejections = (project) => [
   project.projectKind !== "local" && "kind",
   project.hostId !== "local" && "host",
-  !project.projectId && "metadata",
+  (typeof project.projectId !== "string" || !project.projectId.trim()) && "metadata",
 ].filter(Boolean);
 
 export function classifyDesktopProject(projects, cwd, { canonicalize = realpathSync.native, paths = path } = {}) {
   const requested = canonicalize(cwd);
+  const resolveSaved = (value, remote = false) => {
+    if (typeof value !== "string" || !paths.isAbsolute(value)) return null;
+    try { return canonicalize(value); }
+    catch { return remote ? value : null; }
+  };
+  const matches = (value) => value !== null && paths.relative(requested, value) === "";
   const eligible = [];
   const rejected = new Set();
   let uncomparable = 0;
   for (const project of projects) {
     const remote = (project?.projectKind && project.projectKind !== "local") || (project?.hostId && project.hostId !== "local");
-    let saved = null;
-    if (typeof project?.path === "string" && project.path) {
-      try { saved = canonicalize(project.path); }
-      catch { saved = remote ? project.path : null; }
-    }
-    if (saved === null) {
-      if (!remote) uncomparable += 1;
+    const saved = resolveSaved(project?.path, remote);
+    const roots = project?.rootPaths;
+    const matchesRoot = (root) => matches(root === project.path ? saved : resolveSaved(root));
+    if (!matches(saved)) {
+      if (!remote && saved === null) uncomparable += 1;
+      if (!remote && Array.isArray(roots) && roots.some(matchesRoot)) rejected.add("roots");
       continue;
     }
-    if (paths.relative(requested, saved) !== "") continue;
     const reasons = projectRejections(project);
+    if (!remote && roots != null && (!Array.isArray(roots) || (roots.length && !matchesRoot(roots[0])))) reasons.push("roots");
     if (reasons.length) reasons.forEach((reason) => rejected.add(reason));
     else eligible.push(project);
   }
@@ -108,7 +119,10 @@ export function savedProjectStatus(projects, cwd, options) {
 }
 
 export function matchDesktopProject(projects, cwd, options) {
-  const match = classifyDesktopProject(projects, cwd, options);
+  return requireDesktopProject(classifyDesktopProject(projects, cwd, options), cwd);
+}
+
+function requireDesktopProject(match, cwd) {
   if (match.status === "matched") return match.project;
   throw Object.assign(new Error(match.status === "ambiguous"
     ? `Multiple Codex Desktop projects match ${cwd}; keep one saved project for this directory before delegating.`
@@ -122,7 +136,7 @@ function relayUnreachable(error) {
 }
 
 export class DesktopTaskDelivery {
-  constructor({ relay = new NativeDesktopRelay({ socketPath: desktopTaskSocketPath(), accountSocketPath: accountRelaySocketPath() }), security, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now, receipts = new DesktopTaskReceipts(), beforeRequest, accountContext, senderContext, captureResponse = captureCodexRolloutWatermark, readResponse = readCodexNativeTurnResponse, inspectResponse = inspectCodexNativeTurn, resolveResponse = readResponse === readCodexNativeTurnResponse ? resolveCodexNativeDispatchResponse : null, wakeRelay = null } = {}) {
+  constructor({ relay = new NativeDesktopRelay({ socketPath: desktopTaskSocketPath(), accountSocketPath: accountRelaySocketPath() }), security, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now, receipts = new DesktopTaskReceipts(), beforeRequest, accountContext, senderContext, captureResponse = captureCodexRolloutWatermark, readResponse = readCodexNativeTurnResponse, inspectResponse = inspectCodexNativeTurn, resolveResponse = readResponse === readCodexNativeTurnResponse ? resolveCodexNativeDispatchResponse : null, wakeRelay = null, openProject = null } = {}) {
     this.relay = relay;
     this.security = security;
     this.sleep = sleep;
@@ -136,6 +150,7 @@ export class DesktopTaskDelivery {
     this.inspectResponse = inspectResponse;
     this.resolveResponse = resolveResponse;
     this.wakeRelay = wakeRelay;
+    this.openProject = openProject;
     this.threadOperations = new Map();
   }
 
@@ -144,16 +159,17 @@ export class DesktopTaskDelivery {
   senderProjectScope(cwd) {
     if (!this.senderContext) return null;
     const sender = requireClaudeSenderContext(this.senderContext());
-    return captureProjectScope(sender.cwd, cwd);
+    return captureDesktopProjectScope(sender.cwd, cwd);
   }
 
   async mutationProjectScope(operation, args, { deadline } = {}) {
     if (!this.senderContext) return null;
     if (operation === "create_thread") {
       const listed = await this.request("list_projects", {}, { deadline });
-      const projects = listed?.projects?.filter((project) => project.projectId === args.target?.projectId && project.projectKind === "local" && project.hostId === "local");
+      const projects = listed?.projects?.filter((project) => project?.projectId === args.target?.projectId && project.projectKind === "local" && project.hostId === "local");
       if (projects?.length !== 1) throw new Error("Desktop did not confirm the destination project before creation");
       this.security.assertCwd(projects[0].path);
+      if (matchDesktopProject(listed.projects, projects[0].path) !== projects[0]) throw new Error("The Desktop target project changed before creation");
       return this.senderProjectScope(projects[0].path);
     }
     if (!["send_message_to_thread", "set_thread_title", "navigate_to_codex_page"].includes(operation)) return null;
@@ -343,7 +359,64 @@ export class DesktopTaskDelivery {
     return { projectId: project.projectId, projectName: project.label, projectAssignmentStatus: "verified" };
   }
 
-  async create({ cwd, prompt, name, dedupeName = name, requestId, model, effort, onAccepted, onPrepared, deadline = this.now() + DESKTOP_TOOL_BUDGET_MS }) {
+  async #creationProject(cwd, { prepareProject, deadline, accountContext, projectScope, scopeBinding }) {
+    const read = async () => {
+      const listed = await this.request("list_projects", {}, { deadline });
+      if (!Array.isArray(listed?.projects)) throw new Error("Codex Desktop returned no project list; no task was created.");
+      return classifyDesktopProject(listed.projects, cwd);
+    };
+    const initial = await read();
+    const pinned = this.security.hardenedRoots?.enabled && !scopeBinding;
+    if (initial.status !== "absent" || !prepareProject || !this.openProject || pinned || isFilesystemRoot(cwd)
+        || !projectScope || !accountContext || !this.beforeRequest) return requireDesktopProject(initial, cwd);
+
+    const guard = () => {
+      if (this.now() >= deadline) throw new Error("The response deadline elapsed before Desktop project registration. No prompt was sent.");
+      if (!sameAccountContext(accountContext, this.accountContext())) throw new Error("The Desktop account changed during project registration. No prompt was sent.");
+      if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
+      else this.security.assertCwd(cwd);
+      recheckProjectScope(projectScope, this.senderProjectScope(projectScope.recipient.input));
+    };
+    const current = async () => {
+      const match = await read();
+      guard();
+      return match.status === "absent" ? null : requireDesktopProject(match, cwd);
+    };
+    const waitForProject = async () => {
+      for (let attempt = 0; attempt < 24 && this.now() < deadline; attempt++) {
+        const project = await current();
+        if (project) return project;
+        if (attempt < 23) await this.sleep(Math.min(500, Math.max(0, deadline - this.now())));
+      }
+      throw Object.assign(new Error("Codex Desktop did not confirm the exact local project after opening the directory. No prompt was sent."), { code: "DESKTOP_PROJECT_UNCONFIRMED", sent: false });
+    };
+    const key = createHash("sha256").update("open-project\0").update(process.platform === "win32" ? cwd.toLowerCase() : cwd).digest("hex");
+    let acquired = false;
+    try {
+      return await this.receipts.withLock(key, async () => {
+        acquired = true;
+        const existing = await current();
+        if (existing) return existing;
+        const repo = repositoryBinding(cwd, { strict: true });
+        if (repo && repo.primary.identity !== repo.top.identity) throw new Error("The bridge will not add a linked Git worktree as a Desktop project. No prompt was sent.");
+        await this.beforeRequest({ operation: "open_project", args: { cwd }, phase: "write" });
+        guard();
+        await this.openProject(cwd, {
+          timeoutMs: deadline - this.now(),
+          beforeOpen: async () => {
+            await this.beforeRequest({ operation: "open_project", args: { cwd }, phase: "launch" });
+            guard();
+          },
+        });
+        return waitForProject();
+      });
+    } catch (error) {
+      if (acquired || error.cause?.code !== "EEXIST") throw error;
+      return waitForProject();
+    }
+  }
+
+  async create({ cwd, prompt, name, dedupeName = name, requestId, model, effort, onAccepted, onPrepared, prepareProject = true, deadline = this.now() + DESKTOP_TOOL_BUDGET_MS }) {
     this.security.assertCwd(cwd);
     const projectScope = this.senderProjectScope(cwd);
     cwd = realpathSync.native(cwd);
@@ -351,14 +424,14 @@ export class DesktopTaskDelivery {
     const scopeBinding = this.security.hardenedRoots?.mode === "project-policy" ? this.security.hardenedRoots.capture(cwd) : undefined;
     dedupeName = dedupeName?.normalize("NFC").trim().replace(/\s+/g, " ") || undefined;
     const identity = this.receipts.key({ cwd, prompt, name: dedupeName, requestId });
-    const accountContext = this.accountContext?.();
+    const accounts = this.accountContext?.();
+    const accountContext = accounts && { ...accounts };
     if (this.accountContext && !accountContext) throw new Error("Desktop creation requires the original verified account context.");
     const options = { cwd, promptHash: identity.promptHash, deadline, accountContext, includeReplyReceipt: Boolean(onAccepted || onPrepared) };
     const reused = await this.reuseReceipt(await this.receipts.read(identity.key), options);
     if (reused) return reused;
-    const listed = await this.request("list_projects", {}, { deadline });
-    if (!Array.isArray(listed?.projects)) throw new Error("Codex Desktop returned no project list; no task was created.");
-    const project = matchDesktopProject(listed.projects, cwd);
+    if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
+    const project = await this.#creationProject(cwd, { prepareProject, deadline, accountContext, projectScope, scopeBinding });
     return this.receipts.withLock(identity.key, async () => {
       const existing = await this.reuseReceipt(await this.receipts.read(identity.key), options);
       if (existing) return existing;

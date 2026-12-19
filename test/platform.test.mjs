@@ -13,6 +13,8 @@ import {
   codexDesktopListed,
   codexThreadUrl,
   isCodexDesktopRunning,
+  openCodexDesktopProject,
+  startCodexDesktopIfClosed,
   openThreadInCodexApp,
   isWritableDir,
   launchAgentPath,
@@ -92,6 +94,92 @@ describe("Codex Desktop links on Windows", () => {
     assert.equal(await isCodexDesktopRunning({ platform: "win32", env: {}, run: async () => { throw new Error("powershell missing"); } }), false);
     assert.equal(await isCodexDesktopRunning({ platform: "linux", run: async () => assert.fail("must not probe") }), false);
     assert.equal(await isCodexDesktopRunning({ platform: "darwin", macos: () => true }), true);
+  });
+
+  it("starts only the single packaged app after rechecking the caller when the native endpoint is down", async () => {
+    const calls = [];
+    const options = { platform: "win32", async run(file, args) {
+      if (args.at(-1).includes("Get-Process")) return { stdout: "" };
+      assert.match(args.at(-1), /Get-AppxPackage -Name OpenAI\.Codex/);
+      return { stdout: desktop };
+    }, async beforeStart() { calls.push("checked"); }, async launch(file) { calls.push(file); } };
+    assert.equal(await startCodexDesktopIfClosed(options), true);
+    assert.deepEqual(calls, ["checked", desktop]);
+    assert.equal(await startCodexDesktopIfClosed({ ...options, run: async () => ({ stdout: desktop }) }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...options, run: async () => ({ stdout: "C:\\Other\\ChatGPT.exe" }) }), false);
+    await assert.rejects(startCodexDesktopIfClosed({ ...options, beforeStart: () => { throw new Error("revoked"); } }), /revoked/);
+    assert.deepEqual(calls, ["checked", desktop]);
+  });
+
+  it("starts the installed macOS app without a prompt or a project argument", async () => {
+    const calls = [];
+    const opts = { platform: "darwin", installed: () => true, running: () => false,
+      beforeStart: () => calls.push("checked"), run: (file, args) => calls.push([file, args]) };
+    assert.equal(await startCodexDesktopIfClosed(opts), true);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, running: () => true }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, installed: () => false }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, platform: "linux" }), false);
+    assert.deepEqual(calls, ["checked", ["/usr/bin/open", ["-a", "/Applications/ChatGPT.app"]]]);
+  });
+
+  it("passes the selected project as one literal argument to a verified running Windows Desktop", async () => {
+    const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(sandbox, "A & B $(label) ' ")));
+    const calls = [];
+    let checked = false;
+    await openCodexDesktopProject(cwd, {
+      platform: "win32", timeoutMs: 4321,
+      beforeOpen() { assert.equal(calls.length, 1); checked = true; },
+      async run(...args) {
+        calls.push(args);
+        if (calls.length === 1) return { stdout: `C:\\Unrelated\\ChatGPT.exe\r\n${desktop}\r\n${desktop}\r\n` };
+        assert.equal(checked, true);
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.match(calls[0][0], /WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
+    assert.ok(!calls[0][1].join(" ").includes(cwd));
+    assert.equal(calls[1][0], desktop);
+    assert.deepEqual(calls[1][1], ["--open-project", cwd]);
+    assert.equal(calls[1][2].shell, false);
+    for (const [, , options] of calls) {
+      assert.ok(options.timeout > 0 && options.timeout <= 4321);
+      assert.equal(options.windowsHide, true);
+    }
+  });
+
+  it("never launches an unverified, ambiguous or stale Windows Desktop destination", async () => {
+    const cwd = fs.realpathSync.native(sandbox);
+    for (const stdout of ["", "C:\\Other\\ChatGPT.exe", `${desktop}\n${desktop.replace("x64", "arm64")}`]) {
+      let calls = 0;
+      await assert.rejects(openCodexDesktopProject(cwd, {
+        platform: "win32", run: async () => { calls++; return { stdout }; },
+      }), /single running packaged/);
+      assert.equal(calls, 1);
+    }
+    let called = 0;
+    const run = async () => { called++; return { stdout: desktop }; };
+    await assert.rejects(openCodexDesktopProject(cwd, {
+      platform: "win32", run, beforeOpen: () => { throw new Error("Sender changed"); },
+    }), /Sender changed/);
+    await assert.rejects(openCodexDesktopProject(cwd, { platform: "win32", run, timeoutMs: 0 }), /deadline/);
+    for (const target of ["", ".", path.parse(cwd).root, cwd + path.sep + "..", cwd + "\n", cwd + " "]) {
+      await assert.rejects(openCodexDesktopProject(target, { platform: "win32", run }), /exact local project/);
+    }
+    assert.equal(called, 1);
+  });
+
+  it("targets the running macOS Desktop application explicitly and refuses unsupported hosts", async () => {
+    const cwd = fs.realpathSync.native(sandbox);
+    const calls = [];
+    const run = async (...args) => { calls.push(args); };
+    await openCodexDesktopProject(cwd, { platform: "darwin", macos: () => true, run });
+    assert.equal(calls[0][0], "/usr/bin/open");
+    assert.deepEqual(calls[0][1], ["-a", "/Applications/ChatGPT.app", cwd]);
+    assert.equal(calls[0][2].shell, false);
+    for (const platform of ["darwin", "linux"]) {
+      await assert.rejects(openCodexDesktopProject(cwd, { platform, macos: () => false, run }), /running Codex Desktop/);
+    }
+    assert.equal(calls.length, 1);
   });
 });
 

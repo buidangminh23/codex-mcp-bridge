@@ -136,6 +136,18 @@ describe("Claude Desktop handshake", () => {
     assert.equal(state.opened.length, 1);
   });
 
+  it("preserves a Desktop trust confirmation across a delayed READY and a new sending turn", async t => {
+    const { start, state, connect, args } = fixture(t);
+    state.launch = () => ({ status: "submitted", trustConfirmed: true });
+    await assert.rejects(start({}, { trust: () => ({ changed: false }) }), { code: "CLAUDE_DESKTOP_HANDSHAKE_PENDING" });
+    connect(state.opened[0]);
+    const retry = await start({ sender: { ...args.sender, turnId: randomUUID() } });
+    assert.equal(retry.info.workspaceTrustUpdated, true);
+    await retry.onPrepared(randomUUID());
+    assert.equal((await start()).duplicate.workspaceTrustUpdated, true);
+    assert.equal(state.opened.length, 1);
+  });
+
   it("records a Desktop trust confirmation even when the parent Git repository was already trusted", async t => {
     const { start, state, connect } = fixture(t);
     state.launch = input => { connect(input); return { status: "submitted", trustConfirmed: true }; };

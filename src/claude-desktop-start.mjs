@@ -118,9 +118,18 @@ export async function prepareClaudeDesktopStart({
         state: "pending", startedAt: now(), created: Boolean(workspace.created || prior?.created), trusted: Boolean(result.changed || prior?.trusted) };
       await receipts.write(key, record);
       const launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(prior ? { resume: true } : {}) });
-      record.trusted ||= launch.trustConfirmed === true;
-      if (launch.status === "blocked") {
-        await receipts.write(key, { ...record, state: "blocked" });
+      const blocked = launch.status === "blocked";
+      if (blocked || (!record.trusted && launch.trustConfirmed === true)) {
+        await receipts.withLock(key, async () => {
+          const current = await receipts.read(key);
+          if (current?.state !== "pending" || current.nonce !== record.nonce || current.binding !== binding || current.identity !== workspace.identity) {
+            throw new Error("The Claude Desktop request was already reserved or changed. Inspect its original receipt.");
+          }
+          record = { ...current, state: blocked ? "blocked" : "pending", trusted: current.trusted || launch.trustConfirmed === true };
+          await receipts.write(key, record);
+        });
+      }
+      if (blocked) {
         throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_BLOCKED", "Claude Desktop could not submit the new project handshake (" + launch.reason + "). The work message was withheld.");
       }
       return true;
@@ -158,7 +167,7 @@ export async function prepareClaudeDesktopStart({
             throw new Error("The Claude Desktop request was already reserved or changed. Inspect its original receipt.");
           }
           assertReady();
-          await receipts.write(key, { ...record, state: "reserved", msgId, sessionId: session.sessionId, taskId: session.desktop.taskId });
+          await receipts.write(key, { ...record, trusted: record.trusted || current.trusted, state: "reserved", msgId, sessionId: session.sessionId, taskId: session.desktop.taskId });
         }),
       };
     }

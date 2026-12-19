@@ -311,7 +311,7 @@ export function readTranscript(sessionId, cwd, limit = 10) {
     }
     const role = entry?.message?.role;
     if (role !== "user" && role !== "assistant") continue;
-    if (entry.isMeta || entry.isSidechain) continue;
+    if (entry.isMeta || entry.isSidechain || entry.type === "api-request-blob") continue;
     const content = entry?.message?.content;
     const text = Array.isArray(content)
       ? content

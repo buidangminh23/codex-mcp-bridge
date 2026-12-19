@@ -1,0 +1,57 @@
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { windowsPowerShell } from "./platform.mjs";
+
+const runFile = promisify(execFile);
+const helper = extension => fileURLToPath(new URL("./claude-desktop-handshake." + extension, import.meta.url));
+const noncePattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+export function handshakeText(nonce) {
+  if (typeof nonce !== "string" || !noncePattern.test(nonce)) throw new Error("Invalid Desktop handshake id.");
+  return "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
+}
+
+export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, { platform = process.platform, run = runFile } = {}) {
+  const marker = handshakeText(nonce);
+  const windows = platform === "win32";
+  if (!windows && platform !== "darwin") return { status: "blocked", reason: "desktop_platform_unsupported" };
+  if (!(windows ? path.win32 : path.posix).isAbsolute(cwd) || /[\x00-\x1f]/.test(cwd)) throw new Error("Invalid Claude project directory.");
+  const call = async (file, args, timeout = 16000) => {
+    const { stdout } = await run(file, args, { windowsHide: true, shell: false, timeout, maxBuffer: 4096, encoding: "utf8" });
+    const result = JSON.parse(stdout);
+    if (typeof result?.reason !== "string" || !/^[a-z_]{1,80}$/.test(result.reason) || !["ready", "opened", "submitted", "uncertain", "blocked"].includes(result.status)) {
+      throw new Error("Unrecognized Desktop handshake result.");
+    }
+    return result;
+  };
+  let submit, windowId;
+  if (windows) {
+    const args = ["-NoProfile", "-NonInteractive", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), "-Action"];
+    const shell = windowsPowerShell();
+    await verify();
+    const opened = await call(shell, [...args, "Open", ...(resume ? ["-ResumeDraft"] : [])]);
+    if (opened.status === "blocked") return opened;
+    if (opened.status !== "opened" || !Number.isSafeInteger(opened.windowId) || opened.windowId <= 0) throw new Error("Claude Desktop window could not be verified.");
+    windowId = opened.windowId;
+    submit = () => call(shell, [...args, "Submit", "-WindowId", String(opened.windowId), "-TrustWorkspace"]);
+  } else {
+    const args = ["-l", "JavaScript", helper("cjs"), cwd, nonce];
+    await verify();
+    const ready = await call("/usr/bin/osascript", [...args, "preflight"]);
+    if (ready.status === "blocked") return ready;
+    if (ready.status !== "ready") throw new Error("Claude Desktop preflight was not confirmed.");
+    await verify();
+    const link = "claude://code/new?q=" + encodeURIComponent(marker) + "&folder=" + encodeURIComponent(cwd);
+    await run("/usr/bin/open", ["-a", "/Applications/Claude.app", link], { shell: false, timeout: 8000, maxBuffer: 4096 });
+    submit = () => call("/usr/bin/osascript", [...args, "trust"]);
+  }
+  await verify();
+  try {
+    const result = await submit();
+    if (windows && result.status === "submitted" && result.windowId !== windowId) return { status: "uncertain", reason: "desktop_window_changed" };
+    if (["submitted", "blocked", "uncertain"].includes(result.status)) return result;
+  } catch {}
+  return { status: "uncertain", reason: "handshake_result_unavailable" };
+}

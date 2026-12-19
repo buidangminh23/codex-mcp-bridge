@@ -429,7 +429,7 @@ describe("Claude Desktop account switching", () => {
       };
       const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: bridgeEnv, stderr: "ignore" });
       await client.connect(transport);
-      const send = (target = "auto", expectedTaskId) => client.callTool({ name: "send_to_claude_session", arguments: { target, message: "Account routing test", expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
+      const send = (target = "auto", expectedTaskId, prepareProject) => client.callTool({ name: "send_to_claude_session", arguments: { target, prepareProject, message: "Account routing test", expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
       for (const index of [0, 1, 0]) {
         const destination = destinations[index];
         activate(destination);
@@ -462,7 +462,7 @@ describe("Claude Desktop account switching", () => {
       assert.equal(received.length, 4);
       assert.equal(new Set(received.map((message) => message.msgId)).size, 4);
       for (const destination of destinations) fs.rmSync(path.join(registry, destination.accountId + ".json"));
-      for (const notRunning of [await send(), await send(destinations[0].sessionId, destinations[0].taskId)]) {
+      for (const notRunning of [await send("auto", undefined, false), await send(destinations[0].sessionId, destinations[0].taskId)]) {
         assert.equal(notRunning.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", notRunning.content?.[0]?.text);
         assert.equal(notRunning.structuredContent.preflight.sent, false);
         assert.match(notRunning.content[0].text, OPEN_SESSION_TEXT);
@@ -472,7 +472,7 @@ describe("Claude Desktop account switching", () => {
       assert.match(idleStatus.structuredContent.diagnostic.reason, OPEN_SESSION_TEXT);
       assert.equal(received.length, 4);
       fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ crossSessionInbound: "accept" }));
-      const noTask = await send();
+      const noTask = await send("auto", undefined, false);
       assert.equal(noTask.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", noTask.content?.[0]?.text);
       const queued = await send("auto", destinations[0].taskId);
       assert.equal(queued.isError, undefined, queued.content?.[0]?.text);
@@ -516,8 +516,8 @@ describe("Claude Desktop account switching", () => {
 });
 
 const REMOVED_CREATION_TOOLS = ["start_claude_session", "read_claude_creation", "abandon_claude_creation"];
-const REMOVED_SEND_INPUTS = ["requestId", "autoSubmit", "trustProject"];
-const CREATION_REMOVED_CODE = "CLAUDE_SESSION_CREATION_REMOVED";
+const REMOVED_SEND_INPUTS = ["autoSubmit", "trustProject"];
+const START_UNAVAILABLE_CODE = "CLAUDE_DESKTOP_START_UNAVAILABLE";
 const TARGET_NEW_SPELLINGS = ["new", "New", "NEW", " new", "new "];
 const REMOVED_COMPOSER_FILES = ["src/claude-composer-submit.mjs", "src/claude-composer-submit.ps1", "src/claude-session-creation.mjs"];
 
@@ -530,16 +530,16 @@ function filesUnder(directory) {
 
 function assertTargetNewRefused(result) {
   assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.preflight.code, CREATION_REMOVED_CODE);
+  assert.equal(result.structuredContent.preflight.code, START_UNAVAILABLE_CODE);
   assert.equal(result.structuredContent.preflight.sent, false);
-  assert.equal(result.structuredContent.diagnostic.code, CREATION_REMOVED_CODE);
+  assert.equal(result.structuredContent.diagnostic.code, START_UNAVAILABLE_CODE);
   assert.equal(result.structuredContent.diagnostic.sent, false);
   assert.equal(result.structuredContent.diagnostic.deliveryState, "not_sent");
-  assert.match(result.content[0].text, OPEN_SESSION_TEXT);
+  assert.match(result.content[0].text, /cannot create a session/);
 }
 
 function refusedTargetNewArguments(cwd, target = "new") {
-  return { target, message: "Must never reach a composer", expectedCwd: cwd, requestId: crypto.randomUUID(), autoSubmit: true, trustProject: true };
+  return { target, prepareProject: false, message: "Must never reach a composer", expectedCwd: cwd, requestId: crypto.randomUUID(), autoSubmit: true, trustProject: true };
 }
 
 function claudeBridgeEnv(home, desktopTasks) {
@@ -551,8 +551,8 @@ function claudeBridgeEnv(home, desktopTasks) {
   };
 }
 
-describe("Claude session creation removal", () => {
-  it("registers no creation tools or creation inputs and exposes no composer opener", async () => {
+describe("Claude Desktop first contact", () => {
+  it("exposes scoped creation only on send and keeps old composer tools removed", async () => {
     const { tools, instructions } = await inspectServer("claude-bridge.mjs");
     for (const name of REMOVED_CREATION_TOOLS) {
       assert.equal(tools.some((tool) => tool.name === name), false, name);
@@ -560,8 +560,10 @@ describe("Claude session creation removal", () => {
     }
     const send = tools.find((tool) => tool.name === "send_to_claude_session");
     for (const input of REMOVED_SEND_INPUTS) assert.equal(send.inputSchema.properties[input], undefined, input);
-    assert.match(send.description, /target new is refused/);
-    assert.match(instructions, /the user opens the session in Claude Desktop/);
+    assert.match(send.description, /target new/);
+    assert.equal(send.inputSchema.properties.prepareProject.type, "boolean");
+    assert.equal(send.inputSchema.properties.requestId.type, "string");
+    assert.match(instructions, /submit only a random handshake/);
     const platform = await import("../src/platform.mjs");
     assert.equal(platform.openClaudeCodeComposer, undefined);
     assert.doesNotMatch(fs.readFileSync(path.join(root, "src", "claude-bridge.mjs"), "utf8"), /claude:\/\/|execFile|node:child_process/);
@@ -569,7 +571,7 @@ describe("Claude session creation removal", () => {
     const composerLinks = [...filesUnder(path.join(root, "src")), ...filesUnder(path.join(root, "scripts"))]
       .filter((file) => fs.readFileSync(file, "latin1").includes("claude://"))
       .map((file) => path.relative(root, file));
-    assert.deepEqual(composerLinks, []);
+    assert.deepEqual(composerLinks.sort(), ["claude-desktop-handshake.ps1", "claude-desktop-open.mjs"].map(file => path.join("src", file)).sort());
   });
 
   for (const desktopTasks of ["0", "1"]) {

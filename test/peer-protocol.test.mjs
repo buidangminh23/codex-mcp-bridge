@@ -390,6 +390,7 @@ describe("transcript reading", () => {
     fs.mkdirSync(projectDir, { recursive: true });
     const lines = [
       { message: { role: "user", content: [{ type: "text", text: "first" }] } },
+      { type: "api-request-blob", message: { role: "user", content: [{ type: "text", text: "internal request context" }] } },
       { message: { role: "assistant", content: [{ type: "text", text: "second" }] } },
       { isMeta: true, message: { role: "user", content: "ignored meta" } },
       { isSidechain: true, message: { role: "assistant", content: "ignored sidechain" } },

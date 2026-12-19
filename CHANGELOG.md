@@ -2,6 +2,20 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.0] - 2026-12-19
+
+### Added
+
+- Local Desktop handoffs on Windows and macOS can create missing directories inside the verified sender's project and save trust for the exact workspace. Set `prepareProject: false` to disable automatic preparation. Existing grants, revocations and host permissions still apply.
+- `start_codex_thread` and `delegate_to_codex` can open a missing local Codex project. The bridge checks the exact path in Desktop's project list before sending the prompt.
+- `send_to_claude_session` can start a Claude Desktop Code conversation when `target: "auto"` finds no running session in `expectedCwd` and no task is pinned. Use `target: "new"` for independent work. The bridge submits a one-time handshake automatically and delivers the brief through the verified relay. Keep the same `requestId` UUID when checking an uncertain creation. Pinned tasks retain their existing delivery and queue rules.
+
+### Verification and limits
+
+Live Windows checks confirmed first delivery in each direction, automatic creation of missing directories, exact project registration, saved workspace trust and reuse of the original message ID on a retry. macOS checks used simulated Accessibility controls. Starting a Claude session opens a visible draft and requires accessible Desktop controls. An unrelated dialog or unsent draft can prevent creation. Existing conversations continue to use their native endpoints.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
 ## [2.7.16] - 2026-12-15
 
 ### Security

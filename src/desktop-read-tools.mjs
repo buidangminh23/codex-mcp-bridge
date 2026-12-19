@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { DESKTOP_TOOL_BUDGET_MS, OBSERVATION_UNAVAILABLE_GUIDANCE } from "./thread-delivery.mjs";
-import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
+import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { ResponseSnapshots, responsePreferencesSchema, normalizeResponsePreferences, projectHistory, projectReply, assertResponseResultSize } from "./response-preferences.mjs";
 
 export function registerDesktopReadTools(registerTool, {
@@ -36,7 +36,7 @@ export function registerDesktopReadTools(registerTool, {
 
   async function authorization(threadId, cwd, deliveryId, originalReceipt) {
     const inspected = threadId ? await desktopTasks.inspect(threadId, cwd, { deadline: operationContext().deadline }) : null;
-    return { threadId, cwd: inspected?.thread.cwd ?? cwd, projectScope: inspected?.projectScope ?? captureProjectScope(operationContext().caller.cwd, cwd),
+    return { threadId, cwd: inspected?.thread.cwd ?? cwd, projectScope: inspected?.projectScope ?? captureDesktopProjectScope(operationContext().caller.cwd, cwd),
       scopeBinding: inspected?.scopeBinding ?? (security.hardenedRoots?.mode === "project-policy" ? security.hardenedRoots.capture(cwd) : undefined), ...(deliveryId ? { receiptHash: receiptHash(originalReceipt) } : {}) };
   }
 

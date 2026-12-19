@@ -136,6 +136,8 @@ function scan(text) {
     if (character === "[") {
       const array = text[content + 1] === "[";
       const key = readKey(text, content + (array ? 2 : 1), array ? "]]" : "]");
+      const tail = skipWhitespace(text, key.end);
+      if (tail < text.length && !["\r", "\n", "#"].includes(text[tail])) fail("Unexpected text after a table header");
       statements.push({ kind: array ? "array-table" : "table", path: key.parts, start });
       cursor = lineEnd(text, key.end);
       continue;

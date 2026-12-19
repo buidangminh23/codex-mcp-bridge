@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import path from "node:path";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { CodexAppServerClient, writerLockWarning } from "./app-server-client.mjs";
@@ -17,6 +17,8 @@ import {
   isDesktopAppServerRunning,
   isLaunchAgentInstalled,
   launchAgentPath,
+  openCodexDesktopProject,
+  startCodexDesktopIfClosed,
   openThreadInCodexApp,
   resolveWorkspacePath,
   supportsCodexThreadLinks,
@@ -36,11 +38,13 @@ import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertClaudeSenderContext, readClaudeSenderContext, requireClaudeSenderContext, stopProcessInspectors } from "./claude-sender-context.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_FIELD_HINT } from "./prompt-guidance.mjs";
 import { bridgeReadiness } from "./bridge-readiness.mjs";
-import { captureProjectScope } from "./project-scope.mjs";
+import { captureDesktopProjectScope } from "./project-scope.mjs";
+import { planDesktopWorkspace } from "./desktop-workspace.mjs";
+import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { DesktopReplyReceipts } from "./desktop-reply-receipts.mjs";
 import { registerDesktopReadTools } from "./desktop-read-tools.mjs";
 import { PROJECT_SETUP_TOOLS, registerProjectOnboardingTools } from "./project-onboarding-tools.mjs";
-import { createRelayWake } from "./relay-wake.mjs";
+import { createRelayWake, relayWakeEnabled } from "./relay-wake.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { BACKGROUND_TOOLS } from "./background-relay-config.mjs";
 import { BACKGROUND_WORKER_GUIDANCE, registerBackgroundTools } from "./background-relay-mcp.mjs";
@@ -48,7 +52,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.7.16";
+const VERSION = "2.8.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -82,7 +86,20 @@ const runtime = createRuntimeState({ configuration: desktopTasksConfigured });
 const desktopOperation = new AsyncLocalStorage();
 const replyReceipts = new DesktopReplyReceipts();
 const relayWake = createRelayWake({ log });
-const desktopTasks = new DesktopTaskDelivery({ security, beforeRequest: beforeDesktopRequest, accountContext: () => desktopOperation.getStore()?.accounts, senderContext: () => desktopOperation.getStore()?.caller, wakeRelay: relayWake });
+const desktopTasks = new DesktopTaskDelivery({ security, beforeRequest: beforeDesktopRequest, openProject: openCodexDesktopProject, accountContext: () => desktopOperation.getStore()?.accounts, senderContext: () => desktopOperation.getStore()?.caller, wakeRelay: wakeDesktop });
+
+async function wakeDesktop(options) {
+  const context = desktopOperation.getStore();
+  if (options.operation === "list_projects" && context?.preparation && !context.dispatched && !context.launchAttempted && relayWakeEnabled()) {
+    context.launchAttempted = true;
+    await startCodexDesktopIfClosed({ beforeStart: async () => {
+      await assertDesktopOperation(context, { verifyProcess: true });
+      (context.workspace ?? context.preparation).recheck();
+      if (Date.now() >= context.deadline) throw new Error("The deadline elapsed before starting Codex Desktop.");
+    } });
+  }
+  return relayWake(options);
+}
 
 async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   if (!context || context.diagnostic) return;
@@ -105,11 +122,28 @@ async function beforeDesktopRequest({ operation, args, phase }) {
   if (context?.diagnostic) return;
   if (!context) throw new Error("Desktop operations require a verified calling Code session.");
   const mutating = ["create_thread", "send_message_to_thread", "set_thread_title", "navigate_to_codex_page"].includes(operation);
-  await assertDesktopOperation(context, { verifyProcess: mutating && phase === "write" });
+  const opening = operation === "open_project";
+  await assertDesktopOperation(context, { verifyProcess: opening || (mutating && phase === "write") });
+  if (opening || operation === "create_thread") context.workspace?.recheck();
+  if (opening && phase === "launch") {
+    if (!context.workspace || path.relative(context.workspace.cwd, args.cwd)) throw new Error("Desktop project registration lost the requested directory.");
+    trustCodexWorkspace(context);
+    context.openedProject = true;
+  }
   if (mutating && phase === "dispatch") {
     context.dispatched = true;
     if (args.threadId) context.threadId = args.threadId;
   }
+}
+
+function trustCodexWorkspace(context) {
+  const { cwd, recheck } = context.workspace;
+  const result = trustDesktopWorkspace(cwd, { app: "codex", recheck() {
+    runtime.assertCurrent();
+    assertAccountIdentity(context.accounts);
+    recheck();
+  } });
+  context.trustedProject ||= result.changed;
 }
 
 const asSentence = (text) => /[.!?]$/.test(text) ? text : `${text}.`;
@@ -261,11 +295,31 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
   };
 }
 
-async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, waitForReply = true }) {
-  const deadline = desktopOperation.getStore()?.deadline ?? Date.now() + Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
-  const workspace = resolveWorkspacePath(cwd);
+async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
+  const context = desktopOperation.getStore();
+  const deadline = context.deadline ?? Date.now() + Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
+  if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
+  const rootPolicy = security.hardenedRoots;
+  prepareProject &&= !rootPolicy.enabled || rootPolicy.mode === "project-policy";
+  const missingLocal = prepareProject && path.isAbsolute(cwd) && !existsSync(cwd);
+  const workspace = missingLocal ? { path: cwd } : resolveWorkspacePath(cwd);
+  if (prepareProject) {
+    const plan = planDesktopWorkspace({ cwd: workspace.path, senderCwd: context.caller.cwd, rootPolicy, assertCwd: (candidate) => security.assertCwd(candidate) });
+    context.preparation = plan;
+    if (plan.missing) {
+      const key = desktopTasks.receipts.key({ cwd: plan.cwd, name: name || undefined, prompt, requestId }).key;
+      if (await desktopTasks.receipts.read(key)) throw new Error("The original Desktop directory is missing. Inspect the existing creation receipt before retrying.");
+      const listed = await desktopTasks.request("list_projects", {}, { deadline });
+      if (!Array.isArray(listed?.projects)) throw new Error("Codex Desktop did not return a project list. No directory was created.");
+      await assertDesktopOperation(context, { verifyProcess: true });
+      if (Date.now() >= deadline) throw new Error("The deadline elapsed before Desktop project preparation.");
+    }
+    context.workspace = plan.prepare();
+    workspace.path = context.workspace.cwd;
+    if (context.workspace.created) trustCodexWorkspace(context);
+  }
   const created = await desktopTasks.create({
-    cwd: workspace.path, prompt, name: threadNameFor({ cwd: workspace.path, prompt, name }),
+    cwd: workspace.path, prompt, name: threadNameFor({ cwd: workspace.path, prompt, name }), prepareProject,
     dedupeName: name ?? "", requestId, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, deadline,
     onPrepared: (delivered) => replyReceipts.create(delivered, desktopOperation.getStore()),
   });
@@ -288,6 +342,9 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
   }
   const notes = [];
   if (workspace.note) notes.push(workspace.note);
+  if (context.workspace?.created) notes.push("Created the project directory.");
+  if (context.trustedProject) notes.push("Configured Codex trust for this project directory.");
+  if (context.openedProject) notes.push("Registered the exact local project in Codex Desktop.");
   if (openInApp ?? DEFAULT_OPEN_IN_APP) {
     try {
       await desktopTasks.open(created.threadId, { deadline });
@@ -461,7 +518,7 @@ const server = new McpServer(
       "In legacy app-server mode, use delegate_to_codex with the initial prompt and omit requestId; durable creation deduplication is unavailable there. " +
       "Reuse that requestId only for retries of that creation. Continue unfinished work, fixes, clarifications, and results in its verified original threadId with send_to_codex_thread. " +
       "A completed turn alone does not mean the task is finished. Do not choose an old task merely because its project matches or it was recently active. " +
-      "Without authorization to create a new conversation, ask before creating it. With Desktop tasks enabled it assigns the exact saved project using Desktop permissions. Normal delivery does not navigate or focus a window. " +
+      "Without authorization to create a new conversation, ask before creating it. With Desktop tasks enabled, prepareProject defaults to true. It can create and trust a missing directory in the sender's project and open the exact local project in Codex Desktop. It verifies the saved project before sending. Existing projects require no window navigation. " +
       "Never use Computer Use or open an old, new, empty or failed chat to load a relay. Report the Bridge diagnostic block when the native endpoint is unavailable. " +
       "Desktop creation and sends always require the verified calling Claude task and the Codex destination to belong to the same project, even when cwd is omitted. " +
       "Use send_to_codex_thread only when an existing threadId is intentional; use " +
@@ -561,6 +618,7 @@ registerTool(
       "Desktop creation returns a durable deliveryId; on timeout continue with wait_codex_reply instead of resending. In Desktop mode, supply a fresh requestId per independent task and keep it on retries; omit requestId in legacy app-server mode. Use send_to_codex_thread for unfinished work.",
     inputSchema: {
       cwd: z.string().describe("Absolute project directory where Codex must work"),
+      prepareProject: z.boolean().optional().describe("In Desktop mode, create a missing directory in the sender's project, trust it and register the exact local project automatically (default true). Set false to require an existing saved project."),
       requestId: z.string().uuid().optional().describe("Desktop creation identity: fresh UUID for each independent new task; retain exactly on retries. Omitting it preserves legacy title/prompt deduplication and can return an older task. Not supported in legacy app-server mode."),
       prompt: z.string().describe(`The complete task Claude is delegating to Codex. ${PROMPT_FIELD_HINT}`),
       name: z.string().min(1).max(200).optional().describe("Optional Codex session title; otherwise one is derived from the prompt"),
@@ -592,12 +650,12 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ cwd, prompt, name, requestId, timeoutSec, model, effort, openInApp, releaseAfterTurn }) => {
+  async ({ cwd, prompt, name, requestId, timeoutSec, model, effort, openInApp, releaseAfterTurn, prepareProject }) => {
     const shouldOpen = openInApp ?? DEFAULT_OPEN_IN_APP;
     const shouldRelease = releaseAfterTurn ?? DEFAULT_RELEASE_AFTER_TURN;
     const notes = [];
     try {
-      if (desktopTasksEnabled) return await delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp });
+      if (desktopTasksEnabled) return await delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject });
       if (requestId !== undefined) throw new Error("Creation requestId requires Desktop native delivery; legacy app-server mode cannot safely deduplicate this request. No task was created.");
       const created = await createCodexThread({ cwd, prompt, name, model });
       if (created.workspace.note) notes.push(created.workspace.note);
@@ -894,6 +952,7 @@ registerTool(
     description: "Start a new Codex task when the user explicitly or through standing instructions authorizes a new conversation for independent work. In Desktop mode include the initial prompt and a fresh requestId to create and assign a visible task atomically; keep requestId unchanged on retries. Continue unfinished work with send_to_codex_thread and its original threadId. Use delegate_to_codex to also wait for its reply.",
     inputSchema: {
       cwd: z.string().describe("Absolute working directory for the new Codex session"),
+      prepareProject: z.boolean().optional().describe("Create, trust and register a missing local project within the verified sender's project (Desktop default true). Set false to require a saved project."),
       requestId: z.string().uuid().optional().describe("Desktop creation identity: fresh UUID per independent task, same UUID on retries. Omit only for legacy title/prompt deduplication. Not supported in legacy app-server mode."),
       prompt: z.string().min(1).optional().describe(`Initial task; required with CODEX_BRIDGE_DESKTOP_TASKS=1, starts immediately. ${PROMPT_FIELD_HINT}`),
       model: z.string().optional().describe("Model override, e.g. gpt-5.6-luna"),
@@ -906,11 +965,11 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ cwd, model, name, prompt, requestId }) => {
+  async ({ cwd, model, name, prompt, requestId, prepareProject }) => {
     try {
       if (desktopTasksEnabled) {
         if (!prompt?.trim()) throw new Error("Desktop task creation requires the initial prompt. Use delegate_to_codex, or pass prompt to start_codex_thread. No task was created.");
-        return await delegateDesktopTask({ cwd, model, name, prompt, requestId, waitForReply: false });
+        return await delegateDesktopTask({ cwd, model, name, prompt, requestId, prepareProject, waitForReply: false });
       }
       if (requestId !== undefined) throw new Error("Creation requestId requires Desktop native delivery; legacy app-server mode cannot safely deduplicate this request. No task was created.");
       if (prompt) throw new Error("Use delegate_to_codex to send an initial prompt in app-server mode.");
@@ -1066,7 +1125,7 @@ registerTool(
       const authorization = security.effectiveAccessScope(targetCwd);
       const native = await desktopTasks.status({ cwd: targetCwd });
       const sender = await readClaudeSenderContext({ account: readBridgeAccounts().claude });
-      const readiness = bridgeReadiness({ sender, scope: security.hardenedRoots.mode === "project-policy" ? security.hardenedRoots : { assert: (candidate) => { security.assertCwd(candidate); return candidate; } }, targetCwd, nativeAvailable: native.available, nativeDiagnostic: native.diagnostic, verifyTargetProject: captureProjectScope, authorizationMode: authorization.mode, existingTasks: authorization.existingTasks, savedProject: native.targetProject });
+      const readiness = bridgeReadiness({ sender, scope: security.hardenedRoots.mode === "project-policy" ? security.hardenedRoots : { assert: (candidate) => { security.assertCwd(candidate); return candidate; } }, targetCwd, nativeAvailable: native.available, nativeDiagnostic: native.diagnostic, verifyTargetProject: captureDesktopProjectScope, authorizationMode: authorization.mode, existingTasks: authorization.existingTasks, savedProject: native.targetProject });
       const { targetProject: _targetProject, ...nativeStatus } = native;
       return { ...textResult([
         `platform:       ${PLATFORM_LABEL} (${process.platform}/${process.arch})`,

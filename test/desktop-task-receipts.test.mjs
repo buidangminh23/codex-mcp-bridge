@@ -22,6 +22,12 @@ function fixture(name) {
   return { store, key: identity.key, receipt: { version: 1, ...identity, cwd: sandbox, state: "pending", startedAt: Date.now(), ...(name ? { name } : {}) } };
 }
 
+it("refuses ambiguous receipt directories before opening a lock", () => {
+  for (const directory of ["relative", path.parse(sandbox).root, sandbox + "/../other", sandbox + "/./receipts", sandbox + "/new\nline"]) {
+    assert.throws(() => new DesktopTaskReceipts({ directory }), /directory|path/);
+  }
+});
+
 it("preserves a replaced creation lock even when its token is copied", async () => {
   const { store, key } = fixture();
   const file = path.join(store.directory, `${key}.lock`);

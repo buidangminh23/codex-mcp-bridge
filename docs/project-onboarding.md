@@ -29,7 +29,8 @@ Setup preserves existing scope and permission choices. Registration does not
 grant workspace trust, authorize cross-project work, or establish a live
 connection. The shared Desktop connector uses local app-server sessions;
 native Codex Desktop handoffs require a verified Claude Code sender in the
-same saved project. Independent CLI workers require their own provider
+same project. The first handoff can register its folder in Codex Desktop.
+Independent CLI workers require their own provider
 authentication and project authorization; they can communicate while Desktop
 apps are closed or frozen. A frozen UI still cannot accept new user input or
 display results. Use a terminal or another responsive client, subject to the
@@ -84,10 +85,41 @@ as warnings; they cannot leave the original grant enabled. Malformed Git
 markers fail closed instead of becoming ordinary folders under parent grants.
 
 This optional `project-policy.mjs` store does not replace upstream
-`project-scope.mjs`: Claude-to-Codex delivery still requires the verified sender
-and target to share a directory or registered Git repository. Two granted
+`project-scope.mjs`. Claude-to-Codex delivery still requires the verified sender
+and target to share a project. Two granted
 repositories are not permission to send between them. Diagnostic readiness
 reports this mismatch separately from a missing grant.
+
+## Automatic Desktop preparation
+
+On Windows and macOS, sign in to both Desktop apps and keep Codex Desktop
+running. `start_codex_thread`, `delegate_to_codex` and `send_to_claude_session`
+default to `prepareProject: true` for eligible local Desktop requests.
+The bridge checks the sending account, directory and existing authorization
+before creating missing folders inside the sender's project. It checks the
+directory identity again as each component is created. Use an absolute local
+path inside the intended project. A home folder or drive root cannot serve
+as the parent for a new project.
+
+| Destination | First send |
+| --- | --- |
+| Codex Desktop | If the local project is absent, the bridge opens the exact folder and waits for one eligible match in the native project list. It never adds a linked Git worktree as a project. |
+| Claude Desktop Code | An unpinned `target: "auto"` can start a conversation only when none is running in `expectedCwd`. Use `target: "new"` for independent work. The bridge submits a one-time handshake and checks the session before relaying the brief. macOS requires Accessibility permission. |
+
+Automatic preparation records trust only for the exact new destination in
+the receiving app's settings. Claude can reuse trust already recorded for
+the primary Git checkout. Preparing a child never adds trust for its parent.
+Existing settings are backed up before changes. Explicit trust refusals,
+revocations, ambiguous matches and changed directory identities block
+preparation. The bridge leaves communication grants, inbound message settings
+and tool permissions unchanged. A prepared folder or trust entry can remain
+even if the app cannot complete startup.
+
+Set `prepareProject: false` for a request that requires an existing saved
+Codex project or live Claude session. An exact Claude task stays pinned and
+retains its [queue rules](../REFERENCE.md#queued-delivery-to-a-dormant-session).
+Hardened deployments keep their pinned roots and skip automatic preparation.
+See [first-send options and recovery](daily-handoffs.md#first-send).
 
 ## Explicit workspace preparation
 
@@ -147,19 +179,24 @@ that. `codex_bridge_status({cwd})` checks it, and also reports
 | `not_checked` | The native project list was unavailable |
 
 The result is shown only after a verified sender and the destination are
-confirmed to share a project; otherwise it stays `not_checked`. The status checks
-the same resolved directory a delegation would use.
+confirmed to share a project. Otherwise it stays `not_checked`. A status check
+does not create a directory or register a project. An eligible first send can
+prepare a missing directory and register an `absent` project. A `rejected` or
+`ambiguous` match still blocks creation.
 
 Outside hardened deployments this status does not change `ready`, because sending
 to an existing task does not need a saved-project match. In `pinned-roots` mode
 every native operation needs one, so an unusable result makes `ready` false with
-`NATIVE_SCOPE_UNVERIFIED`. A failed creation reports the same reason with code
-`DESKTOP_PROJECT_UNMATCHED`, without naming other saved projects.
+`NATIVE_SCOPE_UNVERIFIED`. An ineligible project match can report
+`DESKTOP_PROJECT_UNMATCHED` without naming other saved projects.
+`DESKTOP_PROJECT_UNCONFIRMED` means Desktop did not confirm the exact local
+project in time and the work prompt was withheld.
 
 Changes are backed up and verified. Concurrent changes abort; failed rollback
 returns `partial_needs_review` and remaining files. `configured` does not mean
-live communication passed. Project preparation does not approve tools, change
-session modes, create conversations or restart clients. The package installer
+live communication passed. The explicit `prepare_bridge_project` tool does not
+approve tools, change session modes, create conversations or restart clients.
+The package installer
 separately initializes an internal relay executor when needed. Workspace trust
 follows Claude's
 [documented project settings](https://code.claude.com/docs/en/permissions#project-allow-rules-and-workspace-trust).

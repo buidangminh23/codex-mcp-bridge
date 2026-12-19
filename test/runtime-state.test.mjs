@@ -34,6 +34,11 @@ it("detects source updates even when the package version and file timestamp are 
   const nativeRuntime = createRuntimeState({ directory });
   fs.writeFileSync(helper, "updated native helper");
   assert.throws(() => nativeRuntime.assertCurrent(), /source changed/);
+  const script = path.join(directory, "mac.cjs");
+  fs.writeFileSync(script, "native script");
+  const macRuntime = createRuntimeState({ directory });
+  fs.writeFileSync(script, "updated native script");
+  assert.throws(() => macRuntime.assertCurrent(), /source changed/);
   fs.unlinkSync(file);
   assert.throws(() => reconnected.assertCurrent(), /source changed/);
 });

@@ -141,6 +141,23 @@ test("macOS multi-root projects keep the native cwd and policy with absent, reor
   assert.deepEqual(await f.resolve(), { ...expected, cwd: parent });
 });
 
+test("native multi-root conversations keep their primary folder and verify every native path without MCP paths", async () => {
+  const f = darwinFixture();
+  const primary = f.native.cwd;
+  const child = primary + "/test";
+  f.project.projectResources.resources.unshift({ gitFolder: { folderUri: "file:///Users/<user>/Work/Example%20Project/test" } });
+  f.native.workspacePaths = [primary, child];
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.cwd, primary);
+  f.meta[prefix + "workspace_paths"] = [child];
+  assert.deepEqual(await f.resolve(), sender);
+  for (const paths of [[child, primary], [primary, "/unregistered"], [primary, primary], [], null, "bad"]) {
+    f.native.workspacePaths = paths;
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
 test("Windows multi-root projects match canonical folders across aliases and casing", async () => {
   const f = fixture();
   const expected = await f.resolve();
@@ -287,6 +304,35 @@ test("verifies migrated presets without an explicit artifact review mode", async
   delete f.project.settings.artifactReviewMode;
   f.project.permissionGrants.permissionGrants = { deny: ["shell(*)"] };
   assert.equal((await f.resolve()).mode, "prompting");
+});
+
+test("Antigravity 2.42 migrated defaults require review and reject partial or malformed policies", async () => {
+  const f = darwinFixture();
+  const defaults = { permissionGrantsV2Migrated: true, sandboxEnabledAtV2Migration: true, globalPermissionGrants: { allow: ["mcp(*)"] } };
+  f.global.userSettings = structuredClone(defaults);
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.mode, "prompting");
+  f.global.userSettings.globalPermissionGrants.ask = ["shell(*)"];
+  const updated = await f.resolve();
+  assert.equal(updated.mode, "prompting");
+  assert.notEqual(updated.permissionFingerprint, sender.permissionFingerprint);
+  for (const change of [
+    () => { delete f.global.userSettings.sandboxEnabledAtV2Migration; },
+    () => { f.global.userSettings.sandboxEnabledAtV2Migration = "true"; },
+    () => { f.global.userSettings.permissionGrantsV2Migrated = false; },
+    () => { f.global.userSettings.permissionPreset = "AGENT_PERMISSION_PRESET_TURBO"; },
+    () => { f.global.userSettings.globalPermissionGrants = { allow: "mcp(*)" }; },
+    () => { f.global.userSettings.enableTerminalSandbox = false; },
+    () => { f.project.settings.autoExecutionPolicy = null; },
+    () => { f.project.settings.fileAccessPolicy = "AGENT_SETTING_POLICY_ALLOW"; },
+    () => { delete f.project.permissionGrants.v2Migrated; },
+  ]) {
+    f.global.userSettings = structuredClone(defaults);
+    f.project.settings = {};
+    change();
+    assert.equal((await f.resolve()).status, "unverified");
+  }
 });
 
 test("requires a known migrated preset for omitted artifact review and rejects malformed explicit modes", async () => {

@@ -185,6 +185,20 @@ test("native reply observation recovers exact legacy dispatch and exposes only t
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|old unrelated|still working/);
 });
 
+test("multi-root reply observation stays bound to the original ordered native folders", async (t) => {
+  const f = transcriptFixture(t);
+  f.row.workspacePaths = [f.cwd, path.join(f.cwd, "test")];
+  const boundary = await captureAntigravityObservation({ home: f.home, conversationId: ID, prompt: f.prompt, projectId: f.row.projectId, workspacePaths: f.row.workspacePaths });
+  f.insert(nativeStep({ index: 1, type: 101 }));
+  f.insert(nativeStep({ index: 2 }));
+  const receipt = { ...f.record, nativeObservation: boundary };
+  assert.equal((await f.observe(receipt)).status, "reply_received");
+  f.row.workspacePaths[1] = path.join(f.cwd, "different");
+  assert.equal((await f.observe(receipt)).replyObservation.code, "ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+  delete f.row.workspacePaths;
+  assert.equal((await f.observe(receipt)).replyObservation.code, "ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+});
+
 test("native acceptance and an idle conversation cannot confirm an unrelated or incomplete response", async (t) => {
   const f = transcriptFixture(t);
   f.insert(nativeStep({ index: 0, response: "unrelated reply" }));

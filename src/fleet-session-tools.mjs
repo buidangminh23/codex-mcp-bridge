@@ -29,7 +29,7 @@ export function fleetSender(agent, identity, account) {
   const sender = { agent, id, cwd: identity.cwd, host: os.hostname(), account: binding, mode: identity.mode };
   return { sender, proof: agent === "claude" ? [identity.pid, identity.processStart, identity.taskId, identity.permissionMode]
     : agent === "codex" ? [identity.turnId, identity.approvalPolicy, identity.permissionProfile, identity.approvalsReviewer, identity.review]
-    : [identity.projectId, identity.permissionFingerprint] };
+    : [identity.projectId, identity.permissionFingerprint, identity.workspaceFingerprint] };
 }
 
 export function registerFleetSessionTools(register, { identify, loadRouter = () => import("./fleet-session-routing.mjs") }) {

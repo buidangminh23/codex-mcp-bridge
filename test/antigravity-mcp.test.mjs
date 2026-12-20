@@ -217,11 +217,13 @@ test("fixture receipts are scoped to exact sender identity and workspace", { tim
   const file = path.join(f.bridgeDirectory, "cli-deliveries", `${requestId}.json`);
   const read = () => f.call("read_antigravity_delivery", { surface: "cli", requestId }, f.metadata);
   const write = () => fs.writeFileSync(file, JSON.stringify(record));
+  const missing = payload(await read());
+  assert.match(missing.error, /missing or does not belong to this sending conversation/);
   write();
   assert.equal(payload(await read()).result.response, "fixture receipt");
   record.sender.id = crypto.randomUUID();
   write();
-  assert.match(payload(await read()).error, /does not belong to this sending conversation/);
+  assert.equal(payload(await read()).error, missing.error);
   record.sender.id = f.threadId;
   record.sender.provider = "claude";
   write();

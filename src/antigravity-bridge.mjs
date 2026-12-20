@@ -96,7 +96,7 @@ function sameCwd(expected, actual) {
 }
 
 function owns(record, identity) {
-  if (!record || record.sender?.provider !== identity.provider || record.sender?.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this sending conversation");
+  if (!record || record.sender?.provider !== identity.provider || record.sender?.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery receipt is missing or does not belong to this sending conversation. Check the original send and requestId before reading a receipt. Never resend after an uncertain outcome.");
   if (Object.hasOwn(record.sender, "accountFingerprint") && record.sender.accountFingerprint !== identity.accountFingerprint) throw preflightFailure("ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH", "Delivery does not belong to the currently signed-in sending account");
   sameCwd(identity.cwd, record.cwd);
   return record;
@@ -243,7 +243,7 @@ register("start_antigravity_cli_session", "Create a new bridge-owned Antigravity
   }, { component: "antigravity-bridge", operation: "start_antigravity_cli_session" });
 });
 
-register("read_antigravity_delivery", "Read the original receipt without resending. Desktop accepted means native acceptance; reply_received requires a final reply correlated to the original message and execution.", { surface: z.enum(["desktop", "cli"]), requestId: z.string().uuid() }, true, async (args, extra) => {
+register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: z.string().uuid() }, true, async (args, extra) => {
   const identity = await sender(extra);
   const record = args.surface === "desktop" ? await callAntigravityDesktop({ operation: "receipt", requestId: args.requestId }) : deliveries.read(args.requestId);
   owns(record, identity);

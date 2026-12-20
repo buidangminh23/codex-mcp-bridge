@@ -3,7 +3,10 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
+import { listAntigravityConversations, runAgentApi } from "../src/antigravity-desktop.mjs";
 import { createAntigravityParentGuard, startAntigravitySidecar } from "../src/antigravity-sidecar.mjs";
 
 test("parent guard binds process creation identity and rejects orphan startup", async () => {
@@ -57,6 +60,94 @@ function fixture(t) {
   };
   return { state, options };
 }
+
+test("multi-root Desktop conversations support verified senders and automatic delivery to the primary folder", async (t) => {
+  let db;
+  t.after(() => db?.close());
+  const { state, options } = fixture(t);
+  const home = fs.realpathSync.native(options.directory);
+  const directory = path.join(home, ".gemini", "antigravity");
+  const child = path.join(home, "child project");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(child);
+  const conversationId = crypto.randomUUID();
+  const projectId = crypto.randomUUID();
+  const uris = [home, child].map(folder => pathToFileURL(folder).href);
+  const paths = [home, child].map(folder => process.platform === "win32" ? folder.toLowerCase() : folder);
+  const projects = path.join(home, ".gemini", "config", "projects");
+  fs.mkdirSync(projects, { recursive: true });
+  const save = (resources, id = projectId) => fs.writeFileSync(path.join(projects, projectId + ".json"), JSON.stringify({ id, projectResources: { resources } }));
+  const resources = [{ gitFolder: { folderUri: uris[0] } }, { folderUri: uris[1] }];
+  db = new DatabaseSync(path.join(directory, "conversation_summaries.db"));
+  db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT, last_modified_time TEXT, source TEXT)");
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, 'Test', ?, ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 'antigravity', '2026-12-20', '')").run(conversationId, JSON.stringify(uris), projectId);
+  const metadata = { workspaceUris: uris, projectId };
+  options.list = args => listAntigravityConversations({ ...args, home });
+  const sent = [];
+  options.observeDelivery = record => record;
+  options.runNative = async args => {
+    assert.equal(args.conversationId, conversationId);
+    return runAgentApi({ ...args, home, list: options.list, env: { ...options.env, ANTIGRAVITY_AGENTAPI_EXE: path.join(home, "native"), ANTIGRAVITY_CSRF_TOKEN: "fixture" },
+      run: async (_file, argv) => {
+        if (argv[1] === "get-conversation-metadata") return { stdout: JSON.stringify({ conversationId, metadata }) };
+        sent.push(argv);
+        return { stdout: JSON.stringify({ success: true }) };
+      } });
+  };
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+  const request = { operation: "read", conversationId };
+  const read = () => state.handler(request);
+  assert.deepEqual(await options.list({ surface: "desktop" }), []);
+  save(resources.slice(0, 1));
+  await assert.rejects(read, /not found/);
+  save(resources, crypto.randomUUID());
+  await assert.rejects(read, /not found/);
+  save(resources);
+  const inventory = await state.handler({ operation: "list" });
+  assert.equal(inventory.length, 1);
+  assert.equal(inventory[0].cwd, paths[0]);
+  assert.equal(inventory[0].workspacePaths, undefined);
+  const sender = await read();
+  assert.equal(sender.cwd, paths[0]);
+  assert.deepEqual(sender.workspacePaths, paths);
+  assert.equal(sender.projectId, projectId);
+  assert.equal(sender.status, "busy");
+  const send = async (cwd = paths[0]) => {
+    const requestId = crypto.randomUUID();
+    await state.handler({ operation: "send", requestId, conversationId, cwd, prompt: "test the native route", sender: { provider: "codex", id: "source" } });
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const receipt = await state.handler({ operation: "receipt", requestId });
+      if (receipt.status !== "pending") return receipt;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail("Native delivery did not finish");
+  };
+  assert.equal((await send()).status, "failed");
+  db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0");
+  assert.equal((await send(paths[1])).status, "failed");
+  for (const changed of [[uris[1], uris[0]], [uris[0]], [uris[0], uris[0]], [uris[0], "https://example.invalid/"]]) {
+    metadata.workspaceUris = changed;
+    await assert.rejects(read);
+    assert.equal((await send()).status, "failed");
+  }
+  metadata.workspaceUris = uris;
+  metadata.projectId = crypto.randomUUID();
+  await assert.rejects(read, { code: "ANTIGRAVITY_METADATA_MISMATCH" });
+  metadata.projectId = projectId;
+  assert.equal(sent.length, 0);
+  const delivered = await send();
+  assert.equal(delivered.status, "accepted");
+  assert.equal(delivered.nativeObservation.workspaceSha256, crypto.createHash("sha256").update(JSON.stringify(paths)).digest("hex"));
+  assert.deepEqual(sent, [["agentapi", "send-message", conversationId, "test the native route"]]);
+  const inspection = await state.handler({ operation: "human-inspect", conversationId, cwd: paths[0] });
+  assert.equal(inspection.cwd, paths[0]);
+  assert.equal(inspection.workspacePaths, undefined);
+  db.exec("UPDATE conversation_summaries SET source = 'CORTEX_TRAJECTORY_SOURCE_CLI'");
+  await assert.rejects(read, /not found/);
+  db.exec("UPDATE conversation_summaries SET source = '', killed = 1");
+  await assert.rejects(read, /not found/);
+});
 
 test("sidecar rejects stale requests and releases socket once without retargeting native environment", async (t) => {
   const { state, options } = fixture(t);

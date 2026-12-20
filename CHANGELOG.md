@@ -2,6 +2,18 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.2] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop now verifies senders in projects with multiple folders, including a parent directory and its Git repositories (#238). The bridge checks every project folder and every reported workspace path against canonical paths. The conversation's own working directory still determines where it can send.
+
+### Verification and limits
+
+Windows and macOS tests cover mixed folder types, reordered and partial workspace lists, missing optional metadata and rejection of unregistered paths. A read-only MCP check used a real two-folder Windows project with simulated host and conversation identity. The native conversation must still identify one working directory.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Reload the `agent-bridge` server or restart Antigravity Desktop, then run `agent_bridge_status` in the project and check that the sender is verified.
+
 ## [2.8.1] - 2026-12-19
 
 ### Fixed

@@ -13,9 +13,6 @@ export function sessionHostConfiguration(cwd, { env = process.env } = {}) {
   const config = readRemoteHostsConfig({ env });
   if (config?.version !== 1 || !config.hosts || typeof config.hosts !== "object" || Array.isArray(config.hosts)
     || Object.keys(config.hosts).length > 32) throw fail("CONFIG", "Configure up to 32 SSH host profiles");
-  const floor = config.sessionMinFreeGiB ?? 2;
-  const minFreeBytes = Math.round(floor * 1024 ** 3);
-  if (typeof floor !== "number" || !Number.isSafeInteger(minFreeBytes) || minFreeBytes < 1) throw fail("CONFIG", "Invalid sessionMinFreeGiB");
   const hosts = [];
   for (const [id, entry] of Object.entries(config.hosts)) {
     if (!validName(id) || ["auto", "local"].includes(id) || !validText(entry?.localCwd, 4096) || !path.isAbsolute(entry.localCwd)) throw fail("CONFIG", "Invalid session host mapping");
@@ -51,7 +48,7 @@ export function sessionHostConfiguration(cwd, { env = process.env } = {}) {
     if (matches.length > 1) throw fail("CONFIG", "Ambiguous project mappings for the same session SSH host");
     mappings.push(matches[0]);
   }
-  return { hosts: mappings, minFreeBytes };
+  return { hosts: mappings };
 }
 
 async function exchange(host, frame) {
@@ -76,29 +73,21 @@ async function exchange(host, frame) {
   return parsed.result;
 }
 
-function choose(inspections, { minFreeBytes, agent, sessionId, sender }) {
+function choose(inspections, { agent, sessionId, sender }) {
   const options = [];
   for (const { host, sample } of inspections) {
-    if (!Number.isSafeInteger(sample?.freeBytes) || sample.freeBytes < minFreeBytes || !Array.isArray(sample.targets) || sample.targets.length > 100) continue;
+    if (!Array.isArray(sample?.targets) || sample.targets.length > 100) continue;
+    const freeBytes = Number.isSafeInteger(sample.freeBytes) && sample.freeBytes >= 0 ? sample.freeBytes : 0;
     for (const row of sample.targets) {
       if (row?.status !== "idle" || row.id === sender.id && row.agent === sender.agent
         || agent !== "auto" && row.agent !== agent || sessionId && row.id !== sessionId) continue;
       const target = targetIdentity(row);
-      options.push({ host, target, freeBytes: sample.freeBytes });
+      options.push({ host, target, freeBytes, requiresMinFreeBytes: sample.requiresMinFreeBytes !== false });
     }
   }
   if (sessionId && options.length > 1) throw fail("AMBIGUOUS", "This session ID matches multiple destinations; specify the exact host and assistant");
   options.sort((a,b) => Number(Boolean(exactMapping(b.host))) - Number(Boolean(exactMapping(a.host))) || b.freeBytes - a.freeBytes || a.host.id.localeCompare(b.host.id) || a.target.agent.localeCompare(b.target.agent) || a.target.id.localeCompare(b.target.id));
-  if (!options.length) {
-    const gib = bytes => (bytes / 1024 ** 3).toFixed(2);
-    const details = inspections.map(({ host, sample }) => {
-      const count = Array.isArray(sample?.targets) ? sample.targets.filter(row => row?.status === "idle" && (agent === "auto" || agent === row.agent)
-        && (!sessionId || row.id === sessionId) && !(row.id === sender.id && row.agent === sender.agent)).length : 0;
-      const available = Number.isSafeInteger(sample?.freeBytes) ? gib(sample.freeBytes) + " GiB available" : "RAM unavailable";
-      return host.id + " (" + available + ", " + count + " matching idle sessions)";
-    });
-    throw fail("UNAVAILABLE", "No eligible session at the required " + gib(minFreeBytes) + " GiB floor: " + details.join(", "));
-  }
+  if (!options.length) throw fail("UNAVAILABLE", "No matching idle session on " + inspections.map(({ host }) => host.id).join(", "));
   return options[0];
 }
 
@@ -132,16 +121,20 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
     try {
       let row = store.get(requestId, owner, digest);
       let dispatch = false;
+      const sendFields = { prompt };
       if (!row) {
         if (action !== "send") throw fail("MISSING", "No session receipt exists for this caller and request ID");
         const settings = config(cwd);
         const hosts = settings.hosts.filter(h => host === "auto" || h.id === host);
         if (!hosts.length) throw fail("CONFIG", "No configured SSH host matches this project and host selection");
-        const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, { version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender }) })));
+        const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, {
+          version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: hosts.length > 1,
+        }) })));
         const viable = samples.flatMap(s => s.status === "fulfilled" ? [s.value] : []);
         if (!viable.length) throw fail("INSPECTION", "Could not inspect configured session hosts: " + samples.map((s,i) => hosts[i].id + " (" + (s.reason?.code ?? "unavailable") + ")").join(", "));
-        const choice = choose(viable, { minFreeBytes: settings.minFreeBytes, agent, sessionId, sender });
-        const route = { host: choice.host, target: choice.target, minFreeBytes: settings.minFreeBytes };
+        const choice = choose(viable, { agent, sessionId, sender });
+        if (choice.requiresMinFreeBytes) sendFields.minFreeBytes = 1;
+        const route = { host: choice.host, target: choice.target };
         await check(route);
         dispatch = store.reserve(requestId, owner, digest, route);
         row = store.get(requestId, owner, digest);
@@ -150,7 +143,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       await check(route);
       if (terminal(row.state)) return publicResult(requestId, route.target, route.host.id, row.result);
       const frame = { version: 1, nonce: randomUUID(), action: dispatch ? "send" : "read", cwd: route.host.cwd, repository,
-        sender, target: route.target, requestId, ...(dispatch ? { prompt, minFreeBytes: Math.max(route.minFreeBytes, config(cwd).minFreeBytes) } : {}) };
+        sender, target: route.target, requestId, ...(dispatch ? sendFields : {}) };
       let result;
       try { result = await contact(route.host, frame); }
       catch (error) {

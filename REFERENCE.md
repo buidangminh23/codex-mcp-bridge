@@ -13,7 +13,6 @@ Install the bridge on both computers. Configure a project grant for each checkou
 ```json
 {
   "version": 1,
-  "sessionMinFreeGiB": 2,
   "hosts": {
     "pc": {
       "sshHost": "windows-workstation",
@@ -25,7 +24,11 @@ Install the bridge on both computers. Configure a project grant for each checkou
 }
 ```
 
-Selection uses mapped hosts with the same repository, enough available RAM, and an idle native session eligible to receive from the caller. Among eligible computers it prefers the one with the most available memory. The default session memory floor is 2 GiB. A Codex destination requires a verified full-access sender. A Claude destination checks its own inbound settings. Antigravity Desktop requires its native sidecar. The result of a completed read is returned through the sending conversation's MCP call.
+The router selects an eligible idle session in the same repository. It prefers exact checkout mappings. When choosing among multiple computers, available RAM is an optional ranking signal. A computer with low, zero or unknown available RAM remains eligible. A single destination needs no memory measurement.
+
+Update both computers to 2.8.4 or later to remove the memory requirement in both directions. The router ignores the former `sessionMinFreeGiB` setting. Older senders can still apply their own limit. The dashboard's memory setting applies only to queued worker jobs.
+
+A Codex destination requires a verified full-access sender. A Claude destination checks its own inbound settings. Antigravity Desktop requires its native sidecar. The result of a completed read is returned through the sending conversation's MCP call.
 
 ### Codex to Codex over SSH
 

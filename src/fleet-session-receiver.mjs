@@ -67,14 +67,21 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       const occupied = store.occupied();
       const targets = idle.filter(row => !occupied.has(targetSlot(cwd, row)))
         .map(row => ({ ...targetIdentity(row), status: "idle", title: String(row.title ?? "").slice(0, 256) }));
-      return { freeBytes: freeBytes(), targets: targets.slice(0,100) };
+      const result = { targets: targets.slice(0,100), requiresMinFreeBytes: false };
+      if (input.includeFreeBytes !== false) {
+        try {
+          const available = freeBytes();
+          if (Number.isSafeInteger(available) && available >= 0) result.freeBytes = available;
+        } catch {}
+      }
+      return result;
     } finally { store.close(); }
   }
   const target = targetIdentity(input.target);
   const requestId = input.requestId;
   if (!RELAY_UUID.test(requestId ?? "") || input.action === "send" && (typeof input.prompt !== "string"
-      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 128 * 1024 || !Number.isSafeInteger(input.minFreeBytes) || input.minFreeBytes < 1)) {
-    throw fail("INPUT", "Invalid session request or RAM threshold");
+      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 128 * 1024)) {
+    throw fail("INPUT", "Invalid session request");
   }
   const owner = hash([sender, input.repository, cwd, target]);
   const digest = input.action === "send" ? hash([owner, input.prompt]) : undefined;
@@ -84,7 +91,6 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     let record = store.get(requestId, owner, digest);
     if (!record && input.action === "read") throw fail("MISSING", "The destination has no matching receipt for the original request");
     if (!record) {
-      if (freeBytes() < input.minFreeBytes) throw fail("MEMORY", "The receiving computer is now below the minimum available RAM");
       const { sessions } = await native.listSessionTargets(cwd, { sender });
       check();
       if (!sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
@@ -93,7 +99,6 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
         let prepared;
         const onPrepared = receipt => {
           check();
-          if (freeBytes() < input.minFreeBytes) throw fail("MEMORY", "Available RAM dropped before dispatch");
           store.update(requestId, "uncertain", { adapterReceipt: receipt });
           prepared = receipt;
         };

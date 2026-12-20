@@ -2,6 +2,13 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.4] - 2026-12-21
+
+### Fixed
+
+- Messages between existing Desktop sessions on different computers no longer require 2 GiB of free RAM. A single destination skips memory measurement. Automatic routing can still use available RAM to rank multiple computers, and missing readings no longer block delivery.
+- Update both computers to remove the session limit in both directions. Existing receipts remain readable. The router ignores `sessionMinFreeGiB`. Memory limits for queued background jobs are unchanged.
+
 ## [2.8.3] - 2026-12-20
 
 ### Fixed

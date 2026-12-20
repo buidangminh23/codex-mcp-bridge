@@ -112,7 +112,7 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     const parent = meta[PREFIX + "parent_conversation_id"];
     const root = meta[PREFIX + "root_conversation_id"];
     if ((parent !== undefined && parent !== null && parent !== "") || (root !== undefined && root !== null && root !== "" && root !== conversationId)) fail("Nested Antigravity callers are not supported");
-    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath } = dependencies;
+    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath, stat = fs.stat } = dependencies;
     const paths = platform === "win32" ? path.win32 : path.posix;
     const canonical = async (value) => {
       if (typeof value !== "string" || value.includes("\0") || !paths.isAbsolute(value)) fail("Native workspace path is invalid");
@@ -159,7 +159,7 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
       const url = new URL(uri);
       if (url.protocol !== "file:" || url.search || url.hash) fail(reason);
       const folder = await canonical(fileURLToPath(url, { windows: platform === "win32" }));
-      if (folders.has(folder)) fail(reason);
+      if (folders.has(folder) || !(await stat(folder)).isDirectory()) fail(reason);
       folders.add(folder);
     }
     if (!folders.has(cwd)) fail("Native Antigravity conversation workspace is not a project folder");

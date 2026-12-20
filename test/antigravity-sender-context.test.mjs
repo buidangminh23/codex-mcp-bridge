@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { constants } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { readAntigravityConfigurationJson, resolveAntigravitySenderContext } from "../src/antigravity-sender-context.mjs";
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -14,7 +15,7 @@ function fixture() {
   const global = { userSettings: { autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", enableTerminalSandbox: false, nonWorkspaceFileAccessPolicy: "AGENT_SETTING_POLICY_ALLOW", artifactReviewMode: "ARTIFACT_REVIEW_MODE_TURBO", browserJsExecutionPolicy: "BROWSER_JS_EXECUTION_POLICY_TURBO", permissionGrantsV2Migrated: true, globalPermissionGrants: { allow: ["mcp(*)"] } } };
   const project = { id: projectId, projectResources: { resources: [{ gitFolder: { folderUri: "file:///C:/Work/Project" } }] }, settings: {}, permissionGrants: { v2Migrated: true } };
   const native = { conversationId: id, cwd: "C:\\Work\\Project", projectId, surface: "desktop" };
-  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
+  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, stat: async () => ({ isDirectory: () => true }), readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
   return { meta, ancestry, images, global, project, native, deps, resolve: () => resolveAntigravitySenderContext(meta, deps) };
 }
 
@@ -171,6 +172,18 @@ test("validates every project folder even after a match and rejects duplicate ca
     f.project.projectResources.resources.push(resource);
     assert.equal((await f.resolve()).status, "unverified");
   }
+});
+
+test("rejects an existing file registered as a secondary project folder", async () => {
+  const f = process.platform === "win32" ? fixture() : darwinFixture();
+  delete f.deps.stat;
+  const directory = new URL(".", import.meta.url);
+  f.native.cwd = fileURLToPath(directory);
+  f.meta[prefix + "workspace_paths"] = [f.native.cwd];
+  f.project.projectResources.resources = [{ folderUri: directory.href }];
+  assert.equal((await f.resolve()).status, "verified");
+  f.project.projectResources.resources.push({ gitFolder: { folderUri: import.meta.url } });
+  assert.equal((await f.resolve()).status, "unverified");
 });
 
 test("rejects inconsistent workspace metadata instead of silently using native fallback", async () => {

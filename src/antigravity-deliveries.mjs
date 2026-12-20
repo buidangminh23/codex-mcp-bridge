@@ -68,9 +68,11 @@ export class AntigravityDeliveries {
     if (!this.active.has(requestId)) throw new Error("Cannot prepare inactive delivery observation");
     if (observation?.version !== 1 || !["ready", "unavailable"].includes(observation.status)
         || !/^[a-f0-9]{64}$/.test(observation.promptSha256 ?? "") || typeof observation.projectId !== "string"
+        || observation.workspaceSha256 !== undefined && !/^[a-f0-9]{64}$/.test(observation.workspaceSha256)
         || observation.status === "ready" && (!UUID.test(observation.trajectoryId ?? "") || !Number.isSafeInteger(observation.beforeStepIndex) || observation.beforeStepIndex < -1)) throw new Error("Invalid native observation boundary");
     const record = this.read(requestId);
     record.nativeObservation = { version: 1, status: observation.status, promptSha256: observation.promptSha256, projectId: observation.projectId,
+      ...(observation.workspaceSha256 ? { workspaceSha256: observation.workspaceSha256 } : {}),
       ...(observation.status === "ready" ? { trajectoryId: observation.trajectoryId, beforeStepIndex: observation.beforeStepIndex } : { code: "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE" }) };
     this.write(record);
   }

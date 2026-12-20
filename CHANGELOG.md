@@ -2,6 +2,19 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.3] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop conversations created with multiple folders now support incoming and outgoing native handoffs (#238). The first conversation folder determines the working directory. The bridge checks every folder against the saved project and compares the ordered list with live metadata before sending.
+- Antigravity Desktop 2.42 can omit all explicit policy fields for a migrated default profile. The bridge recognizes the observed migration markers and reports prompting mode. Partial policies still fail verification.
+- Delivery receipts for multi-folder conversations bind replies to the original workspace list. A change to the working directory or secondary folders prevents reply confirmation.
+- A receipt lookup now explains that a missing receipt and a receipt owned by another conversation are both unavailable to the caller. The tool description makes the send and read order explicit.
+
+### Upgrade
+
+Run `npx -y --ignore-scripts -p @minhspark/codex-mcp-bridge@latest codex-bridge-update`, then restart Antigravity Desktop to load the updated sidecar. Check `agent_bridge_status` in the existing conversation and use its primary directory for handoffs. Native approvals still apply.
+
 ## [2.8.2] - 2026-12-20
 
 ### Fixed

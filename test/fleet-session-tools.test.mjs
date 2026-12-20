@@ -70,6 +70,20 @@ test("an in-flight sender change or unrelated receipt withholds the reply", asyn
   }
 });
 
+test("a secondary Antigravity workspace change withholds an in-flight fleet reply", async () => {
+  const identity = { ...verified, id, surface: "desktop", projectId: randomUUID(), permissionFingerprint: "policy", workspaceFingerprint: "first" };
+  const tools = fixture(() => fleetSender("antigravity", identity), {
+    async readFleetSession() {
+      identity.workspaceFingerprint = "second";
+      return { requestId, status: "completed", output: "previous workspace reply" };
+    },
+  });
+  const response = await tools.read_fleet_session_delivery({ requestId, waitSec: 0 });
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.diagnostic.code, "FLEET_SENDER_CHANGED");
+  assert.doesNotMatch(JSON.stringify(response), /previous workspace reply/);
+});
+
 test("the same Codex chat can recover its receipt in a new turn, unknown caller permissions block sending", () => {
   const identity = { ...verified, threadId: id, turnId: randomUUID() };
   const first = fleetSender("codex", identity, account);

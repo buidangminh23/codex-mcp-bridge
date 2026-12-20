@@ -83,6 +83,11 @@ function permissions(global, project) {
   if (settings.permissionGrantsV2Migrated !== true || (wrapper.v2Migrated !== undefined && wrapper.v2Migrated !== true)) fail("Native permission migration state is unsupported");
   const globalGrants = grants(settings.globalPermissionGrants);
   const projectGrants = grants(wrapper.permissionGrants);
+  const policyKeys = ["permissionPreset", "autoExecutionPolicy", "artifactReviewMode", "browserJsExecutionPolicy", "enableTerminalSandbox", "sandboxMode", "nonWorkspaceFileAccessPolicy", "fileAccessPolicy"];
+  if (wrapper.v2Migrated === true && settings.sandboxEnabledAtV2Migration === true && object(project.settings)
+    && policyKeys.every(key => !Object.hasOwn(settings, key) && !Object.hasOwn(local, key))) {
+    return { mode: "prompting", fingerprint: hash({ migratedDefaults: true, sandboxEnabledAtV2Migration: true, globalGrants, projectGrants }) };
+  }
   const preset = Object.hasOwn(local, "permissionPreset") ? local.permissionPreset : settings.permissionPreset;
   const execution = local.autoExecutionPolicy ?? settings.autoExecutionPolicy;
   const sandbox = local.sandboxMode ?? settings.enableTerminalSandbox;
@@ -100,6 +105,24 @@ function permissions(global, project) {
   const unrestricted = (!preset || preset === "AGENT_PERMISSION_PRESET_TURBO") && execution === "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER" && sandbox === false && fileAccess === "AGENT_SETTING_POLICY_ALLOW" && (presetControlsReview || artifact === "ARTIFACT_REVIEW_MODE_TURBO") && browser === "BROWSER_JS_EXECUTION_POLICY_TURBO" && !restricted;
   const mode = unrestricted ? "bypass" : "prompting";
   return { mode, fingerprint: hash({ preset, execution, sandbox, fileAccess, artifact, browser, globalGrants, projectGrants, globalMigration: settings.permissionGrantsV2Migrated, projectMigration: wrapper.v2Migrated }) };
+}
+
+export async function registeredAntigravityFolders(project, { canonical, platform = process.platform, stat = fs.stat }) {
+  const reason = "Native Antigravity project folders are missing, invalid or ambiguous";
+  const resources = project.projectResources?.resources;
+  if (!Array.isArray(resources) || resources.length === 0) fail(reason);
+  const folders = new Set();
+  for (const resource of resources) {
+    if (!object(resource) || Object.hasOwn(resource, "folderUri") === Object.hasOwn(resource, "gitFolder")) fail(reason);
+    const uri = Object.hasOwn(resource, "folderUri") ? resource.folderUri : resource.gitFolder?.folderUri;
+    if (typeof uri !== "string") fail(reason);
+    const url = new URL(uri);
+    if (url.protocol !== "file:" || url.search || url.hash) fail(reason);
+    const folder = await canonical(fileURLToPath(url, { windows: platform === "win32" }));
+    if (folders.has(folder) || !(await stat(folder)).isDirectory()) fail(reason);
+    folders.add(folder);
+  }
+  return folders;
 }
 
 export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
@@ -149,20 +172,18 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     const project = await json(projectPath);
     if (project?.id !== projectId) fail(reason);
     reason = "Native Antigravity project folders are missing, invalid or ambiguous";
-    const resources = project.projectResources?.resources;
-    if (!Array.isArray(resources) || resources.length === 0) fail(reason);
-    const folders = new Set();
-    for (const resource of resources) {
-      if (!object(resource) || Object.hasOwn(resource, "folderUri") === Object.hasOwn(resource, "gitFolder")) fail(reason);
-      const uri = Object.hasOwn(resource, "folderUri") ? resource.folderUri : resource.gitFolder?.folderUri;
-      if (typeof uri !== "string") fail(reason);
-      const url = new URL(uri);
-      if (url.protocol !== "file:" || url.search || url.hash) fail(reason);
-      const folder = await canonical(fileURLToPath(url, { windows: platform === "win32" }));
-      if (folders.has(folder) || !(await stat(folder)).isDirectory()) fail(reason);
-      folders.add(folder);
-    }
+    const folders = await registeredAntigravityFolders(project, { canonical, platform, stat });
     if (!folders.has(cwd)) fail("Native Antigravity conversation workspace is not a project folder");
+    const nativePaths = new Set();
+    if (native.workspacePaths !== undefined) {
+      reason = "Native Antigravity workspace list does not match the conversation and project";
+      if (!Array.isArray(native.workspacePaths) || native.workspacePaths.length < 2 || native.workspacePaths.length > folders.size) fail(reason);
+      for (const workspace of native.workspacePaths) {
+        const folder = await canonical(workspace);
+        if (!folders.has(folder) || nativePaths.has(folder) || (!nativePaths.size && folder !== cwd)) fail(reason);
+        nativePaths.add(folder);
+      }
+    }
     reason = "Reported Antigravity workspace could not be matched to a project folder";
     for (const workspace of workspaces ?? []) {
       if (!folders.has(await canonical(workspace))) fail(reason);
@@ -172,7 +193,11 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     const after = await readAncestry({ parentPid, platform });
     if (!validAncestry(after, parentPid) || hash(before.slice(0, appIndex + 1)) !== hash(after.slice(0, appIndex + 1))) fail("Native Antigravity host changed during verification");
     if (hash(global) !== hash(await json(globalPath)) || hash(project) !== hash(await json(projectPath))) fail("Native Antigravity permissions changed during verification");
-    return { status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: "desktop", mode: policy.mode, permissionFingerprint: policy.fingerprint };
+    return {
+      status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: "desktop",
+      mode: policy.mode, permissionFingerprint: policy.fingerprint,
+      ...(nativePaths.size ? { workspaceFingerprint: hash([...nativePaths]) } : {}),
+    };
   } catch (error) {
     return { status: "unverified", provider: "antigravity", reason: error instanceof ContextError ? error.message : reason };
   }

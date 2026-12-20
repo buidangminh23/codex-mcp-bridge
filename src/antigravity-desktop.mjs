@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { readAntigravityConfigurationJson, registeredAntigravityFolders } from "./antigravity-sender-context.mjs";
 
 const execute = promisify(execFile);
 const SURFACES = { desktop: "antigravity", cli: "antigravity-cli" };
@@ -147,13 +148,18 @@ async function readNativeSteps({ home, conversationId, boundaryOnly = false, aft
   } finally { db.close(); }
 }
 
-export async function captureAntigravityObservation({ home = os.homedir(), conversationId, prompt, projectId }) {
+function workspaceDigest(paths) {
+  return paths && crypto.createHash("sha256").update(JSON.stringify(paths)).digest("hex");
+}
+
+export async function captureAntigravityObservation({ home = os.homedir(), conversationId, prompt, projectId, workspacePaths }) {
   const promptSha256 = crypto.createHash("sha256").update(prompt).digest("hex");
+  const scope = { version: 1, promptSha256, projectId, ...(workspacePaths ? { workspaceSha256: workspaceDigest(workspacePaths) } : {}) };
   try {
     const snapshot = await readNativeSteps({ home, conversationId, boundaryOnly: true });
-    return { version: 1, status: "ready", trajectoryId: snapshot.trajectoryId, beforeStepIndex: snapshot.lastStepIndex, promptSha256, projectId };
+    return { ...scope, status: "ready", trajectoryId: snapshot.trajectoryId, beforeStepIndex: snapshot.lastStepIndex };
   } catch {
-    return { version: 1, status: "unavailable", code: "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE", promptSha256, projectId };
+    return { ...scope, status: "unavailable", code: "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE" };
   }
 }
 
@@ -163,10 +169,15 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
   try {
     if (!UUID.test(record.conversationId ?? "") || !/^[a-f0-9]{64}$/.test(record.digest ?? "") || !["codex", "claude", "antigravity"].includes(record.sender?.provider)
         || typeof record.sender.id !== "string" || !record.sender.id) throw transcriptFailure();
-    const matches = (await list({ home, surface: "desktop", limit: 1000 })).filter((row) => row.conversationId === record.conversationId);
-    if (matches.length !== 1 || matches[0].surface !== "desktop" || canonicalCwd(matches[0].cwd) !== canonicalCwd(record.cwd)) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
     const boundary = record.nativeObservation;
-    if (boundary && (boundary.version !== 1 || !["ready", "unavailable"].includes(boundary.status) || !/^[a-f0-9]{64}$/.test(boundary.promptSha256 ?? "") || boundary.projectId !== matches[0].projectId)) throw transcriptFailure();
+    const lookup = async () => {
+      const matches = (await list({ home, surface: "desktop", conversationId: record.conversationId })).filter(row => row.conversationId === record.conversationId);
+      if (matches.length !== 1 || matches[0].surface !== "desktop" || canonicalCwd(matches[0].cwd) !== canonicalCwd(record.cwd)
+          || workspaceDigest(matches[0].workspacePaths) !== boundary?.workspaceSha256) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+      return matches[0];
+    };
+    const initial = await lookup();
+    if (boundary && (boundary.version !== 1 || !["ready", "unavailable"].includes(boundary.status) || !/^[a-f0-9]{64}$/.test(boundary.promptSha256 ?? "") || boundary.projectId !== initial.projectId)) throw transcriptFailure();
     if (boundary?.status === "ready" && (!Number.isSafeInteger(boundary.beforeStepIndex) || boundary.beforeStepIndex < -1 || !UUID.test(boundary.trajectoryId ?? ""))) throw transcriptFailure();
     const createdAt = Date.parse(record.createdAt);
     const finishedAt = Date.parse(record.finishedAt);
@@ -198,9 +209,9 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
         && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt ? step : null;
     }
     if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
-    const current = (await list({ home, surface: "desktop", limit: 1000 })).filter((row) => row.conversationId === record.conversationId);
-    if (current.length !== 1 || current[0].surface !== "desktop" || current[0].projectId !== matches[0].projectId || canonicalCwd(current[0].cwd) !== canonicalCwd(record.cwd)) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
-    if (current[0].status !== "CASCADE_RUN_STATUS_IDLE") return observation("pending", "ANTIGRAVITY_REPLY_STILL_RUNNING");
+    const current = await lookup();
+    if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+    if (current.status !== "CASCADE_RUN_STATUS_IDLE") return observation("pending", "ANTIGRAVITY_REPLY_STILL_RUNNING");
     if (Buffer.byteLength(reply.response) > 256 * 1024) throw transcriptFailure("ANTIGRAVITY_REPLY_LIMIT");
     const evidence = { source: "native-transcript", nativeMessageId: root.message.id, rootStepIndex: root.index, replyStepIndex: reply.index,
       executionId: root.executionId, trajectoryId: snapshot.trajectoryId, replySha256: crypto.createHash("sha256").update(reply.response).digest("hex") };
@@ -236,32 +247,54 @@ function canonicalCwd(value) {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function workspaceCwd(uris) {
+function conversationWorkspace(uris, allowMultiple) {
   if (typeof uris === "string") uris = JSON.parse(uris);
-  if (!Array.isArray(uris) || uris.length !== 1 || typeof uris[0] !== "string") throw failure("ANTIGRAVITY_WORKSPACE_AMBIGUOUS", "Conversation must have exactly one workspace");
-  const uri = new URL(uris[0]);
-  if (uri.protocol !== "file:" || uri.search || uri.hash) throw failure("ANTIGRAVITY_CWD_INVALID", "Conversation workspace must be a local file URI");
-  return canonicalCwd(fileURLToPath(uri));
+  if (!Array.isArray(uris) || !uris.length || (!allowMultiple && uris.length !== 1)) throw failure("ANTIGRAVITY_WORKSPACE_AMBIGUOUS", "Conversation has no unambiguous workspace");
+  const workspacePaths = uris.map(value => {
+    if (typeof value !== "string") throw failure("ANTIGRAVITY_CWD_INVALID", "Invalid conversation workspace");
+    const uri = new URL(value);
+    if (uri.protocol !== "file:" || uri.search || uri.hash) throw failure("ANTIGRAVITY_CWD_INVALID", "Conversation workspace must be a local file URI");
+    return canonicalCwd(fileURLToPath(uri));
+  });
+  if (new Set(workspacePaths).size !== workspacePaths.length) throw failure("ANTIGRAVITY_WORKSPACE_AMBIGUOUS", "Duplicate conversation workspace");
+  const [cwd] = workspacePaths;
+  return workspacePaths.length === 1 ? { cwd } : { cwd, workspacePaths };
 }
 
-export async function listAntigravityConversations({ home = os.homedir(), surface = "all", limit = 100 } = {}) {
+export async function listAntigravityConversations({ home = os.homedir(), surface = "all", limit = 100, conversationId } = {}) {
   if (surface !== "all" && !Object.hasOwn(SURFACES, surface)) throw failure("ANTIGRAVITY_SURFACE_INVALID", "Surface must be desktop, cli, or all");
+  if (conversationId !== undefined && !UUID.test(conversationId)) throw failure("ANTIGRAVITY_ID_INVALID", "An exact conversation UUID is required");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error("Conversation limit must be between 1 and 1000");
   const { DatabaseSync } = await import("node:sqlite");
   const rows = [];
+  const projects = new Map();
   for (const [kind, directory] of Object.entries(SURFACES)) {
     if (surface !== "all" && surface !== kind) continue;
     const filename = path.join(home, ".gemini", directory, "conversation_summaries.db");
     if (!fs.existsSync(filename)) continue;
     const db = new DatabaseSync(filename, { readOnly: true });
     try {
-      const records = db.prepare("SELECT conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, app_data_dir, source FROM conversation_summaries WHERE app_data_dir = ? ORDER BY last_modified_time DESC LIMIT ?").all(directory, limit);
+      const filter = conversationId ? " AND conversation_id = ?" : "";
+      const query = db.prepare("SELECT conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, app_data_dir, source FROM conversation_summaries WHERE app_data_dir = ?" + filter + " ORDER BY last_modified_time DESC LIMIT ?");
+      const records = conversationId ? query.all(directory, conversationId, limit) : query.all(directory, limit);
       for (const row of records) {
         if (!UUID.test(row.conversation_id) || row.killed) continue;
         if (kind === "desktop" && ["CORTEX_TRAJECTORY_SOURCE_CLI", "CORTEX_TRAJECTORY_SOURCE_VSCODE", "CORTEX_TRAJECTORY_SOURCE_VISUAL_STUDIO", "CORTEX_TRAJECTORY_SOURCE_SDK", "CORTEX_TRAJECTORY_SOURCE_PYTHON_SDK"].includes(row.source)) continue;
-        let cwd;
-        try { cwd = workspaceCwd(row.workspace_uris); } catch { continue; }
-        rows.push({ conversationId: row.conversation_id, cwd, projectId: row.project_id, title: row.title, status: row.not_fully_idle ? "busy" : row.status || "unknown", surface: kind });
+        let workspace;
+        try {
+          workspace = conversationWorkspace(row.workspace_uris, kind === "desktop");
+          if (workspace.workspacePaths) {
+            const id = row.project_id;
+            if (!UUID.test(id)) continue;
+            if (!projects.has(id)) {
+              const project = await readAntigravityConfigurationJson(path.join(home, ".gemini", "config", "projects", id + ".json"));
+              if (project?.id !== id) continue;
+              projects.set(id, await registeredAntigravityFolders(project, { canonical: canonicalCwd }));
+            }
+            if (!workspace.workspacePaths.every(folder => projects.get(id).has(folder))) continue;
+          }
+        } catch { continue; }
+        rows.push({ conversationId: row.conversation_id, ...workspace, projectId: row.project_id, title: row.title, status: row.not_fully_idle ? "busy" : row.status || "unknown", surface: kind });
       }
     } finally { db.close(); }
   }
@@ -287,17 +320,25 @@ function metadataShape(result) {
   return rows.join(", ").slice(0, 800);
 }
 
-export function sanitizeAntigravityMetadata(result, conversationId) {
+function assertSameWorkspace(expected, actual) {
+  if (expected.projectId !== actual.projectId || canonicalCwd(expected.cwd) !== canonicalCwd(actual.cwd) || !isDeepStrictEqual(expected.workspacePaths, actual.workspacePaths)) {
+    throw failure("ANTIGRAVITY_METADATA_MISMATCH", "Native Antigravity project or workspace list changed");
+  }
+}
+
+export function sanitizeAntigravityMetadata(result, conversationId, expected) {
   const metadata = nativeMetadata(result);
   if (!metadata || typeof metadata !== "object") throw failure("ANTIGRAVITY_METADATA_UNSUPPORTED", `Native Antigravity metadata is missing or unsupported (fields: ${metadataShape(result)})`);
   const returnedId = result.conversationId ?? result.conversation_id ?? result.response?.conversationId ?? result.response?.conversation_id ?? metadata.conversationId ?? metadata.conversation_id;
   if (returnedId !== undefined && returnedId !== conversationId) throw failure("ANTIGRAVITY_METADATA_MISMATCH", "Native metadata identifies a different conversation");
-  return {
+  const native = {
     conversationId,
-    cwd: workspaceCwd(metadata.workspaceUris ?? metadata.workspace_uris),
+    ...conversationWorkspace(metadata.workspaceUris ?? metadata.workspace_uris, Array.isArray(expected?.workspacePaths)),
     projectId: metadata.projectId ?? metadata.project_id ?? "",
     surface: "desktop",
   };
+  if (expected) assertSameWorkspace(expected, native);
+  return native;
 }
 
 export async function runAgentApi(options) {
@@ -331,7 +372,7 @@ async function executeAgentApi({ command, conversationId, prompt, expectedCwd, h
   if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 32768 || prompt.includes("\0")) throw new Error("Prompt must contain between 1 and 32768 characters without NUL");
   const cwd = canonicalCwd(expectedCwd);
   const select = async () => {
-    const records = (await list({ home, surface: "desktop", limit: 1000 })).filter((row) => row.conversationId === conversationId);
+    const records = (await list({ home, surface: "desktop", conversationId })).filter((row) => row.conversationId === conversationId);
     if (records.length !== 1) throw failure("ANTIGRAVITY_RECIPIENT_MISSING", "Exact desktop conversation is unavailable or has an ambiguous workspace");
     const row = records[0];
     if (row.surface !== "desktop" || canonicalCwd(row.cwd) !== cwd) throw failure("ANTIGRAVITY_WORKSPACE_MISMATCH", "Conversation workspace does not match the authorized workspace");
@@ -339,11 +380,10 @@ async function executeAgentApi({ command, conversationId, prompt, expectedCwd, h
     return row;
   };
   const before = await select();
-  const metadata = sanitizeAntigravityMetadata(await invoke(["get-conversation-metadata", conversationId]), conversationId);
-  if (metadata.cwd !== cwd || metadata.projectId !== before.projectId) throw failure("ANTIGRAVITY_METADATA_MISMATCH", "Native metadata does not match the selected conversation workspace and project");
+  sanitizeAntigravityMetadata(await invoke(["get-conversation-metadata", conversationId]), conversationId, before);
   const current = await select();
-  if (current.projectId !== before.projectId) throw failure("ANTIGRAVITY_METADATA_MISMATCH", "Conversation project changed during delivery preflight");
-  const nativeObservation = await captureAntigravityObservation({ home, conversationId, prompt, projectId: current.projectId });
+  assertSameWorkspace(before, current);
+  const nativeObservation = await captureAntigravityObservation({ home, conversationId, prompt, projectId: current.projectId, workspacePaths: current.workspacePaths });
   await beforeDispatch?.(nativeObservation);
   await invoke(["send-message", conversationId, prompt]);
   return { conversationId, status: "accepted", completed: false, surface: "desktop", nativeObservation };

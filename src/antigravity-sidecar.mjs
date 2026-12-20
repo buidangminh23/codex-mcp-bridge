@@ -10,6 +10,10 @@ import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
 import { HUMAN_SENDER, humanDeliveryInput, humanReceipt, humanWorkspace } from "./antigravity-human.mjs";
 
+function publicConversation({ workspacePaths, ...record }) {
+  return record;
+}
+
 export async function createAntigravityParentGuard({ parentPid = process.ppid, inspect = readProcessAncestry } = {}) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 1 || parentPid > 0xffffffff) throw new Error("Antigravity sidecar parent is unavailable; relaunch it from the native app");
   const read = async () => {
@@ -72,14 +76,13 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       if (operation === "receipt") return humanReceipt(deliveries.read(target.requestId), target);
       const inspect = async () => {
         await checkParent();
-        const records = (await list({ surface: "desktop", limit: 1000 })).filter((record) => record.conversationId === target.conversationId);
+        const records = (await list({ surface: "desktop", conversationId: target.conversationId })).filter((record) => record.conversationId === target.conversationId);
         if (records.length !== 1 || records[0].surface !== "desktop" || humanWorkspace(records[0].cwd) !== target.cwd) throw Object.assign(new Error("Exact Antigravity conversation and workspace are unavailable"), { code: "ANTIGRAVITY_RECIPIENT_MISSING", deliveryState: "not_sent" });
         const record = records[0];
         if (record.status !== "CASCADE_RUN_STATUS_IDLE") throw Object.assign(new Error("Antigravity conversation is busy; no message was sent"), { code: "ANTIGRAVITY_RECIPIENT_BUSY", deliveryState: "not_sent" });
-        const metadata = sanitizeAntigravityMetadata(await runNative({ command: "metadata", conversationId: target.conversationId, env }), target.conversationId);
-        if (humanWorkspace(metadata.cwd) !== target.cwd || metadata.projectId !== record.projectId) throw Object.assign(new Error("Native Antigravity workspace or project changed"), { code: "ANTIGRAVITY_METADATA_MISMATCH", deliveryState: "not_sent" });
+        const metadata = sanitizeAntigravityMetadata(await runNative({ command: "metadata", conversationId: target.conversationId, env }), target.conversationId, record);
         await checkParent();
-        return { ...record, ...metadata, available: true };
+        return publicConversation({ ...record, ...metadata, available: true });
       };
       if (operation === "inspect") return inspect();
       return deliveries.dispatch({ ...target, surface: "desktop", sender: HUMAN_SENDER }, async () => {
@@ -92,12 +95,18 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         } finally { sending.delete(target.conversationId); }
       });
     }
-    if (request.operation === "list") return listAntigravityConversations({ surface: "desktop" });
+    if (request.operation === "list") {
+      const records = await list({ surface: "desktop" });
+      return records.map(publicConversation);
+    }
     if (request.operation === "read") {
-      const records = await listAntigravityConversations({ surface: "desktop" });
-      const record = records.find((item) => item.conversationId === request.conversationId);
-      if (!record) throw new Error("Exact Antigravity Desktop conversation not found");
-      const native = sanitizeAntigravityMetadata(await runAgentApi({ command: "metadata", conversationId: request.conversationId, env }), request.conversationId);
+      const { conversationId } = request;
+      const records = await list({ surface: "desktop", conversationId });
+      const matches = records.filter(item => item.conversationId === conversationId && item.surface === "desktop");
+      if (matches.length !== 1) throw new Error("Exact Antigravity Desktop conversation not found");
+      const [record] = matches;
+      const native = sanitizeAntigravityMetadata(await runNative({ command: "metadata", conversationId, env }), conversationId, record);
+      await checkParent();
       return { ...record, ...native };
     }
     if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);

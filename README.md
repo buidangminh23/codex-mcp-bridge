@@ -106,6 +106,8 @@ Confirm a reply on each route used. Saved configuration alone does not verify li
 
 Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
 
+Antigravity Desktop can send from a project with multiple folders. The conversation must identify one working directory that matches a registered folder exactly. Any workspace paths reported by Antigravity must also belong to that project's folder list. Run `agent_bridge_status` to check the sender and its working directory.
+
 Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 
 Continue unfinished work in its original conversation. If delivery times out or is uncertain, inspect the original receipt before sending again. [Daily handoffs](docs/daily-handoffs.md)

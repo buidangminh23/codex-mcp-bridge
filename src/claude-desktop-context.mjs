@@ -23,9 +23,9 @@ const PERMISSION_CLASSES = { bypassPermissions: "bypass", default: "prompting", 
 
 const PERMISSION_MODE = /^[A-Za-z]{1,64}$/;
 
-const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
+export const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
 
-const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
+export const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
 
 function result(status, reason, task = {}) {
   return { status, taskId: task.taskId ?? null, title: task.title ?? null, cwd: task.cwd ?? null, permissionMode: task.permissionMode ?? null, permissionClass: task.permissionClass ?? null, ...(task.accountFingerprint ? { accountFingerprint: task.accountFingerprint } : {}), reason };

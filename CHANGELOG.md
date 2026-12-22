@@ -2,6 +2,18 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.9.1] - 2026-12-22
+
+### Fixed
+
+- Claude sessions that Claude Desktop opens over SSH can now send work from a macOS or Linux host. They were refused with `SENDER_UNVERIFIED (task_metadata:MISSING)`, because Desktop keeps their task record on the computer that opened them. The bridge now verifies the live CLI and the SSH server that started it. Any Claude account is accepted; project scope and permission checks still apply.
+
+### Limitations
+
+- The host still needs signed-in Claude Desktop and Codex Desktop apps for native handoffs.
+- SSH sessions on a Windows host, and Antigravity sessions opened over SSH, are still refused.
+- An SSH session can send work and read replies. It cannot yet be selected as a recipient.
+
 ## [2.9.0] - 2026-12-22
 
 ### Added

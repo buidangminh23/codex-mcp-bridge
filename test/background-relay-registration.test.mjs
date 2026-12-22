@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configureBackgroundWorkerMcp } from "../src/background-relay-registration.mjs";
+import { configureBackgroundWorkerMcp, removeBackgroundWorkerMcp } from "../src/background-relay-registration.mjs";
 
 const TOOLS = ["worker_status", "list_workers", "send_to_worker", "read_worker_delivery"];
 const ALLOW = TOOLS.map((tool) => `mcp(worker-relay/${tool})`);
@@ -99,7 +99,7 @@ test("an owned relay entry registered with another installed Node executable is 
   assert.equal(f.configure().configured, true);
   assert.equal(fs.readFileSync(f.files.mcp, "utf8"), before);
   assert.equal(f.configure({ check: true }).configured, true);
-  for (const command of [path.join(f.directory, "other-node", "bun.exe"), path.join(f.directory, "missing", "node.exe"), "node"]) {
+  for (const command of [path.join(f.directory, "other-node", "bun.exe"), "node"]) {
     if (command.endsWith("bun.exe")) fs.writeFileSync(command, "");
     f.write("mcp", { mcpServers: { "worker-relay": { command, args: [path.join(f.root, "src", "background-relay-mcp.mjs")] } } });
     assert.throws(() => f.configure(), { code: "WORKER_MCP_COLLISION" });
@@ -289,4 +289,28 @@ test("an empty MCP configuration file created by Antigravity is accepted as an e
     assert.equal(result.configured, true);
     assert.deepEqual(Object.keys(f.read("mcp").mcpServers), ["worker-relay"]);
   }
+});
+
+test("a relay entry left by a bridge at another path is updated, and removal undoes only the bridge's own changes", (t) => {
+  const f = fixture(t);
+  const other = path.join(f.directory, "old", "node_modules", "@minhspark", "codex-mcp-bridge");
+  fs.mkdirSync(path.join(other, "src"), { recursive: true });
+  fs.writeFileSync(path.join(other, "package.json"), JSON.stringify({ name: "@minhspark/codex-mcp-bridge", version: "2.0.0" }));
+  fs.writeFileSync(path.join(other, "src", "background-relay-mcp.mjs"), "export {};\n");
+  const current = [path.join(f.root, "src", "background-relay-mcp.mjs")];
+  for (const present of [true, false]) {
+    if (!present) fs.rmSync(other, { recursive: true });
+    f.write("mcp", { mcpServers: { keep: { command: "x" }, "worker-relay": { command: process.execPath, args: [path.join(other, "src", "background-relay-mcp.mjs")], disabled: false } } });
+    assert.equal(f.configure({ check: true }).configured, false);
+    assert.equal(f.configure().configured, true);
+    assert.deepEqual(f.read("mcp").mcpServers["worker-relay"], { command: f.read("mcp").mcpServers["worker-relay"].command, args: current, disabled: false });
+  }
+  f.write("mcp", { mcpServers: { "worker-relay": { command: path.join(f.directory, "gone", path.basename(process.execPath)), args: current } } });
+  assert.equal(f.configure().configured, true);
+  assert.ok(fs.existsSync(f.read("mcp").mcpServers["worker-relay"].command));
+  f.write("settings", { permissions: { allow: ["mcp(other/tool)", ...ALLOW] } });
+  assert.equal(removeBackgroundWorkerMcp(f.options).removed, true);
+  assert.deepEqual(f.read("mcp"), { mcpServers: {} });
+  assert.deepEqual(f.read("settings"), { permissions: { allow: ["mcp(other/tool)"] } });
+  assert.equal(removeBackgroundWorkerMcp(f.options).removed, false);
 });

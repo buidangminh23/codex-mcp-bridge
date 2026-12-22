@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const SCHEMA = 1;
 const FILE_PATTERN = /^\.handshake-[a-f0-9]{64}\.json$/;
@@ -14,8 +15,8 @@ function completeCatalog(catalog) {
   return Boolean(catalog) && Array.isArray(catalog.tools) && catalog.tools.length > 0 && !catalog.nextCursor;
 }
 
-function usableEntry(entry, protocolVersion) {
-  return Boolean(entry) && typeof entry === "object" && entry.initialize?.protocolVersion === protocolVersion
+function usableEntry(entry) {
+  return Boolean(entry) && typeof entry === "object" && typeof entry.initialize?.protocolVersion === "string"
     && entry.initialize.capabilities && typeof entry.initialize.capabilities === "object" && completeCatalog(entry.catalog);
 }
 
@@ -56,10 +57,10 @@ export function createHandshakeCache({ directory, identity }) {
     read(protocolVersion) {
       if (typeof protocolVersion !== "string") return null;
       const entry = load()[protocolVersion];
-      return usableEntry(entry, protocolVersion) ? { initialize: entry.initialize, catalog: entry.catalog } : null;
+      return usableEntry(entry) ? { initialize: entry.initialize, catalog: entry.catalog } : null;
     },
     write(protocolVersion, initialize, catalog) {
-      if (typeof protocolVersion !== "string" || !usableEntry({ initialize, catalog }, initialize?.protocolVersion)) return false;
+      if (typeof protocolVersion !== "string" || !usableEntry({ initialize, catalog })) return false;
       const protocols = load();
       const entry = { initialize, catalog };
       if (JSON.stringify(protocols[protocolVersion]) === JSON.stringify(entry)) return false;
@@ -71,7 +72,7 @@ export function createHandshakeCache({ directory, identity }) {
       try {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         fs.writeFileSync(temporary, body, { flag: "wx", mode: 0o600 });
-        fs.renameSync(temporary, file);
+        replaceFileSync(temporary, file);
         removeStaleSiblings(Date.now());
         return true;
       } catch { return false; }

@@ -25,7 +25,10 @@ export class VSCodeIpc {
           if (!pending) continue;
           this.pending.delete(frame.requestId);
           clearTimeout(pending.timer);
-          if (frame.resultType !== "success") pending.reject(new Error(`IPC ${pending.method}: ${frame.error ?? "request failed"}`));
+          if (frame.resultType !== "success") {
+            const reason = String(frame.error ?? "request failed");
+            pending.reject(Object.assign(new Error(`IPC ${pending.method}: ${reason}`), { rejected: typeof frame.error === "string" && !/time[d-]?\s?-?out|disconnect|closed/i.test(reason) }));
+          }
           else if (pending.target && frame.handledByClientId !== pending.target) pending.reject(new Error("IPC owner changed"));
           else pending.resolve(frame);
         }
@@ -33,10 +36,15 @@ export class VSCodeIpc {
     });
     this.socket.on("error", (error) => this.close(error));
     this.socket.on("close", () => this.close(new Error("IPC connection closed")));
-    const response = await this.request("initialize", { clientType: "codex-mcp-bridge" }, 0);
-    if (typeof response.result?.clientId !== "string") throw new Error("IPC initialization omitted client identity");
-    this.clientId = response.result.clientId;
-    return this;
+    try {
+      const response = await this.request("initialize", { clientType: "codex-mcp-bridge" }, 0);
+      if (typeof response.result?.clientId !== "string") throw new Error("IPC initialization omitted client identity");
+      this.clientId = response.result.clientId;
+      return this;
+    } catch (error) {
+      this.close(error);
+      throw error;
+    }
   }
 
   request(method, params, version = 1, target) {

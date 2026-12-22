@@ -390,3 +390,42 @@ it("preserves the claim without executing when immediate heartbeat reports revoc
   assert.equal(calls, 0);
   assert.equal((await f.journal.pending())[0].state, "started");
 });
+
+it("ignores journal entries written under another pairing", async (t) => {
+  const f = await fixture(t);
+  const other = new SitesOperationJournal({ directory: f.journal.directory, config: { ...f.config, connectorId: randomUUID() } });
+  const { entry } = await other.begin(jobFor());
+  await other.save({ ...entry, state: "finished", result: reply });
+  assert.deepEqual(await f.journal.pending(), []);
+  assert.equal((await other.pending()).length, 1);
+  await assert.rejects(f.journal.read(entry.key), /identity is invalid/);
+});
+
+it("replaces a saved pairing that the Site has revoked", async (t) => {
+  const f = await fixture(t);
+  const configFile = path.join(f.directory, "paired", "connector.json");
+  const refused = new Set();
+  const dependencies = {
+    configFile, siteUrl: f.config.siteUrl, allowedRoots: [f.directory], readAccounts: currentAccounts,
+    fetchImpl: async (url, options) => {
+      const { connectorId } = JSON.parse(options.body);
+      return refused.has(connectorId) || refused.has("all") ? new Response("{}", { status: 409 })
+        : new Response(JSON.stringify({ pairingUrl: `${f.config.siteUrl}/connect?code=${connectorId}` }));
+    },
+  };
+  const first = await pairSitesConnector(dependencies);
+  refused.add(first.config.connectorId);
+  const second = await pairSitesConnector(dependencies);
+  assert.notEqual(second.config.connectorId, first.config.connectorId);
+  assert.notEqual(second.config.connectorToken, first.config.connectorToken);
+  assert.deepEqual(await loadSitesConfig(configFile), second.config);
+  refused.add("all");
+  await assert.rejects(pairSitesConnector(dependencies), /HTTP 409/);
+  assert.deepEqual(await loadSitesConfig(configFile), second.config);
+  assert.deepEqual(await fs.readdir(path.dirname(configFile)), ["connector.json"]);
+});
+
+it("does not inherit a project policy from the surrounding environment", async (t) => {
+  const f = await fixture(t);
+  assert.equal(sitesHardenedEnv(f.config, { CODEX_BRIDGE_PROJECT_POLICY: "/elsewhere/policy.json" }).CODEX_BRIDGE_PROJECT_POLICY, "");
+});

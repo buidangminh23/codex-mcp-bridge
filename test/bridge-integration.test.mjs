@@ -1137,6 +1137,21 @@ describe("bridge workspace and listing integration", () => {
     });
   });
 
+  it("filters app-server threads by directory with the shape Codex accepts", async () => {
+    let requested;
+    await withBridge((msg, { respond }) => {
+      if (msg.method !== "thread/list") return;
+      requested = msg.params.cwd;
+      respond({ data: [{ id: "in-project", name: "Project task", cwd: requested?.[0] }] });
+    }, async ({ client, home }) => {
+      const result = await client.callTool({ name: "list_codex_threads", arguments: { cwd: home } });
+      assert.equal(result.isError, undefined);
+      assert.ok(Array.isArray(requested) && requested.length === 1);
+      assert.equal(fs.realpathSync.native(requested[0]), fs.realpathSync.native(home));
+      assert.match(result.content[0].text, /in-project/);
+    });
+  });
+
   it("does not authorize an unexpected created workspace through a path map", async () => {
     const calls = [];
     await withBridge((msg, { respond, notify }) => {

@@ -8,12 +8,14 @@ import { callBackgroundRelay } from "./background-relay-client.mjs";
 import { privateRelayDirectory, readRelayConfiguration, relayPaths, writeRelayJson } from "./background-relay-config.mjs";
 import { isMainModule, stableNodeBin } from "./install-paths.mjs";
 import { directoryBinding, readRegularConfigFile } from "./project-policy.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 export const RELAY_SERVICE_OWNER = "@minhspark/codex-mcp-bridge/background-relay-service/v1";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = fileURLToPath(import.meta.url);
 const sourceHash = () => createHash("sha256").update(fs.readFileSync(SOURCE)).digest("hex");
 const SOURCE_HASH = sourceHash();
+const EMPTY_LOCK_MS = 60 * 1000;
 const DIAGNOSTIC_LIMIT = 64 * 1024;
 const MESSAGES = {
   SERVICE_CONFIG_INVALID: "The background relay configuration could not be loaded",
@@ -52,6 +54,8 @@ function alive(pid) {
 
 function processIdentity(pid) {
   try {
+    const native = nativeCallSync(["process-start", String(pid)], { timeout: 30000 });
+    if (typeof native === "string") return native;
     const options = { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] };
     const output = process.platform === "win32"
       ? execFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -114,10 +118,11 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
   const value = JSON.stringify({ schemaVersion: 1, owner: RELAY_SERVICE_OWNER, pid, processStart, nonce });
   for (let attempt = 0; attempt < 2; attempt++) {
     let descriptor;
+    let created;
     try {
       assertDirectory();
       descriptor = fs.openSync(file, "wx", 0o600);
-      const created = fs.fstatSync(descriptor, { bigint: true });
+      created = fs.fstatSync(descriptor, { bigint: true });
       fs.writeFileSync(descriptor, value);
       fs.fsyncSync(descriptor);
       fs.closeSync(descriptor);
@@ -132,6 +137,10 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
       } };
     } catch (error) {
       if (descriptor !== undefined) { try { fs.closeSync(descriptor); } catch {} }
+      if (created) {
+        try { assertDirectory(); if (sameFile(created)) fs.unlinkSync(file); } catch {}
+        throw serviceFailure("SERVICE_STORAGE_UNSAFE");
+      }
       if (error.code !== "EEXIST") throw serviceFailure("SERVICE_STORAGE_UNSAFE");
       let raw;
       let existing;
@@ -140,6 +149,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
         assertDirectory();
         before = fs.lstatSync(file, { bigint: true });
         raw = readRegularConfigFile(file, { maxBytes: 4096 });
+        if (raw === "" && sameFile(before) && Date.now() - Number(before.mtimeMs) > EMPTY_LOCK_MS) { fs.unlinkSync(file); continue; }
         existing = JSON.parse(raw);
       } catch { throw serviceFailure("SERVICE_STORAGE_UNSAFE"); }
       if (existing?.owner !== RELAY_SERVICE_OWNER || existing.schemaVersion !== 1
@@ -186,9 +196,13 @@ export async function runBackgroundRelayService({ env = process.env, platform = 
   const statusFile = path.join(config.paths.root, "service-status.json");
   const errorFile = path.join(config.paths.root, "last-service-error.json");
   let failures = 0;
-  const state = (status, extra = {}) => writeState(statusFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
+  const report = (file, value) => {
+    try { writeState(file, value); }
+    catch (error) { if (!error?.syscall) throw error; }
+  };
+  const state = (status, extra = {}) => report(statusFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
     pid: process.pid, status, updatedAt: new Date(now()).toISOString(), ...extra });
-  const record = (code, extra = {}) => writeState(errorFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
+  const record = (code, extra = {}) => report(errorFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
     code, message: MESSAGES[code], at: new Date(now()).toISOString(), ...extra });
   try {
     while (!signal?.aborted) {

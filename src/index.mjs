@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { activeClaudeDesktopConfigPath } from "./desktop-account-context.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -11,7 +12,6 @@ import {
   IS_MACOS,
   IS_WINDOWS,
   PLATFORM_LABEL,
-  claudeDesktopConfigPath,
   codexThreadUrl,
   hasCodexDesktopApp,
   isDesktopAppServerRunning,
@@ -52,7 +52,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.9.2";
+const VERSION = "2.10.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -146,6 +146,11 @@ function trustCodexWorkspace(context) {
     recheck();
   } });
   context.trustedProject ||= result.changed;
+}
+
+function desktopConfigLocation() {
+  try { return activeClaudeDesktopConfigPath(); }
+  catch (error) { return `unresolved (${error.message})`; }
 }
 
 const asSentence = (text) => /[.!?]$/.test(text) ? text : `${text}.`;
@@ -894,7 +899,7 @@ registerTool(
       if (cwd) {
         const workspace = resolveWorkspacePath(cwd);
         security.assertCwd(workspace.path);
-        params.cwd = { paths: [workspace.path] };
+        params.cwd = [workspace.path];
       }
       if (searchTerm) params.searchTerm = searchTerm;
       const method = loadedOnly ? "thread/loaded/list" : "thread/list";
@@ -920,7 +925,7 @@ registerTool(
         rows.push(...security.filterThreads(threads.flatMap((thread) => {
           try {
             const normalized = normalizeThreadCwd(thread, { strict: true });
-            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd.paths[0], normalized.cwd))) return [];
+            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd[0], normalized.cwd))) return [];
             if (loadedOnly && searchTerm && !String(normalized?.name ?? normalized?.preview ?? "").toLowerCase().includes(searchTerm.toLowerCase())) return [];
             return [normalized];
           } catch {
@@ -1143,7 +1148,7 @@ registerTool(
         "app-server:     disabled in Desktop-only mode; no external endpoint is contacted",
         "autostart:      off; external app-server fallback is disabled",
         `security:       thread policy ${security.threadPolicy}, ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}; task permissions belong to Codex Desktop`,
-        `claude desktop config: ${claudeDesktopConfigPath()}`,
+        `claude desktop config: ${desktopConfigLocation()}`,
         `sender context: ${sender.status}${sender.taskId ? `; task ${sender.taskId}` : ""}`,
         ...(readiness.projectPolicy ? [`project policy: ${readiness.projectPolicy.file}; revision ${readiness.projectPolicy.revision ?? "unavailable"}; changes apply on the next operation`] : []),
         `authorization:  ${readiness.authorizationMode}; existing tasks ${readiness.existingTasks}`,
@@ -1174,7 +1179,7 @@ registerTool(
       `security:       thread policy ${security.threadPolicy} (${summary.allowAllThreads ? "all threads" : `${summary.authorizedThreads} pre-authorized thread(s)`}), ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}, sandbox ${security.sandbox}, approvals ${security.approvalPolicy}`,
       `desktop tasks:  ${desktopTasksEnabled ? "enabled; Desktop permissions, exact saved project, immediate visibility" : "disabled; app-server permissions (enable CODEX_BRIDGE_DESKTOP_TASKS=1 to use Desktop permissions)"}`,
       `live threads:   ${liveThreads ?? "(unknown)"}`,
-      `claude desktop config: ${claudeDesktopConfigPath()}`,
+      `claude desktop config: ${desktopConfigLocation()}`,
     ];
     if (IS_MACOS) {
       const desktopServer = isDesktopAppServerRunning();

@@ -8,7 +8,7 @@ import { installBackgroundRelay } from "./install-background-relay.mjs";
 import { readRelayConfiguration } from "../src/background-relay-config.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 import { assertPrivateRelayFile } from "../src/background-relay-storage.mjs";
-import { isMainModule } from "../src/install-paths.mjs";
+import { isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic } from "../src/recipient-preflight.mjs";
@@ -39,9 +39,8 @@ function packageVersion(root, missing = false) {
 }
 
 export function resolveUpdateNpm(env = process.env) {
-  for (const candidate of [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")]) {
+  for (const candidate of npmCliCandidates(env)) {
     try {
-      if (typeof candidate !== "string" || !path.isAbsolute(candidate)) continue;
       const resolved = fs.realpathSync.native(candidate);
       if (!/^(?:npm-cli|npm)\.js$/.test(path.basename(resolved)) || !fs.statSync(resolved).isFile()) continue;
       const metadata = JSON.parse(readRegularConfigFile(path.resolve(path.dirname(resolved), "..", "package.json"), { maxBytes: 128 * 1024 }));
@@ -64,6 +63,10 @@ function execute(command, args, { onStderrLine, ...options }) {
       for (const line of lines) onStderrLine(line);
     });
   });
+}
+
+function realDirectory(directory) {
+  try { return fs.realpathSync.native(directory); } catch { return directory; }
 }
 
 function inside(directory, root) {
@@ -242,10 +245,18 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   for (const other of discoverInstalls ? discoverInstalls({ env: childEnv, platform, exclude: [globalRoot, root] }) : []) {
     const before = packageVersion(other, true);
     if (!before || !newerVersion(version, before)) { otherInstalls.push({ root: other, version: before, updated: false }); continue; }
-    onProgress(`Updating the other bridge installation at ${other}.`);
+    const otherPrefix = installPrefix(other, platform);
     try {
-      await command([npm, "install", "--global", "--prefix", installPrefix(other, platform), `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
-      otherInstalls.push({ root: other, version: packageVersion(other, true), updated: true });
+      const target = fs.existsSync(path.join(otherPrefix, "package.json")) ? null
+        : (await command([npm, "root", "--global", "--prefix", otherPrefix], "installation", 30000)).trim();
+      if (!target || !path.isAbsolute(target) || path.relative(path.dirname(path.dirname(other)), realDirectory(target)) !== "") {
+        otherInstalls.push({ root: other, version: before, updated: false, code: "UPDATE_NOT_GLOBAL" });
+        continue;
+      }
+      onProgress(`Updating the other bridge installation at ${other}.`);
+      await command([npm, "install", "--global", "--prefix", otherPrefix, `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
+      const after = packageVersion(other, true);
+      otherInstalls.push({ root: other, version: after, updated: after === version, ...(after === version ? {} : { code: "UPDATE_VERSION_MISMATCH" }) });
     } catch (error) {
       otherInstalls.push({ root: other, version: before, updated: false, code: error.cause?.code ?? error.code });
     }

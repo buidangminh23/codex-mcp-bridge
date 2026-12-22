@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { retargetMcpServerToml } from "./codex-mcp-toml.mjs";
 import { backupRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const PRESERVED_FIELDS = ["enabled", "disabled_reason", "enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec"];
 
@@ -93,7 +94,7 @@ function writeConfigAtomically(snapshot, next) {
     if (!current || current.dev !== snapshot.dev || current.ino !== snapshot.ino || current.contents !== snapshot.contents) {
       throw new Error("The Codex configuration changed while the installer was updating it; nothing was changed. Run the installer again.");
     }
-    fs.renameSync(temporary, snapshot.path);
+    replaceFileSync(temporary, snapshot.path);
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;

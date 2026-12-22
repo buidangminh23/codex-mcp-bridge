@@ -182,3 +182,10 @@ test("the relay test separates a working, closed and failing relay and retries w
   assert.equal((await probeNativeRelay({ ...options, readAccounts: () => ({ ...accounts, claude: { status: "unavailable" } }), relay: {} })).state, "account_unverified");
   assert.deepEqual(await probeNativeRelay({ ...options, platform: "linux", relay: {} }), { state: "not_applicable" });
 });
+
+test("unquoted command lines are read when the executable is a separate argument", (t) => {
+  const { directory } = sandbox(t);
+  const daemon = install(path.join(directory, "home dir"), "npm", "2.3.0");
+  assert.deepEqual(classifyBridgeRuntimes([`/usr/local/bin/node ${path.join(daemon, "src", "background-relay-daemon.mjs")}`]),
+    [{ entry: "background-relay-daemon.mjs", version: "2.3.0" }]);
+});

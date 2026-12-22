@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { codexHome } from "./native-relay.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const PACKAGE = "@minhspark/codex-mcp-bridge";
 const MANAGED_INSTALL = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]?$/i;
@@ -53,7 +54,7 @@ export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = 
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, packageRoot: root, version, claudeDataRoot, updatedAt: now().toISOString() }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  try { fs.renameSync(temporary, file); }
+  try { replaceFileSync(temporary, file); }
   catch (error) { fs.rmSync(temporary, { force: true }); throw error; }
   return true;
 }

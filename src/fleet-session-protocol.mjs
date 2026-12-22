@@ -34,6 +34,7 @@ export const CREATABLE_AGENTS = Object.freeze(["codex"]);
 const CREATOR_STALE_MS = 45000;
 const CREATOR_ATTEMPTS = 3;
 const RETAINED_RECEIPTS = 1000;
+const UNREADABLE_RELEASE_MS = 120000;
 export const MAX_PROMPT_BYTES = 65536;
 
 export const targetSlot = (cwd, target) => {
@@ -72,7 +73,7 @@ export class SessionReceipts {
     assertPrivateRelayFile(file);
     this.db = new DatabaseSync(file);
     this.db.exec("PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT); CREATE UNIQUE INDEX IF NOT EXISTS occupied ON deliveries(destination) WHERE state NOT IN ('completed','failed');");
-    if (role !== "source") this.db.exec("CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, checked INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL)");
+    if (role !== "source") this.db.exec("CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, checked INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS unreadable (id TEXT PRIMARY KEY, since INTEGER NOT NULL)");
   }
   get(id, owner, digest) {
     const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(id);
@@ -118,6 +119,14 @@ export class SessionReceipts {
   occupied() {
     return new Set(this.db.prepare("SELECT destination FROM deliveries WHERE destination IS NOT NULL AND state NOT IN ('completed','failed')").all().map(row => row.destination));
   }
+  readable(id) {
+    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
+  }
+  releaseUnreadable(id, now = Date.now()) {
+    this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(id, now);
+    if (now - this.db.prepare("SELECT since FROM unreadable WHERE id=?").get(id).since < UNREADABLE_RELEASE_MS) return;
+    this.db.prepare("UPDATE deliveries SET destination=NULL WHERE id=? AND state NOT IN ('completed','failed')").run(id);
+  }
   claimIdleChecks(destinations) {
     if (!destinations.length) return [];
     const slots = destinations.map(() => "?").join(",");
@@ -140,7 +149,7 @@ export class SessionReceipts {
   prune(keep = RETAINED_RECEIPTS) {
     this.db.prepare("DELETE FROM deliveries WHERE state IN ('completed','failed') AND rowid <= (SELECT MAX(rowid) FROM deliveries) - ?").run(keep);
     if (this.role === "source") return;
-    this.db.exec("DELETE FROM recovery WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM creators WHERE id NOT IN (SELECT id FROM deliveries);");
+    this.db.exec("DELETE FROM recovery WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM creators WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM unreadable WHERE id NOT IN (SELECT id FROM deliveries);");
   }
   close() { this.db.close(); }
 }

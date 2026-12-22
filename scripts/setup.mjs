@@ -7,7 +7,8 @@ try {
   const onProgress = process.argv.includes("--progress") ? (step) => process.stderr.write(`setup-progress: ${step}\n`) : undefined;
   const result = runSetup({ args: process.argv.slice(2), onProgress });
   printSetup(result, { json: process.argv.includes("--json") });
-  if (result.configured === false && !result.dryRun) process.exitCode = 1;
+  const installing = process.argv.includes("--postinstall") && !process.argv.includes("--check");
+  if (result.configured === false && !result.dryRun && !installing) process.exitCode = 1;
 } catch (error) {
   if (process.argv.includes("--json")) printSetup(setupFailureResult(error), { json: true });
   else {

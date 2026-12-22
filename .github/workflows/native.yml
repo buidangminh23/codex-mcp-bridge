@@ -1,0 +1,44 @@
+name: Native helper
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.tag == ''
+      - uses: actions/checkout@v7
+        if: inputs.tag != ''
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+      - run: cargo +stable fmt --check
+        working-directory: native
+      - run: cargo +stable clippy --release --locked --target x86_64-pc-windows-msvc -- -D warnings
+        working-directory: native
+      - run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
+        working-directory: native
+      - run: node scripts/check-native.mjs --collect
+      - run: npm ci
+      - name: Compare the helper with PowerShell
+        run: node scripts/run-tests.mjs --test-concurrency=2 test/native-helper.test.mjs test/background-relay-storage.test.mjs test/fleet-host.test.mjs
+        env:
+          BRIDGE_NATIVE_REQUIRED: "1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bridge-native
+          path: src/native
+          if-no-files-found: error

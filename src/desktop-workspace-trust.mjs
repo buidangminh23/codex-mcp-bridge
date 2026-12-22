@@ -6,13 +6,15 @@ import { desktopDirectory } from "./desktop-workspace.mjs";
 import { sameFileIdentity } from "./file-identity.mjs";
 import { onboardingPaths } from "./project-onboarding.mjs";
 import { backupRegularConfigFile, directoryBinding, readRegularConfigFile, repositoryBinding } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const normalize = value => process.platform === "win32" ? path.normalize(value).replace(/^\\\\\?\\(?=[a-z]:\\)/i, "") : value;
 const samePath = (left, right) => path.isAbsolute(left) && path.relative(normalize(left), normalize(right)) === "";
 const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-const sameEntry = (left, right) => sameFileIdentity(left, right) && left.birthtimeNs === right.birthtimeNs;
+const sameEntry = (left, right) => Boolean(left && right) && sameFileIdentity(left, right);
 
 function jsonFields(text, start = 0) {
   const token = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/g;
@@ -183,7 +185,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     }
   };
   const lock = file + ".bridge-setup.lock";
-  const owner = writePrivate(lock, randomUUID());
+  const owner = acquireFileLock(lock);
   const suffix = randomUUID();
   const temporary = file + ".pending-" + suffix;
   let before, pending, committed = false;
@@ -200,8 +202,8 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     }
     pending = writePrivate(temporary, text);
     verify();
-    if (!unchanged(lock, owner) || !unchanged(temporary, pending) || !unchanged(file, before)) throw new Error("Workspace settings changed concurrently");
-    fs.renameSync(temporary, file);
+    if (!owner.held() || !unchanged(temporary, pending) || !unchanged(file, before)) throw new Error("Workspace settings changed concurrently");
+    replaceFileSync(temporary, file);
     committed = true;
     verify();
     if (!unchanged(file, pending)) throw new Error("Saved workspace trust failed readback");
@@ -215,7 +217,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
           const restore = writePrivate(temporary, before.text);
           try {
             if (!unchanged(file, pending) || !unchanged(temporary, restore)) throw new Error("Concurrent configuration change");
-            fs.renameSync(temporary, file);
+            replaceFileSync(temporary, file);
           } finally { removeOwned(temporary, restore.identity); }
         }
       } catch { error.onboarding = { status: "partial_needs_review", remainingFiles: [file], backups: result.backup ? [result.backup] : [] }; }
@@ -223,6 +225,6 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     throw error;
   } finally {
     removeOwned(temporary, pending?.identity);
-    removeOwned(lock, owner.identity);
+    owner.release();
   }
 }

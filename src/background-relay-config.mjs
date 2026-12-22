@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 import { protectPrivateRelayDirectory, assertPrivateRelayDirectory, assertPrivateRelayFile,
   beginPrivateRelayWrite, bindPrivateRelayWrite, finishPrivateRelayWrite, abortPrivateRelayWrite } from "./background-relay-storage.mjs";
 
@@ -50,7 +51,7 @@ export function writeRelayJson(file, value) {
     fs.closeSync(descriptor);
     descriptor = undefined;
     if (readRegularConfigFile(file, { missing: true, maxBytes: 4 * 1024 * 1024, label: "Relay state" }) !== existing) throw relayFailure("WORKER_CONFIG_CHANGED", "Relay state changed concurrently");
-    fs.renameSync(temporary, file);
+    replaceFileSync(temporary, file);
     finishPrivateRelayWrite(ticket);
   } finally {
     abortPrivateRelayWrite(ticket);

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { readRegularConfigFile, backupRegularConfigFile } from "./project-policy.mjs";
 import { stableInstallPath, stableNodeBin } from "./install-paths.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 // Optional UI adapter discovery. Neither bridge startup nor policy evaluation reads
 // this file. Removing the card extension or this descriptor cannot stop messaging.
@@ -26,7 +27,7 @@ export function registerProjectManager({ policyFile, env = process.env, executab
     fs.writeFileSync(temp, next, { flag: "wx", mode: 0o600 });
     if (read() !== before) throw new Error("Manager descriptor changed concurrently");
     if (before !== null) backupRegularConfigFile(file, file + ".backup-" + randomUUID(), before, 16384);
-    fs.renameSync(temp, file);
+    replaceFileSync(temp, file);
   } finally { fs.rmSync(temp, { force: true }); }
   return { file, changed: true };
 }

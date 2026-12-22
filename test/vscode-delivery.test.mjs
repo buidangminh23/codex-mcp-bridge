@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classifyClaudeDelivery, classifyCodexCompletion } from "../src/vscode-delivery.mjs";
+import { classifyClaudeDelivery, classifyCodexCompletion, settledCodexTurn } from "../src/vscode-delivery.mjs";
 
 test("Claude blocked receipts preserve identity and never report delivery success", () => {
   for (const status of ["held", "refused", "denied", "expired", "dropped"]) {
@@ -25,4 +25,14 @@ test("Codex replies are correlated and missing content remains unverified", () =
   assert.equal(classifyCodexCompletion(lifecycle, "turn").text, "hello");
   assert.equal(classifyCodexCompletion({ ...lifecycle, last_agent_message: null }, "turn").status, "response_unavailable");
   assert.equal(classifyCodexCompletion({ type: "turn_aborted", turn_id: "turn" }, "turn").status, "interrupted");
+});
+
+test("a send whose outcome was lost is settled by the first later turn that ends", () => {
+  const ended = (turn_id, type = "task_complete") => ({ type, turn_id });
+  assert.equal(settledCodexTurn({ previousTurnId: "old" }, ended("old")), null);
+  assert.equal(settledCodexTurn({ previousTurnId: "old" }, ended("new", "task_started")), null);
+  assert.equal(settledCodexTurn({ previousTurnId: "old" }, ended("new")), "new");
+  assert.equal(settledCodexTurn({ turnId: "sent" }, ended("other")), null);
+  assert.equal(settledCodexTurn({ turnId: "sent" }, ended("sent", "turn_aborted")), "sent");
+  assert.equal(settledCodexTurn(undefined, ended("new")), null);
 });

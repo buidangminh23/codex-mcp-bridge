@@ -522,6 +522,31 @@ describe("per-thread subscription release", () => {
     });
   });
 
+  it("does not start a second turn while an unanswered start may still be queued", async () => {
+    let starts = 0, late;
+    await fixture({ onRequest(message, { respond }) {
+      if (message.method === "turn/start") { starts += 1; late = respond; return; }
+      respond({ thread: { id: "thread-a", cwd: "/x", status: { type: "idle" }, turns: [] } });
+    } }, async (client, server) => {
+      await client.ensureThreadAttached("thread-a");
+      const start = () => client.request("turn/start", { threadId: "thread-a", input: [] }, { timeoutMs: 60 });
+      await assert.rejects(start(), { code: "REQUEST_TIMEOUT" });
+      await assert.rejects(client.ensureThreadAttached("thread-a"), { code: "THREAD_STATE_UNCONFIRMED" });
+      assert.equal(starts, 1);
+      late({ turn: { id: "turn-late", status: "inProgress" } });
+      await sleep(50);
+      assert.equal(client.activeTurns.get("thread-a").turnId, "turn-late");
+      server.send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thread-a", turn: { id: "turn-late", status: "completed" } } });
+      await sleep(50);
+      await client.ensureThreadAttached("thread-a");
+      await assert.rejects(start(), { code: "REQUEST_TIMEOUT" });
+      assert.equal(starts, 2);
+      client.activeTurns.get("thread-a").unansweredUntil = Date.now() - 1;
+      await client.ensureThreadAttached("thread-a");
+      assert.equal(client.activeTurns.has("thread-a"), false);
+    });
+  });
+
   it("does not retain an already completed turn when notifications precede its response", async () => {
     await fixture({ onRequest(msg, { respond, notify }) {
       if (msg.method === "turn/start") {

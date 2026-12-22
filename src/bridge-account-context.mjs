@@ -7,8 +7,8 @@ import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 const unsolicitedAccountInspections = new WeakSet();
 const MAX_SESSION_CANDIDATES = 8192;
 
-export function readBridgeAccounts() {
-  return { claude: readClaudeAccountContext(), codex: readCodexAccountContext() };
+export function readBridgeAccounts({ env = process.env } = {}) {
+  return { claude: readClaudeAccountContext({ env }), codex: readCodexAccountContext({ env }) };
 }
 
 const PROVIDERS = Object.freeze(["claude", "codex"]);

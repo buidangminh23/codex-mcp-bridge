@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { runUpdate, resolveUpdateNpm, updateSummary } from "../scripts/update.mjs";
+import { npmCliCandidates } from "../src/install-paths.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 
 const PACKAGE = "@minhspark/codex-mcp-bridge";
@@ -544,6 +545,17 @@ test("npm resolution validates package metadata and accepts paths with spaces", 
   catch (error) { assert.equal(error.code, "UPDATE_NPM_NOT_FOUND"); }
 });
 
+test("finds npm beside Node on every platform, then through PATH", () => {
+  assert.deepEqual(npmCliCandidates({ PATH: "/opt/tools/bin:relative" }, { platform: "darwin", execPath: "/opt/node/bin/node" }), [
+    "/opt/node/bin/node_modules/npm/bin/npm-cli.js", "/opt/node/lib/node_modules/npm/bin/npm-cli.js", "/opt/tools/bin/npm",
+  ]);
+  assert.deepEqual(npmCliCandidates({ Path: "D:\\npm;relative", npm_execpath: "D:\\run\\npm-cli.js" }, { platform: "win32", execPath: "C:\\node\\node.exe" }), [
+    "D:\\run\\npm-cli.js", "C:\\node\\node_modules\\npm\\bin\\npm-cli.js", "D:\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+  ]);
+  const { npm_execpath: ignored, ...env } = process.env;
+  assert.match(resolveUpdateNpm(env), /[\\/]npm[\\/]bin[\\/]npm-cli\.js$/);
+});
+
 test("malformed npm global roots and unexpected installed versions fail closed", async t => {
   const f = fixture(t);
   await assert.rejects(runUpdate({ ...f.options, run: async () => ({ status: 0, stdout: "relative/path\n" }) }), { code: "UPDATE_GLOBAL_ROOT_INVALID" });
@@ -694,6 +706,7 @@ test("other installations move to the same version and one that cannot be writte
   const original = f.options.run;
   f.options.run = async (command, args, settings) => {
     const target = args[args.indexOf("--prefix") + 1];
+    if (args[1] === "root" && args.includes("--prefix")) return { status: 0, stdout: `${path.join(target, "node_modules")}\n` };
     if (args[1] === "install" && target === path.join(f.directory, "locked prefix")) { const error = Object.assign(new Error("denied"), { code: "EPERM" }); return { status: 1, error, stderr: "npm error code EPERM" }; }
     if (args[1] === "install" && target === path.join(f.directory, "machine prefix")) { f.calls.push({ kind: "command", command, args, settings }); f.writePackage(outdated, VERSION); return { status: 0, stdout: "" }; }
     return original(command, args, settings);
@@ -719,4 +732,15 @@ test("the update reports running processes and the relay test from the new versi
   const failed = await runUpdate({ ...f.options, verifyRelay: async () => ({ state: "failed", code: "BRIDGE_ACCOUNT_CHANGED" }) });
   assert.equal(failed.desktopConnectionsVerified, false);
   assert.match(updateSummary(failed), /answered with an error\. \(BRIDGE_ACCOUNT_CHANGED\)/);
+});
+
+test("a bridge inside another project is not reported as updated", async t => {
+  const f = fixture(t, VERSION);
+  const project = path.join(f.directory, "some project");
+  const local = path.join(project, "node_modules", "@minhspark", "codex-mcp-bridge");
+  f.writePackage(local, "1.26.1");
+  fs.writeFileSync(path.join(project, "package.json"), "{}");
+  const result = await runUpdate({ ...f.options, discoverInstalls: () => [local] });
+  assert.deepEqual(result.otherInstalls, [{ root: local, version: "1.26.1", updated: false, code: "UPDATE_NOT_GLOBAL" }]);
+  assert.equal(f.calls.some(({ args }) => args?.includes(project)), false);
 });

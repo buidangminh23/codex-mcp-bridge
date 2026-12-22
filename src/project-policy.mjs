@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const MAX_BYTES = 256 * 1024;
 const inside = (root, candidate) => {
@@ -50,8 +52,18 @@ export function directoryBinding(input) {
   return { path: resolved, identity: `${stat.dev}:${stat.ino}:${stat.birthtimeNs ?? stat.birthtimeMs}` };
 }
 
+export function gitExecutable(env = process.env, platform = process.platform) {
+  if (platform !== "win32") return "git";
+  const name = Object.keys(env).find((key) => key.toUpperCase() === "PATH");
+  for (const entry of String(name ? env[name] : "").split(";")) {
+    const directory = entry.replace(/^"|"$/g, "");
+    if (path.win32.isAbsolute(directory) && fs.existsSync(path.win32.join(directory, "git.exe"))) return path.win32.join(directory, "git.exe");
+  }
+  return "C:\\Program Files\\Git\\cmd\\git.exe";
+}
+
 // Git reports membership; comparing a .git pointer alone would accept a forged checkout.
-export function repositoryBinding(cwd, { git = "git", env = process.env, strict = false } = {}) {
+export function repositoryBinding(cwd, { env = process.env, git = gitExecutable(env), strict = false } = {}) {
   let marker = false;
   for (let root = cwd; ; root = path.dirname(root)) {
     try { fs.lstatSync(path.join(root, ".git")); marker = true; break; }
@@ -184,7 +196,7 @@ export function updateProjectPolicy(file, edit) {
   if (!path.isAbsolute(file)) throw new Error("Policy file path must be absolute");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
-  const handle = fs.openSync(lock, "wx", 0o600);
+  const owner = acquireFileLock(lock);
   const temporary = `${file}.pending-${randomUUID()}`;
   try {
     const original = readRegularConfigFile(file, { missing: true, label: "Project policy" });
@@ -197,12 +209,11 @@ export function updateProjectPolicy(file, edit) {
     readProjectPolicy(temporary);
     if (readRegularConfigFile(file, { missing: true }) !== original) throw new Error("Project policy changed concurrently");
     if (exists) backupRegularConfigFile(file, `${file}.backup-${randomUUID()}`, original);
-    fs.renameSync(temporary, file);
+    replaceFileSync(temporary, file);
     return policy;
   } finally {
-    fs.closeSync(handle);
     fs.rmSync(temporary, { force: true });
-    fs.rmSync(lock);
+    owner.release();
   }
 }
 
@@ -230,7 +241,7 @@ export function projectRevocationEntry(entry, options) {
   let revocationWarning;
   try {
   if (entry.repository && current(entry.repository)) {
-    const { git = "git", env = process.env } = options ?? {};
+    const { env = process.env, git = gitExecutable(env) } = options ?? {};
     const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^GIT_/i.test(key)));
     const output = execFileSync(git, ["--no-optional-locks", `--git-dir=${entry.repository.path}`, "worktree", "list", "--porcelain", "-z"], {
       env: gitEnv, encoding: "utf8", windowsHide: true, timeout: 5000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],

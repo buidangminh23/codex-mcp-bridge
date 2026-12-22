@@ -1,0 +1,73 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+const EMPTY_MS = 60 * 1000;
+const FOREIGN_MS = 10 * 60 * 1000;
+
+function processEnded(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === "ESRCH"; }
+}
+
+function abandoned(file) {
+  let text, info, descriptor;
+  try {
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    info = fs.fstatSync(descriptor);
+    if (!info.isFile() || info.size > 1024) return null;
+    text = fs.readFileSync(descriptor, "utf8");
+  } catch { return null; }
+  finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
+  const age = Date.now() - info.mtimeMs;
+  if (!text) return age > EMPTY_MS ? { text } : null;
+  let owner;
+  try { owner = JSON.parse(text); } catch {}
+  if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return age > FOREIGN_MS || processEnded(owner.pid) ? { text } : null;
+  return age > FOREIGN_MS ? { text } : null;
+}
+
+function discard(file, { text }) {
+  const reaper = `${file}.reap`;
+  try { fs.closeSync(fs.openSync(reaper, "wx", 0o600)); }
+  catch {
+    try { if (Date.now() - fs.lstatSync(reaper).mtimeMs > EMPTY_MS) fs.rmSync(reaper, { force: true }); } catch {}
+    return false;
+  }
+  try {
+    if (abandoned(file)?.text !== text) return false;
+    fs.rmSync(file, { force: true });
+    return true;
+  } catch (error) {
+    if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(error.code)) return false;
+    throw error;
+  } finally { fs.rmSync(reaper, { force: true }); }
+}
+
+export function acquireFileLock(file, { waitMs = 2000 } = {}) {
+  const content = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  const held = () => { try { return fs.readFileSync(file, "utf8") === content; } catch { return false; } };
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    let descriptor;
+    try { descriptor = fs.openSync(file, "wx", 0o600); }
+    catch (error) {
+      if (error.code !== "EEXIST" && !(process.platform === "win32" && error.code === "EPERM")) throw error;
+      const stale = abandoned(file);
+      const cleared = stale && discard(file, stale);
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error(`EEXIST: another bridge process is updating ${path.basename(file)}; retry shortly, or remove ${file} if no bridge command is running`, { cause: error }), { code: "EEXIST" });
+      }
+      if (!cleared) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      continue;
+    }
+    try { fs.writeFileSync(descriptor, content); }
+    catch (error) {
+      fs.closeSync(descriptor);
+      fs.rmSync(file, { force: true });
+      throw error;
+    }
+    fs.closeSync(descriptor);
+    return { held, release() { if (held()) fs.rmSync(file, { force: true }); } };
+  }
+}

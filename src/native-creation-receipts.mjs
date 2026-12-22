@@ -4,8 +4,14 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { execFileSync } from "node:child_process";
 import { homeDir } from "./platform.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
+import { isSharingViolation, replaceFileSync } from "./file-replace.mjs";
 
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
+
+const EMPTY_KEY_MS = 60 * 1000;
+const KEY_TEMPORARY = /^signing-key\.[a-f0-9-]{36}\.new$/;
+const keyChanged = () => Object.assign(Error("Native creation signing key changed"), { code: "NATIVE_KEY_CHANGED" });
 
 export const creationIdValid = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 export function creationRequestHash(args) {
@@ -28,12 +34,7 @@ export class NativeCreationReceipts {
     this.#keyDirectory = path.join(path.dirname(this.directory), "bridge-native-creation-authority");
   }
   #signingKey(create = false) {
-    if (create) {
-      try {
-        fs.mkdirSync(this.#keyDirectory, { mode: 0o700 });
-        if (process.platform === "win32") this.#protectWindowsPrivate(this.#keyDirectory, true);
-      } catch (error) { if (error.code !== "EEXIST") throw error; }
-    }
+    if (create) this.#createKeyDirectory();
     const directory = fs.lstatSync(this.#keyDirectory, { bigint: true });
     const canonical = fs.realpathSync.native(this.#keyDirectory);
     if (!directory.isDirectory() || directory.isSymbolicLink() ||
@@ -46,49 +47,90 @@ export class NativeCreationReceipts {
     }
     this.#keyDirectoryBoundary ??= { path: canonical, ...fileIdentity(directory) };
     const file = path.join(canonical, "signing-key");
-    if (create) {
-      let created, createdBoundary;
-      try {
-        created = fs.openSync(file, "wx", 0o600);
-        createdBoundary = fs.fstatSync(created, { bigint: true });
-        if (process.platform === "win32") this.#protectWindowsPrivate(file, false);
-        fs.writeFileSync(created, randomBytes(32));
-        fs.fsyncSync(created);
-      }
+    if (create) this.#createKeyFile(canonical, file);
+    for (let attempt = 1; ; attempt += 1) {
+      try { return this.#readKey(file); }
       catch (error) {
-        if (created !== undefined) {
-          fs.closeSync(created);
-          created = undefined;
-          const failed = fs.lstatSync(file, { bigint: true });
-          if (sameFileIdentity(fileIdentity(failed), fileIdentity(createdBoundary)) && !failed.isSymbolicLink()) fs.unlinkSync(file);
-        }
-        if (error.code !== "EEXIST") throw error;
+        if (attempt === 5 || error.code !== "NATIVE_KEY_CHANGED") throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
       }
-      finally { if (created !== undefined) fs.closeSync(created); }
     }
+  }
+  #createKeyDirectory() {
+    if (process.platform !== "win32") {
+      try { fs.mkdirSync(this.#keyDirectory, { mode: 0o700 }); }
+      catch (error) { if (error.code !== "EEXIST") throw error; }
+      return;
+    }
+    if (fs.existsSync(this.#keyDirectory)) return;
+    const temporary = `${this.#keyDirectory}.${randomUUID()}.new`;
+    fs.mkdirSync(temporary, { mode: 0o700 });
+    try {
+      this.#protectWindowsPrivate(temporary, true);
+      for (let attempt = 1; !fs.existsSync(this.#keyDirectory); attempt += 1) {
+        try { fs.renameSync(temporary, this.#keyDirectory); return; }
+        catch (error) {
+          if (fs.existsSync(this.#keyDirectory)) break;
+          if (attempt === 6 || !isSharingViolation(error)) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+        }
+      }
+    } finally { if (fs.existsSync(temporary)) fs.rmdirSync(temporary); }
+  }
+  #createKeyFile(directory, file) {
+    const existing = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (existing) {
+      const names = existing.nlink > 1n ? fs.readdirSync(directory).filter(name => KEY_TEMPORARY.test(name)) : [];
+      for (const name of names) {
+        const linked = path.join(directory, name);
+        const entry = fs.lstatSync(linked, { bigint: true, throwIfNoEntry: false });
+        if (entry && sameFileIdentity(fileIdentity(entry), fileIdentity(existing))) fs.rmSync(linked, { force: true });
+      }
+      if (!existing.isFile() || existing.size !== 0n || Date.now() - Number(existing.mtimeMs) < EMPTY_KEY_MS) return;
+      fs.unlinkSync(file);
+    }
+    const temporary = `${file}.${randomUUID()}.new`;
+    const descriptor = fs.openSync(temporary, "wx", 0o600);
+    try {
+      try {
+        if (process.platform === "win32") this.#protectWindowsPrivate(temporary, false);
+        fs.writeFileSync(descriptor, randomBytes(32));
+        fs.fsyncSync(descriptor);
+      } finally { fs.closeSync(descriptor); }
+      try { fs.linkSync(temporary, file); }
+      catch (error) { if (error.code !== "EEXIST") throw error; }
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+  #readKey(file) {
     const before = fs.lstatSync(file, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size !== 32n ||
-        process.platform !== "win32" && ((before.mode & 0o077n) || before.uid !== BigInt(process.getuid()))) throw Error("Unsafe native creation signing key");
+        process.platform !== "win32" && ((before.mode & 0o077n) || before.uid !== BigInt(process.getuid()))) {
+      throw Object.assign(Error("Unsafe native creation signing key"), before.isFile() && before.nlink === 2n ? { code: "NATIVE_KEY_CHANGED" } : {});
+    }
     if (process.platform === "win32" && !this.#keyBoundary) this.#assertWindowsPrivate(file, false);
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     let key;
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
-      if (!opened.isFile() || !sameFile(before, opened)) throw Error("Native creation signing key changed");
+      if (!opened.isFile() || !sameFile(before, opened)) throw keyChanged();
       const bytes = Buffer.alloc(33);
       let count = 0, read;
       while (count < bytes.length && (read = fs.readSync(fd, bytes, count, bytes.length - count, count))) count += read;
       key = bytes.subarray(0, count);
       const after = fs.fstatSync(fd, { bigint: true });
       const current = fs.lstatSync(file, { bigint: true });
-      if (key.length !== 32 || current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current)) throw Error("Native creation signing key changed");
+      if (key.length !== 32 || current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current)) throw keyChanged();
     } finally { fs.closeSync(fd); }
     if (this.#keyBoundary && (!sameFileIdentity(this.#keyBoundary, fileIdentity(before)) || !timingSafeEqual(this.#key, key))) throw Error("Native creation signing key changed");
     this.#keyBoundary ??= fileIdentity(before);
     this.#key ??= key;
     return this.#key;
   }
+  #nativeAuthority(file, directory, mode) {
+    return nativeCallSync(["authority", file, directory ? "directory" : "file", mode], { timeout: 10000 }) === true;
+  }
   #protectWindowsPrivate(file, directory) {
+    if (this.#nativeAuthority(file, directory, "protect")) return;
     const encodedPath = Buffer.from(file, "utf8").toString("base64");
     const securityType = directory ? "DirectorySecurity" : "FileSecurity";
     const inheritance = directory ? "ContainerInherit,ObjectInherit" : "None";
@@ -96,6 +138,7 @@ export class NativeCreationReceipts {
     this.#runWindowsAclScript(script);
   }
   #assertWindowsPrivate(file, directory) {
+    if (this.#nativeAuthority(file, directory, "assert")) return;
     const encodedPath = Buffer.from(file, "utf8").toString("base64");
     const script = `
       $ErrorActionPreference = 'Stop'
@@ -168,6 +211,8 @@ export class NativeCreationReceipts {
     if (Buffer.byteLength(bytes) > 1024 * 1024) throw Error("Oversized native creation receipt");
     const fd = fs.openSync(tmp, "wx", 0o600);
     try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    if (!exclusive) fs.renameSync(tmp, file);
+    if (exclusive) return;
+    try { replaceFileSync(tmp, file); }
+    catch (error) { fs.rmSync(tmp, { force: true }); throw error; }
   }
 }

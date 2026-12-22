@@ -403,3 +403,17 @@ test("a saved Claude data pin must be an absolute path", (t) => {
     packageRoot: process.cwd(), nodeExecutable: process.execPath, claudeDesktopUserData: "relative" }));
   assert.throws(() => readRelayServiceRuntime(directory), { code: "SERVICE_RUNTIME_INVALID" });
 });
+
+test("an old empty service lock is recovered and a new one is not", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-empty-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  fs.writeFileSync(file, "", { mode: 0o600 });
+  assert.throws(() => acquireRelayServiceLock(root, { identity: () => "fixture" }), { code: "SERVICE_STORAGE_UNSAFE" });
+  const old = new Date(Date.now() - 120000);
+  fs.utimesSync(file, old, old);
+  const lock = acquireRelayServiceLock(root, { identity: () => "fixture" });
+  assert.equal(lock.acquired, true);
+  lock.release();
+  assert.equal(fs.existsSync(file), false);
+});

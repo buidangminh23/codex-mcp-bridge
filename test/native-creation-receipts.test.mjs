@@ -190,12 +190,12 @@ it("initializes Windows authority with only the current user despite explicit de
   };
   fs.mkdirSync = (file, ...options) => {
     const result = mkdir(file, ...options);
-    if (file === directory) grant(file);
+    if (path.basename(file).startsWith(path.basename(directory))) grant(file);
     return result;
   };
   fs.openSync = (file, flags, ...options) => {
     const fd = open(file, flags, ...options);
-    if (flags === "wx" && path.basename(file) === "signing-key" && fs.realpathSync.native(path.dirname(file)) === fs.realpathSync.native(directory)) {
+    if (flags === "wx" && path.basename(file).startsWith("signing-key") && fs.realpathSync.native(path.dirname(file)) === fs.realpathSync.native(directory)) {
       try { grant(file); } catch (error) { fs.closeSync(fd); throw error; }
     }
     return fd;
@@ -203,7 +203,8 @@ it("initializes Windows authority with only the current user despite explicit de
   try {
     const created = await handleRelayRequest(f.create, f.deps);
     assert.equal(created.ok, true, created.error?.message);
-    assert.deepEqual(injected.map(file => fs.realpathSync.native(file)), [directory, key].map(file => fs.realpathSync.native(file)));
+    assert.deepEqual(injected.map(file => path.basename(file).split(".")[0]), [directory, key].map(file => path.basename(file)));
+    for (const file of [directory, key]) assert.doesNotMatch(execFileSync("icacls.exe", [file], { encoding: "utf8", windowsHide: true }), /S-1-5-18|S-1-5-32-544|SYSTEM:|Administrators:/);
     const restarted = new NativeCreationReceipts({ directory: f.store.directory });
     assert.equal(restarted.read(f.id, accounts, f.hash).result.threadId, "new-thread");
     assert.equal(f.calls(), 1);
@@ -276,7 +277,7 @@ it("rejects signing key hardlinks added between inspection and opening", t => {
     if (path.basename(candidate) === "signing-key") fs.linkSync(candidate, path.join(f.dir, "linked-key"));
     return original(candidate, ...options);
   };
-  try { assert.throws(() => f.store.read(f.id, accounts, f.hash), /signing key changed/); }
+  try { assert.throws(() => f.store.read(f.id, accounts, f.hash), /signing key/); }
   finally { fs.openSync = original; }
 });
 
@@ -306,4 +307,35 @@ it("rejects a receipt directory whose identity differs only below Number precisi
   offset = 1n;
   assert.equal(Number(base), Number(base + offset));
   assert.throws(() => f.store.file(f.id), /directory changed/);
+});
+
+it("creates one signing key when two processes start together and repairs an abandoned empty key", async t => {
+  const f = fixture(t);
+  const module = new URL("../src/native-creation-receipts.mjs", import.meta.url).href;
+  const script = `const { NativeCreationReceipts } = await import(${JSON.stringify(module)});
+    while (Date.now() < Number(process.argv[1]));
+    new NativeCreationReceipts({ directory: process.argv[2] }).reserve(process.argv[3], { a: 1 }, ${JSON.stringify(accounts)}, "thread");`;
+  const at = String(Date.now() + 1500);
+  const run = () => new Promise(resolve => childProcess.execFile(process.execPath, ["--input-type=module", "-e", script, at, f.store.directory, randomUUID()], (error, stdout, stderr) => resolve(error ? stderr : "")));
+  assert.deepEqual(await Promise.all([run(), run()]), ["", ""]);
+  const authority = path.join(f.dir, "bridge-native-creation-authority");
+  assert.deepEqual(fs.readdirSync(authority), ["signing-key"]);
+  const key = path.join(authority, "signing-key");
+  fs.truncateSync(key, 0);
+  const old = new Date(Date.now() - 120000);
+  fs.utimesSync(key, old, old);
+  new NativeCreationReceipts({ directory: f.store.directory }).reserve(randomUUID(), { a: 1 }, accounts, "thread");
+  assert.equal(fs.statSync(key).size, 32);
+});
+it("never reports a dispatched request as unsent when the account changes afterwards", async t => {
+  const f = fixture(t);
+  const changed = () => { throw Object.assign(new Error("account changed"), { code: "BRIDGE_ACCOUNT_CHANGED", sent: false }); };
+  const creation = await handleRelayRequest(f.create, { ...f.deps, assertAccount: async () => { if (f.calls()) changed(); } });
+  assert.equal(creation.error.code, "BRIDGE_ACCOUNT_CHANGED");
+  assert.equal("sent" in creation.error, false);
+  let sent = 0;
+  const message = await handleRelayRequest({ v: 2, targetThreadId: "target", message: "hello", accountContext: accounts }, { ...f.deps,
+    dispatch: async () => { sent++; return { success: true }; }, authorize: async () => { if (sent) changed(); return {}; } });
+  assert.equal(sent, 1);
+  assert.equal("sent" in message.error, false);
 });

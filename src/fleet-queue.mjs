@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { diagnosticText } from "./recipient-preflight.mjs";
 
+const MISSING_RECEIPT_MS = 60 * 1000;
+
 const active = new Set(["running", "uncertain"]);
 const terminal = new Set(["completed", "failed", "cancelled"]);
 const statuses = new Set(["queued", ...active, ...terminal]);
 const relayStatuses = new Set(["queued", "running", "completed", "failed", "unknown"]);
+const retryable = new Set(["WORKER_RELAY_DRAINING", "WORKER_QUEUE_FULL"]);
 const maxSteps = 16;
 const maxStepBytes = 32 * 1024;
 
@@ -108,7 +111,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
   function remove(id) {
     const job = jobs.find(item => item.id === id);
     if (!job) throw invalid("No such fleet job", 404);
-    if (!terminal.has(job.status)) throw invalid("Only completed, failed or cancelled jobs can be removed", 409);
+    if (!terminal.has(job.status) && !(job.status === "uncertain" && job.history.at(-1).terminalUnknown)) throw invalid("Only finished jobs, or jobs whose outcome can no longer be confirmed, can be removed", 409);
     store(jobs.filter(item => item.id !== id));
     return { removed: id };
   }
@@ -163,7 +166,14 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
       }
     } catch (error) {
       const unsent = method === "send" && error.deliveryState === "not_sent" && error.code !== "WORKER_REQUEST_CONFLICT";
-      record(job, unsent ? "failed" : "uncertain", "", diagnosticText(error.message));
+      if (unsent && retryable.has(error.code)) {
+        change(job.id, { status: "queued", hostId: null, error: null, history: job.history.slice(0, -1) });
+        return;
+      }
+      const message = diagnosticText(error.message);
+      const missing = method === "read" && error.code === "WORKER_RECEIPT_NOT_FOUND" && entry.status === "uncertain"
+        && entry.error === message && now() - Date.parse(job.updatedAt) >= MISSING_RECEIPT_MS;
+      record(job, unsent ? "failed" : "uncertain", "", message, missing);
       return;
     }
     const status = ["running", "queued"].includes(receipt.status) ? "running" : receipt.status === "unknown" ? "uncertain" : receipt.status;
@@ -197,7 +207,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
     const busy = new Set(jobs.filter(job => active.has(job.status) && !job.history.at(-1).terminalUnknown).map(job => job.hostId));
     for (const id of jobs.filter(job => job.status === "queued").map(job => job.id)) {
       const job = jobs.find(item => item.id === id);
-      if (job.status !== "queued") continue;
+      if (job?.status !== "queued") continue;
       const { host, expectedRevision } = selectHost(job, busy);
       if (!host) continue;
       busy.add(host.id);

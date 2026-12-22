@@ -11,6 +11,7 @@ import { createProjectScope } from "./project-policy.mjs";
 import { repositoryIdentity } from "./remote-codex.mjs";
 import { listFleetSessions } from "./fleet-sessions.mjs";
 import { windowsPowerShell } from "./platform.mjs";
+import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 
 const commands = new Map([
   ["win32", "worker-relay.cmd fleet-host"],
@@ -65,11 +66,12 @@ public static class FleetWindowList {
 ConvertTo-Json -InputObject @([FleetWindowList]::Read()) -Compress
 `;
 
+const trackedExecutables = ["node", "codex", "claude", "antigravity", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
 const windowsProcessList = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$pattern = '(?i)^(node|codex|claude|antigravity|language_server|python|python3|git|ssh|npm|pnpm|yarn|npx|bun|deno|vitest|jest|mocha|tsc|eslint|esbuild|vite|next|turbo|webpack|rollup|cargo|rustc|go|pytest|mypy|ruff|gradle|mvn|dotnet|msbuild|docker|kubectl|gh|playwright|cloudflared|ngrok|ollama|pwsh|powershell|bash|zsh|sh)$'
+$pattern = '(?i)^(${trackedExecutables.join("|")})$'
 $now = [DateTime]::UtcNow
 $selfPid = $PID
 $rows = foreach ($p in (Get-CimInstance Win32_Process)) {
@@ -95,7 +97,7 @@ $rows = foreach ($p in (Get-CimInstance Win32_Process)) {
 }
 ConvertTo-Json -InputObject @($rows) -Compress
 `;
-const trackedExecutablePattern = /^(?:node|codex|claude|antigravity|language_server|python|python3|git|ssh|npm|pnpm|yarn|npx|bun|deno|vitest|jest|mocha|tsc|eslint|esbuild|vite|next|turbo|webpack|rollup|cargo|rustc|go|pytest|mypy|ruff|gradle|mvn|dotnet|msbuild|docker|kubectl|gh|playwright|cloudflared|ngrok|ollama|pwsh|powershell|bash|zsh|sh)$/i;
+const trackedExecutablePattern = new RegExp(`^(?:${trackedExecutables.join("|")})$`, "i");
 const electronHelperPattern = /--type=(?:renderer|gpu-process|utility|zygote|crashpad|broker|ppapi)|--crash-reporter/i;
 const scriptExtension = /\.(?:[mc]?[jt]sx?|py|ps1|sh|bash|zsh)$/i;
 const commonScriptName = /(?:^|\/)((?:(?:src|scripts|server|test|tests|bin|app|cmd|tools)\/)?(?:index|main|server|hub|proxy|gateway|daemon|build|test|start|dev)\.(?:[mc]?[jt]sx?|py|ps1|sh|bash|zsh))$/i;
@@ -263,10 +265,14 @@ export async function listFleetProcesses({ platform = process.platform, env = pr
   let note;
   try {
     if (platform === "win32") {
-      const ps = windowsPowerShell();
-      const script = Buffer.from(windowsProcessList, "utf16le").toString("base64");
-      const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
-      const parsed = JSON.parse(stdout || "[]");
+      let parsed = run === runFile ? await nativeProcesses(trackedExecutables, { timeout: options.timeout }) : undefined;
+      if (parsed) parsed = parsed.map(({ commandLine, ...row }) => ({ ...row, cmd: (commandLine ?? "").slice(0, 512) }));
+      else {
+        const ps = windowsPowerShell();
+        const script = Buffer.from(windowsProcessList, "utf16le").toString("base64");
+        const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
+        parsed = JSON.parse(stdout || "[]");
+      }
       const list = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
       rows = list.flatMap(row => {
         if (!Number.isSafeInteger(row?.pid) || row.pid <= 0 || typeof row.name !== "string") return [];
@@ -407,10 +413,14 @@ export async function listFleetWindows({ platform = process.platform, env = proc
   let note;
   try {
     if (platform === "win32") {
-      const ps = windowsPowerShell();
-      const script = Buffer.from(windowsWindowList, "utf16le").toString("base64");
-      const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
-      rows = JSON.parse(stdout);
+      const native = run === runFile ? await nativeCall(["windows"], { timeout: options.timeout }) : undefined;
+      if (Array.isArray(native)) rows = native;
+      else {
+        const ps = windowsPowerShell();
+        const script = Buffer.from(windowsWindowList, "utf16le").toString("base64");
+        const { stdout } = await run(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", script], options);
+        rows = JSON.parse(stdout);
+      }
       if (!rows.length) note = "Windows chỉ hiển thị cửa sổ trong phiên đăng nhập tương tác đang truy vấn.";
     } else if (platform === "darwin") {
       const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", macWindowList], { ...options, env });

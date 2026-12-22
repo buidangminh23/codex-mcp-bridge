@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeSshContext } from "./claude-ssh-context.mjs";
+import { nativeCall } from "./native-helper.mjs";
 
 const execute = promisify(execFile);
 const MAX_ANCESTORS = 8;
@@ -245,6 +246,10 @@ export async function readProcessAncestry({ parentPid = process.ppid, platform =
 
 async function inspectProcessAncestry({ parentPid, platform, limit, run }) {
   if (platform === "win32") {
+    if (run === runProcessInspector) {
+      const native = await nativeCall(["process-ancestry", String(parentPid), String(limit)], { timeout: INSPECTION_TIMEOUT_MS, maxBuffer: INSPECTION_OUTPUT_LIMIT });
+      if (native !== undefined) return parseWindowsAncestry(JSON.stringify(native), parentPid, limit);
+    }
     const shell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = `$ErrorActionPreference='Stop'; $PSModuleAutoLoadingPreference='None'; Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop; Add-Type -TypeDefinition @'\n${WINDOWS_ANCESTRY_SOURCE}\n'@\n[Console]::Error.WriteLine('${INSPECTOR_READY_MARKER}')\n[Console]::Out.Write([ClaudeProcessAncestry]::ReadJson(${parentPid},${limit}))`;
     const { stdout } = await run(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {

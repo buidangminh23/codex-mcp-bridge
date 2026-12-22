@@ -171,3 +171,15 @@ test('long-running reporting checks hourly with an unreferenced timer and respec
   reporting.stop();
   assert.equal(cancelled, true);
 });
+
+test('an old empty lock is cleared while a new one is respected', async t => {
+  const opts = await fixture(t);
+  await enableTelemetry(opts);
+  const lock = path.join(opts.directory, '.telemetry.lock');
+  await writeFile(lock, '');
+  await assert.rejects(disableTelemetry(opts), /busy/);
+  const old = new Date(Date.now() - 120000);
+  await utimes(lock, old, old);
+  await disableTelemetry(opts);
+  assert.equal((await readdir(opts.directory)).includes('.telemetry.lock'), false);
+});

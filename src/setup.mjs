@@ -6,10 +6,10 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
-import { stableInstallPath } from "./install-paths.mjs";
+import { npmCliCandidates, stableInstallPath } from "./install-paths.mjs";
 import { resolveClaudeDesktopConfigRoot } from "./desktop-account-context.mjs";
 import { activeClaudeDataRoot, repairClaudeDataPin } from "./claude-data-pin.mjs";
-import { writeCurrentInstall } from "./current-install.mjs";
+import { newerVersion, writeCurrentInstall } from "./current-install.mjs";
 import { CODEX_MCP_TIMEOUT_MS } from "./codex-mcp-registration.mjs";
 
 const ROOT = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
@@ -130,18 +130,33 @@ function managedBinary(paths, platform) {
   ).resolve(specifier) });
 }
 
+function outdatedCodex(paths) {
+  try {
+    const { version } = JSON.parse(readRegularConfigFile(path.join(paths.tools, "node_modules", "@openai", "codex", "package.json"), { maxBytes: 128 * 1024 }));
+    return newerVersion(CODEX_PACKAGE.slice(CODEX_PACKAGE.lastIndexOf("@") + 1), version);
+  } catch { return false; }
+}
+
 export function ensureSetupCodex({ env, paths, platform, download = true, run = execute, resolve = resolveCodexBin }) {
   const existing = resolve(env.CODEX_EXE, { env, platform });
   if (usableBinary(existing, platform)) return { binary: existing, installed: false };
   const managed = managedBinary(paths, platform);
-  if (usableBinary(managed, platform)) return { binary: managed, installed: false };
+  const usable = usableBinary(managed, platform);
+  if (usable && (!download || !outdatedCodex(paths))) return { binary: managed, installed: false };
   if (!download) throw new Error("Codex CLI was not found. Rerun setup without --no-download to install it automatically.");
-  const candidates = [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")];
-  const npm = candidates.find((file) => file && path.isAbsolute(file) && fs.existsSync(file) && /(?:npm-cli|npm)\.js$/i.test(file));
+  const npm = npmCliCandidates(env).flatMap((file) => { try { return [fs.realpathSync.native(file)]; } catch { return []; } })
+    .find((file) => /^(?:npm-cli|npm)\.js$/i.test(path.basename(file)));
+  if (!npm && usable) return { binary: managed, installed: false };
   if (!npm) throw new Error("Codex CLI is missing and npm could not be located. Rerun the global npm install command to finish setup.");
   fs.mkdirSync(paths.tools, { recursive: true, mode: 0o700 });
-  run(process.execPath, [npm, "install", "--global=false", "--prefix", paths.tools, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", CODEX_PACKAGE],
+  const install = () => run(process.execPath, [npm, "install", "--global=false", "--prefix", paths.tools, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", CODEX_PACKAGE],
     { ...env, npm_config_global: "false", CODEX_BRIDGE_SKIP_SETUP: "1" }, 180000);
+  try { install(); }
+  catch (error) {
+    const kept = usable && managedBinary(paths, platform);
+    if (usableBinary(kept, platform)) return { binary: kept, installed: false };
+    throw error;
+  }
   const binary = managedBinary(paths, platform);
   if (!usableBinary(binary, platform)) throw new Error("The Codex CLI download did not provide a supported native executable. Check npm optional dependencies and rerun setup.");
   return { binary, installed: true };

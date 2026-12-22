@@ -7,6 +7,7 @@ import { accountIdentity, readBridgeAccounts } from "./bridge-account-context.mj
 import { installedBridgeVersion, newerVersion } from "./current-install.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { nativeProcesses } from "./native-helper.mjs";
 
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
 const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)[^"'\r\n]*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
@@ -65,6 +66,10 @@ export async function listProcessCommands({ env = process.env, platform = proces
     const result = await run("/bin/ps", ["-axww", "-o", "command="], options);
     return result.status === 0 ? result.stdout.split(/\r?\n/).filter(Boolean) : null;
   }
+  if (run === executeList) {
+    const native = await nativeProcesses(["node"], { timeout: options.timeout });
+    if (native) return native.map((row) => row.commandLine).filter((line) => typeof line === "string");
+  }
   const powershell = path.win32.join(env.SystemRoot || env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { $_.CommandLine }) | ConvertTo-Json -Compress";
   const result = await run(powershell, ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script], options);
@@ -77,10 +82,19 @@ export async function listProcessCommands({ env = process.env, platform = proces
   }
 }
 
-function pathBefore(command, index) {
+function pathsBefore(command, index) {
   const head = command.slice(0, index);
   const quotes = head.match(/"/g)?.length ?? 0;
-  return quotes % 2 === 1 ? head.slice(head.lastIndexOf('"') + 1) : head.slice(head.lastIndexOf(" ") + 1);
+  if (quotes % 2 === 1) return [head.slice(head.lastIndexOf('"') + 1)];
+  return [0, ...[...head.matchAll(/ /g)].map((match) => match.index + 1)].map((start) => head.slice(start)).filter((entry) => path.isAbsolute(entry));
+}
+
+function versionBefore(command, index, segments) {
+  for (const directory of pathsBefore(command, index)) {
+    const version = runtimeVersion(path.join(directory, ...segments));
+    if (version) return version;
+  }
+  return null;
 }
 
 function runtimeVersion(directory) {
@@ -95,9 +109,9 @@ function runtimeVersion(directory) {
 export function classifyBridgeRuntimes(commands) {
   return commands.flatMap((command) => {
     const worker = WORKER.exec(command);
-    if (worker) return [{ entry: worker[2], version: runtimeVersion(path.join(pathBefore(command, worker.index), "bridge-runtimes", worker[1])) }];
+    if (worker) return [{ entry: worker[2], version: versionBefore(command, worker.index, ["bridge-runtimes", worker[1]]) }];
     const daemon = DAEMON.exec(command);
-    if (daemon) return [{ entry: daemon[1], version: runtimeVersion(path.join(pathBefore(command, daemon.index), "node_modules", ...SEGMENTS)) }];
+    if (daemon) return [{ entry: daemon[1], version: versionBefore(command, daemon.index, ["node_modules", ...SEGMENTS]) }];
     return [];
   });
 }
@@ -119,7 +133,7 @@ export async function probeNativeRelay({ env = process.env, platform = process.p
   if (platform !== "win32" && platform !== "darwin") return { state: "not_applicable" };
   const deadline = now() + waitMs;
   for (;;) {
-    const identity = accountIdentity(readAccounts());
+    const identity = accountIdentity(readAccounts({ env }));
     let failure;
     try {
       if (identity) {

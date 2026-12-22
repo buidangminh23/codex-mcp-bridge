@@ -44,7 +44,7 @@ npm() {
   if [ "$bridge_mode" = false ]; then
     bridge_root="$(command npm root "${bridge_context[@]}" 2>/dev/null)" || bridge_root=
     case "$bridge_root" in
-      /*)
+      /*|[A-Za-z]:[\\/]*)
         if [ -e "$bridge_root/@minhspark/codex-mcp-bridge/package.json" ]; then
           bridge_before="$(command node --input-type=module -e "$bridge_version_script" "$bridge_root/@minhspark/codex-mcp-bridge/package.json" 2>/dev/null)" || bridge_before_verified=0
         fi
@@ -62,7 +62,7 @@ npm() {
   else
     bridge_after_root="$(command npm root "${bridge_context[@]}" 2>/dev/null)" || bridge_after_root=
     case "$bridge_after_root" in
-      /*) bridge_after="$(command node --input-type=module -e "$bridge_version_script" "$bridge_after_root/@minhspark/codex-mcp-bridge/package.json" 2>/dev/null)" || bridge_after= ;;
+      /*|[A-Za-z]:[\\/]*) bridge_after="$(command node --input-type=module -e "$bridge_version_script" "$bridge_after_root/@minhspark/codex-mcp-bridge/package.json" 2>/dev/null)" || bridge_after= ;;
     esac
     if [ -z "$bridge_after" ] || [ "$bridge_before_verified" -ne 1 ] || [ "$bridge_after_root" != "$bridge_root" ]; then
       printf 'Warning: npm completed, but the installed @minhspark/codex-mcp-bridge version could not be verified.\n' >&2

@@ -5,13 +5,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { VSCodeIpc } from "./vscode-ipc.mjs";
-import { classifyClaudeDelivery, classifyCodexCompletion } from "./vscode-delivery.mjs";
+import { classifyClaudeDelivery, classifyCodexCompletion, settledCodexTurn } from "./vscode-delivery.mjs";
 import { readCodexSenderContext, readTaskState } from "./codex-sender-context.mjs";
 import { readRolloutHeads } from "./rollout-segments.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { listClaudeSessions, assertClaudeSessionCwd, assertClaudeSessionProcess, PeerEndpoint } from "./peer-protocol.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_FIELD_HINT } from "./prompt-guidance.mjs";
+import { exitWhenClientCloses } from "./reload-control.mjs";
 
 const host = process.argv[2];
 if (!["claude", "codex"].includes(host)) throw new Error("Specify the calling extension: claude or codex");
@@ -23,7 +24,10 @@ const peer = new PeerEndpoint({ name: "codex-vscode-bridge" });
 const unresolved = new Map();
 const deliveryOwners = new Map();
 const result = (value, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(value) }], isError });
-const samePath = (left, right) => path.relative(fs.realpathSync.native(left), fs.realpathSync.native(right)) === "";
+const samePath = (left, right) => {
+  try { return path.relative(fs.realpathSync.native(left), fs.realpathSync.native(right)) === ""; }
+  catch { return false; }
+};
 
 function assertRoot(cwd) {
   const resolved = fs.realpathSync.native(cwd);
@@ -94,23 +98,30 @@ if (host === "claude") {
     const inspect = () => {
       const state = codexTask(threadId, sender.cwd);
       if (!["task_complete", "task_completed", "turn_complete", "turn_completed", "turn_aborted", "task_aborted"].includes(state.lifecycle?.type)) throw new Error("The target is busy or its lifecycle is unknown; wait for it to finish");
+      return state.lifecycle.turn_id;
     };
     inspect();
+    let pending;
     const ipc = await new VSCodeIpc().connect();
     try {
       return await ipc.send(threadId, message, { beforeSend: async () => {
         const current = await caller(meta);
         if (current.sessionId !== sender.sessionId || current.processStart !== sender.processStart) throw new Error("Caller session changed");
-        inspect();
+        const previousTurnId = inspect();
         if (unresolved.has(threadId)) throw new Error("Another send is already pending for this task");
-        unresolved.set(threadId, "submission outcome unknown");
-      } }).then((receipt) => { unresolved.set(threadId, receipt.turnId); return receipt; });
+        pending = { previousTurnId };
+        unresolved.set(threadId, pending);
+      } }).then((receipt) => { unresolved.set(threadId, { turnId: receipt.turnId }); return receipt; }, (error) => {
+        if (error.rejected === true && pending && unresolved.get(threadId) === pending) unresolved.delete(threadId);
+        throw error;
+      });
     } finally { ipc.close(); }
   });
-  tool("read_codex_vscode_reply", "Read completion of the exact returned turn ID. A submission receipt alone does not prove completion.", { threadId: z.string(), turnId: z.string() }, async ({ threadId, turnId }, sender) => {
+  tool("read_codex_vscode_reply", "Read completion of the exact returned turn ID. A submission receipt alone does not prove completion. If a send returned no turn ID, omit turnId to read the first turn that finished after it.", { threadId: z.string(), turnId: z.string().optional() }, async ({ threadId, turnId }, sender) => {
     const state = codexTask(threadId, sender.cwd);
-    const completion = classifyCodexCompletion(state.lifecycle, turnId);
-    if (["completed", "failed", "interrupted"].includes(completion.status) && unresolved.get(threadId) === turnId) unresolved.delete(threadId);
+    const settled = settledCodexTurn(unresolved.get(threadId), state.lifecycle);
+    const completion = classifyCodexCompletion(state.lifecycle, turnId ?? settled ?? unresolved.get(threadId)?.turnId ?? null);
+    if (settled) unresolved.delete(threadId);
     return { threadId, ...completion };
   });
 } else {
@@ -147,3 +158,8 @@ if (host === "claude") {
 
 process.on("exit", () => peer.stop());
 await server.connect(new StdioServerTransport());
+exitWhenClientCloses({
+  prepare: () => peer.closeIntake(),
+  busy: () => peer.requestQueues.size ? "Claude messages are still being sent" : null,
+  stop: () => { peer.stop(); return peer.closed; },
+});

@@ -2,6 +2,48 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.0] - 2026-12-22
+
+### Changed
+
+- **Windows checks no longer start PowerShell:** the npm package now carries a small Rust program for Windows x64 and ARM64. It checks process identity, storage and pipe permissions, and lists processes and windows. Each check takes about 20 ms; starting PowerShell took 400 to 1,100 ms.
+- Installing and updating work as before. If Windows blocks the program, or none is packaged for the processor, the bridge uses PowerShell as in earlier versions. Set `CODEX_BRIDGE_NATIVE=0` to always use PowerShell. macOS and Linux are unchanged.
+- The program runs from a private copy under `~/.codex/bridge-native`, so npm can replace the package while the bridge is running.
+
+### Added
+
+- `node scripts/install-background-relay.mjs --remove` removes the background service and the Antigravity `worker-relay` entry.
+
+### Fixed
+
+- **New Claude Desktop sessions on macOS:** the folder panel can open in a location unrelated to the project, such as an external drive. The bridge now uses the panel's **Go to Folder** once to reach the project's parent folder, then selects the exact folder as before. It used to stop with `folder_path_unavailable` or `folder_panel_changed`. If selection fails, the bridge closes the panel it opened, so a retry is not blocked by `dialog_present`. A slow Mac gets 45 seconds instead of 30.
+- **Messages wrongly blocked for good:** a send or a new session that failed before anything left the bridge can now be retried with the same `requestId`. This covers a Desktop app that could not be opened, a relay that was reloading, and a message over the size limit. A send whose result is unknown is still never repeated.
+- **Possible duplicate sends:** if the signed-in account changed right after Codex accepted a message, the relay reported it as not sent. It now reports the result as unknown, so the message is not sent twice.
+- `CODEX_BRIDGE_APPROVAL_POLICY=on-failure` now means `on-request`. Codex removed that value and rejected every new thread.
+- **`list_codex_threads` with `cwd`** works again when the bridge uses the Codex app-server. Codex rejected every such request.
+- **Codex app-server turns:** after `turn/start` times out, the bridge waits for the late answer before it starts another turn, so a prompt is not run twice. A thread is no longer reported busy for good.
+- **VS Code:** a Codex send that never returned a turn ID no longer blocks the conversation. Read the reply without `turnId` to get the first turn that finished after it.
+- **Moved installs:** setup accepts its own `worker-relay` entry after Node or the package moved to another folder. It stopped with `WORKER_MCP_COLLISION` before.
+- **First install with `npm install -g`:** when one part cannot be configured, setup reports it and npm keeps the package. npm used to delete it while Claude still pointed at it. `codex-bridge-setup` still exits with an error.
+- **Codex installed by npm on Windows:** the installers use the packaged `codex.exe` instead of failing on `codex.cmd`.
+- **npm footer:** PowerShell profiles that begin with `using` or `param` keep working. A profile that is not saved as UTF-8 is refused and left unchanged.
+- **Full access setup:** `approval_policy` written as a table or dotted key is replaced. It left a `config.toml` that Codex could not read.
+- **Background relay:** the service is moved cleanly on macOS and Linux, survives a failed `systemctl enable`, and works in Windows folders with accented names. `worker-relay list` works with many long results.
+- **Files locked by another Windows program:** settings, receipts and trust files are replaced with a few retries. A lock left by a process that ended is cleared. So is a lock older than ten minutes whose process ID now belongs to another program.
+- **Updater:** it installs into the npm folder the bridge really runs from, and reports an install that did not change the version.
+- **`stop_codex_app_server` on Linux** finds `lsof` in `/usr/bin`, and says so when it is not installed.
+- **Replies after a cross-machine send:** sending work to a Claude session could remove the bridge's own reply address, so later replies did not arrive until a restart. Each connection now keeps its own address.
+- **Sessions stuck as busy:** if the receiving app restarted before its reply was read, the idle session refused every later handoff. It is released once the reply has stayed unreadable for two minutes. The original receipt stays.
+- **Background worker limit:** the relay stopped accepting work after 1,024 receipts, and could then fail to start. The oldest finished receipts are now removed.
+- **Creation refused before sending:** if the bridge stopped a new Codex task before sending it, the same `requestId` can continue. It was recorded as possibly created and blocked for good.
+- **Fleet dashboard:** a step refused because the other computer is updating or its queue is full is tried again. A job whose result can no longer be confirmed can be deleted.
+- **Settings:** the inbound policy reads Claude's managed settings from `C:\Program Files\ClaudeCode` and `managed-settings.d`, and accepts files saved with a BOM.
+- **`codex-bridge-update` on macOS and Linux:** run by its own name, it could not find npm and stopped with `UPDATE_NPM_NOT_FOUND`. It now looks where macOS and Linux keep npm, then on PATH.
+- **Installers:** they find the configuration of a Microsoft Store Claude Desktop. The npm footer no longer moves a BOM into the middle of a PowerShell profile, and repairs one it moved before. The Git Bash footer can verify the installed version.
+- **Self-update:** a failed file check no longer stops the MCP server. Windows retries when another program briefly locks the new files. A postponed update is checked every 5 seconds instead of every second.
+- The saved startup handshake is used again with clients that request a newer MCP version.
+- A VS Code connection that never answers is closed. Updating an existing managed Codex policy on Windows keeps its access rules.
+
 ## [2.9.2] - 2026-12-22
 
 ### Fixed

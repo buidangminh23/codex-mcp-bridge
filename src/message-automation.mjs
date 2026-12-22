@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readProjectPolicy, readRegularConfigFile, backupRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 export const MESSAGE_TOOLS = Object.freeze([
   "mcp__codex-bridge__send_to_codex_thread",
@@ -70,7 +71,7 @@ export function applyMessageAutomation(plan) {
       try {
         fs.writeFileSync(temporary, item.after, { flag: "wx", mode: 0o600 });
         if (read(item.file) !== item.before) throw new Error(`Configuration changed concurrently: ${item.file}`);
-        fs.renameSync(temporary, item.file);
+        replaceFileSync(temporary, item.file);
       } finally { fs.rmSync(temporary, { force: true }); }
       changed.push(item);
     }
@@ -82,7 +83,7 @@ export function applyMessageAutomation(plan) {
         const rollback = `${item.file}.rollback-${suffix}`;
         try {
           fs.writeFileSync(rollback, item.before, { flag: "wx", mode: 0o600 });
-          if (read(item.file) === item.after) fs.renameSync(rollback, item.file);
+          if (read(item.file) === item.after) replaceFileSync(rollback, item.file);
         } finally { fs.rmSync(rollback, { force: true }); }
       }
     }

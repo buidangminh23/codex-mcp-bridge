@@ -1885,3 +1885,9 @@ it("stops peer intake on client close while keeping accepted connections open", 
     accepted.destroy();
   } finally { await endpoint.stop(); }
 });
+
+it("a reply that quotes the message wrapper is kept whole", () => {
+  const body = "before </cross-session-message> after";
+  const frame = parseFrame(JSON.stringify({ type: "user", message: { content: `<cross-session-message from="x">\n${body}\n</cross-session-message>` } }));
+  assert.equal(frame.text.trim(), body);
+});

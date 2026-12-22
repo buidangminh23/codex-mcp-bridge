@@ -3,25 +3,33 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { claudeDesktopConfigPath, homeDir } from "../src/platform.mjs";
+import { homeDir } from "../src/platform.mjs";
+import { activeClaudeDesktopConfigPath } from "../src/desktop-account-context.mjs";
 import { checkCodeRegistration, planCodeRegistration, planInitialCodeRegistration } from "../src/claude-code-registration.mjs";
 import { readProjectPolicy, readRegularConfigFile, backupRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 exitForVersionRequest(import.meta.url);
 
 const args = process.argv.slice(2);
 const option = (key, fallback) => { const index = args.indexOf(key); return index < 0 ? fallback : args[index + 1]; };
 const codeFile = option("--code-config", path.join(process.env.CLAUDE_CONFIG_DIR || homeDir(), ".claude.json"));
-const desktopFile = option("--desktop-config", claudeDesktopConfigPath());
+const desktopFile = option("--desktop-config", null) ?? activeClaudeDesktopConfigPath();
 const policyFile = option("--policy", process.env.CODEX_BRIDGE_PROJECT_POLICY);
 const maxConfigBytes = 8 * 1024 * 1024;
+const parse = (raw, file) => {
+  const text = (raw ?? "").replace(/^\uFEFF/, "");
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); }
+  catch (cause) { throw new Error(`Invalid JSON in ${file}`, { cause }); }
+};
 const read = (file) => readRegularConfigFile(file, { maxBytes: maxConfigBytes, missing: true });
 try {
   const files = [codeFile, desktopFile];
   const originals = files.map(read);
-  const [code, desktop] = originals.map((raw) => raw === null ? {} : JSON.parse(raw.replace(/^\uFEFF/, "")));
+  const [code, desktop] = originals.map((raw, index) => parse(raw, files[index]));
   const apply = (plan) => {
     const contents = [plan.code, plan.desktop].map((value) => JSON.stringify(value, null, 2) + "\n");
     const suffix = randomUUID();
@@ -32,14 +40,14 @@ try {
         const now = read(file);
         if (now !== originals[index]) throw new Error(`Configuration changed concurrently: ${file}`);
         if (now === null && index === 1 && !Object.keys(plan.desktop.mcpServers ?? {}).length) continue;
-        if (now !== null && JSON.stringify(JSON.parse(now.replace(/^\uFEFF/, ""))) === JSON.stringify([plan.code, plan.desktop][index])) continue;
+        if (now !== null && JSON.stringify(parse(now, file)) === JSON.stringify([plan.code, plan.desktop][index])) continue;
         if (now !== null) backupRegularConfigFile(file, `${file}.backup-${suffix}`, now, maxConfigBytes);
         fs.mkdirSync(path.dirname(file), { recursive: true });
         const temporary = `${file}.pending-${suffix}`;
         try {
           fs.writeFileSync(temporary, contents[index], { flag: "wx", mode: 0o600 });
           if (read(file) !== now) throw new Error(`Configuration changed concurrently: ${file}`);
-          fs.renameSync(temporary, file);
+          replaceFileSync(temporary, file);
         } finally { fs.rmSync(temporary, { force: true }); }
         written.push(index);
         if (read(file) !== contents[index]) throw new Error(`Configuration readback failed: ${file}`);
@@ -55,7 +63,7 @@ try {
           else {
             fs.writeFileSync(temporary, originals[index], { flag: "wx", mode: 0o600 });
             if (read(file) !== contents[index]) { remaining.push(file); continue; }
-            fs.renameSync(temporary, file);
+            replaceFileSync(temporary, file);
           }
         } catch { remaining.push(file); }
         finally { fs.rmSync(temporary, { force: true }); }

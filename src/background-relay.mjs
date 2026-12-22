@@ -13,6 +13,7 @@ import { assertPrivateRelayFile, assertPrivateRelayFiles } from "./background-re
 const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const terminal = new Set(["completed", "failed", "unknown"]);
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const jobKey = value => typeof value === "string" ? value.toLowerCase() : value;
 const equalSecret = (left, right) => typeof left === "string" && typeof right === "string" && Buffer.byteLength(left) === Buffer.byteLength(right) && timingSafeEqual(Buffer.from(left), Buffer.from(right));
 
 export async function backgroundAdapters() {
@@ -47,7 +48,6 @@ export class BackgroundRelay {
 
   async initialize() {
     const files = fs.readdirSync(this.config.paths.jobs).filter(name => RELAY_UUID.test(name.replace(/\.json$/, "")) && name.endsWith(".json"));
-    if (files.length > this.maxRecords) throw relayFailure("WORKER_STORAGE_LIMIT", "Too many stored worker receipts; inspect and archive completed receipts before starting more work");
     assertPrivateRelayFiles(files.map(file => path.join(this.config.paths.jobs, file)));
     for (const file of files) {
       let job;
@@ -73,10 +73,24 @@ export class BackgroundRelay {
         job.diagnostic = bridgeDiagnostic(relayFailure("WORKER_INTERRUPTED", "The relay restarted while this worker was active. Its work may have continued; inspect the result before any new request.", "unknown", "relay_restart"), { component: "background-relay", operation: "send_to_worker", requestId: job.requestId });
         this.persist(job);
       }
-      this.jobs.set(job.requestId, job);
+      this.jobs.set(jobKey(job.requestId), job);
     }
+    this.prune();
     void this.refreshHealth();
     this.schedule();
+  }
+
+  prune() {
+    if (this.jobs.size < this.maxRecords) return;
+    const unfinished = new Set([...this.jobs.values()].filter(job => !terminal.has(job.status)).map(job => job.rootId));
+    const removable = [...this.jobs.values()].filter(job => terminal.has(job.status) && !unfinished.has(job.rootId))
+      .sort((left, right) => Number(left.status === "unknown") - Number(right.status === "unknown") || left.updatedAt.localeCompare(right.updatedAt));
+    const target = Math.floor(this.maxRecords * 0.9);
+    for (const job of removable) {
+      if (this.jobs.size <= target) break;
+      fs.rmSync(path.join(this.config.paths.jobs, `${job.requestId}.json`), { force: true });
+      this.jobs.delete(jobKey(job.requestId));
+    }
   }
 
   authenticate(request) {
@@ -150,7 +164,7 @@ export class BackgroundRelay {
     if (request.method === "list") return { workers: this.status(actor, summary).workers,
       tasks: [...this.jobs.values()].filter(job => this.canRead(actor, job)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50).map(job => this.receipt(job, summary)) };
     if (request.method === "read") {
-      const job = this.jobs.get(params.requestId);
+      const job = this.jobs.get(jobKey(params.requestId));
       if (!job || !this.canRead(actor, job)) throw relayFailure("WORKER_RECEIPT_NOT_FOUND", "No worker receipt is available to this caller for that request ID");
       if (params.waitSec !== undefined && (!Number.isInteger(params.waitSec) || params.waitSec < 0 || params.waitSec > 60)) throw relayFailure("WORKER_REQUEST_INVALID", "waitSec must be an integer between 0 and 60");
       const deadline = Date.now() + (params.waitSec ?? 0) * 1000;
@@ -179,26 +193,27 @@ export class BackgroundRelay {
       if (binding.path !== actor.binding.path || binding.identity !== actor.binding.identity) throw relayFailure("WORKER_PROJECT_MISMATCH", "A background worker can delegate only inside its authorized project");
     }
     const fingerprint = digest({ agent: params.agent, cwd: binding.path, prompt: params.prompt, owner: actor.kind === "local-client" ? "local-user" : actor.rootId });
-    const existing = this.jobs.get(params.requestId);
+    const existing = this.jobs.get(jobKey(params.requestId));
     if (existing) {
       if (!this.canRead(actor, existing) || existing.fingerprint !== fingerprint) throw relayFailure("WORKER_REQUEST_CONFLICT", "This request ID already belongs to a different delivery");
       return this.receipt(existing);
     }
     if (!this.accepting && actor.kind === "local-client") throw relayFailure("WORKER_RELAY_DRAINING", "The relay is finishing existing work before an update");
     if (!this.config.providers[params.agent].enabled) throw relayFailure("WORKER_DISABLED", "The selected worker is intentionally disabled");
-    const parent = actor.kind === "background-worker" ? this.jobs.get(actor.requestId) : null;
+    const parent = actor.kind === "background-worker" ? this.jobs.get(jobKey(actor.requestId)) : null;
     const depth = parent ? parent.depth + 1 : 0;
     if (depth > 4 || parent && [...this.jobs.values()].filter(job => job.rootId === parent.rootId).length >= 16) throw relayFailure("WORKER_DELEGATION_LIMIT", "This worker task has reached its delegation limit");
     if (parent && (this.active.size >= this.maxConcurrent || [...this.active.values()].filter(item => item.agent === params.agent).length >= 2)) {
       throw relayFailure("WORKER_DELEGATION_CAPACITY", "The requested worker has no free execution slot. Finish or inspect existing delegated tasks before retrying this unsent request; it was not queued behind waiting parent workers.");
     }
+    this.prune();
     if (this.jobs.size >= this.maxRecords || [...this.jobs.values()].filter(job => job.status === "queued").length >= this.maxQueued) throw relayFailure("WORKER_QUEUE_FULL", "The background relay queue or receipt store is full");
-    const job = { schemaVersion: 1, requestId: params.requestId, workerId: randomUUID(), logicalSessionId: randomUUID(),
-      rootId: parent?.rootId ?? params.requestId, parentRequestId: parent?.requestId ?? null, depth,
+    const job = { schemaVersion: 1, requestId: jobKey(params.requestId), workerId: randomUUID(), logicalSessionId: randomUUID(),
+      rootId: parent?.rootId ?? jobKey(params.requestId), parentRequestId: parent?.requestId ?? null, depth,
       agent: params.agent, source: { kind: actor.kind, id: actor.id, ...(actor.agent ? { agent: actor.agent } : {}) },
       binding, fingerprint, prompt: params.prompt, status: "queued", deliveryState: "not_sent", createdAt: this.now(), updatedAt: this.now() };
     this.persist(job);
-    this.jobs.set(job.requestId, job);
+    this.jobs.set(jobKey(job.requestId), job);
     this.schedule();
     return this.receipt(job);
   }
@@ -253,7 +268,8 @@ export class BackgroundRelay {
           if (event?.sessionId && RELAY_UUID.test(event.sessionId)) job.sessionId = event.sessionId;
           if (event?.type === "accepted") job.deliveryState = "sent";
           job.updatedAt = this.now();
-          this.persist(job);
+          try { this.persist(job); }
+          catch (error) { process.stderr.write(`Could not persist background job progress: ${error.code ?? "WRITE_FAILED"}\n`); }
         } });
       job.status = "completed";
       job.deliveryState = "sent";

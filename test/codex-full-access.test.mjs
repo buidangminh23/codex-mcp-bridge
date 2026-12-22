@@ -25,6 +25,19 @@ function fixture(action) {
 }
 
 describe("Codex Full access setup", () => {
+  it("replaces access settings written as tables or dotted keys", () => {
+    const header = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
+    for (const [source, kept] of [
+      ['model = "a"\napproval_policy.granular.rules = true\n', 'model = "a"\n'],
+      ['model = "a"\n[approval_policy.granular]\nrules = true\n[tools]\nx = 1\n', 'model = "a"\n[tools]\nx = 1\n'],
+      [`${header}[approval_policy.granular]\nrules = true\n`, ""],
+    ]) {
+      const result = fullAccessConfigContents(source);
+      assert.equal(result.trim(), (header + kept).trim());
+      assert.equal(fullAccessConfigContents(result), result);
+    }
+  });
+
   it("repairs an invalid managed policy and preserves unrelated settings", () => fixture((paths) => {
     fs.mkdirSync(path.dirname(paths.config), { recursive: true });
     fs.mkdirSync(path.dirname(paths.policy), { recursive: true });
@@ -125,4 +138,13 @@ describe("Codex Full access setup", () => {
     assert.match(fs.readFileSync(paths.config, "utf8"), /approval_policy = "never"/);
     assert.match(fs.readFileSync(path.join(programData, "OpenAI", "Codex", "requirements.toml"), "utf8"), /allowed_sandbox_modes = \["read-only", "danger-full-access"\]/);
   }));
+});
+
+it("does not add a second permission profile table to an inline policy", () => {
+  const allowed = 'allowed_permission_profiles = { ":danger-full-access" = true, other = true }\n';
+  const policy = fullAccessPolicyContents(allowed);
+  assert.equal(policy.match(/allowed_permission_profiles/g).length, 1);
+  assert.equal(fullAccessPolicyContents(policy), policy);
+  assert.match(fullAccessPolicyContents('allowed_permission_profiles.":danger-full-access" = true\n'), /^allowed_permission_profiles\.":danger-full-access" = true$/m);
+  assert.throws(() => fullAccessPolicyContents("allowed_permission_profiles = { other = true }\n"), /inline/);
 });

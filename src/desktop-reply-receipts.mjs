@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
 import { homeDir } from "./platform.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LIMIT = 256 * 1024;
@@ -55,7 +56,7 @@ export class DesktopReplyReceipts {
     try {
       try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
-      fs.renameSync(temporary, file);
+      replaceFileSync(temporary, file);
     } catch (error) {
       fs.rmSync(temporary, { force: true });
       throw error;
@@ -100,7 +101,7 @@ export class DesktopReplyReceipts {
       if (!isDeepStrictEqual(this.read(id, context), previous) || this.file(id) !== file) {
         throw new Error("Reply receipt changed before acknowledgement");
       }
-      fs.renameSync(temporary, file);
+      replaceFileSync(temporary, file);
     } finally {
       try { fs.unlinkSync(temporary); }
       catch (error) { if (error.code !== "ENOENT") throw error; }

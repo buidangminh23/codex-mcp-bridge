@@ -398,3 +398,22 @@ test("Windows real ACL checks reject newly broadened permissions even after a ca
 test("storage helpers refuse drive roots home directories and relative paths", () => {
   for (const target of [path.parse(process.cwd()).root, os.homedir(), "relative"]) assert.throws(() => protectPrivateRelayDirectory(target), { code: "WORKER_STORAGE_UNSAFE" });
 });
+
+test("a deleted private file can be written again at once despite the original creation time Windows restores", t => {
+  const root = temporary(t);
+  const directory = path.join(root, "relay");
+  protectPrivateRelayDirectory(directory);
+  const file = path.join(directory, "state.json");
+  for (const text of ["first", "second", "third"]) {
+    const ticket = beginPrivateRelayWrite(file);
+    const pending = path.join(directory, `.state.json.${text}.tmp`);
+    const descriptor = fs.openSync(pending, "wx", 0o600);
+    fs.writeFileSync(descriptor, text);
+    bindPrivateRelayWrite(ticket, pending, descriptor);
+    fs.closeSync(descriptor);
+    fs.renameSync(pending, file);
+    finishPrivateRelayWrite(ticket);
+    assert.equal(fs.readFileSync(file, "utf8"), text);
+    fs.unlinkSync(file);
+  }
+});

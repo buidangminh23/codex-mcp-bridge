@@ -15,6 +15,7 @@ import { NativeDesktopRelay, resolveRelayThreadId } from "./native-relay.mjs";
 import { createNativeScopeAuthorizer } from "./native-relay-companion.mjs";
 import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { replaceFile } from "./file-replace.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -101,25 +102,41 @@ export function pairingConfirmation(connectorToken) {
 export async function pairSitesConnector({ siteUrl, allowedRoots, configFile = defaultSitesConfigPath(), readAccounts = readBridgeAccounts, fetchImpl = fetch, allowLoopback = false }) {
   if (!path.isAbsolute(configFile)) throw new Error("Pairing configuration path must be absolute");
   const accounts = requireBridgeAccounts(readAccounts());
+  const create = () => validateSitesConfig({ siteUrl, connectorId: randomUUID(), connectorToken: randomBytes(32).toString("base64url"), allowedRoots, accountContext: accounts }, { allowLoopback });
+  const save = async (value, file) => {
+    const handle = await fs.open(file, "wx", 0o600);
+    try { await handle.writeFile(JSON.stringify(value, null, 2)); await handle.sync(); } finally { await handle.close(); }
+    await protectPrivatePath(file);
+  };
+  const start = (value) => new SitesConnector({ config: value, fetchImpl }).post("/agent/pair/start", { connectorId: value.connectorId, connectorToken: value.connectorToken });
   let config;
+  let saved = true;
   try {
     config = await loadSitesConfig(configFile, { allowLoopback });
     if (config.siteUrl !== new URL(siteUrl).origin || JSON.stringify(config.allowedRoots) !== JSON.stringify(allowedRoots)) throw new Error("Existing pairing belongs to a different Site or allowed roots; use a separate private config file");
     assertAccountIdentity(config.accountContext, readAccounts());
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
-    config = validateSitesConfig({ siteUrl, connectorId: randomUUID(), connectorToken: randomBytes(32).toString("base64url"), allowedRoots, accountContext: accounts }, { allowLoopback });
+    saved = false;
+    config = create();
     new BridgeSecurityPolicy(sitesHardenedEnv(config));
     const directory = path.dirname(configFile);
     const created = await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error("Pairing configuration directory is unsafe");
     if (created !== undefined) await protectPrivatePath(directory, true);
-    const handle = await fs.open(configFile, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(config, null, 2)); await handle.sync(); } finally { await handle.close(); }
-    await protectPrivatePath(configFile);
+    await save(config, configFile);
   }
-  const client = new SitesConnector({ config, fetchImpl });
-  const paired = await client.post("/agent/pair/start", { connectorId: config.connectorId, connectorToken: config.connectorToken });
+  let paired;
+  try { paired = await start(config); }
+  catch (error) {
+    if (!saved || error.status !== 409) throw error;
+    const replacement = { ...create(), ...(config.serviceToken ? { serviceToken: config.serviceToken } : {}) };
+    paired = await start(replacement);
+    const temporary = `${configFile}.${randomUUID()}.tmp`;
+    try { await save(replacement, temporary); await replaceFile(temporary, configFile); }
+    finally { await fs.rm(temporary, { force: true }); }
+    config = replacement;
+  }
   if (typeof paired.pairingUrl !== "string") throw new Error("Sites did not return a pairing URL");
   const url = new URL(paired.pairingUrl);
   if (url.origin !== config.siteUrl || url.pathname !== "/connect" || url.searchParams.get("code") !== config.connectorId) throw new Error("Sites returned an unexpected pairing destination");
@@ -138,7 +155,7 @@ export function validateSitesJob(value, { requireExpiry = false } = {}) {
 }
 
 export function sitesHardenedEnv(config, env = process.env) {
-  return { ...env, CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_PATH_MAP: "", CODEX_BRIDGE_ALLOWED_THREADS: "", CODEX_BRIDGE_ALLOWED_ROOTS: config.allowedRoots.join(path.delimiter) };
+  return { ...env, CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_PATH_MAP: "", CODEX_BRIDGE_ALLOWED_THREADS: "", CODEX_BRIDGE_PROJECT_POLICY: "", CODEX_BRIDGE_ALLOWED_ROOTS: config.allowedRoots.join(path.delimiter) };
 }
 
 export function createSitesDesktopBackend(config, {
@@ -239,10 +256,11 @@ export class SitesOperationJournal {
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
   }
-  async read(key) {
+  async read(key, { foreign = false } = {}) {
     if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
     try {
       const entry = await readPrivateJson(path.join(this.directory, `${key}.json`));
+      if (foreign && /^[a-f0-9]{64}$/.test(entry.binding) && entry.binding !== this.binding && entry.key === key) return entry;
       if (entry.binding !== this.binding || entry.key !== key || !["started", "finished"].includes(entry.state) || typeof entry.fingerprint !== "string" || typeof entry.id !== "string") throw new Error("Connector journal identity is invalid");
       return entry;
     } catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -266,7 +284,7 @@ export class SitesOperationJournal {
     const temporary = path.join(this.directory, `${entry.key}.${randomUUID()}.tmp`);
     const handle = await fs.open(temporary, "wx", 0o600);
     try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
-    await fs.rename(temporary, path.join(this.directory, `${entry.key}.json`));
+    await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
   }
   async pending() {
     await this.prepare();
@@ -275,12 +293,13 @@ export class SitesOperationJournal {
       if (!/^[a-f0-9]{64}\.json$/.test(filename) || this.uploaded.has(filename)) continue;
       const file = path.join(this.directory, filename);
       let entry;
-      try { entry = await this.read(filename.slice(0, -5)); }
+      try { entry = await this.read(filename.slice(0, -5), { foreign: true }); }
       catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         continue;
       }
       if (!entry) continue;
+      if (entry.binding !== this.binding) { this.uploaded.add(filename); continue; }
       if (!entry.uploaded) { entries.push(entry); continue; }
       if (Date.now() - (await fs.stat(file)).mtimeMs > JOURNAL_RETENTION_MS) await fs.rm(file, { force: true });
       else this.uploaded.add(filename);
@@ -302,7 +321,7 @@ export class SitesConnector {
       headers: { "Content-Type": "application/json", ...(this.config.serviceToken ? { "OAI-Sites-Authorization": `Bearer ${this.config.serviceToken}` } : {}), Authorization: `Bearer ${this.config.connectorToken}`, "X-Codex-Connector-ID": this.config.connectorId },
       body: encoded,
     });
-    if (!response.ok) throw new Error(`Sites endpoint returned HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
     const chunks = [];
     let bytes = 0;
     if (response.body) {

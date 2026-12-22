@@ -96,7 +96,9 @@ once in **System Settings → Privacy & Security → Accessibility**. On machine
 where Codex is installed as `/Applications/ChatGPT.app`, look for that app.
 The bridge opens a new Code draft with a random handshake and chooses the
 directory through Claude's **File → Open Folder** command. The native folder
-picker can appear briefly. Claude checks the saved trust entry for that path
+picker can appear briefly. If it opens somewhere unrelated to the project,
+the bridge uses the picker's **Go to Folder** once to reach the parent folder.
+A failed selection closes the picker the bridge opened. Claude checks the saved trust entry for that path
 before sending. Passing a new folder directly in an external link can trigger
 a separate workspace prompt even after trust has been saved.
 

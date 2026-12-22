@@ -1,9 +1,11 @@
 import { constants } from 'node:fs';
-import { mkdir, readFile, open, rename, unlink, lstat } from 'node:fs/promises';
+import { mkdir, readFile, open, unlink, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { replaceFile } from './file-replace.mjs';
 
+const EMPTY_LOCK_MS = 60 * 1000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -34,7 +36,7 @@ async function writeSettings(directory, settings) {
     await file.sync();
     await file.close();
     file = null;
-    await rename(temporary, filename);
+    await replaceFile(temporary, filename);
   } finally {
     await file?.close();
     await unlink(temporary).catch(() => {});
@@ -55,7 +57,8 @@ async function discardAbandonedLock(filename) {
   try {
     const token = await holder();
     const pid = /^(\d+):[0-9a-f-]{36}$/.exec(token)?.[1];
-    if (pid && processEnded(Number(pid)) && await holder() === token) await unlink(filename);
+    const abandoned = token ? pid && processEnded(Number(pid)) : Date.now() - (await lstat(filename)).mtimeMs > EMPTY_LOCK_MS;
+    if (abandoned && await holder() === token) await unlink(filename);
   } catch {}
 }
 
@@ -75,6 +78,7 @@ async function locked(directory, action) {
   try { await lock.writeFile(token); owned = await lock.stat({ bigint: true }); return await action(); }
   finally {
     try {
+      owned ??= await lock.stat({ bigint: true });
       const current = await lstat(filename, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       if (owned && current?.isFile() && !current.isSymbolicLink() && current.nlink === 1n && owned.dev === current.dev && owned.ino === current.ino && owned.birthtimeNs === current.birthtimeNs && owned.ctimeNs === current.ctimeNs && owned.size === current.size) await unlink(filename);
     } finally { await lock.close(); }

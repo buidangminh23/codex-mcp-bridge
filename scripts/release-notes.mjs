@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isMainModule } from "../src/install-paths.mjs";
+
 /**
  * Prints one version's section of the changelog, so a GitHub release carries
  * the notes that were already written by hand rather than a generated list of
@@ -26,7 +28,7 @@ export function releaseNotes(changelog, version) {
  * Only runs the CLI when invoked directly - importing this from a test must
  * not read argv or exit the process.
  */
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   const version = process.argv[2] ?? JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
   const notes = releaseNotes(fs.readFileSync(path.join(root, "CHANGELOG.md"), "utf8"), version);
 

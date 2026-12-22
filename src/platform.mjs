@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { stableNodeBin } from "./install-paths.mjs";
+import { nativeCallSync, nativeProcesses } from "./native-helper.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +53,10 @@ let windowsUserClaudeConfigDir;
 function readWindowsUserClaudeConfigDir() {
   const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
     + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
+  if (windowsUserClaudeConfigDir === undefined) {
+    const native = nativeCallSync(["user-setting", "CLAUDE_CONFIG_DIR"]);
+    if (native !== undefined) windowsUserClaudeConfigDir = (native ?? "").trim();
+  }
   if (windowsUserClaudeConfigDir === undefined) {
     try {
       windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", query], {
@@ -207,6 +212,7 @@ export function resolvePackagedCodexBin({
   arch = process.arch,
   resolvePackage = (specifier, from) => createRequire(from).resolve(specifier),
   exists = isRunnable,
+  manifest,
 } = {}) {
   const packagePlatform = platform === "android" ? "linux" : platform;
   const target = {
@@ -219,8 +225,8 @@ export function resolvePackagedCodexBin({
   }[`${packagePlatform}-${arch}`];
   if (!target) return null;
 
-  let codexManifest;
-  try { codexManifest = resolvePackage("@openai/codex/package.json", import.meta.url); } catch {}
+  let codexManifest = manifest;
+  if (!manifest) try { codexManifest = resolvePackage("@openai/codex/package.json", import.meta.url); } catch {}
   if (typeof codexManifest !== "string" || !path.isAbsolute(codexManifest)) codexManifest = null;
   const packageName = `@openai/codex-${packagePlatform}-${arch}/package.json`;
   const roots = [];
@@ -262,7 +268,9 @@ export function resolveCodexBin(explicit, {
   const bundled = packaged({ platform, arch });
   if (bundled) return bundled;
   for (const candidate of candidates) {
-    if (deferredShim(candidate) && runnable(candidate)) return candidate;
+    if (!deferredShim(candidate) || !runnable(candidate)) continue;
+    const manifest = path.join(path.dirname(candidate), "node_modules", "@openai", "codex", "package.json");
+    return (path.isAbsolute(candidate) && packaged({ platform, arch, manifest })) || candidate;
   }
   return "codex";
 }
@@ -553,6 +561,11 @@ export function codexDesktopListed(executablePaths) {
 }
 
 async function runningWindowsDesktops(run, timeout) {
+  if (run === execFileAsync) {
+    const native = await nativeProcesses(["chatgpt"], { timeout });
+    const found = native && windowsDesktopExecutables(native.map((row) => row.executable ?? "").join("\n"));
+    if (found?.length || native?.length === 0) return found;
+  }
   const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
     "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout });
   return windowsDesktopExecutables(stdout);

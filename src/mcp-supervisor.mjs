@@ -414,6 +414,7 @@ export async function runSupervisor(entry, options = {}) {
     const installed = installationMarker(followInstall ? [currentInstallFile(env)] : [], installRoot, active.release.sourceRoot);
     const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
     if (settled && installed === marker && Date.now() < inspectAt) return;
+    if (installed === marker && Date.now() < retryAt && routingConfiguration() === observedRouting) return;
     marker = installed;
     inspectAt = Date.now() + inspectMs;
     let source;
@@ -431,7 +432,7 @@ export async function runSupervisor(entry, options = {}) {
     const previous = active;
     try {
       const state = await previous.control("inspect");
-      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; return; }
+      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; retryAt = Date.now() + Math.min(5000, pollMs * 5); return; }
       const release = snapshot(source, { expectedRevision: revision, lease: true });
       candidate = spawn(release, routing);
       const initialized = await candidate.rpc("initialize", initializeParams);
@@ -612,7 +613,7 @@ export async function runSupervisor(entry, options = {}) {
     log(`answered the MCP handshake from the saved copy; worker ready after ${Math.round(performance.now() - preparationStarted)} ms`);
   }
   for (const message of queue.splice(0)) dispatch(message);
-  timer = setInterval(() => { void check(); }, pollMs);
+  timer = setInterval(() => { check().catch((error) => log(`update check failed: ${error.message}`)); }, pollMs);
   schedulePrune();
   log(`supervising ${entry}; installed updates activate after pending work completes`);
 }

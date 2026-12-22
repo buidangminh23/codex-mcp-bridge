@@ -23,7 +23,7 @@ try {
   } else if (action === "fleet-session-create") {
     const { runSessionCreator } = await import("../src/fleet-session-creator.mjs");
     await runSessionCreator({ requestId: option("--request-id"), token: option("--token") });
-  } else if (action === "status" || action === "list") result = await callBackgroundRelay(action);
+  } else if (action === "status" || action === "list") result = await callBackgroundRelay(action, { summary: true });
   else if (action === "read") result = await callBackgroundRelay("read", { requestId: option("--request-id"), waitSec: Number(option("--wait") ?? 0) }, { timeoutMs: (Number(option("--wait") ?? 0) + 10) * 1000 });
   else if (action === "send") {
     if (!args.includes("--stdin") || !RELAY_UUID.test(option("--request-id") ?? "")) throw relayFailure("WORKER_REQUEST_INVALID", "Use --stdin and a persistent --request-id UUID so uncertain deliveries can be inspected safely");

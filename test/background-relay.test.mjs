@@ -502,3 +502,36 @@ test("client transport keeps failed connect and interrupted authentication unsen
   await assert.rejects(callBackgroundRelay("send", { requestId: randomUUID() }, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent", sent: false });
   await assert.rejects(callBackgroundRelay("status", {}, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent" });
 });
+
+test("old finished receipts make room for new work and never block a restart", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 4 } });
+  await box.relay.initialize();
+  const ids = [];
+  for (let index = 0; index < 7; index += 1) {
+    const receipt = await box.send({ prompt: `task ${index}` });
+    ids.push(receipt.requestId);
+    await until(() => box.relay.jobs.get(receipt.requestId)?.status === "completed");
+  }
+  assert.ok(box.relay.jobs.size <= 4);
+  assert.equal(box.relay.jobs.has(ids[0]), false);
+  assert.equal(box.relay.jobs.has(ids.at(-1)), true);
+  const stored = fs.readdirSync(box.config.paths.jobs).filter(name => name.endsWith(".json"));
+  assert.equal(stored.length, box.relay.jobs.size);
+  const restarted = box.makeRelay({ maxRecords: 2 });
+  await restarted.initialize();
+  assert.ok(restarted.jobs.size <= 2);
+});
+
+test("one request ID spelled in upper and lower case runs once", async t => {
+  const f = await fixture(t);
+  await f.relay.initialize();
+  const requestId = randomUUID();
+  const actor = { kind: "local-client", id: "user" };
+  const input = { agent: "codex", cwd: f.project, prompt: "once" };
+  const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
+  const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.equal(first.requestId, requestId);
+  assert.equal(second.workerId, first.workerId);
+  await until(() => f.relay.jobs.get(requestId).status === "completed");
+  assert.equal(f.runs.length, 1);
+});

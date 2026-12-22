@@ -3,6 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { directoryBinding, repositoryBinding, editProjectGrant, readProjectPolicy, parseProjectPolicy, createProjectScope, readRegularConfigFile, backupRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const MAX_CONFIG_BYTES = 8 * 1024 * 1024;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
@@ -210,8 +212,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
   try {
     for (const file of [files.configFile + ".bridge-setup.lock", files.policyFile + ".lock"].sort()) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const fd = fs.openSync(file, "wx", 0o600);
-      locks.push({ file, fd });
+      locks.push(acquireFileLock(file));
     }
     const state = load(cwd, options);
     if (state.denials.length && !reauthorize) throw new Error("Project access was revoked. Re-onboarding does not clear a revocation; reauthorize=true requires the user's explicit request.");
@@ -250,7 +251,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
     for (const item of changes) {
       checkTarget();
       if (read(item.file) !== item.before) throw new Error("Configuration changed concurrently; no overwrite attempted");
-      fs.renameSync(item.temp, item.file);
+      replaceFileSync(item.temp, item.file);
       changed.push(item);
       options.afterWrite?.(item.file);
     }
@@ -267,7 +268,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
           const temp = `${item.file}.rollback-${suffix}`;
           pending.push(temp);
           fs.writeFileSync(temp, item.before, { flag: "wx", mode: 0o600 });
-          fs.renameSync(temp, item.file);
+          replaceFileSync(temp, item.file);
         }
       } catch { remaining.push(item.file); }
     }
@@ -275,6 +276,6 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
     throw error;
   } finally {
     for (const file of pending) { try { fs.rmSync(file, { force: true }); } catch {} }
-    for (const lock of locks.reverse()) { fs.closeSync(lock.fd); fs.rmSync(lock.file); }
+    for (const lock of locks.reverse()) lock.release();
   }
 }

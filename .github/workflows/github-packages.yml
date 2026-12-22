@@ -14,7 +14,25 @@ concurrency:
   group: github-packages-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.native.outputs.present }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - id: native
+        run: if [ -f native/Cargo.toml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+  native:
+    needs: source
+    if: needs.source.outputs.native == 'true'
+    uses: ./.github/workflows/native.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
   publish:
+    needs: [source, native]
+    if: ${{ !cancelled() && needs.source.result == 'success' && (needs.native.result == 'success' || needs.source.outputs.native == 'false') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,6 +55,13 @@ jobs:
           npm test
           test "$TAG" = "v$(node -p "require('./package.json').version")"
           node scripts/release-notes.mjs "${TAG#v}" > "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/download-artifact@v8
+        if: needs.source.outputs.native == 'true'
+        with:
+          name: bridge-native
+          path: src/native
+      - run: node scripts/check-native.mjs
+        if: needs.source.outputs.native == 'true'
       - name: Publish repository-linked GitHub package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

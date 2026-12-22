@@ -4,7 +4,20 @@
 
 ### Cross-machine AI sessions
 
-From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session. The optional `host`, `agent` and `sessionId` fields constrain the recipient. For example, a Claude session on a PC can set `host` to `mac` and `agent` to `codex` to reach an eligible chat on the Mac. Omit those selectors to let the router choose among eligible sessions of the configured project.
+From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session.
+
+| Work | Call | Destination |
+| --- | --- | --- |
+| New, independent | Omit `sessionId` | A new Codex Desktop task at the mapped directory |
+| Related to an existing session | Pass its `sessionId` | That exact session |
+| Related, but the Codex session is too long | Pass its `sessionId` | A new Codex task; the receipt has `previousSessionId` |
+| Related, but the Claude session is too long | Pass its `sessionId` | Nothing is sent; the reason is reported |
+
+Set `host` when the project is mapped to several computers. A busy or missing session is reported and never replaced silently. A session is too long at 70% of its context window, measured on the receiving computer from the latest recorded token usage. Claude transcripts omit the window size, so the limit there is 700,000 tokens. An unknown length continues in the same session and appears as `sessionLength: "unknown"`.
+
+The bridge does not create Claude sessions on another computer because that requires typing into the Claude window. An SSH session in Claude Desktop can start one at a chosen directory.
+
+Creating a task requires a sender with verified full access, a signed-in desktop session and Codex Desktop running on the receiving computer. On Windows the receiver runs creation once through a temporary scheduled task in that desktop session.
 
 Use the same request ID with `read_fleet_session_delivery` in the sending conversation to retrieve its result. The receipt identifies the chosen machine and session. Registered Git worktrees can use the project's host mapping. The bridge verifies their shared Git directory and reads the native chat in its actual working directory. A pending or uncertain delivery retains its original destination. Continue reading the receipt after a timeout. Sending a second request ID starts independent work.
 
@@ -24,9 +37,7 @@ Install the bridge on both computers. Configure a project grant for each checkou
 }
 ```
 
-The router selects an eligible idle session in the same repository. It prefers exact checkout mappings. When choosing among multiple computers, available RAM is an optional ranking signal. A computer with low, zero or unknown available RAM remains eligible. A single destination needs no memory measurement.
-
-Update both computers to 2.8.4 or later to remove the memory requirement in both directions. The router ignores the former `sessionMinFreeGiB` setting. Older senders can still apply their own limit. The dashboard's memory setting applies only to queued worker jobs.
+Update both computers to 2.9.0 or later to create tasks. Available RAM does not affect session messages. Senders older than 2.8.4 can still apply their own limit. The dashboard's memory setting applies only to queued worker jobs.
 
 A Codex destination requires a verified full-access sender. A Claude destination checks its own inbound settings. Antigravity Desktop requires its native sidecar. The result of a completed read is returned through the sending conversation's MCP call.
 

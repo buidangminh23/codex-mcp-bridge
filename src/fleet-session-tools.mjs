@@ -67,12 +67,12 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
       }
     });
   }
-  tool(FLEET_SESSION_TOOLS[0], "Send work to an AI session on another computer", "Send authorized work to an existing AI session in this project on another configured computer. The bridge verifies the originating chat. Leave host and agent automatic, or specify the desired receiving computer, AI and exact session. A running receipt is pending; continue reading it in this originating chat until completed. Never repeat an uncertain send with a new requestId.", {
+  tool(FLEET_SESSION_TOOLS[0], "Send work to an AI session on another computer", "Send authorized work to this project on another configured computer. Omit sessionId for independent work: the bridge creates a new Codex Desktop task at the mapped project directory and delivers the prompt there. New Claude sessions cannot be created this way. Pass sessionId only for follow-up work that belongs to that conversation, using the target ID from its earlier receipt. If a Codex session is too long, the bridge delivers to a new Codex task and reports previousSessionId; use the returned target ID for later follow-ups. A Claude session that is too long is reported and nothing is sent. A busy or missing session is reported and never replaced silently. A running receipt is pending; continue reading it in this originating chat until completed. Never repeat an uncertain send with a new requestId.", {
     requestId,
     prompt: z.string().min(1).max(30000).describe("The authorized instructions and expected result for the receiving AI session."),
-    host: z.string().min(1).max(64).optional().describe("Configured destination computer name. Omit or use auto to let the router choose an eligible computer."),
-    agent: z.enum(["auto", "claude", "codex", "antigravity"]).optional().describe("Receiving AI provider. Omit or use auto to allow any eligible provider."),
-    sessionId: uuid.optional().describe("Exact native session ID when the work must go to a specific conversation. Omit for automatic session selection."),
+    host: z.string().min(1).max(64).optional().describe("Configured destination computer name. Required for a new session when the project is mapped to several computers."),
+    agent: z.enum(["auto", "claude", "codex", "antigravity"]).optional().describe("Receiving AI provider. New sessions are created in Codex, which is also the default. Pass claude or antigravity together with sessionId."),
+    sessionId: uuid.optional().describe("Exact native session ID of the related conversation to continue. Omit it for new, independent work."),
     waitSec,
   }, false);
   tool(FLEET_SESSION_TOOLS[1], "Read the reply from a remote AI session", "Read or wait for the reply to an earlier cross-machine handoff in the original sending conversation. Keep reading a running receipt with its original requestId. The completed output is returned directly to this conversation.", {

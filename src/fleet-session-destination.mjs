@@ -2,18 +2,24 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
-import { captureCodexRolloutWatermark, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
+import { captureCodexRolloutWatermark, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext } from "./desktop-account-context.mjs";
+import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
+import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
+import { openCodexDesktopProject } from "./platform.mjs";
+import { sessionLength } from "./fleet-session-length.mjs";
+import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { assertRecipientClass } from "./recipient-preflight.mjs";
-import { matchDesktopProject } from "./thread-delivery.mjs";
+import { classifyDesktopProject, matchDesktopProject } from "./thread-delivery.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
@@ -51,18 +57,27 @@ function messageFor(input) {
   return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n" + prompt;
 }
 
+function creationText(input) {
+  const note = input.previous ? "[Continues work from session " + input.previous.id + (input.previous.title ? " (" + input.previous.title + ")" : "")
+    + ". That session was too long, so this is a new one. Its conversation is not included here.]\n\n" : "";
+  return messageFor({ ...input, prompt: note + input.prompt });
+}
+
+const creationTitle = prompt => prompt.replace(/^\s*\[From [^\]\r\n]*\]\s*/, "").replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/^#+ (?:Goal )?/, "").trim().slice(0, 80) || "Cross-machine work";
+
 function codexStatus(thread) {
   const type = thread.status?.type ?? thread.status;
   if (thread.status?.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag))) return "waiting";
   return type === "idle" ? "idle" : type === "active" ? "running" : null;
 }
 
-function codexAdapter(cwd, { accounts, codex, watermark, observe }, check) {
+function codexAdapter(cwd, deps, check) {
+  const { accounts, codex, watermark, observe } = deps;
   const identity = requireBridgeAccounts(accounts());
   const guard = async () => { await check(); assertAccountIdentity(identity, accounts()); };
-  async function call(name, args, beforeSend = guard) {
+  async function call(name, args, beforeSend = guard, options = {}) {
     await guard();
-    const envelope = await codex.requestDesktop(name, args, { accountContext: identity, beforeSend, timeoutMs: 8000 });
+    const envelope = await codex.requestDesktop(name, args, { accountContext: identity, beforeSend, timeoutMs: 8000, ...options });
     await guard();
     return envelope;
   }
@@ -94,8 +109,64 @@ function codexAdapter(cwd, { accounts, codex, watermark, observe }, check) {
         || idle && thread.status !== undefined && codexStatus(thread) !== "idle") throw unavailable("Codex Desktop no longer confirms the selected session");
     return { thread, latestTurnId: result.turns?.[0]?.id ?? null, executorThreadId };
   }
+  async function savedProject(deadline) {
+    const read = async () => classifyDesktopProject((await call("list_projects", {})).result.projects, cwd);
+    let match = await read();
+    if (match.status === "absent") {
+      await deps.openProject(cwd, { timeoutMs: 15000, beforeOpen: async () => {
+        await guard();
+        deps.trust(cwd, { app: "codex", recheck: check });
+      } });
+      while (match.status === "absent" && deps.now() < deadline) {
+        await deps.pause(500);
+        match = await read();
+      }
+    }
+    if (match.status !== "matched") throw unavailable("Codex Desktop has no single saved local project for the mapped directory");
+    return match.project;
+  }
+  async function create(input, prepare) {
+    if (input.sender.mode !== "bypass") throw unavailable("Remote Codex creation requires a verified full-access sender");
+    const text = creationText(input);
+    const project = await savedProject(deps.now() + 30000);
+    const args = { prompt: text, title: creationTitle(input.prompt), target: { type: "project", projectId: project.projectId, environment: { type: "local" } } };
+    const receiptId = input.requestId.toLowerCase();
+    const probe = () => call("get_creation_receipt", { receiptId, requestHash: creationRequestHash(args) });
+    let receipt = await probe();
+    let failure;
+    if (receipt.result?.status === "missing") {
+      try { await call("create_thread", args, guard, { creationReceiptId: receiptId, timeoutMs: 40000 }); }
+      catch (error) { failure = error; }
+      receipt = await probe();
+      if (receipt.result?.status === "missing" && failure?.sent === false) throw failure;
+    }
+    const unconfirmed = reason => Object.assign(new Error("Codex Desktop did not confirm the new task: " + reason), { deliveryState: "unknown" });
+    const deadline = deps.now() + 90000;
+    while (["missing", "pending"].includes(receipt.result?.status) && deps.now() < deadline) {
+      await deps.pause(1000);
+      receipt = await probe();
+    }
+    const created = receipt.result?.status === "completed" ? receipt.result.result : null;
+    if (!uuid.test(created?.threadId) || created.hostId !== "local" || created.status === "outcome-unknown"
+        || created.firstTurn && created.firstTurn.status !== "accepted") throw unconfirmed(receipt.result?.error?.message ?? failure?.message ?? "unknown outcome");
+    let last;
+    while (deps.now() < deadline) {
+      try {
+        const row = (await list()).find(item => item.id === created.threadId);
+        const evidence = row && await inspect(row, false);
+        if (evidence?.latestTurnId) {
+          const binding = { operation: "create_thread", threadId: row.id, turnId: evidence.latestTurnId, expectedCwd: cwd, executorThreadId: receipt.executorThreadId, prompt: text, accountContext: identity };
+          await prepare(row, binding);
+          return { status: "running", adapterReceipt: binding };
+        }
+      } catch (error) { last = error; }
+      await deps.pause(1000);
+    }
+    throw unconfirmed("task " + created.threadId + " was created but could not be verified" + (last ? ": " + last.message : ""));
+  }
   return {
     list,
+    create,
     async send(input, text, prepare) {
       if (input.sender.mode !== "bypass") throw unavailable("Remote Codex dispatch requires a verified full-access sender");
       const evidence = await inspect(input.target, true);
@@ -116,13 +187,16 @@ function codexAdapter(cwd, { accounts, codex, watermark, observe }, check) {
       if (!isDeepStrictEqual(binding.accountContext, identity) || binding.threadId !== input.target.id || binding.expectedCwd !== cwd) throw unavailable("The receiving Codex account or task changed");
       const initial = await inspect(input.target, false);
       if (initial.executorThreadId !== binding.executorThreadId) throw unavailable("Codex relay executor changed");
-      const seen = observe({ ...binding, desktopEvidence: initial });
+      const creation = binding.operation === "create_thread";
+      if (creation && initial.latestTurnId === binding.turnId && initial.thread.status !== undefined && codexStatus(initial.thread) !== "idle") return { status: "running" };
+      const seen = (creation ? deps.observeCreation : observe)({ ...binding, desktopEvidence: initial });
       const final = await inspect(input.target, false);
       if (final.executorThreadId !== initial.executorThreadId || final.latestTurnId !== initial.latestTurnId) return { status: "running" };
       if (seen.status === "completed" && seen.threadId === input.target.id && uuid.test(seen.turnId) && typeof seen.text === "string"
           && createHash("sha256").update(seen.text).digest("hex") === seen.replySha256) return { status: "completed", output: seen.text };
       if (seen.status === "completed_no_reply") return { status: "completed", output: "" };
-      return { status: seen.status === "pending" ? "running" : "uncertain" };
+      const settling = creation && (/check=lifecycle_completion_count; count=0;/.test(seen.reason) || isTransientRolloutRead(seen.reason) || isRolloutChangedDuringRead(seen.reason));
+      return { status: seen.status === "pending" || settling ? "running" : "uncertain" };
     },
   };
 }
@@ -158,6 +232,23 @@ function claudeAdapter(cwd, deps, check) {
     const row = matchTarget(candidatesNow.map(item => item.row), target, idle);
     return candidatesNow.find(item => item.row === row).session;
   }
+  async function send(input, text, prepare) {
+    const selected = await inspect(input.target, true);
+    assertRecipientClass(selected, input.sender);
+    const peer = deps.peer({ name: "fleet-" + input.sender.agent, cwd, signalExit: false, protectSocket: protectCurrentUserPipe });
+    try {
+      await peer.start();
+      const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: 0, permissionMode: input.sender.mode, transcriptSession: selected,
+        onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart }),
+        beforeSend: async () => {
+          const now = await inspect(input.target, true);
+          if (!sameClaudeDesktopRecipient(selected, now)) throw unavailable("The Claude process or socket changed");
+          assertRecipientClass(now, input.sender);
+          await check();
+        } });
+      return { status: delivery.delivery?.status === "refused" ? "failed" : "running" };
+    } finally { peer.stop(); await peer.closed; }
+  }
   return {
     async list(sender) {
       const rows = await candidates();
@@ -167,23 +258,7 @@ function claudeAdapter(cwd, deps, check) {
         catch { return false; }
       }).map(item => item.row);
     },
-    async send(input, text, prepare) {
-      const selected = await inspect(input.target, true);
-      assertRecipientClass(selected, input.sender);
-      const peer = deps.peer({ name: "fleet-" + input.sender.agent, cwd, signalExit: false, protectSocket: protectCurrentUserPipe });
-      try {
-        await peer.start();
-        const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: 0, permissionMode: input.sender.mode, transcriptSession: selected,
-          onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart }),
-          beforeSend: async () => {
-            const now = await inspect(input.target, true);
-            if (!sameClaudeDesktopRecipient(selected, now)) throw unavailable("The Claude process or socket changed");
-            assertRecipientClass(now, input.sender);
-            await check();
-          } });
-        return { status: delivery.delivery?.status === "refused" ? "failed" : "running" };
-      } finally { peer.stop(); await peer.closed; }
-    },
+    send,
     async read(input, binding) {
       const confirm = async () => {
         const session = await inspect(input.target, false);
@@ -259,7 +334,9 @@ const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: ant
 export function createSessionDestinations(overrides = {}) {
   const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
     claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
-    inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop, ...overrides };
+    inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
+    observeCreation: readCodexNativeCreationResponse, openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
+    now: Date.now, pause: delay, ...overrides };
   async function boundDestination(input, storedScope) {
     if (!agents.includes(input.target?.agent) || !uuid.test(input.target.id) || !fingerprint.test(input.target.accountFingerprint)
         || typeof input.target.taskId !== "string" || !input.target.taskId || typeof input.check !== "function"
@@ -279,6 +356,21 @@ export function createSessionDestinations(overrides = {}) {
     return { scope, guard, destination: factory(scope.recipient.path, deps, guard) };
   }
   return {
+    sessionLength,
+    async createSession(input) {
+      if (input.agent !== "codex" || typeof input.check !== "function") throw unavailable("New sessions can be created directly only in Codex Desktop");
+      const cwd = fs.realpathSync.native(input.cwd);
+      const scope = captureCheckoutScope(cwd, cwd);
+      const guard = async () => { await input.check(); recheckCheckoutScope(scope); };
+      await guard();
+      const destination = factories[input.agent](cwd, deps, guard);
+      const wrap = receipt => ({ ...receipt, projectScope: scope });
+      const result = await destination.create(input, async (row, receipt) => {
+        await guard();
+        await input.onPrepared(row, wrap(receipt));
+      });
+      return { ...result, adapterReceipt: wrap(result.adapterReceipt) };
+    },
     async listSessionTargets(project, { sender } = {}) {
       const cwd = fs.realpathSync.native(project);
       const snapshots = await Promise.allSettled(agents.map(async agent => factories[agent](cwd, deps, () => {}).list(sender)));
@@ -309,4 +401,5 @@ export function createSessionDestinations(overrides = {}) {
   };
 }
 
-export const { listSessionTargets, dispatchSession, readSessionReply } = createSessionDestinations();
+export const { listSessionTargets, dispatchSession, readSessionReply, createSession } = createSessionDestinations();
+export { sessionLength };

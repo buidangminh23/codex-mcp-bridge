@@ -327,3 +327,15 @@ it("creates one signing key when two processes start together and repairs an aba
   new NativeCreationReceipts({ directory: f.store.directory }).reserve(randomUUID(), { a: 1 }, accounts, "thread");
   assert.equal(fs.statSync(key).size, 32);
 });
+it("never reports a dispatched request as unsent when the account changes afterwards", async t => {
+  const f = fixture(t);
+  const changed = () => { throw Object.assign(new Error("account changed"), { code: "BRIDGE_ACCOUNT_CHANGED", sent: false }); };
+  const creation = await handleRelayRequest(f.create, { ...f.deps, assertAccount: async () => { if (f.calls()) changed(); } });
+  assert.equal(creation.error.code, "BRIDGE_ACCOUNT_CHANGED");
+  assert.equal("sent" in creation.error, false);
+  let sent = 0;
+  const message = await handleRelayRequest({ v: 2, targetThreadId: "target", message: "hello", accountContext: accounts }, { ...f.deps,
+    dispatch: async () => { sent++; return { success: true }; }, authorize: async () => { if (sent) changed(); return {}; } });
+  assert.equal(sent, 1);
+  assert.equal("sent" in message.error, false);
+});

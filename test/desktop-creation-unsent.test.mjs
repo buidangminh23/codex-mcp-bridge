@@ -19,6 +19,7 @@ function fixture({ beforeRequest, failDispatch = () => false }) {
     async requestDesktop(operation, args, options) {
       if (operation === "list_projects") return { ok: true, result: { projects: [{ projectId: "p1", projectKind: "local", hostId: "local", path: cwd, rootPaths: [cwd], label: "x" }] } };
       await options.beforeSend?.();
+      await options.beforeWrite?.();
       if (failDispatch()) throw new Error("connection lost");
       state.created += 1;
       return { ok: true, result: { threadId: randomUUID(), hostId: "local" } };
@@ -52,8 +53,8 @@ it("still blocks a resend when the failure came from the relay", async () => {
   assert.equal(f.state.created, 0);
 });
 
-it("lets the same request continue after the companion refuses it without dispatching", async () => {
-  let failure = Object.assign(new NativeRelayError("relay is reloading", "RELAY_RELOADING"), { sent: false });
+for (const code of ["RELAY_RELOADING", "RELAY_STOPPING"]) it(`lets the same request continue after the companion refuses it without dispatching (${code})`, async () => {
+  let failure = Object.assign(new NativeRelayError("relay refused", code), { sent: false });
   const f = fixture({ beforeRequest: async () => {}, failDispatch: () => { if (failure) throw failure; } });
   await assert.rejects(f.create(), /Continue with the same requestId/);
   failure = null;

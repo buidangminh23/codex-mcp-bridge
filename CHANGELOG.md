@@ -18,6 +18,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 - **New Claude Desktop sessions on macOS:** the folder panel can open in a location unrelated to the project, such as an external drive. The bridge now uses the panel's **Go to Folder** once to reach the project's parent folder, then selects the exact folder as before. It used to stop with `folder_path_unavailable` or `folder_panel_changed`. If selection fails, the bridge closes the panel it opened, so a retry is not blocked by `dialog_present`. A slow Mac gets 45 seconds instead of 30.
 - **Messages wrongly blocked for good:** a send or a new session that failed before anything left the bridge can now be retried with the same `requestId`. This covers a Desktop app that could not be opened, a relay that was reloading, and a message over the size limit. A send whose result is unknown is still never repeated.
+- **Possible duplicate sends:** if the signed-in account changed right after Codex accepted a message, the relay reported it as not sent. It now reports the result as unknown, so the message is not sent twice.
 - **Codex app-server turns:** after `turn/start` times out, the bridge waits for the late answer before it starts another turn, so a prompt is not run twice. A thread is no longer reported busy for good.
 - **VS Code:** a Codex send that never returned a turn ID no longer blocks the conversation. Read the reply without `turnId` to get the first turn that finished after it.
 - **Moved installs:** setup accepts its own `worker-relay` entry after Node or the package moved to another folder. It stopped with `WORKER_MCP_COLLISION` before.
@@ -26,7 +27,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **npm footer:** PowerShell profiles that begin with `using` or `param` keep working. A profile that is not saved as UTF-8 is refused and left unchanged.
 - **Full access setup:** `approval_policy` written as a table or dotted key is replaced. It left a `config.toml` that Codex could not read.
 - **Background relay:** the service is moved cleanly on macOS and Linux, survives a failed `systemctl enable`, and works in Windows folders with accented names. `worker-relay list` works with many long results.
-- **Files locked by another Windows program:** settings, receipts and trust files are replaced with a few retries. A lock left by a process that ended is cleared.
+- **Files locked by another Windows program:** settings, receipts and trust files are replaced with a few retries. A lock left by a process that ended is cleared. So is a lock older than ten minutes whose process ID now belongs to another program.
 - **Updater:** it installs into the npm folder the bridge really runs from, and reports an install that did not change the version.
 - **`stop_codex_app_server` on Linux** finds `lsof` in `/usr/bin`, and says so when it is not installed.
 - **Replies after a cross-machine send:** sending work to a Claude session could remove the bridge's own reply address, so later replies did not arrive until a restart. Each connection now keeps its own address.

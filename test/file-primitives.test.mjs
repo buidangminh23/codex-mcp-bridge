@@ -48,9 +48,9 @@ test("a lock left by an ended process is taken over and a live lock is respected
   assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
 });
 
-test("only old locks without an owner are cleared", t => {
+test("old locks are cleared even when their process ID was reused", t => {
   const file = path.join(sandbox(t), "settings.lock");
-  for (const [text, ageMs] of [["", 2 * 60 * 1000], ["7f3c", 11 * 60 * 1000]]) {
+  for (const [text, ageMs] of [["", 2 * 60 * 1000], ["7f3c", 11 * 60 * 1000], [JSON.stringify({ pid: process.pid, token: "reused" }), 11 * 60 * 1000]]) {
     fs.writeFileSync(file, text);
     assert.throws(() => acquireFileLock(file, { waitMs: 0 }), { code: "EEXIST" });
     assert.equal(fs.readFileSync(file, "utf8"), text);

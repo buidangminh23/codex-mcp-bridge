@@ -23,7 +23,7 @@ function abandoned(file) {
   if (!text) return age > EMPTY_MS ? { text } : null;
   let owner;
   try { owner = JSON.parse(text); } catch {}
-  if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return processEnded(owner.pid) ? { text } : null;
+  if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return age > FOREIGN_MS || processEnded(owner.pid) ? { text } : null;
   return age > FOREIGN_MS ? { text } : null;
 }
 
@@ -38,6 +38,9 @@ function discard(file, { text }) {
     if (abandoned(file)?.text !== text) return false;
     fs.rmSync(file, { force: true });
     return true;
+  } catch (error) {
+    if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(error.code)) return false;
+    throw error;
   } finally { fs.rmSync(reaper, { force: true }); }
 }
 

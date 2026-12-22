@@ -292,11 +292,13 @@ export async function handleRelayRequest(
     );
   }
 
+  let dispatched = false;
   try {
     const result = await dispatch({ executorThreadId, targetThreadId, message }, {
       accountContext,
       ...(strict ? { beforeSend: () => authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", accountContext, phase: "write", expected: authorization }) } : {}),
     });
+    dispatched = true;
     if (strict) await authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", accountContext, phase: "return", expected: authorization, result });
     if (result?.success !== true || result?.isError === true) {
       const detail = typeof result?.error === "string" ? result.error : result?.error?.message;
@@ -304,7 +306,7 @@ export async function handleRelayRequest(
     }
     return { ok: true, v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 
@@ -314,6 +316,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext", "creationReceiptId"].includes(key))) {
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
   }
+  let dispatched = false;
   try {
     validateDesktopOperation(payload.operation, payload.arguments);
     if (payload.creationReceiptId !== undefined && (payload.operation !== "create_thread" || !boundRequest(payload) || !creationIdValid(payload.creationReceiptId))) throw new NativeRelayError("Invalid creation receipt binding", "RELAY_BAD_REQUEST");
@@ -360,6 +363,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       accountContext,
       ...(strict ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
     });
+    dispatched = true;
     const decoded = decodeNativeToolResult(nativeResult);
     const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
     if (creation) {
@@ -382,7 +386,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       throw error;
     }
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 

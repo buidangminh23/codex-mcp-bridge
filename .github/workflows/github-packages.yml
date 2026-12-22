@@ -29,7 +29,7 @@ jobs:
     if: needs.source.outputs.native == 'true'
     uses: ./.github/workflows/native.yml
     with:
-      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      tag: ${{ inputs.tag || github.ref_name }}
   publish:
     needs: [source, native]
     if: ${{ !cancelled() && needs.source.result == 'success' && (needs.native.result == 'success' || needs.source.outputs.native == 'false') }}

@@ -16,10 +16,14 @@ let blocked = false;
 const packagedHelper = (arch) => fileURLToPath(new URL(`./native/win32-${arch}/${NAME}`, import.meta.url));
 
 function readHelper(file, { shared = false } = {}) {
-  const info = fs.lstatSync(file);
-  if (!info.isFile() || !shared && info.nlink !== 1 || info.size === 0 || info.size > MAX_BYTES) return null;
-  const bytes = fs.readFileSync(file);
-  return { bytes, revision: createHash("sha256").update(bytes).digest("hex") };
+  if (fs.lstatSync(file).isSymbolicLink()) return null;
+  const descriptor = fs.openSync(file, "r");
+  try {
+    const info = fs.fstatSync(descriptor);
+    if (!info.isFile() || !shared && info.nlink !== 1 || info.size === 0 || info.size > MAX_BYTES) return null;
+    const bytes = fs.readFileSync(descriptor);
+    return { bytes, revision: createHash("sha256").update(bytes).digest("hex") };
+  } finally { fs.closeSync(descriptor); }
 }
 
 function matches(file, revision) {

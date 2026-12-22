@@ -11,12 +11,14 @@ function processEnded(pid) {
 }
 
 function abandoned(file) {
-  let text, info;
+  let text, info, descriptor;
   try {
-    info = fs.lstatSync(file);
+    descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    info = fs.fstatSync(descriptor);
     if (!info.isFile() || info.size > 1024) return null;
-    text = fs.readFileSync(file, "utf8");
+    text = fs.readFileSync(descriptor, "utf8");
   } catch { return null; }
+  finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
   const age = Date.now() - info.mtimeMs;
   if (!text) return age > EMPTY_MS ? { text } : null;
   let owner;

@@ -93,6 +93,7 @@ export class DesktopReceiptStore {
       const opened = await handle.stat({ bigint: true });
       const fields = ["dev", "ino", "size", "mtimeNs", "ctimeNs"];
       const matches = (left, right) => fields.every((field) => left[field] === right[field]);
+      if (opened.nlink === 0n) throw CHANGED;
       if (!opened.isFile() || opened.nlink !== 1n || opened.size > 65536n) throw unsafeReceipt(key);
       if (!matches(info, opened)) throw CHANGED;
       const data = Buffer.alloc(Number(opened.size));

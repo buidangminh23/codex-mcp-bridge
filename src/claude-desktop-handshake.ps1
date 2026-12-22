@@ -73,6 +73,21 @@ function Get-VisibleButtons($Controls, $Label) {
     }
 }
 
+function Get-ModeButtons($Controls, $Labels) {
+    $Controls | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and -not $_.Current.IsOffscreen
+    }
+}
+
+function Test-CodeMode($Controls) {
+    $code = @(Get-ModeButtons $Controls 'Code')
+    if ($code.Count) {
+        return $code.Count -eq 1 -and $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+    }
+    return -not @(Get-ModeButtons $Controls 'Claude').Count -and -not @(Get-VisibleButtons $Controls 'Hide sidebar').Count -and
+        @(Get-VisibleButtons $Controls 'Show sidebar').Count -eq 1
+}
+
 function Get-BlockingDialogs($Controls) {
     $Controls | Where-Object {
         -not $_.Current.IsOffscreen -and ($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -or
@@ -168,8 +183,7 @@ try {
         if ($null -eq $pane -or $pane.Current.ClassName -match '(?:^|\s)dframe-pane-primary(?:\s|$)') { break }
     }
     if ($null -eq $pane -or $pane.Current.ClassName -notmatch '(?:^|\s)dframe-pane-primary(?:\s|$)') { Complete-Handshake 'blocked' 'code_pane_unverified' }
-    $code = @($all | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -ceq 'Code' -and -not $_.Current.IsOffscreen })
-    if ($code.Count -ne 1 -or -not $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { Complete-Handshake 'blocked' 'code_mode_unverified' }
+    if (-not (Test-CodeMode $all)) { Complete-Handshake 'blocked' 'code_mode_unverified' }
     $localControls = @(Get-Controls $pane)
     if (-not (Test-LocalDraft $localControls)) { Complete-Handshake 'blocked' 'local_folder_unverified' }
     $dialogs = @(Get-BlockingDialogs $all)
@@ -179,8 +193,9 @@ try {
     $invoke = $sends[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     if ($Action -eq 'Inspect') { Complete-Handshake 'ready' 'handshake_verified' }
     $app.Refresh()
-    if ($app.MainWindowHandle.ToInt64() -ne $handle -or -not $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -or
-        @(Get-BlockingDialogs (Get-Controls $root)).Count -or -not (Test-LocalDraft (Get-Controls $pane)) -or
+    $latest = @(Get-Controls $root)
+    if ($app.MainWindowHandle.ToInt64() -ne $handle -or -not (Test-CodeMode $latest) -or
+        @(Get-BlockingDialogs $latest).Count -or -not (Test-LocalDraft (Get-Controls $pane)) -or
         ([string](Get-DraftText $drafts[0])).Trim() -cne $handshake -or $sends[0].Current.Name -cne 'Send' -or -not $sends[0].Current.IsEnabled -or $sends[0].Current.IsOffscreen) {
         Complete-Handshake 'blocked' 'handshake_draft_changed'
     }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +26,25 @@ test("a creation interrupted before its result still returns its reply receipt",
     assert.equal(result.deliveryId, deliveryId, state);
     assert.equal(result.deliveryStatus, "unconfirmed", state);
   }
+});
+
+for (const failing of [1, 2]) test(`a receipt unlinked by its replacement during file check ${failing} is read again`, async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "receipt-unlinked-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const receipts = new DesktopTaskReceipts({ directory: path.join(cwd, "receipts") });
+  const identity = receipts.key({ cwd, prompt: "p", requestId: randomUUID() });
+  await receipts.write(identity.key, { version: 1, ...identity, cwd, state: "pending", startedAt: Date.now() });
+  const original = fs.promises.lstat;
+  let checks = 0;
+  const mock = t.mock.method(fs.promises, "lstat", async (file, ...options) => {
+    const info = await original(file, ...options);
+    if (String(file).endsWith(`${identity.key}.json`) && ++checks === failing) info.nlink = 0n;
+    return info;
+  });
+  syncBuiltinESMExports();
+  try { assert.equal((await receipts.read(identity.key)).key, identity.key); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(checks > failing);
 });
 
 test("receipts stay readable while another process keeps replacing them", async t => {

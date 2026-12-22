@@ -8,7 +8,7 @@ import { installBackgroundRelay } from "./install-background-relay.mjs";
 import { readRelayConfiguration } from "../src/background-relay-config.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 import { assertPrivateRelayFile } from "../src/background-relay-storage.mjs";
-import { isMainModule } from "../src/install-paths.mjs";
+import { isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic } from "../src/recipient-preflight.mjs";
@@ -39,9 +39,8 @@ function packageVersion(root, missing = false) {
 }
 
 export function resolveUpdateNpm(env = process.env) {
-  for (const candidate of [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")]) {
+  for (const candidate of npmCliCandidates(env)) {
     try {
-      if (typeof candidate !== "string" || !path.isAbsolute(candidate)) continue;
       const resolved = fs.realpathSync.native(candidate);
       if (!/^(?:npm-cli|npm)\.js$/.test(path.basename(resolved)) || !fs.statSync(resolved).isFile()) continue;
       const metadata = JSON.parse(readRegularConfigFile(path.resolve(path.dirname(resolved), "..", "package.json"), { maxBytes: 128 * 1024 }));

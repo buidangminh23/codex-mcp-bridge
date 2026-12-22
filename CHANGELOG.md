@@ -12,6 +12,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **Creation refused before sending:** if the bridge stopped a new Codex task before sending it, the same `requestId` can continue. It was recorded as possibly created and blocked for good.
 - **Fleet dashboard:** a step refused because the other computer is updating or its queue is full is tried again. A job whose result can no longer be confirmed can be deleted.
 - **Settings:** the inbound policy reads Claude's managed settings from `C:\Program Files\ClaudeCode` and `managed-settings.d`, and accepts files saved with a BOM.
+- **`codex-bridge-update` on macOS and Linux:** run by its own name, it could not find npm and stopped with `UPDATE_NPM_NOT_FOUND`. It now looks where macOS and Linux keep npm, then on PATH.
 - **Installers:** they find the configuration of a Microsoft Store Claude Desktop. The npm footer no longer moves a BOM into the middle of a PowerShell profile, and repairs one it moved before. The Git Bash footer can verify the installed version.
 - **Self-update:** a failed file check no longer stops the MCP server. Windows retries when another program briefly locks the new files. A postponed update is checked every 5 seconds instead of every second.
 - The saved startup handshake is used again with clients that request a newer MCP version.

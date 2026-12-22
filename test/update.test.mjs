@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { runUpdate, resolveUpdateNpm, updateSummary } from "../scripts/update.mjs";
+import { npmCliCandidates } from "../src/install-paths.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 
 const PACKAGE = "@minhspark/codex-mcp-bridge";
@@ -542,6 +543,17 @@ test("npm resolution validates package metadata and accepts paths with spaces", 
   fs.writeFileSync(path.resolve(path.dirname(f.npm), "..", "package.json"), JSON.stringify({ name: "unrelated" }));
   try { assert.notEqual(resolveUpdateNpm(f.env), fs.realpathSync.native(f.npm)); }
   catch (error) { assert.equal(error.code, "UPDATE_NPM_NOT_FOUND"); }
+});
+
+test("finds npm beside Node on every platform, then through PATH", () => {
+  assert.deepEqual(npmCliCandidates({ PATH: "/opt/tools/bin:relative" }, { platform: "darwin", execPath: "/opt/node/bin/node" }), [
+    "/opt/node/bin/node_modules/npm/bin/npm-cli.js", "/opt/node/lib/node_modules/npm/bin/npm-cli.js", "/opt/tools/bin/npm",
+  ]);
+  assert.deepEqual(npmCliCandidates({ Path: "D:\\npm;relative", npm_execpath: "D:\\run\\npm-cli.js" }, { platform: "win32", execPath: "C:\\node\\node.exe" }), [
+    "D:\\run\\npm-cli.js", "C:\\node\\node_modules\\npm\\bin\\npm-cli.js", "D:\\npm\\node_modules\\npm\\bin\\npm-cli.js",
+  ]);
+  const { npm_execpath: ignored, ...env } = process.env;
+  assert.match(resolveUpdateNpm(env), /[\\/]npm[\\/]bin[\\/]npm-cli\.js$/);
 });
 
 test("malformed npm global roots and unexpected installed versions fail closed", async t => {

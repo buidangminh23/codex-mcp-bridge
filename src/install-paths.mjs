@@ -87,3 +87,17 @@ export function isMainModule(entry, moduleUrl) {
   const canonical = resolved(file);
   return canonical !== null && canonical === resolved(module);
 }
+
+export function npmCliCandidates(env = process.env, { platform = process.platform, execPath = process.execPath } = {}) {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const cli = ["node_modules", "npm", "bin", "npm-cli.js"];
+  const directory = paths.dirname(execPath);
+  const name = Object.keys(env).find((key) => key === "PATH" || (platform === "win32" && key.toUpperCase() === "PATH"));
+  const search = String(name ? env[name] : "").split(platform === "win32" ? ";" : ":").filter((entry) => paths.isAbsolute(entry));
+  return [
+    env.npm_execpath,
+    paths.join(directory, ...cli),
+    ...(platform === "win32" ? [] : [paths.join(directory, "..", "lib", ...cli)]),
+    ...search.map((entry) => platform === "win32" ? paths.join(entry, ...cli) : paths.join(entry, "npm")),
+  ].filter((candidate) => typeof candidate === "string" && paths.isAbsolute(candidate));
+}

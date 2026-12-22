@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
-import { stableInstallPath } from "./install-paths.mjs";
+import { npmCliCandidates, stableInstallPath } from "./install-paths.mjs";
 import { resolveClaudeDesktopConfigRoot } from "./desktop-account-context.mjs";
 import { activeClaudeDataRoot, repairClaudeDataPin } from "./claude-data-pin.mjs";
 import { writeCurrentInstall } from "./current-install.mjs";
@@ -136,8 +136,8 @@ export function ensureSetupCodex({ env, paths, platform, download = true, run = 
   const managed = managedBinary(paths, platform);
   if (usableBinary(managed, platform)) return { binary: managed, installed: false };
   if (!download) throw new Error("Codex CLI was not found. Rerun setup without --no-download to install it automatically.");
-  const candidates = [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")];
-  const npm = candidates.find((file) => file && path.isAbsolute(file) && fs.existsSync(file) && /(?:npm-cli|npm)\.js$/i.test(file));
+  const npm = npmCliCandidates(env).flatMap((file) => { try { return [fs.realpathSync.native(file)]; } catch { return []; } })
+    .find((file) => /^(?:npm-cli|npm)\.js$/i.test(path.basename(file)));
   if (!npm) throw new Error("Codex CLI is missing and npm could not be located. Rerun the global npm install command to finish setup.");
   fs.mkdirSync(paths.tools, { recursive: true, mode: 0o700 });
   run(process.execPath, [npm, "install", "--global=false", "--prefix", paths.tools, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", CODEX_PACKAGE],

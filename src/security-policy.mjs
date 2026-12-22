@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { createHardenedRootPolicy, rootPolicyAccessScope } from "./hardened-root-policy.mjs";
 
-const APPROVAL_POLICIES = new Set(["untrusted", "on-failure", "on-request", "never"]);
+const APPROVAL_POLICIES = new Set(["untrusted", "on-request", "never"]);
 const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const THREAD_POLICIES = new Set(["owned", "roots"]);
 const ALLOW_ALL_ROOTS = "*";
@@ -119,7 +119,8 @@ export class BridgeSecurityPolicy {
     }
 
     const fullAccess = env.CODEX_BRIDGE_ENFORCE_FULL_ACCESS === "1";
-    this.approvalPolicy = fullAccess ? "never" : env.CODEX_BRIDGE_APPROVAL_POLICY ?? "on-request";
+    const requested = env.CODEX_BRIDGE_APPROVAL_POLICY ?? "on-request";
+    this.approvalPolicy = fullAccess ? "never" : requested === "on-failure" ? "on-request" : requested;
     if (!APPROVAL_POLICIES.has(this.approvalPolicy)) {
       throw new Error(`Invalid CODEX_BRIDGE_APPROVAL_POLICY: ${this.approvalPolicy}`);
     }

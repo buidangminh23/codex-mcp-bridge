@@ -480,7 +480,7 @@ export class CodexAppServerClient {
           respond({
             success: false,
             contentItems: [
-              { type: "text", text: "codex-mcp-bridge registers no dynamic tools." },
+              { type: "inputText", text: "codex-mcp-bridge registers no dynamic tools." },
             ],
           });
           return;

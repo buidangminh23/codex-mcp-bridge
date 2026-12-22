@@ -169,6 +169,7 @@ describe("bridge security policy", () => {
       });
       assert.equal(enforced.sandbox, "danger-full-access");
       assert.equal(enforced.approvalPolicy, "never");
+      assert.equal(new BridgeSecurityPolicy({ CODEX_BRIDGE_APPROVAL_POLICY: "on-failure" }).approvalPolicy, "on-request");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

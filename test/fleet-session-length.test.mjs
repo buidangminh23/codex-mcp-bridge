@@ -50,3 +50,18 @@ test("Claude length never calls a session too long while its context window is a
   fs.appendFileSync(file, lines([{ type: "system", subtype: "compact_boundary" }]));
   assert.equal(measure().status, "unknown");
 });
+
+test("Claude length reads only a transcript that stays inside the projects path", t => {
+  const root = temporary(t);
+  const projects = path.join(root, "projects");
+  const outside = path.join(root, "outside");
+  const id = randomUUID();
+  const row = lines([{ type: "assistant", message: { usage: { input_tokens: 750000 } } }]);
+  fs.mkdirSync(projects);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, id + ".jsonl"), row);
+  fs.writeFileSync(path.join(outside, "secret.jsonl"), row);
+  fs.symlinkSync(outside, path.join(projects, "-work-linked"), process.platform === "win32" ? "junction" : "dir");
+  assert.throws(() => claudeSessionLength(id, "/work/linked", { projects }), /escapes the projects path/);
+  assert.throws(() => claudeSessionLength("../../outside/secret", "/work/linked", { projects }), /identity is invalid/);
+});

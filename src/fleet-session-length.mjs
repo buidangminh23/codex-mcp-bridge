@@ -9,6 +9,16 @@ const STANDARD_WINDOW = 200000;
 const LONG_WINDOW = 1000000;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const UNKNOWN = Object.freeze({ status: "unknown" });
+const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function claudeTranscript(projects, cwd, sessionId) {
+  if (!SESSION_ID.test(sessionId)) throw new Error("The Claude session identity is invalid");
+  const root = fs.realpathSync.native(projects);
+  const resolved = fs.realpathSync.native(path.join(root, cwd.replace(/[^a-zA-Z0-9]/g, "-"), sessionId + ".jsonl"));
+  const relative = path.relative(root, resolved);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("The Claude transcript escapes the projects path");
+  return resolved;
+}
 
 function* newestRecords(file) {
   const descriptor = fs.openSync(file, "r");
@@ -52,7 +62,7 @@ export function codexSessionLength(threadId, { sessions = path.join(process.env.
 }
 
 export function claudeSessionLength(sessionId, cwd, { projects = path.join(claudeConfigDir(), "projects") } = {}) {
-  const file = path.join(projects, cwd.replace(/[^a-zA-Z0-9]/g, "-"), sessionId + ".jsonl");
+  const file = claudeTranscript(projects, cwd, sessionId);
   for (const record of newestRecords(file)) {
     if (record.type === "system" && record.subtype === "compact_boundary") return UNKNOWN;
     const usage = record.type === "assistant" && record.isSidechain !== true ? record.message?.usage : null;

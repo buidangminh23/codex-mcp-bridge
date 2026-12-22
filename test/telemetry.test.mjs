@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, readdir, writeFile, utimes, rename } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { enableTelemetry, disableTelemetry, getTelemetryStatus, reportUsage, handleTelemetryCommand, startUsageReporting } from '../src/telemetry.mjs';
@@ -39,12 +40,27 @@ test('report cleanup preserves a lock replaced by another writer', async t => {
   await enableTelemetry(opts);
   const lock = path.join(opts.directory, '.telemetry.lock');
   assert.equal(await reportUsage({ ...opts, fetcher: async () => {
-    assert.match(await readFile(lock, 'utf8'), /^[0-9a-f-]{36}$/);
+    assert.match(await readFile(lock, 'utf8'), /^\d+:[0-9a-f-]{36}$/);
     await rename(lock, `${lock}.original`);
     await writeFile(lock, 'x'.repeat(36));
     return { ok: true };
   } }), true);
   assert.equal(await readFile(lock, 'utf8'), 'x'.repeat(36));
+});
+
+test('a lock left by an ended process is cleared, one held by a live process is not', async t => {
+  const opts = await fixture(t);
+  await enableTelemetry(opts);
+  const lock = path.join(opts.directory, '.telemetry.lock');
+  const token = '00000000-0000-4000-8000-000000000000';
+  const live = `${process.pid}:${token}`;
+  await writeFile(lock, live);
+  await assert.rejects(disableTelemetry(opts), /Telemetry settings are busy/);
+  assert.equal(await readFile(lock, 'utf8'), live);
+  const { pid } = spawnSync(process.execPath, ['-e', '0']);
+  await writeFile(lock, `${pid}:${token}`);
+  await disableTelemetry(opts);
+  assert.equal((await getTelemetryStatus(opts)).enabled, false);
 });
 
 test('consent is explicit, enable is idempotent, disable removes identity', async t => {

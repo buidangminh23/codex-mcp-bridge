@@ -9,6 +9,7 @@ import { claudeConfigDir, IS_WINDOWS } from "./platform.mjs";
 import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 const SOCKET_DIR = "/tmp/cc-socks";
 
@@ -149,6 +150,8 @@ const PROCESS_START_TIMEOUT_MS = 30000;
 function readProcessStart(pid) {
   try {
     if (IS_WINDOWS) {
+      const native = nativeCallSync(["process-start", String(Number(pid))], { timeout: PROCESS_START_TIMEOUT_MS });
+      if (typeof native === "string") return native;
       const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${Number(pid)}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_START_TIMEOUT_MS, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
     }

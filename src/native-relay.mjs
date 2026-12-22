@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, homeDir } from "./platform.mjs";
 import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
+import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -426,6 +427,8 @@ async function readParentCommandLine(parentPid, platform) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
   const options = { timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true };
   if (platform === "win32") {
+    const native = await nativeProcesses(["codex"], { timeout: options.timeout });
+    if (native) return native.find((row) => row.pid === parentPid)?.commandLine ?? null;
     const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${parentPid}'; if ($p.Name -eq 'codex.exe') { $p.CommandLine | ConvertTo-Json -Compress }`;
     const { stdout } = await execFileAsync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], options);
@@ -479,6 +482,8 @@ export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentP
 
 async function readWindowsNativePipeSnapshot(parentPid) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
+  const native = await nativeCall(["desktop-pipes", String(parentPid)], { timeout: 5000 });
+  if (native !== undefined) return native;
   const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = String.raw`
 $ErrorActionPreference = 'Stop'

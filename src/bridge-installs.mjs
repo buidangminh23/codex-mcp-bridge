@@ -7,6 +7,7 @@ import { accountIdentity, readBridgeAccounts } from "./bridge-account-context.mj
 import { installedBridgeVersion, newerVersion } from "./current-install.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { nativeProcesses } from "./native-helper.mjs";
 
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
 const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)[^"'\r\n]*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
@@ -64,6 +65,10 @@ export async function listProcessCommands({ env = process.env, platform = proces
   if (platform !== "win32") {
     const result = await run("/bin/ps", ["-axww", "-o", "command="], options);
     return result.status === 0 ? result.stdout.split(/\r?\n/).filter(Boolean) : null;
+  }
+  if (run === executeList) {
+    const native = await nativeProcesses(["node"], { timeout: options.timeout });
+    if (native) return native.map((row) => row.commandLine).filter((line) => typeof line === "string");
   }
   const powershell = path.win32.join(env.SystemRoot || env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { $_.CommandLine }) | ConvertTo-Json -Compress";

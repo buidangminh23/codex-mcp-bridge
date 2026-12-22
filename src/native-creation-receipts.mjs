@@ -4,6 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { execFileSync } from "node:child_process";
 import { homeDir } from "./platform.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
@@ -88,7 +89,11 @@ export class NativeCreationReceipts {
     this.#key ??= key;
     return this.#key;
   }
+  #nativeAuthority(file, directory, mode) {
+    return nativeCallSync(["authority", file, directory ? "directory" : "file", mode], { timeout: 10000 }) === true;
+  }
   #protectWindowsPrivate(file, directory) {
+    if (this.#nativeAuthority(file, directory, "protect")) return;
     const encodedPath = Buffer.from(file, "utf8").toString("base64");
     const securityType = directory ? "DirectorySecurity" : "FileSecurity";
     const inheritance = directory ? "ContainerInherit,ObjectInherit" : "None";
@@ -96,6 +101,7 @@ export class NativeCreationReceipts {
     this.#runWindowsAclScript(script);
   }
   #assertWindowsPrivate(file, directory) {
+    if (this.#nativeAuthority(file, directory, "assert")) return;
     const encodedPath = Buffer.from(file, "utf8").toString("base64");
     const script = `
       $ErrorActionPreference = 'Stop'

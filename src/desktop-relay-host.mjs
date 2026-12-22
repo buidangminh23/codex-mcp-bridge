@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { CLIENT_CLOSE_DRAIN_MS } from "./reload-control.mjs";
 import { NativeToolsClient, readRelayConfig, relayConfigPath, resolveNativeToolsPipePath } from "./native-relay.mjs";
 import { createNativeRelayLifecycle, createRelayServers } from "./native-relay-companion.mjs";
+import { nativeProcesses } from "./native-helper.mjs";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_POLL_MS = 15000;
@@ -39,6 +40,8 @@ export function desktopAppServerCandidates(processes) {
 }
 
 async function listWindowsCodexProcesses() {
+  const native = await nativeProcesses(["codex"], { timeout: PROCESS_LIST_TIMEOUT_MS });
+  if (native) return native.map(({ pid, commandLine }) => ({ pid, args: commandLine }));
   const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "@(Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" | ForEach-Object { @{ pid = [int]$_.ProcessId; args = $_.CommandLine } }) | ConvertTo-Json -Compress";
   const { stdout } = await execFileAsync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], { timeout: PROCESS_LIST_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true });

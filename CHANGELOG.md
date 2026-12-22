@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.0] - 2026-12-22
+
+### Changed
+
+- **Windows checks no longer start PowerShell:** the npm package now carries a small Rust program for Windows x64 and ARM64. It checks process identity, storage and pipe permissions, and lists processes and windows. Each check takes about 20 ms; starting PowerShell took 400 to 1,100 ms.
+- Installing and updating work as before. If Windows blocks the program, or none is packaged for the processor, the bridge uses PowerShell as in earlier versions. Set `CODEX_BRIDGE_NATIVE=0` to always use PowerShell. macOS and Linux are unchanged.
+- The program runs from a private copy under `~/.codex/bridge-native`, so npm can replace the package while the bridge is running.
+
 ## [2.9.3] - 2026-12-22
 
 ### Fixed

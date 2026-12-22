@@ -9,6 +9,8 @@ permissions:
   contents: read
 
 jobs:
+  native:
+    uses: ./.github/workflows/native.yml
   sites-security:
     runs-on: ubuntu-latest
     permissions:

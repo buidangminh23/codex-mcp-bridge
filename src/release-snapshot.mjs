@@ -6,6 +6,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { nativeProcesses } from "./native-helper.mjs";
 
 function digestFiles(root, files) {
   const hash = createHash("sha256");
@@ -342,6 +343,8 @@ export async function runningCommandLines() {
   const options = { timeout: PROCESS_LIST_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true };
   let stdout;
   if (process.platform === "win32") {
+    const native = (await nativeProcesses(null, { timeout: PROCESS_LIST_TIMEOUT_MS }))?.map((row) => row.commandLine).filter(Boolean);
+    if (native?.length) return native;
     const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     ({ stdout } = await execFileAsync(shell, ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"], options));
   } else {

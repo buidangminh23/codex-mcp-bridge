@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeCallSync } from "./native-helper.mjs";
 
 const caches = new WeakMap();
 const writes = new WeakMap();
@@ -33,7 +34,22 @@ const sameObject = (left, right) => ["dev", "ino", "birthtimeNs", "uid", "mode"]
 const validReadback = (value, kind) => value?.ownerTrusted === true && value?.allowedPrincipalsOnly === true && value?.currentUserFullControl === true
   && value?.noReparse === true && (kind !== "directory" || value?.protected === true) && value?.kind === kind;
 
+const NAME_LIST_UNSAFE = /[\u0000-\u001f\u007f-\u009f]/;
+
+function runNativeHelper(target, kind, mode, input, timeout) {
+  if (mode !== "batch") return nativeCallSync(["private-state", target, kind, mode], { timeout });
+  const { files } = JSON.parse(input);
+  if (files.some((name) => NAME_LIST_UNSAFE.test(name))) return undefined;
+  return nativeCallSync(["private-batch", target], { timeout, input: files.join("\n"), maxBuffer: 2 * 1024 * 1024 });
+}
+
 function runWindowsHelper(target, kind, mode, run, input, timeout = 15000) {
+  if (run === execFileSync) {
+    const started = Date.now();
+    const native = runNativeHelper(target, kind, mode, input, timeout);
+    if (native !== undefined) return native;
+    timeout = Math.max(1, timeout - (Date.now() - started));
+  }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
   const windows = process.env.SystemRoot || "C:\\Windows";
   env.PSModulePath = path.win32.join(windows, "System32", "WindowsPowerShell", "v1.0", "Modules");

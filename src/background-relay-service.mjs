@@ -8,6 +8,7 @@ import { callBackgroundRelay } from "./background-relay-client.mjs";
 import { privateRelayDirectory, readRelayConfiguration, relayPaths, writeRelayJson } from "./background-relay-config.mjs";
 import { isMainModule, stableNodeBin } from "./install-paths.mjs";
 import { directoryBinding, readRegularConfigFile } from "./project-policy.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 export const RELAY_SERVICE_OWNER = "@minhspark/codex-mcp-bridge/background-relay-service/v1";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -52,6 +53,8 @@ function alive(pid) {
 
 function processIdentity(pid) {
   try {
+    const native = nativeCallSync(["process-start", String(pid)], { timeout: 30000 });
+    if (typeof native === "string") return native;
     const options = { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] };
     const output = process.platform === "win32"
       ? execFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),

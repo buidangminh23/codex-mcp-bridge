@@ -14,7 +14,12 @@ concurrency:
   group: github-packages-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 jobs:
+  native:
+    uses: ./.github/workflows/native.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
   publish:
+    needs: native
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,6 +42,11 @@ jobs:
           npm test
           test "$TAG" = "v$(node -p "require('./package.json').version")"
           node scripts/release-notes.mjs "${TAG#v}" > "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/download-artifact@v8
+        with:
+          name: bridge-native
+          path: src/native
+      - run: node scripts/check-native.mjs
       - name: Publish repository-linked GitHub package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

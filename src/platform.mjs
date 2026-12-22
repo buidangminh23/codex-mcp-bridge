@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { stableNodeBin } from "./install-paths.mjs";
+import { nativeCallSync, nativeProcesses } from "./native-helper.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +53,10 @@ let windowsUserClaudeConfigDir;
 function readWindowsUserClaudeConfigDir() {
   const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
     + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
+  if (windowsUserClaudeConfigDir === undefined) {
+    const native = nativeCallSync(["user-setting", "CLAUDE_CONFIG_DIR"]);
+    if (native !== undefined) windowsUserClaudeConfigDir = (native ?? "").trim();
+  }
   if (windowsUserClaudeConfigDir === undefined) {
     try {
       windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", query], {
@@ -553,6 +558,10 @@ export function codexDesktopListed(executablePaths) {
 }
 
 async function runningWindowsDesktops(run, timeout) {
+  if (run === execFileAsync) {
+    const native = await nativeProcesses(["chatgpt"], { timeout });
+    if (native) return windowsDesktopExecutables(native.map((row) => row.executable ?? "").join("\n"));
+  }
   const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
     "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout });
   return windowsDesktopExecutables(stdout);

@@ -12,7 +12,10 @@ permissions:
   id-token: write
 
 jobs:
+  native:
+    uses: ./.github/workflows/native.yml
   publish:
+    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -66,6 +69,13 @@ jobs:
 
       # No NODE_AUTH_TOKEN. npm authenticates the OIDC token minted above, and
       # attaches provenance by itself - the --provenance flag is not needed.
+      - uses: actions/download-artifact@v8
+        if: steps.published.outputs.already == 'false'
+        with:
+          name: bridge-native
+          path: src/native
+      - run: node scripts/check-native.mjs
+        if: steps.published.outputs.already == 'false'
       - run: npm publish
         if: steps.published.outputs.already == 'false'
 

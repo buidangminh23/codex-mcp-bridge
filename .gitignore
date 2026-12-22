@@ -9,3 +9,5 @@ node_modules/
 .sites-runtime/
 receipt*.json
 /extensions/*.mcpb
+/native/target/
+/src/native/

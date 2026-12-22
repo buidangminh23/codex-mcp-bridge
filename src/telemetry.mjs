@@ -1,3 +1,4 @@
+import { constants } from 'node:fs';
 import { mkdir, readFile, open, rename, unlink, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -47,8 +48,9 @@ function processEnded(pid) {
 
 async function discardAbandonedLock(filename) {
   const holder = async () => {
-    const info = await lstat(filename);
-    return info.isFile() ? readFile(filename, 'utf8') : '';
+    const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try { return (await handle.stat()).isFile() ? await handle.readFile('utf8') : ''; }
+    finally { await handle.close(); }
   };
   try {
     const token = await holder();

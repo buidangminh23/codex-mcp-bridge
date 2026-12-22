@@ -1,0 +1,91 @@
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { RELAY_UUID } from "./background-relay-config.mjs";
+import { authorizedProject } from "./fleet-host.mjs";
+import { fail, SessionReceipts } from "./fleet-session-protocol.mjs";
+import { windowsPowerShell } from "./platform.mjs";
+import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
+import { diagnosticText } from "./recipient-preflight.mjs";
+import { repositoryIdentity } from "./remote-codex.mjs";
+
+const run = promisify(execFile);
+const cli = fileURLToPath(new URL("../scripts/worker-relay.mjs", import.meta.url));
+const HEARTBEAT_MS = 5000;
+const taskName = token => "CodexBridge-FleetSession-" + token;
+const encoded = script => ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+const literal = value => "'" + value.replaceAll("'", "''") + "'";
+
+export function windowsCreatorScript(requestId, token, { node = process.execPath, script = cli } = {}) {
+  if (!RELAY_UUID.test(requestId) || !RELAY_UUID.test(token) || [node, script].some(value => /["\0\r\n]/.test(value))) throw fail("INPUT", "Invalid session creator arguments");
+  const command = `--headless "${node}" "${script}" fleet-session-create --request-id ${requestId} --token ${token}`;
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    `$action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\conhost.exe') -Argument ${literal(command)}`,
+    "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited",
+    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)",
+    `Register-ScheduledTask -TaskName ${literal(taskName(token))} -Action $action -Principal $principal -Settings $settings -Force | Out-Null`,
+    `Start-ScheduledTask -TaskName ${literal(taskName(token))}`,
+  ].join("\n");
+}
+
+export async function launchSessionCreator({ requestId, token }, { platform = process.platform, exec = run, start = spawn } = {}) {
+  if (platform === "win32") {
+    await exec(windowsPowerShell(), encoded(windowsCreatorScript(requestId, token)), { windowsHide: true, timeout: 20000, maxBuffer: 65536 });
+    return;
+  }
+  const child = start(process.execPath, [cli, "fleet-session-create", "--request-id", requestId, "--token", token], { detached: true, stdio: "ignore" });
+  await new Promise((resolve, reject) => {
+    child.once("spawn", resolve);
+    child.once("error", reject);
+  });
+  child.unref();
+}
+
+async function removeLauncher(token) {
+  if (process.platform !== "win32") return;
+  await run(windowsPowerShell(), encoded(`Unregister-ScheduledTask -TaskName ${literal(taskName(token))} -Confirm:$false`), { windowsHide: true, timeout: 20000 }).catch(() => {});
+}
+
+export async function runSessionCreator({ requestId, token }, { authorize = authorizedProject, identify = repositoryIdentity, capture = captureProjectScope,
+  recheck = recheckProjectScope, adapters, receipts = () => new SessionReceipts("receiver"), cleanup = removeLauncher, env = process.env } = {}) {
+  if (env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_ENDPOINT) throw fail("OPERATOR", "A scoped worker cannot create native sessions");
+  if (!RELAY_UUID.test(requestId ?? "") || !RELAY_UUID.test(token ?? "")) throw fail("INPUT", "Invalid session creator arguments");
+  const store = receipts();
+  let beat;
+  try {
+    if (!store.beat(requestId, token)) return;
+    beat = setInterval(() => { try { store.beat(requestId, token); } catch {} }, HEARTBEAT_MS);
+    const record = store.creation(requestId);
+    if (record?.state !== "reserved") return;
+    const { create, sender, repository, prompt } = record.route;
+    let prepared = false;
+    try {
+      const cwd = authorize(record.route.cwd);
+      const scope = capture(cwd, cwd);
+      const check = () => {
+        recheck(scope);
+        if (authorize(record.route.cwd) !== cwd || identify(cwd) !== repository) throw fail("PROJECT", "The destination project grant or repository changed");
+        if (!store.beat(requestId, token)) throw fail("BUSY", "Another creator owns this request");
+      };
+      check();
+      const native = adapters ?? await import("./fleet-session-destination.mjs");
+      const result = await native.createSession({ cwd, agent: create.agent, previous: create.previous, sender, requestId, prompt, check, onPrepared(target, adapterReceipt) {
+        check();
+        store.bindCreation(requestId, target, { adapterReceipt });
+        prepared = true;
+      } });
+      store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt });
+    } catch (error) {
+      const uncertain = prepared || error.deliveryState === "unknown";
+      store.update(requestId, uncertain ? "uncertain" : "failed", { ...store.creation(requestId).result,
+        output: (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024) });
+    }
+  } finally {
+    clearInterval(beat);
+    try { store.releaseCreation(requestId, token); } finally { store.close(); }
+    await cleanup(token);
+  }
+}

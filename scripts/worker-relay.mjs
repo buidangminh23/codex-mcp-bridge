@@ -20,6 +20,9 @@ try {
   } else if (action === "fleet-session-host") {
     const { runFleetSessionHost } = await import("../src/fleet-session-receiver.mjs");
     result = await runFleetSessionHost();
+  } else if (action === "fleet-session-create") {
+    const { runSessionCreator } = await import("../src/fleet-session-creator.mjs");
+    await runSessionCreator({ requestId: option("--request-id"), token: option("--token") });
   } else if (action === "status" || action === "list") result = await callBackgroundRelay(action);
   else if (action === "read") result = await callBackgroundRelay("read", { requestId: option("--request-id"), waitSec: Number(option("--wait") ?? 0) }, { timeoutMs: (Number(option("--wait") ?? 0) + 10) * 1000 });
   else if (action === "send") {

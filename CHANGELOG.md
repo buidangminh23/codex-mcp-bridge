@@ -2,6 +2,27 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.9.0] - 2026-12-22
+
+### Added
+
+- `send_to_fleet_session` can create a new Codex Desktop task on another computer, at the project directory mapped for it, and deliver the prompt directly. No window is typed into. The sender must have verified full access.
+- The same `requestId` resumes the original creation after a timeout, a lost SSH reply or a stopped process. It never creates a second task.
+
+### Changed
+
+- **Default routing changed.** Without `sessionId`, work now goes to a new Codex task. Earlier versions picked any idle session in the project. Pass `sessionId` to continue related work in that exact session.
+- A Codex session that has used 70% of its recorded context window is treated as too long. Follow-up work goes to a new task, and the receipt names the previous session. A Claude session above that limit is reported and nothing is sent. Claude transcripts do not record the window size, so the bridge treats a session as too long only from 700,000 tokens. If the length is unknown, the session continues.
+- New work for a project mapped to several computers needs an explicit `host`. Free RAM no longer affects routing.
+
+### Limitations
+
+- The bridge cannot create a Claude session on another computer without typing into its window, so it refuses that request. Use an SSH session in Claude Desktop, choose `agent: "codex"`, or continue an open Claude session.
+
+### Upgrade
+
+Update both computers. A receiver older than 2.9.0 is asked to update before anything is created.
+
 ## [2.8.4] - 2026-12-21
 
 ### Fixed

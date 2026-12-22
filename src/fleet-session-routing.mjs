@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { fail, hash, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validName, validText } from "./fleet-session-protocol.mjs";
+import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -77,18 +77,39 @@ function choose(inspections, { agent, sessionId, sender }) {
   const options = [];
   for (const { host, sample } of inspections) {
     if (!Array.isArray(sample?.targets) || sample.targets.length > 100) continue;
-    const freeBytes = Number.isSafeInteger(sample.freeBytes) && sample.freeBytes >= 0 ? sample.freeBytes : 0;
     for (const row of sample.targets) {
-      if (row?.status !== "idle" || row.id === sender.id && row.agent === sender.agent
-        || agent !== "auto" && row.agent !== agent || sessionId && row.id !== sessionId) continue;
-      const target = targetIdentity(row);
-      options.push({ host, target, freeBytes, requiresMinFreeBytes: sample.requiresMinFreeBytes !== false });
+      if (row?.status !== "idle" || row.id !== sessionId || row.id === sender.id && row.agent === sender.agent || agent !== "auto" && row.agent !== agent) continue;
+      options.push({ host, target: targetIdentity(row), title: typeof row.title === "string" ? row.title.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256) : "",
+        length: ["too_long", "within_limit"].includes(row.length?.status) ? row.length.status : "unknown",
+        canCreate: supportsCreation(sample), requiresMinFreeBytes: sample.requiresMinFreeBytes !== false });
     }
   }
-  if (sessionId && options.length > 1) throw fail("AMBIGUOUS", "This session ID matches multiple destinations; specify the exact host and assistant");
-  options.sort((a,b) => Number(Boolean(exactMapping(b.host))) - Number(Boolean(exactMapping(a.host))) || b.freeBytes - a.freeBytes || a.host.id.localeCompare(b.host.id) || a.target.agent.localeCompare(b.target.agent) || a.target.id.localeCompare(b.target.id));
-  if (!options.length) throw fail("UNAVAILABLE", "No matching idle session on " + inspections.map(({ host }) => host.id).join(", "));
+  if (options.length > 1) throw fail("AMBIGUOUS", "This session ID matches multiple destinations; specify the exact host and assistant");
+  if (!options.length) throw fail("UNAVAILABLE", "The selected session is missing, busy, waiting for user input or already handling another handoff on " + inspections.map(({ host }) => host.id).join(", ") + ". Omit sessionId only when this is independent work for a new session");
   return options[0];
+}
+
+const supportsCreation = sample => Array.isArray(sample?.capabilities) && sample.capabilities.includes(CREATE_CAPABILITY);
+
+function creationRoute(host, create, supported) {
+  if (!supported) throw fail("VERSION", "Update the bridge on " + host.id + " to 2.9.0 or later to create sessions there. Nothing was created");
+  return { host, create: creationRequest(create) };
+}
+
+function creatingAgent(agent, sender) {
+  const selected = agent === "auto" ? "codex" : agent;
+  if (!CREATABLE_AGENTS.includes(selected)) throw fail("INPUT", selected === "claude"
+    ? "The bridge cannot create a Claude session on another computer without typing into its window. Use Claude Desktop's SSH session for that computer, choose agent codex, or pass the sessionId of an open Claude session"
+    : "Choose agent codex for a new session. To continue an Antigravity conversation, pass its sessionId");
+  if (sender.mode !== "bypass") throw fail("SENDER", "Creating a Codex session requires a verified full-access sender. Nothing was created");
+  return selected;
+}
+
+function describe(requestId, route, result) {
+  if (!route.create) return { ...publicResult(requestId, route.target, route.host.id, result), ...(route.length ? { sessionLength: route.length } : {}) };
+  const { agent, previous } = route.create;
+  return { ...publicResult(requestId, { agent, id: result.target?.id ?? null }, route.host.id, result), newSession: true,
+    ...(previous ? { previousSessionId: previous.id, newSessionReason: "previous_session_too_long" } : {}) };
 }
 
 export function createFleetSessionRouter({ config = sessionHostConfiguration, authorize = authorizedProject, identify = repositoryIdentity,
@@ -124,40 +145,55 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       const sendFields = { prompt };
       if (!row) {
         if (action !== "send") throw fail("MISSING", "No session receipt exists for this caller and request ID");
+        const createAgent = sessionId === undefined ? creatingAgent(agent, sender) : null;
         const settings = config(cwd);
         const hosts = settings.hosts.filter(h => host === "auto" || h.id === host);
         if (!hosts.length) throw fail("CONFIG", "No configured SSH host matches this project and host selection");
+        if (createAgent && hosts.length > 1) throw fail("AMBIGUOUS", "Choose the receiving computer for a new session with host: " + hosts.map(h => h.id).join(", "));
         const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, {
-          version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: hosts.length > 1,
+          version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: false,
+          ...(createAgent ? { create: true } : { sessionId }),
         }) })));
         const viable = samples.flatMap(s => s.status === "fulfilled" ? [s.value] : []);
         if (!viable.length) throw fail("INSPECTION", "Could not inspect configured session hosts: " + samples.map((s,i) => hosts[i].id + " (" + (s.reason?.code ?? "unavailable") + ")").join(", "));
-        const choice = choose(viable, { agent, sessionId, sender });
-        if (choice.requiresMinFreeBytes) sendFields.minFreeBytes = 1;
-        const route = { host: choice.host, target: choice.target };
+        let route;
+        if (createAgent) route = creationRoute(viable[0].host, { agent: createAgent }, supportsCreation(viable[0].sample));
+        else {
+          const choice = choose(viable, { agent, sessionId, sender });
+          if (choice.length === "too_long" && !CREATABLE_AGENTS.includes(choice.target.agent)) throw fail("LENGTH", "The selected session is too long to continue. Start a new " + choice.target.agent + " session on " + choice.host.id + ", then pass its sessionId, or choose agent codex without sessionId. Nothing was sent");
+          if (choice.length === "too_long") route = creationRoute(choice.host, { agent: choice.target.agent, previous: { id: choice.target.id, title: choice.title } }, choice.canCreate);
+          else {
+            if (choice.requiresMinFreeBytes) sendFields.minFreeBytes = 1;
+            route = { host: choice.host, target: choice.target, length: choice.length };
+          }
+        }
         await check(route);
         dispatch = store.reserve(requestId, owner, digest, route);
         row = store.get(requestId, owner, digest);
       }
       const route = row.route;
       await check(route);
-      if (terminal(row.state)) return publicResult(requestId, route.target, route.host.id, row.result);
-      const frame = { version: 1, nonce: randomUUID(), action: dispatch ? "send" : "read", cwd: route.host.cwd, repository,
-        sender, target: route.target, requestId, ...(dispatch ? sendFields : {}) };
+      const known = route.create && row.result?.target?.id ? row.result.target : null;
+      if (terminal(row.state)) return describe(requestId, route, row.result);
+      const creating = route.create && action === "send";
+      const frame = { version: 1, nonce: randomUUID(), action: creating ? "create" : dispatch ? "send" : "read", cwd: route.host.cwd, repository,
+        sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId, ...(dispatch || creating ? sendFields : {}) };
       let result;
       try { result = await contact(route.host, frame); }
       catch (error) {
         await check(route);
         const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY"].includes(error.code);
-        const reply = publicResult(requestId, route.target, route.host.id, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512) });
+        const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
         if (declined) store.update(requestId, reply.status, reply);
         return reply;
       }
       await check(route);
-      if (result?.requestId !== requestId || result.target?.agent !== route.target.agent || result.target?.id !== route.target.id) throw fail("RECEIPT", "The destination returned a different session receipt");
-      const reply = publicResult(requestId, route.target, route.host.id, result);
+      const expected = route.target ?? { agent: route.create.agent, id: known?.id };
+      if (result?.requestId !== requestId || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
+        || route.create && result.target.id !== null && !RELAY_UUID.test(result.target.id ?? "")) throw fail("RECEIPT", "The destination returned a different session receipt");
+      const reply = describe(requestId, route, result);
       store.update(requestId, reply.status, reply);
-      return publicResult(requestId, route.target, route.host.id, store.get(requestId, owner).result);
+      return describe(requestId, route, store.get(requestId, owner).result);
     } finally { store.close(); }
   }
   return { send: input => run("send", input), read: input => run("read", input) };

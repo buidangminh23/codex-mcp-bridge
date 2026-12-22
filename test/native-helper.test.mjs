@@ -82,7 +82,7 @@ it("falls back when Windows cannot start the packaged helper", { skip: process.p
   fs.copyFileSync(fileURLToPath(new URL("../src/native-helper.mjs", import.meta.url)), path.join(directory, "src", "native-helper.mjs"));
   const output = execFileSync(process.execPath, ["--input-type=module", "-e",
     `import { nativeCall, nativeCallSync } from ${JSON.stringify(pathToFileURL(path.join(directory, "src", "native-helper.mjs")).href)};
-     console.log(JSON.stringify([nativeCallSync(["version"]) === undefined, await nativeCall(["version"]) === undefined]));`],
+     console.log(JSON.stringify([await nativeCall(["version"]) === undefined, nativeCallSync(["version"]) === undefined]));`],
   { encoding: "utf8", env: { ...process.env, CODEX_HOME: path.join(directory, "home") } });
   assert.deepEqual(JSON.parse(output), [true, true]);
 });

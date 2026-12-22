@@ -706,6 +706,7 @@ test("other installations move to the same version and one that cannot be writte
   const original = f.options.run;
   f.options.run = async (command, args, settings) => {
     const target = args[args.indexOf("--prefix") + 1];
+    if (args[1] === "root" && args.includes("--prefix")) return { status: 0, stdout: `${path.join(target, "node_modules")}\n` };
     if (args[1] === "install" && target === path.join(f.directory, "locked prefix")) { const error = Object.assign(new Error("denied"), { code: "EPERM" }); return { status: 1, error, stderr: "npm error code EPERM" }; }
     if (args[1] === "install" && target === path.join(f.directory, "machine prefix")) { f.calls.push({ kind: "command", command, args, settings }); f.writePackage(outdated, VERSION); return { status: 0, stdout: "" }; }
     return original(command, args, settings);
@@ -731,4 +732,15 @@ test("the update reports running processes and the relay test from the new versi
   const failed = await runUpdate({ ...f.options, verifyRelay: async () => ({ state: "failed", code: "BRIDGE_ACCOUNT_CHANGED" }) });
   assert.equal(failed.desktopConnectionsVerified, false);
   assert.match(updateSummary(failed), /answered with an error\. \(BRIDGE_ACCOUNT_CHANGED\)/);
+});
+
+test("a bridge inside another project is not reported as updated", async t => {
+  const f = fixture(t, VERSION);
+  const project = path.join(f.directory, "some project");
+  const local = path.join(project, "node_modules", "@minhspark", "codex-mcp-bridge");
+  f.writePackage(local, "1.26.1");
+  fs.writeFileSync(path.join(project, "package.json"), "{}");
+  const result = await runUpdate({ ...f.options, discoverInstalls: () => [local] });
+  assert.deepEqual(result.otherInstalls, [{ root: local, version: "1.26.1", updated: false, code: "UPDATE_NOT_GLOBAL" }]);
+  assert.equal(f.calls.some(({ args }) => args?.includes(project)), false);
 });

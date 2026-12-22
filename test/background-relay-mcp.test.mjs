@@ -79,3 +79,11 @@ for (const entry of ["index.mjs", "claude-bridge.mjs", "background-relay-mcp.mjs
     } finally { await client.close(); }
   });
 }
+
+test("status and list ask the relay for bounded summaries", async () => {
+  const seen = [];
+  const handlers = tools(async (method, args) => { seen.push([method, args]); return { workers: [] }; });
+  await handlers.get("worker_status")({});
+  await handlers.get("list_workers")({});
+  assert.deepEqual(seen, [["status", { summary: true }], ["list", { summary: true }]]);
+});

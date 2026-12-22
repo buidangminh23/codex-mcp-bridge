@@ -521,3 +521,17 @@ test("old finished receipts make room for new work and never block a restart", a
   await restarted.initialize();
   assert.ok(restarted.jobs.size <= 2);
 });
+
+test("one request ID spelled in upper and lower case runs once", async t => {
+  const f = await fixture(t);
+  await f.relay.initialize();
+  const requestId = randomUUID();
+  const actor = { kind: "local-client", id: "user" };
+  const input = { agent: "codex", cwd: f.project, prompt: "once" };
+  const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
+  const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.equal(first.requestId, requestId);
+  assert.equal(second.workerId, first.workerId);
+  await until(() => f.relay.jobs.get(requestId).status === "completed");
+  assert.equal(f.runs.length, 1);
+});

@@ -10,6 +10,7 @@ import { backupRegularConfigFile } from "../src/project-policy.mjs";
 import { homeDir, resolveCodexBin, spawnEnv } from "../src/platform.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 const NAME = "antigravity-bridge";
 const SIDECAR = "codex-bridge";
@@ -221,7 +222,7 @@ export function applyJsonEdits(edits, register = () => {}) {
         try {
           fs.writeFileSync(temporary, edit.next, { mode: edit.mode ?? 0o600, flag: "wx" });
           assertCurrent(edit);
-          fs.renameSync(temporary, edit.file);
+          replaceFileSync(temporary, edit.file);
         } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
       }
       completed.push(edit);

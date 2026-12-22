@@ -71,3 +71,12 @@ test("does not retry a submission after timeout", async (t) => {
   await assert.rejects(ipc.send("task", "hello"), /timed out/);
   assert.equal(submissions, 1);
 });
+
+test("a refused turn is distinguished from an unknown outcome", async (t) => {
+  let error = "thread is not loaded";
+  const ipc = await fixture(t, (request) => request.method === "thread-follower-start-turn" ? { resultType: "error", error }
+    : { result: request.method === "initialize" ? { clientId: "bridge" } : {} });
+  await assert.rejects(ipc.send("task", "hello"), { rejected: true });
+  error = "request timed out";
+  await assert.rejects(ipc.send("task", "hello"), { rejected: false });
+});

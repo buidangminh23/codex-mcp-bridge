@@ -194,3 +194,25 @@ test("remove and prune delete only terminal jobs while protecting queued and act
   assert.deepEqual(queue.prune(), { removed: 2 });
   assert.deepEqual(queue.snapshot().jobs.map(job => job.id), [active.id]);
 });
+
+test("a receipt the worker keeps reporting as missing ends the job instead of polling forever", async () => {
+  const { queue, client, shift, reads } = fixture();
+  const { id } = queue.submit(input);
+  await queue.tick();
+  client.read = async (host, job) => {
+    reads.push(job.id);
+    throw Object.assign(new Error("Unknown background job"), { code: "WORKER_RECEIPT_NOT_FOUND" });
+  };
+  await queue.tick();
+  assert.equal(queue.snapshot().jobs.find(job => job.id === id).status, "uncertain");
+  shift(1000);
+  await queue.tick();
+  const before = reads.length;
+  shift(120000);
+  await queue.tick();
+  assert.equal(reads.length, before + 1);
+  shift(120000);
+  await queue.tick();
+  assert.equal(reads.length, before + 1);
+  assert.equal(queue.snapshot().jobs.find(job => job.id === id).status, "uncertain");
+});

@@ -6,6 +6,7 @@ import path from "node:path";
 import { after, it } from "node:test";
 
 import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
+import { NativeRelayError } from "../src/native-relay.mjs";
 import { DesktopTaskDelivery } from "../src/thread-delivery.mjs";
 
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-unsent-")));
@@ -49,4 +50,12 @@ it("still blocks a resend when the failure came from the relay", async () => {
   failing = false;
   await assert.rejects(f.create(), /Do not resend/);
   assert.equal(f.state.created, 0);
+});
+
+it("lets the same request continue after the companion refuses it without dispatching", async () => {
+  let failure = Object.assign(new NativeRelayError("relay is reloading", "RELAY_RELOADING"), { sent: false });
+  const f = fixture({ beforeRequest: async () => {}, failDispatch: () => { if (failure) throw failure; } });
+  await assert.rejects(f.create(), /Continue with the same requestId/);
+  failure = null;
+  assert.match((await f.create()).threadId, /^[0-9a-f-]{36}$/);
 });

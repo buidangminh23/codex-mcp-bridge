@@ -79,6 +79,7 @@ export function createReloadControl({ entry, inspect = () => null, quiesce = () 
   };
 
   return {
+    get working() { return active > 0; },
     get staged() { return phase === "staged"; },
     inspect: status,
     defer(reason) { deferred ??= String(reason); },

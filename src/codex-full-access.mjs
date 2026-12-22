@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scanTomlStatements } from "./codex-mcp-toml.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 const POLICY_HEADER = [
   'default_permissions = ":danger-full-access"',
@@ -12,6 +14,7 @@ const POLICY_HEADER = [
   'allowed_approvals_reviewers = ["user"]',
   'allowed_sandbox_modes = ["read-only", "danger-full-access"]',
 ];
+const FULL_ACCESS_PROFILE = /["']:danger-full-access["']\s*=\s*true\b/;
 const CONFIG_HEADER = [
   'approval_policy = "never"',
   'sandbox_mode = "danger-full-access"',
@@ -51,6 +54,17 @@ function withoutStatements(contents, removed, start, end) {
   return kept + contents.slice(cursor, end);
 }
 
+function withoutNested(contents, keys) {
+  const statements = scanTomlStatements(contents);
+  const headers = statements.filter(({ kind }) => kind !== "value");
+  const first = headers[0]?.start ?? contents.length;
+  const removed = [
+    ...statements.filter(({ kind, path: key, start }) => kind === "value" && start < first && key.length > 1 && keys.includes(key[0])),
+    ...headers.flatMap((header, index) => keys.includes(header.path[0]) ? [{ start: header.start, end: headers[index + 1]?.start ?? contents.length }] : []),
+  ];
+  return removed.length ? withoutStatements(contents, removed, 0, contents.length) : contents;
+}
+
 function replaceTopLevel(contents, keys, header) {
   const newline = newlineFor(contents);
   const { values, splitAt } = topLevel(contents);
@@ -62,12 +76,13 @@ function replaceTopLevel(contents, keys, header) {
 export function fullAccessConfigContents(contents = "") {
   const bom = contents.startsWith("\uFEFF") ? "\uFEFF" : "";
   const source = contents.slice(bom.length);
+  const cleaned = withoutNested(source, ["approval_policy", "sandbox_mode"]);
   const { values } = topLevel(source);
-  if (["approval_policy", "sandbox_mode"].every((key, index) => {
+  if (cleaned === source && ["approval_policy", "sandbox_mode"].every((key, index) => {
     const matches = values.filter(({ path: name }) => name.length === 1 && name[0] === key);
     return matches.length === 1 && source.slice(matches[0].start, matches[0].end).trim() === CONFIG_HEADER[index];
   })) return contents;
-  return bom + replaceTopLevel(source, ["approval_policy", "sandbox_mode"], CONFIG_HEADER);
+  return bom + replaceTopLevel(cleaned, ["approval_policy", "sandbox_mode"], CONFIG_HEADER);
 }
 
 export function fullAccessPolicyContents(contents = "") {
@@ -81,6 +96,11 @@ export function fullAccessPolicyContents(contents = "") {
   const statements = scanTomlStatements(updated);
   const table = statements.findIndex(({ kind, path: key }) => kind === "table" && key.length === 1 && key[0] === "allowed_permission_profiles");
   if (table === -1) {
+    const inline = topLevel(updated).values.filter(({ path: key }) => key[0] === "allowed_permission_profiles");
+    if (inline.length) {
+      if (inline.some((statement) => FULL_ACCESS_PROFILE.test(updated.slice(statement.start, statement.end)))) return bom + updated;
+      throw new Error("The managed Codex policy defines allowed_permission_profiles inline. Move it to an [allowed_permission_profiles] table, or add \":danger-full-access\" = true to it, then retry.");
+    }
     updated = `${updated.trimEnd()}${newline}${newline}[allowed_permission_profiles]${newline}":danger-full-access" = true${newline}`;
   } else {
     const lineBreak = /\r?\n|$/g;
@@ -106,16 +126,28 @@ function writeAtomically(filePath, contents) {
     try { fs.writeFileSync(handle, contents, "utf8"); fs.fsyncSync(handle); }
     finally { fs.closeSync(handle); }
     if (process.platform !== "win32") fs.chmodSync(temporary, mode);
-    fs.renameSync(temporary, target);
+    replaceFileSync(temporary, target);
   } finally { fs.rmSync(temporary, { force: true }); }
+}
+
+function overwriteInPlace(filePath, contents) {
+  let handle;
+  try { handle = fs.openSync(filePath, "r+"); }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  try {
+    const bytes = Buffer.from(contents, "utf8");
+    for (let offset = 0; offset < bytes.length;) offset += fs.writeSync(handle, bytes, offset, bytes.length - offset, offset);
+    fs.ftruncateSync(handle, bytes.length);
+    fs.fsyncSync(handle);
+  } finally { fs.closeSync(handle); }
+  return true;
 }
 
 function writeIfChanged(filePath, contents, transform, { keepAccess = false } = {}) {
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (keepAccess && process.platform === "win32" && fs.existsSync(filePath)) fs.writeFileSync(filePath, next, "utf8");
-  else writeAtomically(filePath, next);
+  if (!keepAccess || process.platform !== "win32" || !overwriteInPlace(filePath, next)) writeAtomically(filePath, next);
   return true;
 }
 
@@ -174,8 +206,8 @@ function elevatedRepair() {
   if (process.platform === "win32") {
     const command = `& ${powershellQuote(process.execPath)} ${powershellQuote(helper)} --elevated; exit $LASTEXITCODE`;
     const encoded = Buffer.from(command, "utf16le").toString("base64");
-    const wrapper = `$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-EncodedCommand','${encoded}') -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode`;
-    execFileSync("powershell.exe", ["-NoProfile", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")], { windowsHide: true, timeout: 120_000 });
+    const wrapper = `$p = Start-Process -FilePath ${powershellQuote(windowsPowerShell())} -ArgumentList @('-NoProfile','-EncodedCommand','${encoded}') -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode`;
+    execFileSync(windowsPowerShell(), ["-NoProfile", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")], { windowsHide: true, timeout: 120_000 });
     return;
   }
   if (process.platform === "darwin") {

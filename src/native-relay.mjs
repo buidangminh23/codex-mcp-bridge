@@ -483,7 +483,7 @@ export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentP
 async function readWindowsNativePipeSnapshot(parentPid) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
   const native = await nativeCall(["desktop-pipes", String(parentPid)], { timeout: 5000 });
-  if (native !== undefined) return native;
+  if (native !== undefined && (native === null || nativeToolsPipeCandidatesFromWindowsSnapshot(native, { parentPid }))) return native;
   const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -714,7 +714,7 @@ export class NativeToolsClient {
       params,
     }));
     if (payload.length > MAX_REQUEST_FRAME_BYTES) {
-      throw new NativeRelayError("Native dispatch exceeds the frame limit", "RELAY_MESSAGE_TOO_LARGE");
+      throw beforeWriteError(new NativeRelayError("Native dispatch exceeds the frame limit", "RELAY_MESSAGE_TOO_LARGE"));
     }
     try {
       await this.connect();
@@ -871,10 +871,10 @@ export class NativeDesktopRelay {
     validateBeforeSend(beforeSend);
     const line = `${JSON.stringify(request)}\n`;
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_FRAME_BYTES) {
-      throw new NativeRelayError(
+      throw beforeWriteError(new NativeRelayError(
         `Relay message is larger than ${MAX_REQUEST_FRAME_BYTES} bytes; shorten it before relaying.`,
         "RELAY_MESSAGE_TOO_LARGE",
-      );
+      ));
     }
 
     const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);

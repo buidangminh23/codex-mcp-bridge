@@ -12,6 +12,7 @@ import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
 import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -79,7 +80,12 @@ function readConfig() {
 }
 
 const original = readConfig();
-const parseConfig = (data) => JSON.parse(data.toString("utf8").replace(/^\uFEFF/, ""));
+const parseConfig = (data) => {
+  const text = data.toString("utf8").replace(/^\uFEFF/, "");
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); }
+  catch (cause) { throw new Error(`Invalid JSON in ${cfgPath}`, { cause }); }
+};
 const cfg = original ? parseConfig(original.data) : {};
 if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Desktop configuration must be a JSON object");
 if (cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers))) throw new Error("Desktop mcpServers must be a JSON object");
@@ -213,7 +219,7 @@ if (changed) {
     if (original === null ? current !== null : current === null || !original.data.equals(current.data) || original.version.some((value, index) => value !== current.version[index])) {
       throw new Error("Desktop configuration changed during installation; retry after the other writer finishes");
     }
-    fs.renameSync(temporary, cfgPath);
+    replaceFileSync(temporary, cfgPath);
   } finally {
     try { fs.unlinkSync(temporary); }
     catch (error) { if (error.code !== "ENOENT") throw error; }

@@ -536,6 +536,9 @@ registerTool(
           }
         },
         ...(desktop ? { transcriptSession: session } : {}),
+      }).catch(async (error) => {
+        if (started?.onUnsent && error.sent === false && error.msgId) await started.onUnsent(error.msgId).catch((cause) => log(`could not release the unsent Claude Desktop request: ${cause.message}`));
+        throw error;
       });
       const status = reply ? "reply_received" : delivery?.status ?? (wait === 0 ? "sent_unconfirmed" : "reply_timeout");
       const receipt = { status, msgId, target: session.name ?? String(session.pid), sessionId: session.sessionId, cwd: session.cwd, entrypoint: session.entrypoint, waitSec: wait,
@@ -800,7 +803,8 @@ const transport = new StdioServerTransport();
 await server.connect(transport);
 const shutdown = exitWhenClientCloses({
   prepare: () => peer.closeIntake(),
-  busy: () => peer.connections.size ? "Peer socket connections are still open"
+  busy: () => reload.working ? "MCP tool calls are still active"
+    : peer.connections.size ? "Peer socket connections are still open"
     : peer.requestQueues.size ? "Claude messages are still being sent"
       : replyForwarder.forwardingReason(),
   stop: async () => { replyForwarder.close(); peer.stop(); codex.close(); await peer.closed; },

@@ -13,7 +13,7 @@ export function registerBackgroundTools(register, { env = process.env, call = ca
   const tool = (name, description, inputSchema, readOnly, method) => register(name, { title: titles[name], description, inputSchema,
     annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: !readOnly } }, async args => {
     try {
-      const result = await call(method, args, { env, timeoutMs: method === "read" ? ((args.waitSec ?? 0) + 10) * 1000 : 15000 });
+      const result = await call(method, ["status", "list"].includes(method) ? { summary: true } : args, { env, timeoutMs: method === "read" ? ((args.waitSec ?? 0) + 10) * 1000 : 15000 });
       const failed = result.status === "failed" || result.status === "unknown";
       const response = { ...(failed ? { isError: true } : {}), content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
       return failed ? withBridgeDiagnostic(response, { diagnostic: result.diagnostic, message: "The independent background worker did not complete successfully" },

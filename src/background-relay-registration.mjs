@@ -5,7 +5,8 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_TOOLS, relayFailure } from "./background-relay-config.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
-import { stableInstallPath, stableNodeBin } from "./install-paths.mjs";
+import { isBridgeSource, stableInstallPath, stableNodeBin } from "./install-paths.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const MAX_BYTES = 1024 * 1024;
 const NAME = "worker-relay";
@@ -77,7 +78,7 @@ function replace(home, original, text, mode, applied) {
     fs.closeSync(descriptor);
     descriptor = undefined;
     assertCurrent(home, original);
-    fs.renameSync(temporary, original.file);
+    replaceFileSync(temporary, original.file);
     applied?.push({ original, text, identity });
     const current = snapshot(home, original.file);
     if (current.text !== text || current.stat?.dev !== identity.dev || current.stat?.ino !== identity.ino) throw changed();
@@ -125,13 +126,25 @@ function nodeLauncher(command, expected, platform) {
   if (samePath(command, expected, platform)) return true;
   if (typeof command !== "string" || !path.isAbsolute(command) || command.includes("\0")) return false;
   if (!(platform === "win32" ? /^node\.exe$/i : /^node$/).test(path.basename(command))) return false;
-  try { return fs.statSync(command).isFile(); } catch { return false; }
+  try { return fs.statSync(command).isFile(); } catch (error) { return error.code === "ENOENT"; }
+}
+
+const RELAY_SCRIPT = "background-relay-mcp.mjs";
+
+function movedRelay(script) {
+  if (typeof script !== "string" || !path.isAbsolute(script) || script.includes("\0") || path.basename(script) !== RELAY_SCRIPT) return false;
+  if (fs.existsSync(script)) return isBridgeSource(script, [], [RELAY_SCRIPT]);
+  return /[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src$/i.test(path.dirname(script));
+}
+
+function currentEntry(entry, expected, platform) {
+  return samePath(entry.args[0], expected.args[0], platform) && fs.existsSync(entry.command);
 }
 
 function ownedEntry(entry, expected, platform) {
   if (entry === undefined) return;
   if (!object(entry) || !nodeLauncher(entry.command, expected.command, platform)
-      || !Array.isArray(entry.args) || entry.args.length !== 1 || !samePath(entry.args[0], expected.args[0], platform)
+      || !Array.isArray(entry.args) || entry.args.length !== 1 || !samePath(entry.args[0], expected.args[0], platform) && !movedRelay(entry.args[0])
       || entry.type !== undefined && entry.type !== "stdio"
       || ["url", "serverUrl", "serverURL", "httpUrl", "headers", "oauth", "authProviderType"].some((key) => Object.hasOwn(entry, key))
       || entry.env !== undefined && (!object(entry.env) || Object.keys(entry.env).length !== 0)) {
@@ -162,6 +175,21 @@ function permissionState(settings, entry) {
   return { blockedTools, policyVerified };
 }
 
+export function removeBackgroundWorkerMcp({ env = process.env, platform = process.platform, root = DEFAULT_ROOT } = {}) {
+  const home = fs.realpathSync.native(platform === "win32" ? env.USERPROFILE || env.HOME || os.homedir() : env.HOME || env.USERPROFILE || os.homedir());
+  const originals = [snapshot(home, path.join(home, ".gemini", "config", "mcp_config.json")), snapshot(home, path.join(home, ".gemini", "antigravity-cli", "settings.json"))];
+  const [mcp, settings] = originals.map((original) => structuredClone(original.value));
+  const existing = mcp.mcpServers?.[NAME];
+  if (existing === undefined) return { removed: false };
+  ownedEntry(existing, { command: stableNodeBin(env), args: [path.join(root, "src", RELAY_SCRIPT)] }, platform);
+  delete mcp.mcpServers[NAME];
+  const grants = new Set(BACKGROUND_TOOLS.map((tool) => `mcp(${NAME}/${tool})`));
+  if (Array.isArray(settings.permissions?.allow)) settings.permissions.allow = settings.permissions.allow.filter((rule) => !grants.has(rule));
+  apply(home, [mcp, settings].flatMap((value, index) => JSON.stringify(value) === JSON.stringify(originals[index].value) ? []
+    : [{ ...originals[index], next: JSON.stringify(value, null, 2) + "\n" }]));
+  return { removed: true };
+}
+
 export function configureBackgroundWorkerMcp({ env = process.env, platform = process.platform, root = DEFAULT_ROOT, dryRun = false, check = false } = {}) {
   const selectedHome = platform === "win32" ? env.USERPROFILE || env.HOME || os.homedir() : env.HOME || env.USERPROFILE || os.homedir();
   if (typeof selectedHome !== "string" || !path.isAbsolute(selectedHome) || typeof root !== "string" || !path.isAbsolute(root)) throw invalid();
@@ -184,6 +212,7 @@ export function configureBackgroundWorkerMcp({ env = process.env, platform = pro
   const policy = permissionState(settings, existing ?? expected);
   mcp.mcpServers ??= {};
   if (existing === undefined) mcp.mcpServers[NAME] = expected;
+  else if (!currentEntry(existing, expected, platform)) Object.assign(mcp.mcpServers[NAME], expected);
   settings.permissions ??= {};
   settings.permissions.allow ??= [];
   const grants = BACKGROUND_TOOLS.map((tool) => `mcp(${NAME}/${tool})`);

@@ -64,8 +64,8 @@ async function handleCreation(input, { cwd, sender, check, native, store, launch
       if (token) {
         try { await launch({ requestId, token }); }
         catch {
-          store.releaseCreation(requestId, token);
           store.update(requestId, "failed", { output: "The session creator could not start in the signed-in desktop session. The work was not delivered." });
+          store.releaseCreation(requestId, token);
         }
       } else if (!store.creatorActive(requestId)) {
         store.update(requestId, "uncertain", { output: "The session creator stopped before confirming a new session. Check that a user is signed in to the desktop of the receiving computer, then inspect its newest session before sending this work again." });

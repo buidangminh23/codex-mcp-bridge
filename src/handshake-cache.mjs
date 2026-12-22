@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const SCHEMA = 1;
 const FILE_PATTERN = /^\.handshake-[a-f0-9]{64}\.json$/;
@@ -71,7 +72,7 @@ export function createHandshakeCache({ directory, identity }) {
       try {
         fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         fs.writeFileSync(temporary, body, { flag: "wx", mode: 0o600 });
-        fs.renameSync(temporary, file);
+        replaceFileSync(temporary, file);
         removeStaleSiblings(Date.now());
         return true;
       } catch { return false; }

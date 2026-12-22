@@ -12,6 +12,9 @@ import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 
+const UNCONFIRMED_CODES = new Set(["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED", "NATIVE_DELIVERY_UNCONFIRMED"]);
+const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE"]);
+
 /**
  * Which backend puts a message into a Codex thread.
  *
@@ -328,7 +331,7 @@ export class DesktopTaskDelivery {
       }
       return null;
     }
-    if (receipt.state === "unknown" && includeReplyReceipt && receipt.deliveryId) return {
+    if ((receipt.state === "unknown" || receipt.state === "pending" && receipt.promptHash === promptHash) && includeReplyReceipt && receipt.deliveryId) return {
       threadId: null, cwd, deliveryId: receipt.deliveryId, deliveryStatus: "unconfirmed", reused: true, name: receipt.name,
       projectId: receipt.projectId, projectName: receipt.projectName, promptChanged: receipt.promptHash !== promptHash,
     };
@@ -510,15 +513,15 @@ export class DesktopTaskDelivery {
         return created;
       } catch (err) {
         const cause = err.cause ?? err;
-        if (!writeStarted && !creationConfirmed && !threadId && identity.requestId && accountContext &&
-            (this.#unsent.has(err) || cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false)) {
+        const refused = cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false;
+        if (!creationConfirmed && !threadId && identity.requestId && accountContext && (refused && (!writeStarted || BEFORE_DISPATCH_CODES.has(cause.code)) || !writeStarted && this.#unsent.has(err))) {
           const unsent = { ...receipt, state: "not_sent" };
           delete unsent.deliveryId;
           await this.receipts.write(identity.key, unsent);
           throw new Error(`${cause.message}. No creation was dispatched. Continue with the same requestId and prompt.`, { cause });
         }
         if (!creationConfirmed) await this.receipts.write(identity.key, { ...receipt, state: "unknown", ...(typeof threadId === "string" && threadId ? { threadId } : {}) }).catch(() => {});
-        if (receipt.deliveryId && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {
+        if (receipt.deliveryId && cause.reachedCompanion === true && UNCONFIRMED_CODES.has(cause.code)) {
           return { threadId: null, cwd, name, projectId: project.projectId, projectName: project.label, deliveryStatus: "unconfirmed", deliveryId: receipt.deliveryId };
         }
         throw new Error(`${err.message}. ${threadId ? `threadId: ${threadId}. ` : ""}Do not resend the prompt. The creation receipt blocks duplicate tasks even after a bridge restart.`, { cause: err });
@@ -668,7 +671,7 @@ export class DesktopTaskDelivery {
     });
     } catch (error) {
       const cause = error.cause ?? error;
-      if (onPrepared && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {
+      if (onPrepared && cause.reachedCompanion === true && UNCONFIRMED_CODES.has(cause.code)) {
         return { ...delivered, deliveryNote: error.message };
       }
       throw error;

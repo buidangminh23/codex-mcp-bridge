@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { diagnosticText } from "./recipient-preflight.mjs";
 
+const MISSING_RECEIPT_MS = 60 * 1000;
+
 const active = new Set(["running", "uncertain"]);
 const terminal = new Set(["completed", "failed", "cancelled"]);
 const statuses = new Set(["queued", ...active, ...terminal]);
@@ -168,7 +170,10 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
         change(job.id, { status: "queued", hostId: null, error: null, history: job.history.slice(0, -1) });
         return;
       }
-      record(job, unsent ? "failed" : "uncertain", "", diagnosticText(error.message));
+      const message = diagnosticText(error.message);
+      const missing = method === "read" && error.code === "WORKER_RECEIPT_NOT_FOUND" && entry.status === "uncertain"
+        && entry.error === message && now() - Date.parse(job.updatedAt) >= MISSING_RECEIPT_MS;
+      record(job, unsent ? "failed" : "uncertain", "", message, missing);
       return;
     }
     const status = ["running", "queued"].includes(receipt.status) ? "running" : receipt.status === "unknown" ? "uncertain" : receipt.status;
@@ -202,7 +207,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
     const busy = new Set(jobs.filter(job => active.has(job.status) && !job.history.at(-1).terminalUnknown).map(job => job.hostId));
     for (const id of jobs.filter(job => job.status === "queued").map(job => job.id)) {
       const job = jobs.find(item => item.id === id);
-      if (job.status !== "queued") continue;
+      if (job?.status !== "queued") continue;
       const { host, expectedRevision } = selectHost(job, busy);
       if (!host) continue;
       busy.add(host.id);

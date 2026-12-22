@@ -31,6 +31,7 @@ const cacheKey = (target, kind) => `${kind}:${target.toLowerCase()}`;
 const sameNode = (left, right) => left.dev === right.dev && left.ino === right.ino;
 const sameObject = (left, right) => ["dev", "ino", "birthtimeNs", "uid", "mode"].every(key => left[key] === right[key])
   && (left.isDirectory() && right.isDirectory() || left.nlink === right.nlink);
+const sameReplacedFile = (left, right) => ["dev", "ino", "uid", "mode", "nlink"].every(key => left[key] === right[key]);
 const validReadback = (value, kind) => value?.ownerTrusted === true && value?.allowedPrincipalsOnly === true && value?.currentUserFullControl === true
   && value?.noReparse === true && (kind !== "directory" || value?.protected === true) && value?.kind === kind;
 
@@ -203,7 +204,7 @@ export function finishPrivateRelayWrite(ticket) {
     const file = inspectPath(pending.file, "file");
     if (pending.created.size !== file.size || fs.existsSync(pending.temporary)) throw unsafe();
     if (pending.platform === "win32") {
-      if (!sameObject(pending.before, directory) || !sameObject(pending.created, file) || pending.created.mtimeNs !== file.mtimeNs) throw unsafe();
+      if (!sameObject(pending.before, directory) || !sameReplacedFile(pending.created, file) || pending.created.mtimeNs !== file.mtimeNs) throw unsafe();
       const cache = caches.get(pending.run);
       if (cache?.get(cacheKey(pending.directory, "directory"))?.identity !== identity(pending.before)) throw unsafe();
       cache.set(cacheKey(pending.directory, "directory"), { identity: identity(directory) });

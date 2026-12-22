@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -90,9 +91,11 @@ export class AntigravityDeliveries {
   }
 
   write(record) {
-    const temporary = `${this.file(record.requestId)}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-    fs.renameSync(temporary, this.file(record.requestId));
+    const temporary = `${this.file(record.requestId)}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+      replaceFileSync(temporary, this.file(record.requestId));
+    } finally { fs.rmSync(temporary, { force: true }); }
   }
 
   async dispatch(request, operation, diagnosticOptions = {}) {

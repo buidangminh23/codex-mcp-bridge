@@ -280,6 +280,17 @@ describe("platform facts", () => {
     assert.deepEqual(inspected, []);
   });
 
+  it("prefers the executable packaged beside an npm shim over the shim", () => {
+    const directory = path.join(sandbox, "npm-shim");
+    const shim = path.join(directory, "codex.cmd");
+    const manifest = path.join(directory, "node_modules", "@openai", "codex", "package.json");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(shim, "fixture");
+    const resolve = packaged => resolveCodexBin(undefined, { platform: "win32", env: {}, candidates: [shim], runnable: candidate => candidate === shim, packaged });
+    assert.equal(resolve(value => value.manifest === manifest ? "native.exe" : null), "native.exe");
+    assert.equal(resolve(() => null), shim);
+  });
+
   it("skips incomplete Windows updates and rediscovers the replacement executable", () => {
     const local = path.join(sandbox, "update-local");
     const root = path.join(local, "OpenAI", "Codex", "bin");

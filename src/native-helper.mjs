@@ -15,9 +15,9 @@ let blocked = false;
 
 const packagedHelper = (arch) => fileURLToPath(new URL(`./native/win32-${arch}/${NAME}`, import.meta.url));
 
-function readHelper(file) {
+function readHelper(file, { shared = false } = {}) {
   const info = fs.lstatSync(file);
-  if (!info.isFile() || info.nlink !== 1 || info.size === 0 || info.size > MAX_BYTES) return null;
+  if (!info.isFile() || !shared && info.nlink !== 1 || info.size === 0 || info.size > MAX_BYTES) return null;
   const bytes = fs.readFileSync(file);
   return { bytes, revision: createHash("sha256").update(bytes).digest("hex") };
 }
@@ -40,7 +40,7 @@ function removeStale(directory, current) {
 }
 
 export function installNativeHelper({ source = packagedHelper(process.arch), root = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "bridge-native") } = {}) {
-  const helper = readHelper(source);
+  const helper = readHelper(source, { shared: true });
   if (!helper) return null;
   const directory = path.join(root, helper.revision);
   const target = path.join(directory, NAME);
@@ -87,10 +87,13 @@ export function nativeCall(args, options = {}) {
   const helper = nativeHelperPath();
   if (!helper) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    execFile(helper, args, settings(options), (error, stdout) => {
-      if (error) { failed(error); return resolve(undefined); }
-      try { resolve(JSON.parse(stdout)); } catch { resolve(undefined); }
-    });
+    const unusable = (error) => { failed(error); resolve(undefined); };
+    try {
+      execFile(helper, args, settings(options), (error, stdout) => {
+        if (error) return unusable(error);
+        try { resolve(JSON.parse(stdout)); } catch { resolve(undefined); }
+      });
+    } catch (error) { unusable(error); }
   });
 }
 

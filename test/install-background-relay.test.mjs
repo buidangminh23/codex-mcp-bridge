@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { installBackgroundRelay } from "../scripts/install-background-relay.mjs";
+import { installBackgroundRelay, removeBackgroundRelay } from "../scripts/install-background-relay.mjs";
 import { configureRelay, writeRelayJson } from "../src/background-relay-config.mjs";
 import { RELAY_SERVICE_OWNER, relayServiceRuntimeId } from "../src/background-relay-service.mjs";
 
@@ -186,7 +186,8 @@ test("checks use the installed environment across startup backends without writi
     assert.deepEqual(f.calls.map(({ args, options }) => platform === "win32" ? JSON.parse(options.input).action : args[platform === "linux" ? 1 : 0]),
       platform === "win32" ? ["query"] : platform === "darwin" ? ["print-disabled", "print"] : ["show"]);
     f.env.PATH = normalPath;
-    assert.equal((await f.install()).configured, true);
+    const reinstalled = await f.install();
+    assert.equal(reinstalled.configured, true, `${platform}: ${reinstalled.code}`);
     const saved = JSON.parse(fs.readFileSync(path.join(f.config.paths.root, "service-runtime.json"), "utf8"));
     assert.equal(saved.environment.PATH, normalPath);
     assert.equal(saved.environment.CODEX_HOME, f.env.CODEX_HOME);
@@ -559,4 +560,78 @@ test("an explicit pin that selects a different account root is kept for the daem
   f.env.CLAUDE_DESKTOP_USER_DATA = claudeRoot(f.directory, "explicit", "22222222-2222-4222-8222-222222222222");
   assert.equal((await f.install()).configured, true);
   assert.equal(savedRuntime(f).claudeDesktopUserData, f.env.CLAUDE_DESKTOP_USER_DATA);
+});
+
+test("a service disabled only by the bridge configuration returns when it is enabled again", async (t) => {
+  for (const platform of ["win32", "darwin", "linux"]) {
+    const f = fixture(t, platform);
+    writeRelayJson(f.config.paths.config, { ...JSON.parse(fs.readFileSync(f.config.paths.config, "utf8")), enabled: false });
+    assert.equal((await f.install()).deliveryEnabled, false, platform);
+    if (platform === "linux") f.state.linux.UnitFileState = "disabled";
+    writeRelayJson(f.config.paths.config, { ...JSON.parse(fs.readFileSync(f.config.paths.config, "utf8")), enabled: true });
+    const result = await f.install();
+    assert.equal(result.deliveryEnabled, true, platform);
+    assert.equal(result.started, true, platform);
+    assert.equal(fs.existsSync(path.join(f.config.paths.root, "service-startup.json")), false);
+  }
+});
+
+test("Task Scheduler requests stay ASCII so accented profile paths survive the console code page", async (t) => {
+  const f = fixture(t);
+  const root = path.join(f.directory, "Đặng Tiến");
+  fs.cpSync(f.root, root, { recursive: true });
+  const result = await f.install({ root });
+  assert.equal(result.configured, true);
+  for (const { options } of f.calls.filter(({ options }) => options.input)) assert.match(options.input, /^[\x20-\x7e]*$/);
+  assert.ok(f.state.task.arguments.includes("Đặng Tiến"));
+});
+
+test("a changed idle LaunchAgent is reloaded instead of restarted with its old definition", async (t) => {
+  const f = fixture(t, "darwin");
+  await f.install();
+  const agent = path.join(f.directory, "Library", "LaunchAgents", `${f.state.label}.plist`);
+  fs.appendFileSync(agent, "\n");
+  f.calls.length = 0;
+  let idle = true;
+  const run = async (command, args, options) => {
+    if (args[0] === "bootout") { f.state.loaded = false; idle = false; f.calls.push({ command, args, options }); return { status: 0 }; }
+    const response = await f.options.run(command, args, options);
+    return args[0] === "print" && idle && response.status === 0 ? { ...response, stdout: "state = waiting" } : response;
+  };
+  const result = await f.install({ run });
+  assert.equal(result.started, true);
+  const verbs = f.calls.map(({ args }) => args[0]);
+  assert.ok(verbs.indexOf("bootout") >= 0 && verbs.indexOf("bootout") < verbs.indexOf("bootstrap"));
+  assert.equal(verbs.includes("kickstart"), false);
+});
+
+test("removal deletes only the service this bridge owns", async (t) => {
+  for (const platform of ["win32", "darwin", "linux"]) {
+    const f = fixture(t, platform);
+    await f.install();
+    const run = async (command, args, options) => {
+      if (platform === "win32" && JSON.parse(options.input).action === "delete") { f.state.task = { exists: false, user: "TEST\\User" }; return { status: 0, stdout: JSON.stringify(f.state.task) }; }
+      if (args[0] === "bootout") f.state.loaded = false;
+      return f.options.run(command, args, options);
+    };
+    const removed = await removeBackgroundRelay({ ...f.options, run });
+    assert.equal(removed.removed, true, `${platform}: ${removed.code}`);
+    assert.equal(fs.existsSync(path.join(f.config.paths.root, "service-runtime.json")), false);
+    assert.equal((await removeBackgroundRelay({ ...f.options, run })).removed, false);
+  }
+  const foreign = fixture(t);
+  foreign.state.task = { exists: true, description: "foreign" };
+  assert.equal((await removeBackgroundRelay(foreign.options)).code, "SERVICE_CONFIGURATION_CONFLICT");
+});
+
+test("a failed systemd registration is retried instead of being taken for a user choice", async (t) => {
+  const f = fixture(t, "linux");
+  let failing = true;
+  const run = async (command, args, options) => failing && args[1] === "enable" ? { status: 1, stdout: "" } : f.options.run(command, args, options);
+  assert.equal((await f.install({ run })).code, "SERVICE_REGISTRATION_FAILED");
+  Object.assign(f.state.linux, { LoadState: "loaded", UnitFileState: "disabled" });
+  failing = false;
+  const result = await f.install({ run });
+  assert.equal(result.enabled, true);
+  assert.equal(result.started, true);
 });

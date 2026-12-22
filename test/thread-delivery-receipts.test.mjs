@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
+import { DesktopTaskDelivery } from "../src/thread-delivery.mjs";
+import { ensureSetupCodex } from "../src/setup.mjs";
+import { createReloadControl } from "../src/reload-control.mjs";
+
+const accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
+
+test("a creation interrupted before its result still returns its reply receipt", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "creation-receipt-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  for (const state of ["unknown", "pending"]) {
+    const receipts = new DesktopTaskReceipts({ directory: path.join(cwd, "receipts") });
+    const requestId = randomUUID();
+    const deliveryId = randomUUID();
+    const identity = receipts.key({ cwd, prompt: "p", requestId });
+    await receipts.write(identity.key, { version: 1, ...identity, cwd, state, startedAt: Date.now(), accountContext: accounts, projectId: "p", deliveryId });
+    const delivery = new DesktopTaskDelivery({ relay: {}, security: { assertCwd() {} }, accountContext: () => accounts, receipts });
+    const result = await delivery.create({ cwd, prompt: "p", requestId, onPrepared() {} });
+    assert.equal(result.deliveryId, deliveryId, state);
+    assert.equal(result.deliveryStatus, "unconfirmed", state);
+  }
+});
+
+test("receipts stay readable while another process keeps replacing them", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "receipt-race-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const receipts = new DesktopTaskReceipts({ directory: path.join(cwd, "receipts") });
+  const identity = receipts.key({ cwd, prompt: "p", requestId: randomUUID() });
+  const value = { version: 1, ...identity, cwd, state: "pending", startedAt: Date.now() };
+  await receipts.write(identity.key, value);
+  let writing = true;
+  const writer = (async () => { for (let index = 0; index < 40; index++) await receipts.write(identity.key, { ...value, startedAt: value.startedAt + index }); writing = false; })();
+  let reads = 0;
+  while (writing) { assert.equal((await receipts.read(identity.key)).key, identity.key); reads++; await new Promise(resolve => setTimeout(resolve, 2)); }
+  await writer;
+  assert.ok(reads > 0);
+});
+
+test("the pinned Codex download replaces an older managed copy and keeps it when npm fails", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "setup-codex-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const npm = path.join(directory, "npm-cli.js");
+  fs.writeFileSync(npm, "");
+  const paths = { tools: path.join(directory, "tools") };
+  const modules = path.join(paths.tools, "node_modules", "@openai");
+  const targets = { "linux-x64": "x86_64-unknown-linux-musl", "linux-arm64": "aarch64-unknown-linux-musl", "darwin-x64": "x86_64-apple-darwin",
+    "darwin-arm64": "aarch64-apple-darwin", "win32-x64": "x86_64-pc-windows-msvc", "win32-arm64": "aarch64-pc-windows-msvc" };
+  const target = `${process.platform}-${process.arch}`;
+  const binary = path.join(modules, `codex-${target}`, "vendor", targets[target], "bin", process.platform === "win32" ? "codex.exe" : "codex");
+  const write = version => {
+    fs.mkdirSync(path.join(modules, "codex"), { recursive: true });
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(path.join(modules, "codex", "package.json"), JSON.stringify({ name: "@openai/codex", version }));
+    fs.writeFileSync(path.join(modules, `codex-${target}`, "package.json"), "{}");
+    fs.writeFileSync(binary, version, { mode: 0o755 });
+  };
+  let calls = 0;
+  const ensure = options => ensureSetupCodex({ env: { npm_execpath: npm }, paths, platform: process.platform, resolve: () => null, ...options });
+  write("0.100.0");
+  assert.equal(ensure({ download: false, run: () => { calls++; } }).installed, false);
+  assert.equal(calls, 0);
+  assert.equal(ensure({ run: () => { throw new Error("offline"); } }).installed, false);
+  assert.equal(ensure({ run: () => { calls++; write("999.0.0"); } }).installed, true);
+  assert.equal(ensure({ run: () => { calls++; } }).installed, false);
+  assert.equal(calls, 1);
+});
+
+test("reload control reports active tool work until the handler settles", async () => {
+  const reload = createReloadControl({ entry: "index.mjs" });
+  let finish;
+  const work = reload.run(() => new Promise(resolve => { finish = resolve; }));
+  assert.equal(reload.working, true);
+  finish();
+  await work;
+  assert.equal(reload.working, false);
+});

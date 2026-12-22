@@ -9,6 +9,14 @@ export function classifyClaudeDelivery(receipt, senderMode) {
   return { ...receipt, status };
 }
 
+const CODEX_TURN_END = new Set(["task_complete", "task_completed", "turn_complete", "turn_completed", "turn_aborted", "task_aborted"]);
+
+export function settledCodexTurn(pending, lifecycle) {
+  if (!pending || !CODEX_TURN_END.has(lifecycle?.type) || typeof lifecycle.turn_id !== "string") return null;
+  return pending.turnId ? pending.turnId === lifecycle.turn_id ? lifecycle.turn_id : null
+    : pending.previousTurnId !== lifecycle.turn_id ? lifecycle.turn_id : null;
+}
+
 export function classifyCodexCompletion(lifecycle, turnId) {
   if (lifecycle?.turn_id !== turnId) return { status: "pending_or_unavailable", turnId };
   if (["turn_aborted", "task_aborted"].includes(lifecycle.type)) return { status: "interrupted", turnId };

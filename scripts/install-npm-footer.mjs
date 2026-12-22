@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -30,7 +31,7 @@ const footerName = shell === "powershell" ? "npm-footer.ps1" : "npm-footer.sh";
 const footerPath = path.join(footerDirectory, footerName);
 if (!profiles.length) {
   if (shell === "powershell") {
-    profiles.push(execFileSync("pwsh", ["-NoProfile", "-Command", "$PROFILE.CurrentUserAllHosts"], { encoding: "utf8" }).trim());
+    profiles.push(execFileSync("pwsh", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $PROFILE.CurrentUserAllHosts"], { encoding: "utf8" }).trim());
   } else if (shell === "zsh") {
     const directory = process.env.ZDOTDIR || os.homedir();
     profiles.push(path.join(directory, ".zshrc"), path.join(directory, ".zprofile"));
@@ -46,7 +47,9 @@ const loader = shell === "powershell"
 const edits = [...new Set(profiles)].map((file) => {
   if (!path.isAbsolute(file)) throw new Error(`Profile path must be absolute: ${file}`);
   if (fs.existsSync(file) && (!fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink())) throw new Error(`Refusing to replace a non-regular profile: ${file}`);
-  const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  const bytes = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+  const before = bytes.toString("utf8");
+  if (bytes.includes(0) || !Buffer.from(before, "utf8").equals(bytes)) throw new Error(`Profile is not saved as UTF-8; save it as UTF-8 and rerun: ${file}`);
   const newline = before.includes("\r\n") || shell === "powershell" ? "\r\n" : "\n";
   const mark = before.startsWith("\uFEFF") ? "\uFEFF" : "";
   const normalized = before.slice(mark.length).replaceAll("\r\n", "\n").replaceAll(`${end}\n\uFEFF`, `${end}\n`);
@@ -63,7 +66,9 @@ const edits = [...new Set(profiles)].map((file) => {
   if (!remove && /^\s*(?:function\s+(?:global:)?)?npm\s*(?:\(\s*\))?\s*\{/im.test(unmanaged)) {
     throw new Error(`An existing npm wrapper must be reviewed before installing the footer: ${file}`);
   }
-  const after = mark + (remove ? unmanaged : `${begin}\n${loader}\n${end}\n${unmanaged}`).replaceAll("\n", newline);
+  const block = `${begin}\n${loader}\n${end}\n`;
+  const leading = shell === "powershell" && /^\s*(?:using\s|param\s*\(|\[CmdletBinding)/im.test(unmanaged);
+  const after = mark + (remove ? unmanaged : leading ? `${unmanaged}${unmanaged.endsWith("\n") ? "" : "\n"}${block}` : `${block}${unmanaged}`).replaceAll("\n", newline);
   return { file, before, after };
 });
 
@@ -77,7 +82,7 @@ if (!remove) {
     try {
       fs.writeFileSync(temporary, source, { mode: 0o600, flag: "wx" });
       created = true;
-      fs.renameSync(temporary, footerPath);
+      replaceFileSync(temporary, footerPath);
     } finally {
       if (created) {
         try { fs.unlinkSync(temporary); }
@@ -101,7 +106,7 @@ for (const { file, before, after } of edits) {
   try {
     fs.writeFileSync(temporary, after, { mode: 0o600, flag: "wx" });
     temporaryCreated = true;
-    fs.renameSync(temporary, file);
+    replaceFileSync(temporary, file);
   } finally {
     if (temporaryCreated && fs.existsSync(temporary)) fs.unlinkSync(temporary);
   }

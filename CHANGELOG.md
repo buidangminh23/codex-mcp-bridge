@@ -10,10 +10,24 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Installing and updating work as before. If Windows blocks the program, or none is packaged for the processor, the bridge uses PowerShell as in earlier versions. Set `CODEX_BRIDGE_NATIVE=0` to always use PowerShell. macOS and Linux are unchanged.
 - The program runs from a private copy under `~/.codex/bridge-native`, so npm can replace the package while the bridge is running.
 
-## [2.9.3] - 2026-12-22
+### Added
+
+- `node scripts/install-background-relay.mjs --remove` removes the background service and the Antigravity `worker-relay` entry.
 
 ### Fixed
 
+- **Messages wrongly blocked for good:** a send or a new session that failed before anything left the bridge can now be retried with the same `requestId`. This covers a Desktop app that could not be opened, a relay that was reloading, and a message over the size limit. A send whose result is unknown is still never repeated.
+- **Codex app-server turns:** after `turn/start` times out, the bridge waits for the late answer before it starts another turn, so a prompt is not run twice. A thread is no longer reported busy for good.
+- **VS Code:** a Codex send that never returned a turn ID no longer blocks the conversation. Read the reply without `turnId` to get the first turn that finished after it.
+- **Moved installs:** setup accepts its own `worker-relay` entry after Node or the package moved to another folder. It stopped with `WORKER_MCP_COLLISION` before.
+- **First install with `npm install -g`:** when one part cannot be configured, setup reports it and npm keeps the package. npm used to delete it while Claude still pointed at it. `codex-bridge-setup` still exits with an error.
+- **Codex installed by npm on Windows:** the installers use the packaged `codex.exe` instead of failing on `codex.cmd`.
+- **npm footer:** PowerShell profiles that begin with `using` or `param` keep working. A profile that is not saved as UTF-8 is refused and left unchanged.
+- **Full access setup:** `approval_policy` written as a table or dotted key is replaced. It left a `config.toml` that Codex could not read.
+- **Background relay:** the service is moved cleanly on macOS and Linux, survives a failed `systemctl enable`, and works in Windows folders with accented names. `worker-relay list` works with many long results.
+- **Files locked by another Windows program:** settings, receipts and trust files are replaced with a few retries. A lock left by a process that ended is cleared.
+- **Updater:** it installs into the npm folder the bridge really runs from, and reports an install that did not change the version.
+- **`stop_codex_app_server` on Linux** finds `lsof` in `/usr/bin`, and says so when it is not installed.
 - **Replies after a cross-machine send:** sending work to a Claude session could remove the bridge's own reply address, so later replies did not arrive until a restart. Each connection now keeps its own address.
 - **Sessions stuck as busy:** if the receiving app restarted before its reply was read, the idle session refused every later handoff. It is released once the reply has stayed unreadable for two minutes. The original receipt stays.
 - **Background worker limit:** the relay stopped accepting work after 1,024 receipts, and could then fail to start. The oldest finished receipts are now removed.

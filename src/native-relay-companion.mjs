@@ -364,7 +364,8 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
     const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
     if (creation) {
       await assertAccount(accountContext);
-      creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded });
+      try { creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded }); }
+      catch (error) { process.stderr.write(`Could not persist the completed native creation receipt: ${error.code ?? "WRITE_FAILED"}\n`); }
     }
     return {
       ok: true,
@@ -374,7 +375,10 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       result: checked?.result ?? decoded,
     };
     } catch (error) {
-      if (creation) creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } });
+      if (creation) {
+        try { creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } }); }
+        catch (cause) { process.stderr.write(`Could not persist the failed native creation receipt: ${cause.code ?? "WRITE_FAILED"}\n`); }
+      }
       throw error;
     }
   } catch (err) {

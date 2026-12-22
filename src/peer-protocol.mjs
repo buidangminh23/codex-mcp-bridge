@@ -63,7 +63,7 @@ export function parseFrame(line) {
   const frame = JSON.parse(line);
   if (frame?.type !== "user" || typeof frame.message?.content !== "string") return null;
   const raw = frame?.message?.content ?? "";
-  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/);
+  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*)<\/cross-session-message>/);
   return {
     msgId: frame.msg_id ?? null,
     from: frame.from ?? null,
@@ -516,12 +516,12 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
 
 // Interruption closes reply observation, not execution. Never attach a later
 // user turn's answer to the original request or claim its side effects stopped.
-export function readTranscriptOutcome(sessionId, cwd, msgId) {
+export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } = {}) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file) return null;
   let lines;
   try { lines = fs.readFileSync(file, "utf8").split("\n"); }
-  catch { return null; }
+  catch (error) { if (strict) throw error; return null; }
   const entries = [];
   const roots = [];
   const ids = new Set();
@@ -809,7 +809,13 @@ export class PeerEndpoint {
     liveEndpoints.add(this);
     try { await this.#listen(); }
     catch (error) {
-      if (!this.started) liveEndpoints.delete(this);
+      if (!this.started) {
+        if (this.server?.listening) {
+          await this.#closeServer();
+          this.#removeRegistration();
+        }
+        liveEndpoints.delete(this);
+      }
       throw error;
     }
   }
@@ -1025,8 +1031,10 @@ export class PeerEndpoint {
       try { const stat = fs.statSync(file, { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
       catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
+      let outcome;
+      try { outcome = readTranscriptOutcome(sessionId, cwd, msgId, { strict: true }); }
+      catch { continue; }
       pending.transcriptStamp = stamp;
-      const outcome = readTranscriptOutcome(sessionId, cwd, msgId);
       if (outcome?.reply) this.#receiveMessage({ ...outcome.reply, fromSocket: pending.targetSocket });
       else if (outcome?.status === "interrupted") {
         this.deliveryReceipts.set(msgId, { ...outcome, fromSocket: pending.targetSocket, observedAt: Date.now() });

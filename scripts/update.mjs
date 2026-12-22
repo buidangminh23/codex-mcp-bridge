@@ -65,6 +65,10 @@ function execute(command, args, { onStderrLine, ...options }) {
   });
 }
 
+function realDirectory(directory) {
+  try { return fs.realpathSync.native(directory); } catch { return directory; }
+}
+
 function inside(directory, root) {
   const relative = path.relative(root, directory);
   return relative === "" || relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -241,10 +245,18 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   for (const other of discoverInstalls ? discoverInstalls({ env: childEnv, platform, exclude: [globalRoot, root] }) : []) {
     const before = packageVersion(other, true);
     if (!before || !newerVersion(version, before)) { otherInstalls.push({ root: other, version: before, updated: false }); continue; }
-    onProgress(`Updating the other bridge installation at ${other}.`);
+    const otherPrefix = installPrefix(other, platform);
     try {
-      await command([npm, "install", "--global", "--prefix", installPrefix(other, platform), `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
-      otherInstalls.push({ root: other, version: packageVersion(other, true), updated: true });
+      const target = fs.existsSync(path.join(otherPrefix, "package.json")) ? null
+        : (await command([npm, "root", "--global", "--prefix", otherPrefix], "installation", 30000)).trim();
+      if (!target || !path.isAbsolute(target) || path.relative(path.dirname(path.dirname(other)), realDirectory(target)) !== "") {
+        otherInstalls.push({ root: other, version: before, updated: false, code: "UPDATE_NOT_GLOBAL" });
+        continue;
+      }
+      onProgress(`Updating the other bridge installation at ${other}.`);
+      await command([npm, "install", "--global", "--prefix", otherPrefix, `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
+      const after = packageVersion(other, true);
+      otherInstalls.push({ root: other, version: after, updated: after === version, ...(after === version ? {} : { code: "UPDATE_VERSION_MISMATCH" }) });
     } catch (error) {
       otherInstalls.push({ root: other, version: before, updated: false, code: error.cause?.code ?? error.code });
     }

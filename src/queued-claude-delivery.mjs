@@ -6,6 +6,7 @@ import path from "node:path";
 import { accountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const SCHEMA_VERSION = 1;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -59,7 +60,7 @@ function writeAtomic(file, value) {
     } finally {
       fs.closeSync(handle);
     }
-    fs.renameSync(temp, file);
+    replaceFileSync(temp, file);
   } catch (error) {
     fs.rmSync(temp, { force: true });
     throw error;

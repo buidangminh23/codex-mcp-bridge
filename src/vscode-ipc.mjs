@@ -25,7 +25,10 @@ export class VSCodeIpc {
           if (!pending) continue;
           this.pending.delete(frame.requestId);
           clearTimeout(pending.timer);
-          if (frame.resultType !== "success") pending.reject(new Error(`IPC ${pending.method}: ${frame.error ?? "request failed"}`));
+          if (frame.resultType !== "success") {
+            const reason = String(frame.error ?? "request failed");
+            pending.reject(Object.assign(new Error(`IPC ${pending.method}: ${reason}`), { rejected: typeof frame.error === "string" && !/time[d-]?\s?-?out|disconnect|closed/i.test(reason) }));
+          }
           else if (pending.target && frame.handledByClientId !== pending.target) pending.reject(new Error("IPC owner changed"));
           else pending.resolve(frame);
         }

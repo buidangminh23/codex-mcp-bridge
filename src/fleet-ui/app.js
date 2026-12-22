@@ -1957,17 +1957,14 @@ async function forceRefresh() {
       if (error.status === 404) latest = await api("/api/state");
       else throw error;
     }
-    if (index === requestIndex) {
-      applyLatestState(latest);
-      void refreshActivity(false);
-      actionError = "";
-      showToast("Đã làm mới trạng thái cụm máy.");
-    }
+    if (index === requestIndex) applyLatestState(latest);
+    void refreshActivity(false);
+    actionError = "";
+    notice(el("page-error"), pollError || actionError);
+    showToast("Đã làm mới trạng thái cụm máy.");
   } catch (error) {
-    if (index === requestIndex) {
-      actionError = error.message;
-      notice(el("page-error"), pollError || actionError);
-    }
+    actionError = error.message;
+    notice(el("page-error"), pollError || actionError);
   } finally {
     refreshingNow = false;
     button.dataset.busy = "false";

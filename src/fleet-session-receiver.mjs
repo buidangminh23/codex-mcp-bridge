@@ -27,12 +27,21 @@ async function observe(record, native, store, check) {
         if (error.code === "ESRCH") store.update(record.id, "failed", { output: "The receiver exited before preparing a native delivery" });
       }
     }
-    return;
+    return record.state === "uncertain" ? "uncertain" : undefined;
   }
   const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, check }));
   check();
   publicResult(record.id, target, undefined, result);
   store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt });
+  return result.status;
+}
+
+async function observeIdle(record, native, store, check) {
+  let status;
+  try { status = await observe(record, native, store, check); }
+  catch { status = "uncertain"; }
+  if (status === "uncertain") store.releaseUnreadable(record.id);
+  else if (status) store.readable(record.id);
 }
 
 async function handleCreation(input, { cwd, sender, check, native, store, launch }) {
@@ -100,7 +109,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       const keys = idle.map(row => targetSlot(cwd, row));
       const previous = store.claimIdleChecks(keys).filter(record => record.route.cwd === cwd && record.route.repository === input.repository
         && idle.some(row => sameTarget(row, record.route.target)));
-      await Promise.allSettled(previous.map(record => observe(record, native, store, check)));
+      await Promise.allSettled(previous.map(record => observeIdle(record, native, store, check)));
       check();
       const occupied = store.occupied();
       const targets = idle.filter(row => !occupied.has(targetSlot(cwd, row)))

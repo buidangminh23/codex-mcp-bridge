@@ -110,11 +110,12 @@ function writeAtomically(filePath, contents) {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
-function writeIfChanged(filePath, contents, transform) {
+function writeIfChanged(filePath, contents, transform, { keepAccess = false } = {}) {
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  writeAtomically(filePath, next);
+  if (keepAccess && process.platform === "win32" && fs.existsSync(filePath)) fs.writeFileSync(filePath, next, "utf8");
+  else writeAtomically(filePath, next);
   return true;
 }
 
@@ -151,7 +152,7 @@ export function applyFullAccessPolicy(filePath = codexAccessPaths().policy) {
   if (next === previous && !needsReadAccess) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   return withUnlockedPolicy(filePath, () => {
-    const changed = writeIfChanged(filePath, previous, fullAccessPolicyContents);
+    const changed = writeIfChanged(filePath, previous, fullAccessPolicyContents, { keepAccess: true });
     if (process.platform !== "win32") {
       const mode = fs.statSync(filePath).mode;
       if ((mode & 0o444) !== 0o444) fs.chmodSync(filePath, mode | 0o444);

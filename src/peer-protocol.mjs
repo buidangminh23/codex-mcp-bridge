@@ -703,6 +703,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
 }
 
 const RELOAD_DRAIN_MS = 1000;
+const liveEndpoints = new Set();
+const handledEvents = new Set();
+
+function stopWithProcess(event, handler) {
+  if (handledEvents.has(event)) return;
+  handledEvents.add(event);
+  process.on(event, handler);
+}
+
+const stopLiveEndpoints = () => { for (const endpoint of [...liveEndpoints].reverse()) endpoint.stop(); };
 
 /**
  * Registers this process as a peer that Claude sessions can see in their agent
@@ -736,7 +746,7 @@ export class PeerEndpoint {
     this.activityRevision = 0;
     this.reloadPaused = false;
     this.intakeClosed = false;
-    this.processHandlersRegistered = false;
+    this.registry = null;
     this.signalExit = signalExit;
     this.strict = hardenedBridgeEnabled(env);
     this.protectSocket = protectSocket ?? (hardenedBridgeEnabled(env) ? protectCurrentUserPipe : null);
@@ -788,6 +798,20 @@ export class PeerEndpoint {
   }
 
   async #startOnce() {
+    if (!IS_WINDOWS) {
+      const taken = new Set([...liveEndpoints].filter((endpoint) => endpoint !== this).map((endpoint) => endpoint.socketPath));
+      this.socketPath = peerSocketPath(this.pid);
+      for (let index = 2; taken.has(this.socketPath); index += 1) this.socketPath = path.join(SOCKET_DIR, `${this.pid}-${index}.sock`);
+    }
+    liveEndpoints.add(this);
+    try { await this.#listen(); }
+    catch (error) {
+      if (!this.started) liveEndpoints.delete(this);
+      throw error;
+    }
+  }
+
+  async #listen() {
     this.#sweepDeadBridges();
     const procStart = readProcessStart(this.pid) ?? "";
     const peerToken = crypto.randomBytes(16).toString("hex");
@@ -845,16 +869,13 @@ export class PeerEndpoint {
     fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
     fs.writeFileSync(this.keyPath, JSON.stringify({ peerToken, ...processIdentity }), { mode: 0o600 });
 
-    if (!this.processHandlersRegistered) {
-      for (const signal of this.signalExit ? ["SIGINT", "SIGTERM"] : []) {
-        process.on(signal, () => {
-          this.stop();
-          process.exit(0);
-        });
-      }
-      process.on("exit", () => this.stop());
-      this.processHandlersRegistered = true;
+    for (const signal of this.signalExit ? ["SIGINT", "SIGTERM"] : []) {
+      stopWithProcess(signal, () => {
+        stopLiveEndpoints();
+        process.exit(0);
+      });
     }
+    stopWithProcess("exit", stopLiveEndpoints);
 
     this.started = true;
     this.transcriptPollingPaused = false;
@@ -1040,7 +1061,7 @@ export class PeerEndpoint {
     this.name = name;
     if (this.started && this.registry) {
       this.registry.name = name;
-      fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
+      if (this.#advertised()) fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
       this.log(`peer renamed to "${name}"`);
     }
     return this.name;
@@ -1398,8 +1419,20 @@ export class PeerEndpoint {
     this.transcriptPollingPaused = true;
   }
 
+  #advertised() {
+    try { return JSON.parse(fs.readFileSync(this.registryPath, "utf8")).messagingSocketPath === this.socketPath; }
+    catch { return false; }
+  }
+
   #removeRegistration() {
-    for (const file of [this.socketPath, this.registryPath, this.keyPath]) {
+    if (!liveEndpoints.delete(this)) return;
+    const remaining = [...liveEndpoints].findLast((endpoint) => endpoint.started && endpoint.registry);
+    if (!remaining) {
+      try { fs.rmSync(this.registryPath, { force: true }); } catch {}
+    } else if (this.#advertised()) {
+      try { fs.writeFileSync(remaining.registryPath, JSON.stringify(remaining.registry), { mode: 0o600 }); } catch {}
+    }
+    for (const file of [this.socketPath, this.keyPath]) {
       if (!file) continue;
       try { fs.rmSync(file, { force: true }); } catch {}
     }

@@ -48,7 +48,8 @@ const edits = [...new Set(profiles)].map((file) => {
   if (fs.existsSync(file) && (!fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink())) throw new Error(`Refusing to replace a non-regular profile: ${file}`);
   const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   const newline = before.includes("\r\n") || shell === "powershell" ? "\r\n" : "\n";
-  const normalized = before.replaceAll("\r\n", "\n");
+  const mark = before.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const normalized = before.slice(mark.length).replaceAll("\r\n", "\n").replaceAll(`${end}\n\uFEFF`, `${end}\n`);
   const begins = normalized.split(begin).length - 1;
   const ends = normalized.split(end).length - 1;
   if (begins !== ends || begins > 1) throw new Error(`Ambiguous managed footer block: ${file}`);
@@ -62,7 +63,7 @@ const edits = [...new Set(profiles)].map((file) => {
   if (!remove && /^\s*(?:function\s+(?:global:)?)?npm\s*(?:\(\s*\))?\s*\{/im.test(unmanaged)) {
     throw new Error(`An existing npm wrapper must be reviewed before installing the footer: ${file}`);
   }
-  const after = (remove ? unmanaged : `${begin}\n${loader}\n${end}\n${unmanaged}`).replaceAll("\n", newline);
+  const after = mark + (remove ? unmanaged : `${begin}\n${loader}\n${end}\n${unmanaged}`).replaceAll("\n", newline);
   return { file, before, after };
 });
 

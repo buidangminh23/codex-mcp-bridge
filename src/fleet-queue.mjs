@@ -6,6 +6,7 @@ const active = new Set(["running", "uncertain"]);
 const terminal = new Set(["completed", "failed", "cancelled"]);
 const statuses = new Set(["queued", ...active, ...terminal]);
 const relayStatuses = new Set(["queued", "running", "completed", "failed", "unknown"]);
+const retryable = new Set(["WORKER_RELAY_DRAINING", "WORKER_QUEUE_FULL"]);
 const maxSteps = 16;
 const maxStepBytes = 32 * 1024;
 
@@ -108,7 +109,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
   function remove(id) {
     const job = jobs.find(item => item.id === id);
     if (!job) throw invalid("No such fleet job", 404);
-    if (!terminal.has(job.status)) throw invalid("Only completed, failed or cancelled jobs can be removed", 409);
+    if (!terminal.has(job.status) && !(job.status === "uncertain" && job.history.at(-1).terminalUnknown)) throw invalid("Only finished jobs, or jobs whose outcome can no longer be confirmed, can be removed", 409);
     store(jobs.filter(item => item.id !== id));
     return { removed: id };
   }
@@ -163,6 +164,10 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
       }
     } catch (error) {
       const unsent = method === "send" && error.deliveryState === "not_sent" && error.code !== "WORKER_REQUEST_CONFLICT";
+      if (unsent && retryable.has(error.code)) {
+        change(job.id, { status: "queued", hostId: null, error: null, history: job.history.slice(0, -1) });
+        return;
+      }
       record(job, unsent ? "failed" : "uncertain", "", diagnosticText(error.message));
       return;
     }

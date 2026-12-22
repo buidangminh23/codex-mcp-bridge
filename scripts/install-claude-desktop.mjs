@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
-import { IS_WINDOWS, PLATFORM_LABEL, claudeDesktopConfigPath, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { IS_WINDOWS, PLATFORM_LABEL, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { activeClaudeDesktopConfigPath } from "../src/desktop-account-context.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
@@ -15,7 +16,7 @@ import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstall
 exitForVersionRequest(import.meta.url);
 
 const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? claudeDesktopConfigPath());
+const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? activeClaudeDesktopConfigPath());
 const entryOption = process.argv.indexOf("--entry-name");
 const requestedEntryName = entryOption < 0 ? undefined : process.argv[entryOption + 1];
 if (entryOption >= 0 && !["codex-bridge", "codex-bridge-desktop"].includes(requestedEntryName)) throw new Error("--entry-name must be codex-bridge or codex-bridge-desktop");

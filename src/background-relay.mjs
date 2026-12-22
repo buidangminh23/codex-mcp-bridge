@@ -47,7 +47,6 @@ export class BackgroundRelay {
 
   async initialize() {
     const files = fs.readdirSync(this.config.paths.jobs).filter(name => RELAY_UUID.test(name.replace(/\.json$/, "")) && name.endsWith(".json"));
-    if (files.length > this.maxRecords) throw relayFailure("WORKER_STORAGE_LIMIT", "Too many stored worker receipts; inspect and archive completed receipts before starting more work");
     assertPrivateRelayFiles(files.map(file => path.join(this.config.paths.jobs, file)));
     for (const file of files) {
       let job;
@@ -75,8 +74,22 @@ export class BackgroundRelay {
       }
       this.jobs.set(job.requestId, job);
     }
+    this.prune();
     void this.refreshHealth();
     this.schedule();
+  }
+
+  prune() {
+    if (this.jobs.size < this.maxRecords) return;
+    const unfinished = new Set([...this.jobs.values()].filter(job => !terminal.has(job.status)).map(job => job.rootId));
+    const removable = [...this.jobs.values()].filter(job => terminal.has(job.status) && !unfinished.has(job.rootId))
+      .sort((left, right) => Number(left.status === "unknown") - Number(right.status === "unknown") || left.updatedAt.localeCompare(right.updatedAt));
+    const target = Math.floor(this.maxRecords * 0.9);
+    for (const job of removable) {
+      if (this.jobs.size <= target) break;
+      fs.rmSync(path.join(this.config.paths.jobs, `${job.requestId}.json`), { force: true });
+      this.jobs.delete(job.requestId);
+    }
   }
 
   authenticate(request) {
@@ -192,6 +205,7 @@ export class BackgroundRelay {
     if (parent && (this.active.size >= this.maxConcurrent || [...this.active.values()].filter(item => item.agent === params.agent).length >= 2)) {
       throw relayFailure("WORKER_DELEGATION_CAPACITY", "The requested worker has no free execution slot. Finish or inspect existing delegated tasks before retrying this unsent request; it was not queued behind waiting parent workers.");
     }
+    this.prune();
     if (this.jobs.size >= this.maxRecords || [...this.jobs.values()].filter(job => job.status === "queued").length >= this.maxQueued) throw relayFailure("WORKER_QUEUE_FULL", "The background relay queue or receipt store is full");
     const job = { schemaVersion: 1, requestId: params.requestId, workerId: randomUUID(), logicalSessionId: randomUUID(),
       rootId: parent?.rootId ?? params.requestId, parentRequestId: parent?.requestId ?? null, depth,

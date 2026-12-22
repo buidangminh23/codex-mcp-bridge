@@ -18,6 +18,20 @@ function withHome(check) {
 }
 
 describe("npm footer shell setup", () => {
+  it("keeps a byte order mark at the start of the profile and repairs a misplaced one", () => withHome((directory, run) => {
+    const profile = path.join(directory, "profile.ps1");
+    fs.writeFileSync(profile, "\uFEFFImport-Module Example\r\n");
+    const install = () => run("--shell", "powershell", "--profile", profile);
+    assert.equal(install().status, 0);
+    const installed = fs.readFileSync(profile, "utf8");
+    assert.ok(installed.startsWith("\uFEFF# codex-mcp-bridge npm footer: begin\r\n"));
+    assert.equal(installed.split("\uFEFF").length, 2);
+    const damaged = `${installed.slice(1).replace("Import-Module", "\uFEFFImport-Module")}`;
+    fs.writeFileSync(profile, damaged);
+    assert.equal(install().status, 0);
+    assert.equal(fs.readFileSync(profile, "utf8").includes("\uFEFF"), false);
+  }));
+
   it("preserves profiles, loads before early returns, and is idempotent", () => withHome((directory, run) => {
     const profile = path.join(directory, ".zshrc");
     const original = 'if [[ ! -t 1 ]]; then return; fi\nexport EXAMPLE=value\n';

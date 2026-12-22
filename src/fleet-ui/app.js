@@ -1290,7 +1290,7 @@ function renderDetail(job) {
   cloneBtn.disabled = !online || state.hosts.length === 0;
 
   const deleteBtn = el("delete-job");
-  deleteBtn.hidden = !terminalStatuses.has(job.status);
+  deleteBtn.hidden = !terminalStatuses.has(job.status) && !(job.status === "uncertain" && job.history.at(-1)?.terminalUnknown);
   deleteBtn.disabled = changing || !online;
 
   const progressWrap = el("step-progress-wrap");

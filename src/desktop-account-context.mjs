@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { claudeDesktopConfigPath } from "./platform.mjs";
 
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PACKAGE_NAME = /^Claude_[a-z0-9._-]+$/i;
@@ -120,6 +121,10 @@ export function resolveClaudeDesktopConfigRoot({ platform = process.platform, en
     return roots.find((root) => root.toLowerCase() !== ordinary.toLowerCase());
   }
   throw Object.assign(new Error("Multiple Claude Desktop data roots exist. Set CLAUDE_DESKTOP_USER_DATA to the application's active data directory, then rerun setup."), { code: "CLAUDE_DESKTOP_DATA_ROOT_AMBIGUOUS" });
+}
+
+export function activeClaudeDesktopConfigPath() {
+  return process.platform === "win32" ? path.join(resolveClaudeDesktopConfigRoot(), "claude_desktop_config.json") : claudeDesktopConfigPath();
 }
 
 function readConfig(root) {

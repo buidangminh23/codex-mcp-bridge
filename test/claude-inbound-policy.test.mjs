@@ -68,3 +68,22 @@ it("ignores unreadable files and a relative or missing project directory", () =>
   assert.deepEqual(readClaudeInboundPolicy("relative/dir", { home: f.home, managedFile: f.managedFile }), { value: "accept", source: "user" });
   assert.deepEqual(readClaudeInboundPolicy(undefined, { home: f.home, managedFile: f.managedFile }), { value: "accept", source: "user" });
 });
+
+it("reads settings saved with a byte order mark", () => {
+  const f = fixture();
+  f.write(f.user, { crossSessionInbound: "accept" });
+  f.write(f.project, `\uFEFF${JSON.stringify({ crossSessionInbound: "refuse" })}`);
+  assert.deepEqual(f.read(), { value: "refuse", source: "project" });
+});
+
+it("lets the last managed drop-in override the managed file", () => {
+  const f = fixture();
+  f.write(f.user, { crossSessionInbound: "accept" });
+  f.write(f.managedFile, { crossSessionInbound: "accept" });
+  const directory = path.join(f.home, "managed-settings.d");
+  fs.mkdirSync(directory);
+  f.write(path.join(directory, "10-team.json"), { crossSessionInbound: "hold" });
+  f.write(path.join(directory, "20-security.json"), { crossSessionInbound: "refuse" });
+  f.write(path.join(directory, "30-other.json"), { permissions: {} });
+  assert.deepEqual(f.read(), { value: "refuse", source: "managed" });
+});

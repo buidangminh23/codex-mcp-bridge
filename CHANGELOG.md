@@ -2,6 +2,21 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.9.3] - 2026-12-22
+
+### Fixed
+
+- **Replies after a cross-machine send:** sending work to a Claude session could remove the bridge's own reply address, so later replies did not arrive until a restart. Each connection now keeps its own address.
+- **Sessions stuck as busy:** if the receiving app restarted before its reply was read, the idle session refused every later handoff. It is released once the reply has stayed unreadable for two minutes. The original receipt stays.
+- **Background worker limit:** the relay stopped accepting work after 1,024 receipts, and could then fail to start. The oldest finished receipts are now removed.
+- **Creation refused before sending:** if the bridge stopped a new Codex task before sending it, the same `requestId` can continue. It was recorded as possibly created and blocked for good.
+- **Fleet dashboard:** a step refused because the other computer is updating or its queue is full is tried again. A job whose result can no longer be confirmed can be deleted.
+- **Settings:** the inbound policy reads Claude's managed settings from `C:\Program Files\ClaudeCode` and `managed-settings.d`, and accepts files saved with a BOM.
+- **Installers:** they find the configuration of a Microsoft Store Claude Desktop. The npm footer no longer moves a BOM into the middle of a PowerShell profile, and repairs one it moved before. The Git Bash footer can verify the installed version.
+- **Self-update:** a failed file check no longer stops the MCP server. Windows retries when another program briefly locks the new files. A postponed update is checked every 5 seconds instead of every second.
+- The saved startup handshake is used again with clients that request a newer MCP version.
+- A VS Code connection that never answers is closed. Updating an existing managed Codex policy on Windows keeps its access rules.
+
 ## [2.9.2] - 2026-12-22
 
 ### Fixed

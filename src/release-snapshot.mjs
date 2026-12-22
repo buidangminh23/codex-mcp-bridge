@@ -544,6 +544,16 @@ function cloneRelease(entries, temporary, cache) {
   }
 }
 
+function renamePrepared(from, to) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return fs.renameSync(from, to); }
+    catch (error) {
+      if (process.platform !== "win32" || attempt === 6 || !["EPERM", "EBUSY", "EACCES"].includes(error.code) || fs.existsSync(to)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+    }
+  }
+}
+
 export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision = sourceRevision(root), lease = false } = {}) {
   root = fs.realpathSync.native(root);
   if (fs.existsSync(cache) && fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
@@ -592,7 +602,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
         throw new Error("The installation changed while its immutable runtime was being prepared");
       }
       try {
-        fs.renameSync(temporary, target);
+        renamePrepared(temporary, target);
         metadata.relocate(temporary, target);
       }
       catch (error) {

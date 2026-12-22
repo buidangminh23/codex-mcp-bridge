@@ -142,6 +142,8 @@ function relayUnreachable(error) {
 }
 
 export class DesktopTaskDelivery {
+  #unsent = new WeakSet();
+
   constructor({ relay = new NativeDesktopRelay({ socketPath: desktopTaskSocketPath(), accountSocketPath: accountRelaySocketPath() }), security, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now, receipts = new DesktopTaskReceipts(), beforeRequest, accountContext, senderContext, captureResponse = captureCodexRolloutWatermark, readResponse = readCodexNativeTurnResponse, inspectResponse = inspectCodexNativeTurn, resolveResponse = readResponse === readCodexNativeTurnResponse ? resolveCodexNativeDispatchResponse : null, wakeRelay = null, openProject = null } = {}) {
     this.relay = relay;
     this.security = security;
@@ -183,7 +185,16 @@ export class DesktopTaskDelivery {
     return inspected.projectScope;
   }
 
-  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope, beforeWrite, ackTimeoutMs } = {}) {
+  async request(operation, args, options = {}) {
+    let relayed = false;
+    try { return await this.#request(operation, args, options, (value) => { relayed = value; }); }
+    catch (error) {
+      if (!relayed) this.#unsent.add(error);
+      throw error;
+    }
+  }
+
+  async #request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope, beforeWrite, ackTimeoutMs }, onRelay) {
     try {
       await this.beforeRequest?.({ operation, args });
       if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
@@ -193,6 +204,7 @@ export class DesktopTaskDelivery {
       const send = () => {
         const remaining = deadline === undefined ? undefined : deadline - this.now();
         if (remaining !== undefined && remaining <= 0) throw Object.assign(new Error("The bridge's response deadline has elapsed; this operation was not sent"), { code: "DESKTOP_RESPONSE_DEADLINE" });
+        onRelay(true);
         return this.relay.requestDesktop(operation, args, {
           ...(remaining === undefined ? {} : { timeoutMs: remaining }),
           ...(ackTimeoutMs === undefined ? {} : { ackTimeoutMs }),
@@ -203,6 +215,7 @@ export class DesktopTaskDelivery {
             beforeWrite();
           } } : {}),
           ...(this.beforeRequest || projectScope || scopeBinding ? { beforeSend: async () => {
+            onRelay(false);
             await this.beforeRequest?.({ operation, args, phase: "write" });
             if (projectScope) {
               recheckProjectScope(projectScope);
@@ -210,6 +223,7 @@ export class DesktopTaskDelivery {
             }
             await this.beforeRequest?.({ operation, args, phase: "dispatch" });
             if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
+            onRelay(true);
           } } : {}),
           ...(accountContext ? { accountContext } : {}),
           ...(creationReceiptId ? { creationReceiptId } : {}),
@@ -497,7 +511,7 @@ export class DesktopTaskDelivery {
       } catch (err) {
         const cause = err.cause ?? err;
         if (!writeStarted && !creationConfirmed && !threadId && identity.requestId && accountContext &&
-            cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false) {
+            (this.#unsent.has(err) || cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false)) {
           const unsent = { ...receipt, state: "not_sent" };
           delete unsent.deliveryId;
           await this.receipts.write(identity.key, unsent);

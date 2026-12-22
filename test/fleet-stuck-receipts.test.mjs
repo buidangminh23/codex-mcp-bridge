@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { it } from "node:test";
+
+import { createFleetQueue } from "../src/fleet-queue.mjs";
+import { relayFailure } from "../src/background-relay-config.mjs";
+import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
+import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
+import { VSCodeIpc } from "../src/vscode-ipc.mjs";
+
+const fingerprint = "a".repeat(64);
+
+function receiver(t, readSessionReply) {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-stuck-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const directory = path.join(cwd, "receipts");
+  const row = { agent: "claude", id: randomUUID(), accountFingerprint: fingerprint, taskId: "local_x", scopeFingerprint: "b".repeat(64), status: "idle", title: "t" };
+  const adapters = {
+    listSessionTargets: async () => ({ sessions: [row] }),
+    dispatchSession: async ({ onPrepared }) => { const receipt = { msgId: randomUUID() }; await onPrepared(receipt); return { status: "running", adapterReceipt: receipt }; },
+    readSessionReply,
+  };
+  const options = { authorize: (value) => value, identify: () => "repo", capture: () => ({}), recheck() {}, adapters, receipts: () => new SessionReceipts("receiver", directory), env: {} };
+  const sender = { agent: "codex", id: randomUUID(), host: "source", account: fingerprint, cwd, mode: "bypass" };
+  const request = (input) => handleFleetSessionRequest({ version: 1, nonce: randomUUID(), cwd, repository: "repo", sender, ...input }, options);
+  const { status, title, ...target } = row;
+  const age = (milliseconds) => {
+    const store = new SessionReceipts("receiver", directory);
+    try { store.db.prepare("UPDATE recovery SET checked=checked-?").run(milliseconds); store.db.prepare("UPDATE unreadable SET since=since-?").run(milliseconds); }
+    finally { store.close(); }
+  };
+  return { age, inspect: async () => (await request({ action: "inspect", includeFreeBytes: false })).targets.length,
+    send: (requestId = randomUUID()) => request({ action: "send", target, requestId, prompt: "hello" }),
+    read: (requestId) => request({ action: "read", target, requestId }) };
+}
+
+for (const [name, reply] of [["throws", async () => { throw new Error("The receiving process changed"); }], ["is uncertain", async () => ({ status: "uncertain" })]]) {
+  it(`frees an idle session once its earlier reply stays unreadable (${name})`, async (t) => {
+    const f = receiver(t, reply);
+    const first = randomUUID();
+    assert.equal((await f.send(first)).status, "running");
+    assert.equal(await f.inspect(), 0);
+    f.age(60000);
+    assert.equal(await f.inspect(), 0);
+    f.age(120000);
+    assert.equal(await f.inspect(), 1);
+    assert.equal((await f.send()).status, "running");
+    assert.notEqual((await f.read(first).catch(() => ({ status: "unreadable" }))).status, "failed");
+  });
+}
+
+it("keeps a session reserved while its reply is still readable", async (t) => {
+  const f = receiver(t, async ({ receipt }) => ({ status: "running", adapterReceipt: receipt }));
+  await f.send();
+  for (let index = 0; index < 3; index += 1) { assert.equal(await f.inspect(), 0); f.age(600000); }
+});
+
+function queue(send, read) {
+  let saved = null;
+  const client = { probe: async () => ({ hostname: "h", platform: "linux", freeBytes: 5e9, totalBytes: 8e9, agents: ["codex"], revision: null, clean: null }), send, read };
+  const instance = createFleetQueue({ hosts: [{ id: "local", cwd: "/p" }], client, load: () => saved, save: (state) => { saved = structuredClone(state); } });
+  const { id } = instance.submit({ title: "t", agent: "codex", steps: ["a"] });
+  return { instance, id, reload: () => createFleetQueue({ hosts: [{ id: "local", cwd: "/p" }], client, load: () => saved, save() {} }) };
+}
+
+it("retries a fleet step that a draining relay did not accept", async () => {
+  let sends = 0;
+  const f = queue(async (_host, job) => {
+    if (++sends === 1) throw relayFailure("WORKER_RELAY_DRAINING", "Updating", "not_sent");
+    return { requestId: job.id, agent: "codex", status: "completed", output: "ok" };
+  });
+  await f.instance.tick();
+  assert.equal(f.instance.snapshot().jobs[0].status, "queued");
+  assert.equal(f.reload().snapshot().jobs[0].status, "queued");
+  await f.instance.tick();
+  assert.equal(f.instance.snapshot().jobs[0].status, "completed");
+  assert.equal(sends, 2);
+});
+
+it("lets an unconfirmable fleet job be dismissed without resending it", async () => {
+  let sends = 0;
+  const f = queue(async (_host, job) => { sends += 1; return { requestId: job.id, agent: "codex", status: "unknown", output: "" }; });
+  await f.instance.tick();
+  assert.equal(f.instance.snapshot().jobs[0].status, "uncertain");
+  assert.equal(f.instance.prune().removed, 0);
+  f.instance.remove(f.id);
+  await f.instance.tick();
+  assert.equal(f.instance.snapshot().jobs.length, 0);
+  assert.equal(sends, 1);
+});
+
+it("closes the VS Code connection when it never answers", async () => {
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\bridge-vscode-${randomUUID()}` : path.join(os.tmpdir(), `bridge-${randomUUID().slice(0, 8)}.sock`);
+  const server = net.createServer((socket) => socket.on("error", () => {}).resume());
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  try {
+    const ipc = new VSCodeIpc({ socketPath, timeoutMs: 50 });
+    await assert.rejects(ipc.connect(), /timed out/);
+    assert.equal(ipc.socket.destroyed, true);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+});

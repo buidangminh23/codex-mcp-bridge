@@ -33,10 +33,15 @@ export class VSCodeIpc {
     });
     this.socket.on("error", (error) => this.close(error));
     this.socket.on("close", () => this.close(new Error("IPC connection closed")));
-    const response = await this.request("initialize", { clientType: "codex-mcp-bridge" }, 0);
-    if (typeof response.result?.clientId !== "string") throw new Error("IPC initialization omitted client identity");
-    this.clientId = response.result.clientId;
-    return this;
+    try {
+      const response = await this.request("initialize", { clientType: "codex-mcp-bridge" }, 0);
+      if (typeof response.result?.clientId !== "string") throw new Error("IPC initialization omitted client identity");
+      this.clientId = response.result.clientId;
+      return this;
+    } catch (error) {
+      this.close(error);
+      throw error;
+    }
   }
 
   request(method, params, version = 1, target) {

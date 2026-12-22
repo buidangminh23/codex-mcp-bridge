@@ -15,6 +15,7 @@ import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
+import { MAX_PROMPT_BYTES } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
@@ -53,7 +54,7 @@ function messageFor(input) {
   const { sender, requestId, prompt } = input;
   if (!agents.includes(sender?.agent) || !uuid.test(sender.id) || !/^[a-zA-Z0-9_.-]{1,255}$/.test(sender.host)
       || !fingerprint.test(sender.account) || !["bypass", "prompting"].includes(sender.mode) || !uuid.test(requestId)
-      || typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 65536 || prompt.includes("\0")) throw unavailable("Invalid fleet session handoff");
+      || typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES || prompt.includes("\0")) throw unavailable("Invalid fleet session handoff");
   return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n" + prompt;
 }
 
@@ -134,18 +135,24 @@ function codexAdapter(cwd, deps, check) {
     const probe = () => call("get_creation_receipt", { receiptId, requestHash: creationRequestHash(args) });
     let receipt = await probe();
     let failure;
+    let probeFailure;
+    const reprobe = async () => {
+      try { receipt = await probe(); probeFailure = undefined; }
+      catch (error) { probeFailure = error; }
+    };
+    const deadline = deps.now() + 90000;
     if (receipt.result?.status === "missing") {
       try { await call("create_thread", args, guard, { creationReceiptId: receiptId, timeoutMs: 40000 }); }
       catch (error) { failure = error; }
-      receipt = await probe();
-      if (receipt.result?.status === "missing" && failure?.sent === false) throw failure;
+      await reprobe();
+      if (!probeFailure && receipt.result?.status === "missing" && failure?.sent === false) throw failure;
     }
     const unconfirmed = reason => Object.assign(new Error("Codex Desktop did not confirm the new task: " + reason), { deliveryState: "unknown" });
-    const deadline = deps.now() + 90000;
-    while (["missing", "pending"].includes(receipt.result?.status) && deps.now() < deadline) {
+    while ((probeFailure || ["missing", "pending"].includes(receipt.result?.status)) && deps.now() < deadline) {
       await deps.pause(1000);
-      receipt = await probe();
+      await reprobe();
     }
+    if (probeFailure) throw unconfirmed(probeFailure.message);
     const created = receipt.result?.status === "completed" ? receipt.result.result : null;
     if (!uuid.test(created?.threadId) || created.hostId !== "local" || created.status === "outcome-unknown"
         || created.firstTurn && created.firstTurn.status !== "accepted") throw unconfirmed(receipt.result?.error?.message ?? failure?.message ?? "unknown outcome");

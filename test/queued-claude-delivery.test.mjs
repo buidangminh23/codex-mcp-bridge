@@ -333,6 +333,19 @@ test("a retried text after dispatch stays deduped; a refused one can be queued a
   assert.equal(state.sends.length, 1);
 });
 
+test("the same text can be queued again an hour after it was delivered", async (t) => {
+  const { store, drain, enqueue } = harness(t);
+  const first = enqueue("continue").entry;
+  await drain.tick();
+  const file = path.join(store.root, `${first.id}.json`);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(enqueue("continue").entry.id, first.id);
+  fs.writeFileSync(file, JSON.stringify({ ...saved, updatedAt: saved.updatedAt - 3600001 }));
+  const second = enqueue("continue");
+  assert.equal(second.duplicate, false);
+  assert.notEqual(second.entry.id, first.id);
+});
+
 test("a symlinked queue root is ignored", { skip: process.platform === "win32" }, (t) => {
   const { store, enqueue, root } = harness(t);
   enqueue();

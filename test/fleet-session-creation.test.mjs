@@ -28,6 +28,7 @@ function fixture(t) {
       if (op === "list_threads") result = { pinnedThreads: [], threads: state.native ? [thread()] : [] };
       if (op === "read_thread") result = { thread: thread(), turns: [{ id: turnId }] };
       if (op === "get_creation_receipt") {
+        if (state.creations.length && state.probeFailures-- > 0) throw new Error("relay probe timeout");
         if (state.native) assert.equal(args.requestHash, creationRequestHash(state.creations[0].args));
         result = state.native ?? { status: "missing" };
       }
@@ -93,6 +94,17 @@ test("Codex creation refuses a restricted sender and leaves an unconfirmed creat
   state.native = { status: "failed", error: { message: "native failure" } };
   const request = input("codex");
   await assert.rejects(createWithFailure(api, state, request), error => error.deliveryState === "unknown" && /native failure/.test(error.message));
+});
+
+test("a failed receipt check after dispatch never reports the task as undelivered", async t => {
+  const recovered = fixture(t);
+  recovered.state.probeFailures = 2;
+  assert.equal((await recovered.api.createSession(recovered.input("codex"))).status, "running");
+  assert.equal(recovered.state.creations.length, 1);
+  const lost = fixture(t);
+  lost.state.probeFailures = Infinity;
+  await assert.rejects(lost.api.createSession(lost.input("codex")), error => error.deliveryState === "unknown" && /probe timeout/.test(error.message));
+  assert.equal(lost.state.creations.length, 1);
 });
 
 async function createWithFailure(api, state, request) {

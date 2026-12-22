@@ -10,7 +10,7 @@ import { isMainModule, stableInstallPath } from "./install-paths.mjs";
 import { CLIENT_CLOSE_DRAIN_MS, CLIENT_CLOSE_STOP_MS } from "./reload-control.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
-import { isManagedInstall, readCurrentInstall } from "./current-install.mjs";
+import { currentInstallFile, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
@@ -35,6 +35,15 @@ export function supervisorInterval(value, fallback) {
   if (parsed < 100) return 100;
   if (parsed > 2147483647) return 2147483647;
   return parsed;
+}
+
+export function installationMarker(files, ...roots) {
+  const watched = [...files, ...new Set(roots.filter(Boolean))].flatMap((entry, index) => index < files.length ? [entry]
+    : ["package.json", "package-lock.json", "src", path.join("node_modules", ".package-lock.json")].map((name) => path.join(entry, name)));
+  return watched.map((file) => {
+    const info = fs.statSync(file, { throwIfNoEntry: false });
+    return info ? `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : "-";
+  }).join("|");
 }
 
 export function clientToolListState(connected, current, relisted) {
@@ -138,11 +147,13 @@ class Worker {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.controlPending.delete(id); reject(new Error(`Worker ${action} timed out`)); }, timeout);
       this.controlPending.set(id, { resolve, reject, timer });
-      this.process.send({ type: "bridge:control", id, action, data }, (error) => {
-        if (!error) return;
-        const pending = this.controlPending.get(id);
-        if (pending) { clearTimeout(timer); this.controlPending.delete(id); reject(error); }
-      });
+      const refuse = (error) => {
+        if (!error || !this.controlPending.delete(id)) return;
+        clearTimeout(timer);
+        reject(error);
+      };
+      try { this.process.send({ type: "bridge:control", id, action, data }, refuse); }
+      catch (error) { refuse(error); }
     });
   }
 
@@ -208,6 +219,7 @@ export async function runSupervisor(entry, options = {}) {
     if (pipe) env.CODEX_APP_TOOLS_PIPE_PATH = pipe;
   }
   const pollMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_POLL_MS, 1000);
+  const inspectMs = Math.max(pollMs, supervisorInterval(env.CODEX_BRIDGE_RELOAD_INSPECT_MS, env.CODEX_BRIDGE_RELOAD_POLL_MS === undefined ? 30000 : pollMs));
   const settleMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_SETTLE_MS, 1500);
   const pruneDelayMs = supervisorInterval(env.CODEX_BRIDGE_RUNTIME_PRUNE_DELAY_MS, 60000);
   let active;
@@ -223,6 +235,8 @@ export async function runSupervisor(entry, options = {}) {
   let observedRouting = null;
   let observedAt = 0;
   let retryAt = 0;
+  let inspectAt = 0;
+  let marker = null;
   let reason = null;
   let reloads = 0;
   let recoveries = 0;
@@ -397,6 +411,11 @@ export async function runSupervisor(entry, options = {}) {
       }
       return;
     }
+    const installed = installationMarker(followInstall ? [currentInstallFile(env)] : [], installRoot, active.release.sourceRoot);
+    const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
+    if (settled && installed === marker && Date.now() < inspectAt) return;
+    marker = installed;
+    inspectAt = Date.now() + inspectMs;
     let source;
     let revision;
     let routing;

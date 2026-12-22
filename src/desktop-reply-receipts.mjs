@@ -8,6 +8,9 @@ import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LIMIT = 256 * 1024;
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const PENDING_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
 function owner(context) {
@@ -23,6 +26,7 @@ function owner(context) {
 // still passes the normal live sender, account, workspace and rollout checks.
 export class DesktopReplyReceipts {
   #boundary;
+  #prunedAt = 0;
   constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-reply-receipts") } = {}) {
     this.directory = path.resolve(directory);
   }
@@ -48,10 +52,32 @@ export class DesktopReplyReceipts {
     // returned after rename; a crash cannot expose a partially written binding.
     const temporary = `${file}.pending`;
     const fd = fs.openSync(temporary, "wx", 0o600);
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    fs.renameSync(temporary, file);
+    try {
+      try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+      fs.renameSync(temporary, file);
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      throw error;
+    }
+    this.prune();
     return id;
+  }
+
+  prune(now = Date.now()) {
+    if (now - this.#prunedAt < PRUNE_INTERVAL_MS) return;
+    this.#prunedAt = now;
+    let names;
+    try { names = fs.readdirSync(this.directory); } catch { return; }
+    for (const name of names) {
+      const pending = name.endsWith(".pending");
+      if (!pending && !(name.endsWith(".json") && ID.test(name.slice(0, -5)))) continue;
+      const file = path.join(this.directory, name);
+      try {
+        const info = fs.lstatSync(file);
+        if (info.isFile() && now - info.mtimeMs > (pending ? PENDING_RETENTION_MS : RETENTION_MS)) fs.unlinkSync(file);
+      } catch {}
+    }
   }
 
   acknowledge(id, delivered, context) {

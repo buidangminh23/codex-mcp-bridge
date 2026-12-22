@@ -124,7 +124,7 @@ Continue unfinished work in its original conversation. If delivery times out or 
 codex-sites-connector --pair --site https://codex-mcp-bridge.buidangminh23.chatgpt.site --roots "/absolute/project/path"
 ```
 
-On Windows use `codex-sites-connector.cmd` and a Windows project path. Open the printed pairing URL and select **Connect this computer**. Keep Codex Desktop and the connector running.
+On Windows use `codex-sites-connector.cmd` and a Windows project path. Open the printed pairing URL, enter the confirmation code from the connector if the page asks for it, and select **Connect this computer**. Never open a pairing link that someone else sent you. Keep Codex Desktop and the connector running.
 
 The hosted service stores account/connector identifiers, prompts, and returned results; its operator, Bui Dang Minh, can access these records. Disconnecting revokes access but does not erase history or stop dispatched tasks. Request deletion through [support](https://github.com/buidangminh23/codex-mcp-bridge/issues) without posting private content publicly. Availability follows [OpenAI's Sites access rules](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites).
 

@@ -136,10 +136,14 @@ export class DesktopReceiptStore {
       }
       throw err;
     }
+    let failure = null;
     try {
       await handle.writeFile(token, "utf8");
       await handle.sync();
       return await callback();
+    } catch (error) {
+      failure = { error };
+      throw error;
     } finally {
       try {
         const owned = await handle.stat({ bigint: true });
@@ -150,9 +154,34 @@ export class DesktopReceiptStore {
           throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock");
         }
         await fs.unlink(file);
+      } catch (error) {
+        if (!failure) throw error;
       } finally {
         await handle.close();
       }
+    }
+  }
+
+  async releaseStaleLock(key, maxAgeMs) {
+    assertKey(key);
+    if (!await this.ensureDirectory()) return false;
+    const file = path.join(this.directory, `${key}.lock`);
+    const aside = `${file}.${randomUUID()}.stale`;
+    try {
+      const observed = await fs.lstat(file, { bigint: true });
+      if (!observed.isFile() || Date.now() - Number(observed.mtimeMs) < maxAgeMs) return false;
+      await fs.rename(file, aside);
+      const moved = await fs.lstat(aside, { bigint: true });
+      if (moved.dev !== observed.dev || moved.ino !== observed.ino) {
+        await fs.link(aside, file).catch(() => {});
+        await fs.unlink(aside);
+        return false;
+      }
+      await fs.unlink(aside);
+      return true;
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
     }
   }
 }

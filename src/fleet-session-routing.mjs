@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validName, validText } from "./fleet-session-protocol.mjs";
+import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -118,7 +118,8 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
     if (env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_ENDPOINT) throw fail("SENDER", "A scoped background worker cannot dispatch from a native session");
     const sender = senderIdentity(raw);
     if (typeof checkSender !== "function" || !RELAY_UUID.test(requestId ?? "") || !validName(host) || agent !== "auto" && !BACKGROUND_AGENTS.includes(agent)
-      || sessionId !== undefined && !RELAY_UUID.test(sessionId) || action === "send" && (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 128 * 1024)) throw fail("INPUT", "Invalid session delivery parameters");
+      || sessionId !== undefined && !RELAY_UUID.test(sessionId) || action === "send" && (typeof prompt !== "string" || !prompt.trim())) throw fail("INPUT", "Invalid session delivery parameters");
+    if (action === "send" && Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw fail("INPUT", `The prompt exceeds ${MAX_PROMPT_BYTES} UTF-8 bytes. Nothing was sent. Shorten it or put the details in a project file`);
     await checkSender();
     const cwd = authorize(sender.cwd);
     const repository = identify(cwd);
@@ -182,7 +183,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       try { result = await contact(route.host, frame); }
       catch (error) {
         await check(route);
-        const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY"].includes(error.code);
+        const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"].includes(error.code);
         const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
         if (declined) store.update(requestId, reply.status, reply);
         return reply;

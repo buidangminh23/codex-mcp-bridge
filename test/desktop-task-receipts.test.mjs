@@ -211,6 +211,13 @@ describe("durable Desktop task creation receipts", () => {
   it("retains a crashed process lock and releases its own lock after callback failures", async () => {
     const { store, key } = fixture();
     await assert.rejects(store.withLock(key, async () => { throw new Error("callback failed"); }), /callback failed/);
+    await assert.rejects(store.withLock(key, async () => {
+      await fs.writeFile(path.join(store.directory, `${key}.lock`), "another owner");
+      throw new Error("original failure");
+    }), /original failure/);
+    assert.equal(await store.releaseStaleLock(key, 60000), false);
+    assert.equal(await store.releaseStaleLock(key, -1), true);
+    assert.equal(await store.releaseStaleLock(key, -1), false);
     const result = await child('const s = new DesktopTaskReceipts({directory:process.argv[1]}); await s.withLock(process.argv[2], () => process.exit(9));', [store.directory, key]).completed;
     assert.equal(result.code, 9);
     const file = path.join(store.directory, `${key}.lock`);

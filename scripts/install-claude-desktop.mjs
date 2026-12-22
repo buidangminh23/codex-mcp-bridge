@@ -78,7 +78,8 @@ function readConfig() {
 }
 
 const original = readConfig();
-const cfg = original ? JSON.parse(original.data.toString("utf8")) : {};
+const parseConfig = (data) => JSON.parse(data.toString("utf8").replace(/^\uFEFF/, ""));
+const cfg = original ? parseConfig(original.data) : {};
 if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Desktop configuration must be a JSON object");
 if (cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers))) throw new Error("Desktop mcpServers must be a JSON object");
 if (setup && cfg.preferences !== undefined && (!cfg.preferences || typeof cfg.preferences !== "object" || Array.isArray(cfg.preferences))) throw new Error("Desktop preferences must be a JSON object");
@@ -190,7 +191,7 @@ if (setup) cfg.preferences = { ...cfg.preferences, menuBarEnabled: true };
 
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers[entryName].env }) });
 
-const changed = original === null || JSON.stringify(JSON.parse(original.data.toString("utf8"))) !== JSON.stringify(cfg);
+const changed = original === null || JSON.stringify(parseConfig(original.data)) !== JSON.stringify(cfg);
 function configSibling(suffix) {
   const directory = path.resolve(path.dirname(cfgPath));
   const file = path.resolve(directory, `${path.basename(cfgPath)}.${suffix}`);
@@ -218,7 +219,7 @@ if (changed) {
   }
 }
 const saved = readConfig();
-if (saved === null || JSON.stringify(JSON.parse(saved.data.toString("utf8"))) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
+if (saved === null || JSON.stringify(parseConfig(saved.data)) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
 
 log(`platform: ${PLATFORM_LABEL}`);
 log(`${changed ? "updated" : "unchanged"} ${cfgPath} (entry ${entryName})`);

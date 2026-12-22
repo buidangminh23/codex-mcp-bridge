@@ -100,8 +100,10 @@ function readPeerToken(socket) {
     if (IS_WINDOWS) throw new Error("No unique live session owns the destination inbox; message was not sent");
     return null;
   }
+  const keyPath = peerKeyPath(candidates[0].pid, socket);
+  if (!IS_WINDOWS && !fs.existsSync(keyPath)) return null;
   try {
-    const key = JSON.parse(fs.readFileSync(peerKeyPath(candidates[0].pid, socket), "utf8"));
+    const key = JSON.parse(fs.readFileSync(keyPath, "utf8"));
     if (typeof key.peerToken !== "string" || !/^[0-9a-f]{32}$/i.test(key.peerToken)) throw new Error("Invalid peer key");
     const identity = readPeerProcessIdentity(key);
     const hasIdentity = Object.hasOwn(key, "procStart") || (IS_WINDOWS && Object.hasOwn(key, "procStartFt"));
@@ -113,8 +115,7 @@ function readPeerToken(socket) {
     }
     return key.peerToken;
   } catch {
-    if (IS_WINDOWS) throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
-    return null;
+    throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
   }
 }
 
@@ -242,6 +243,7 @@ export function findClaudeSession(target, { desktopOnly = false, expectedCwd } =
     if (expectedCwd !== undefined) assertClaudeSessionCwd(session, expectedCwd);
     return session;
   }
+  if (!needle) return null;
   return (
     sessions.find((s) => String(s.pid) === needle) ??
     sessions.find((s) => s.sessionId === needle) ??

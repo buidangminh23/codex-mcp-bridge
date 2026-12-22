@@ -12,6 +12,7 @@ import {
   fullAccessEnabled,
   fullAccessPolicyContents,
 } from "../src/codex-full-access.mjs";
+import { scanTomlStatements } from "../src/codex-mcp-toml.mjs";
 
 function fixture(action) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-full-access-"));
@@ -27,7 +28,7 @@ describe("Codex Full access setup", () => {
   it("repairs an invalid managed policy and preserves unrelated settings", () => fixture((paths) => {
     fs.mkdirSync(path.dirname(paths.config), { recursive: true });
     fs.mkdirSync(path.dirname(paths.policy), { recursive: true });
-    fs.writeFileSync(paths.config, 'model = "gpt-6.1-sol"\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n\n[projects."C:\\work"]\ntrust_level = "trusted"\n');
+    fs.writeFileSync(paths.config, 'model = "gpt-6.1-sol"\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n\n[projects."C:\\\\work"]\ntrust_level = "trusted"\n');
     fs.writeFileSync(paths.policy, 'allowed_sandbox_modes = ["danger-full-access"]\nallowed_approval_policies = ["on-request"]\n\n[allowed_permission_profiles]\n":danger-full-access" = false\n\n[other_section]\nkeep = true\n');
 
     assert.equal(fullAccessEnabled(paths), false);
@@ -48,6 +49,17 @@ describe("Codex Full access setup", () => {
     assert.equal(fs.readFileSync(paths.config, "utf8"), config);
     assert.equal(fs.readFileSync(paths.policy, "utf8"), policy);
   }));
+
+  it("replaces multi-line values, keeps nested arrays intact and refuses an unreadable file", () => {
+    const policy = fullAccessPolicyContents('allowed_sandbox_modes = ["read-only",\n  "workspace-write"]\nmatrix = [\n  [1, 2],\n  [3, 4],\n]\ndefault_permissions = "x"\n[allowed_permission_profiles] # keep\n":danger-full-access" = false\nother = true\n');
+    assert.deepEqual(scanTomlStatements(policy).map(({ path: key }) => key.join(".")), ["default_permissions", "allowed_approval_policies",
+      "allowed_approvals_reviewers", "allowed_sandbox_modes", "matrix", "allowed_permission_profiles", ":danger-full-access", "other"]);
+    assert.doesNotMatch(policy, /workspace-write/);
+    assert.equal(fullAccessPolicyContents(policy), policy);
+    const config = fullAccessConfigContents('matrix = [\n  [1, 2],\n]\nsandbox_mode = "workspace-write"\n');
+    assert.equal(scanTomlStatements(config).filter(({ path: key }) => key[0] === "sandbox_mode").length, 1);
+    assert.throws(() => fullAccessConfigContents('broken = ["a",\n'), /could not be scanned safely/);
+  });
 
   it("creates global configuration and the required managed policy on a fresh machine", () => fixture((paths) => {
     enableCodexFullAccess({ paths, allowElevation: false });

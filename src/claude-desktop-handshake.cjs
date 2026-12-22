@@ -110,6 +110,12 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       && readAttribute(claude.element, "AXKeyShortcutsValue") === "Alt+Meta+ArrowLeft";
   }
 
+  function modeSwitchHidden(controls) {
+    const toggles = controls.filter(node => node.role === "AXButton" && /^(?:Show|Hide) sidebar$/.test(node.label));
+    return toggles.length === 1 && toggles[0].label === "Show sidebar" && readAttribute(toggles[0].element, "AXEnabled") === true
+      && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label));
+  }
+
   function inspectClaudeWindow(app, deadline) {
     const windows = readAttribute(app, "AXWindows") || [];
     if (windows.length !== 1 || readAttribute(windows[0], "AXMinimized") !== false) return { reason: "window_unavailable" };
@@ -118,7 +124,8 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const stack = [{ element: windows[0], parent: null }];
     let count = 0;
     while (stack.length) {
-      if (++count > 4096 || Date.now() >= deadline) return { reason: "inspection_limit" };
+      if (Date.now() >= deadline) return { reason: "inspection_timeout" };
+      if (++count > 4096) return { reason: "inspection_limit" };
       const node = stack.pop();
       const element = node.element;
       node.role = readAttribute(element, "AXRole");
@@ -199,7 +206,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
     if (checkDraftText(controls, expected).reason) return { reason: "existing_unsent_draft" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length !== 1 || !codeSelected(code[0], controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
+    if (code.length ? code.length !== 1 || !codeSelected(code[0], controls) : !modeSwitchHidden(controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
     const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
@@ -290,10 +297,10 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     } catch {}
   }
 
-  function localPanel(app, draft, pid, deadline) {
+  function localPanel(app, draft, pid, deadline, opened = false) {
     const windows = (readAttribute(app, "AXWindows") || []).filter(window => !isGoToPanel(window));
     if (windows.length !== 1 || !$.CFEqual(windows[0], draft.window) || !clickReady(pid, deadline)
-        || readAttribute(draft.window, "AXMinimized") !== false || draftText(draft.prompt) !== expected) return false;
+        || readAttribute(draft.window, "AXMinimized") !== false || !opened && draftText(draft.prompt) !== expected) return false;
     const sheets = (readAttribute(draft.window, "AXChildren") || []).filter(child =>
       readAttribute(child, "AXRole") === "AXSheet" && !isGoToPanel(child));
     if (!sheets.length) return null;
@@ -309,18 +316,50 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return typeof path === "string" && path.length > 1 && path[0] === "/" && (path === cwd || cwd.startsWith(path + "/")) ? path : null;
   }
 
+  function shownName(path) {
+    return $.NSFileManager.defaultManager.displayNameAtPath(path).js;
+  }
+
+  function sidebarPlace(sheet, deadline) {
+    const stack = [sheet];
+    const outlines = [];
+    let count = 0;
+    while (stack.length) {
+      if (++count > 4096 || Date.now() >= deadline) return null;
+      const element = stack.pop();
+      const role = readAttribute(element, "AXRole");
+      if (role === "AXOutline") outlines.push(element);
+      else if (element === sheet || ["AXSplitGroup", "AXScrollArea", "AXGroup"].includes(role)) stack.push(...readAttribute(element, "AXChildren") || []);
+    }
+    if (outlines.length !== 1) return null;
+    const places = [];
+    for (const row of readAttribute(outlines[0], "AXRows") || []) {
+      if (Date.now() >= deadline) return null;
+      const texts = (readAttribute(row, "AXChildren") || []).flatMap(cell => readAttribute(cell, "AXChildren") || [])
+        .filter(item => readAttribute(item, "AXRole") === "AXStaticText");
+      if (texts.length === 1 && readAttribute(texts[0], "AXIdentifier") !== "xSidebarHeader") places.push({ row, name: readAttribute(texts[0], "AXValue") });
+    }
+    for (let path = cwd; path !== "/";) {
+      path = path.slice(0, path.lastIndexOf("/")) || "/";
+      const matches = places.filter(place => place.name === shownName(path));
+      if (matches.length === 1) return { outline: outlines[0], row: matches[0].row };
+    }
+    return null;
+  }
+
   function folderRow(sheet, deadline) {
     const stack = [{ element: sheet }];
     let best, ambiguous = false, count = 0;
     while (stack.length) {
-      if (++count > 4096 || Date.now() >= deadline) return { reason: "inspection_limit" };
+      if (Date.now() >= deadline) return { reason: "inspection_timeout" };
+      if (++count > 4096) return { reason: "inspection_limit" };
       const node = stack.pop();
       const { element, parent } = node;
       node.role = readAttribute(element, "AXRole");
       if (["AXSheet", "AXDialog", "AXPopover", "AXMenu"].includes(node.role) && parent) return { reason: "dialog_present" };
       if (node.role === "AXTextField" && parent?.role === "AXGroup" && parent.parent?.role === "AXList") {
         const path = folderPath(element);
-        if (!path || readAttribute(element, "AXValue") !== path.slice(path.lastIndexOf("/") + 1)) continue;
+        if (!path || ![path.slice(path.lastIndexOf("/") + 1), shownName(path)].includes(readAttribute(element, "AXValue"))) continue;
         if (!best || path.length > best.path.length) {
           best = { element, path, row: parent.element, list: parent.parent.element };
           ambiguous = false;
@@ -354,8 +393,8 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
 
   function navigatePanel(app, draft, pid, deadline, progress) {
     const parent = cwd.slice(0, cwd.lastIndexOf("/")) || "/";
-    let previous, movedAt, asked = false, confirmed = false;
-    const inspect = () => localPanel(app, draft, pid, deadline);
+    let previous, movedAt, jumped = false, asked = false, confirmed = false;
+    const inspect = () => localPanel(app, draft, pid, deadline, progress.opened);
     const samePanel = () => {
       const sheet = inspect();
       return !!sheet && $.CFEqual(sheet, progress.panel) && clickReady(pid, deadline);
@@ -371,7 +410,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         if (!progress.opened) return stop("folder_selection_cancelled");
         const target = inspectWhenReady(() => inspectClaudeDraft(app, cwd, expected, deadline, true), deadline);
         if (!target.reason) return $.CFEqual(draft.window, target.window) ? result("opened", "folder_selected") : blocked("draft_changed");
-        if (target.loading || ["folder_mismatch", "prompt_unavailable", "send_unavailable"].includes(target.reason)) continue;
+        if (target.loading || ["folder_mismatch", "prompt_unavailable", "send_unavailable", "trust_button_disabled"].includes(target.reason)) continue;
         return stop(target.reason);
       }
       progress.panel = sheet;
@@ -402,7 +441,14 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (choice?.reason) return stop(choice.reason);
       if (!choice || choice.path === previous) {
         if (asked || Date.now() - movedAt < 2000) continue;
+        const place = jumped ? null : inspectWhenReady(() => sidebarPlace(sheet, deadline), deadline);
         if (!samePanel()) return stop("folder_panel_changed");
+        jumped = true;
+        if (place && $.AXUIElementSetAttributeValue(place.outline, "AXSelectedRows", $.NSArray.arrayWithObject(place.row)) === 0) {
+          previous = undefined;
+          movedAt = Date.now();
+          continue;
+        }
         pressKey(5, Number($.kCGEventFlagMaskCommand) | Number($.kCGEventFlagMaskShift));
         asked = true;
         continue;
@@ -476,6 +522,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     do {
       const draft = inspect();
       if (draft.reason) {
+        if (draft.reason === "inspection_timeout" && lastReason) break;
         if (!((allowTrust || choosing) && draft.loading)
             && !["window_unavailable", "prompt_unavailable", "handshake_mismatch", "send_unavailable", "trust_button_disabled"].includes(draft.reason)) return blocked(draft.reason);
         lastReason = draft.reason;

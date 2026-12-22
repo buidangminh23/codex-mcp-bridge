@@ -2,6 +2,15 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.2] - 2026-12-23
+
+### Fixed
+
+- **New Claude Desktop sessions failed while the sidebar was collapsed (macOS and Windows):** the Code switch is hidden with the sidebar, so the bridge refused its own draft. It now accepts the draft when the sidebar is collapsed and every other check passes.
+- **Choosing a project folder on macOS:** when the folder panel opens somewhere else, the bridge starts from the closest place in the panel's sidebar. The "Go to Folder" shortcut did not open in tests on a real Mac and is now only a fallback. Folders that macOS shows under a translated name, such as `/Users`, are recognized.
+- **New projects on macOS:** the bridge no longer waits until time runs out when "Trust this workspace?" replaces the message box, and it waits for the Trust button to become available.
+- **Clearer reasons:** when time runs out, the bridge reports the requirement that was not met, or `inspection_timeout`. `inspection_limit` now only means the window has too many elements.
+
 ## [2.10.1] - 2026-12-23
 
 ### Fixed

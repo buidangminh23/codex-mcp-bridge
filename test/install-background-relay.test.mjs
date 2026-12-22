@@ -579,7 +579,7 @@ test("a service disabled only by the bridge configuration returns when it is ena
 test("Task Scheduler requests stay ASCII so accented profile paths survive the console code page", async (t) => {
   const f = fixture(t);
   const root = path.join(f.directory, "Đặng Tiến");
-  fs.cpSync(f.root, root, { recursive: true });
+  await fs.promises.cp(f.root, root, { recursive: true });
   const result = await f.install({ root });
   assert.equal(result.configured, true);
   for (const { options } of f.calls.filter(({ options }) => options.input)) assert.match(options.input, /^[\x20-\x7e]*$/);

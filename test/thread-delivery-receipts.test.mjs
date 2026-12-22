@@ -37,7 +37,7 @@ test("receipts stay readable while another process keeps replacing them", async 
   let writing = true;
   const writer = (async () => { for (let index = 0; index < 40; index++) await receipts.write(identity.key, { ...value, startedAt: value.startedAt + index }); writing = false; })();
   let reads = 0;
-  while (writing) { assert.equal((await receipts.read(identity.key)).key, identity.key); reads++; await new Promise(resolve => setTimeout(resolve, 2)); }
+  while (writing) { assert.equal((await receipts.read(identity.key)).key, identity.key); reads++; await new Promise(resolve => setTimeout(resolve, 10)); }
   await writer;
   assert.ok(reads > 0);
 });

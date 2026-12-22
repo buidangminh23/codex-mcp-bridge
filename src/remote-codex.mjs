@@ -154,7 +154,8 @@ export function validateRemoteRequest(request) {
 export function remoteSshArguments(profile) {
   const quote = (value) => `'${value.replaceAll("'", `'"'"'`)}'`;
   const command = `${quote(profile.node)} ${quote(profile.receiver)}`;
-  return ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "--", profile.sshHost, `zsh -lc ${quote(command)}`];
+  const shell = [profile.receiver, profile.remoteCwd].some((value) => /^\/(?:home|root)\//.test(value)) ? "/bin/sh" : "zsh";
+  return ["-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "--", profile.sshHost, `${shell} -lc ${quote(command)}`];
 }
 
 export function exchangeRemoteRequest(profile, request, { spawnProcess = spawn, timeoutMs = 35000 } = {}) {

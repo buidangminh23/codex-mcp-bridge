@@ -2,6 +2,27 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.9.2] - 2026-12-22
+
+### Fixed
+
+- **Sending to another computer:** a prompt over 65,536 bytes is refused before anything is sent, with a message that says so. If a creation attempt stops partway and a later one fails, the receipt says `uncertain` instead of claiming nothing was created.
+- **Inbox keys on macOS and Linux:** a damaged Claude inbox key now stops the send with an error, as on Windows. It was ignored before. A missing key still works as before.
+- **Leftover locks:** a bridge process that crashed could leave a lock that blocked later work. Old locks for creating tasks, queued Claude messages and telemetry are now released.
+- **Queued Claude messages:** the same text can be sent again one hour after it was delivered. Two bridge processes can no longer update one queued message at the same time.
+- **Installers:** a failed Codex registration restores the Antigravity configuration. The macOS relay service recognizes a service disabled in `launchctl`. A Claude Desktop configuration saved with a BOM is accepted.
+- **Full access setup:** `codex-full-access` reads multi-line TOML values correctly and replaces the file in one step, so an interrupted run cannot leave it half written.
+- A failed one-time Windows task for a new session is removed, and the task expires on its own.
+
+### Changed
+
+- The bridge checks for its own updates with far fewer file reads. It compares the full installation only when the package changes, or every 30 seconds.
+- Old records are removed: desktop replies and ChatGPT connector entries after 30 days, and finished cross-machine receipts beyond the latest 1,000. Finished receipts no longer keep the prompt.
+
+### Security
+
+- Pairing a computer with the ChatGPT plugin now uses a confirmation code. The connector prints it, and the updated pairing page asks for it. A pairing link sent by someone else is not enough on its own.
+
 ## [2.9.1] - 2026-12-22
 
 ### Fixed

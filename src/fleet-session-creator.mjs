@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
-import { fail, SessionReceipts } from "./fleet-session-protocol.mjs";
+import { fail, SessionReceipts, targetSlot } from "./fleet-session-protocol.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { diagnosticText } from "./recipient-preflight.mjs";
@@ -25,15 +25,22 @@ export function windowsCreatorScript(requestId, token, { node = process.execPath
     "$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
     `$action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\conhost.exe') -Argument ${literal(command)}`,
     "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited",
-    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)",
-    `Register-ScheduledTask -TaskName ${literal(taskName(token))} -Action $action -Principal $principal -Settings $settings -Force | Out-Null`,
+    "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -DeleteExpiredTaskAfter (New-TimeSpan -Hours 1)",
+    "$expired = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(-5)",
+    "$expired.EndBoundary = (Get-Date).AddHours(1).ToString('s')",
+    `Register-ScheduledTask -TaskName ${literal(taskName(token))} -Action $action -Trigger $expired -Principal $principal -Settings $settings -Force | Out-Null`,
     `Start-ScheduledTask -TaskName ${literal(taskName(token))}`,
   ].join("\n");
 }
 
 export async function launchSessionCreator({ requestId, token }, { platform = process.platform, exec = run, start = spawn } = {}) {
   if (platform === "win32") {
-    await exec(windowsPowerShell(), encoded(windowsCreatorScript(requestId, token)), { windowsHide: true, timeout: 20000, maxBuffer: 65536 });
+    const options = { windowsHide: true, timeout: 20000, maxBuffer: 65536 };
+    try { await exec(windowsPowerShell(), encoded(windowsCreatorScript(requestId, token)), options); }
+    catch (error) {
+      await exec(windowsPowerShell(), encoded(removalScript(token)), options).catch(() => {});
+      throw error;
+    }
     return;
   }
   const child = start(process.execPath, [cli, "fleet-session-create", "--request-id", requestId, "--token", token], { detached: true, stdio: "ignore" });
@@ -44,9 +51,11 @@ export async function launchSessionCreator({ requestId, token }, { platform = pr
   child.unref();
 }
 
+const removalScript = token => `Unregister-ScheduledTask -TaskName ${literal(taskName(token))} -Confirm:$false`;
+
 async function removeLauncher(token) {
   if (process.platform !== "win32") return;
-  await run(windowsPowerShell(), encoded(`Unregister-ScheduledTask -TaskName ${literal(taskName(token))} -Confirm:$false`), { windowsHide: true, timeout: 20000 }).catch(() => {});
+  await run(windowsPowerShell(), encoded(removalScript(token)), { windowsHide: true, timeout: 20000 }).catch(() => {});
 }
 
 export async function runSessionCreator({ requestId, token }, { authorize = authorizedProject, identify = repositoryIdentity, capture = captureProjectScope,
@@ -74,12 +83,12 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
       const native = adapters ?? await import("./fleet-session-destination.mjs");
       const result = await native.createSession({ cwd, agent: create.agent, previous: create.previous, sender, requestId, prompt, check, onPrepared(target, adapterReceipt) {
         check();
-        store.bindCreation(requestId, target, { adapterReceipt });
+        store.bindCreation(requestId, target, { adapterReceipt }, targetSlot(cwd, target));
         prepared = true;
       } });
       store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt });
     } catch (error) {
-      const uncertain = prepared || error.deliveryState === "unknown";
+      const uncertain = prepared || error.deliveryState === "unknown" || store.creatorAttempts(requestId) > 1;
       store.update(requestId, uncertain ? "uncertain" : "failed", { ...store.creation(requestId).result,
         output: (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024) });
     }

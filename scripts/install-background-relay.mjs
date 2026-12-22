@@ -272,7 +272,7 @@ async function installMac(context) {
   const disabled = await invoke("/bin/launchctl", ["print-disabled", domain]);
   if (disabled.status !== 0) throw installFailure("LAUNCH_AGENT_UNAVAILABLE");
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const userDisabled = new RegExp(`"${escaped}"\\s*=>\\s*true`).test(disabled.stdout)
+  const userDisabled = new RegExp(`"${escaped}"\\s*=>\\s*(?:true|disabled)\\b`).test(disabled.stdout)
     || /<key>Disabled<\/key>\s*<true\s*\/>/.test(previous ?? "");
   const enabled = config.enabled && !userDisabled;
   const wanted = plist(label, node, service, savedEnvironment(env, config), enabled);

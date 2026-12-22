@@ -373,6 +373,33 @@ test("a creation blocked before delivery fails with its cause and cannot be repl
   assert.equal((await f.router.send(newWork())).status, "failed");
 });
 
+test("a resumed creation that fails stays uncertain, because the first attempt may have reached Codex", async t => {
+  const f = fixture(t);
+  creating(f);
+  const args = newWork();
+  await f.router.send(args);
+  f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
+  await f.router.read(args);
+  f.adapters.createSession = async () => { throw new Error("relay timeout"); };
+  await f.creator(f.launches[1]);
+  const result = await f.router.read(args);
+  assert.equal(result.status, "uncertain");
+  assert.doesNotMatch(result.output, /not delivered/);
+});
+
+test("an oversized prompt is refused before any contact and a finished receipt drops its prompt", async t => {
+  const f = fixture(t);
+  await assert.rejects(f.router.send(newWork("codex", { prompt: "漢".repeat(30000) })), error => error.code === "FLEET_SESSION_INPUT" && /Nothing was sent/.test(error.message));
+  assert.equal(f.checks.length, 0);
+  const store = f.remoteStore;
+  const id = randomUUID();
+  store.reserve(id, "owner", "digest", { target: {} });
+  store.update(id, "completed", { output: "done", adapterReceipt: { threadId: "t", prompt: "private" } });
+  assert.deepEqual(store.get(id, "owner").result, { output: "done", adapterReceipt: { threadId: "t" } });
+  store.prune(0);
+  assert.equal(store.get(id, "owner"), null);
+});
+
 test("related work continues its session until it is too long, and that choice survives retries", async t => {
   const f = fixture(t);
   const created = creating(f);

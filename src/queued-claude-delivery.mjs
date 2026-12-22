@@ -38,6 +38,9 @@ export const QUEUE_STATES = Object.freeze({
 
 const ACTIVE_STATES = new Set([QUEUE_STATES.queued, QUEUE_STATES.dispatching]);
 const NO_RESEND_STATES = new Set([...ACTIVE_STATES, QUEUE_STATES.sentUnconfirmed, QUEUE_STATES.unknown]);
+const DELIVERED_DEDUPE_MS = 60 * 60 * 1000;
+const LOCK_WAIT_MS = 2000;
+const LOCK_STALE_MS = 10000;
 const EXPIRED_REASON = "This queued message expired before a bridge inside the session delivered it, and it was not delivered. Either the session did not reopen, or its codex-bridge could not run or verify its identity.";
 const UNKNOWN_REASON = "Delivery stopped during dispatch. The message may have reached the session, and it will not be sent again. Inspect the session before any follow-up.";
 
@@ -139,10 +142,27 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const read = (id) => (typeof id === "string" && ENTRY_FILE.test(`${id}.json`) && rootIsPrivate() ? readFile(`${id}.json`) : null);
 
-  const transition = (entry, from, patch) => {
+  const exclusively = (id, action) => {
+    const lock = path.join(root, `${id}.lock`);
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try { fs.closeSync(fs.openSync(lock, "wx", 0o600)); break; }
+      catch (error) {
+        if (error.code !== "EEXIST" && !(process.platform === "win32" && error.code === "EPERM")) throw error;
+        const age = Date.now() - (fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
+        if (age > LOCK_STALE_MS) fs.rmSync(lock, { force: true });
+        else if (Date.now() > deadline) throw new Error("The queued delivery entry is locked by another bridge process");
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    try { return action(); }
+    finally { fs.rmSync(lock, { force: true }); }
+  };
+
+  const transition = (entry, from, patch) => read(entry.id)?.state !== from ? null : exclusively(entry.id, () => {
     const current = read(entry.id);
     return current?.state === from ? update(current, patch) : null;
-  };
+  });
 
   const settled = (entry, at) => {
     if (entry.state === QUEUE_STATES.queued && entry.expiresAt <= at) return { state: QUEUE_STATES.expired, reason: EXPIRED_REASON };
@@ -167,7 +187,8 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     draft.dedupeKey = dedupeKey(draft);
     if (Buffer.byteLength(JSON.stringify(draft), "utf8") + ENTRY_UPDATE_HEADROOM_BYTES > QUEUE_LIMITS.maxEntryBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", "This message is too large for queued delivery once encoded. Nothing was queued or sent.");
     const entries = list();
-    const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
+    const repeatable = (entry) => entry.state === QUEUE_STATES.sentUnconfirmed && createdAt - entry.updatedAt > DELIVERED_DEDUPE_MS;
+    const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
     if (duplicate) return { entry: duplicate, duplicate: true };
     const active = entries.filter((entry) => ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
     if (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient) {
@@ -220,7 +241,8 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     for (const entry of list()) {
       const patch = settled(entry, at);
       if (patch) {
-        if (transition(entry, entry.state, patch) && patch.state === QUEUE_STATES.unknown) release(entry.id);
+        try { if (transition(entry, entry.state, patch) && patch.state === QUEUE_STATES.unknown) release(entry.id); }
+        catch (error) { log(`queued delivery ${entry.id} was not swept: ${error.message}`); }
       } else if (entry.state === QUEUE_STATES.queued) {
         releaseStaleClaim(entry.id, at);
       } else if (!ACTIVE_STATES.has(entry.state) && at - entry.updatedAt > QUEUE_LIMITS.terminalRetentionMs) {

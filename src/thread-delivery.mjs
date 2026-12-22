@@ -39,6 +39,7 @@ export const WORKSPACE_UNASSIGNED = "DESKTOP_WORKSPACE_UNASSIGNED";
 export const UNASSIGNED_WORKSPACE_GRACE_MS = 120000;
 const RELEASE_STATUSES = new Set(["completed", "interrupted", "failed"]);
 const UNMATCHED_REPLY_GRACE_MS = 3000;
+const STALE_PROJECT_LOCK_MS = 300000;
 const METADATA_READ_OPTIONS = { includeOutputs: false, maxOutputCharsPerItem: 1 };
 
 function unavailableWaitRenderer(error) {
@@ -403,8 +404,7 @@ export class DesktopTaskDelivery {
     };
     const key = createHash("sha256").update("open-project\0").update(process.platform === "win32" ? cwd.toLowerCase() : cwd).digest("hex");
     let acquired = false;
-    try {
-      return await this.receipts.withLock(key, async () => {
+    const register = () => this.receipts.withLock(key, async () => {
         acquired = true;
         const existing = await current();
         if (existing) return existing;
@@ -421,8 +421,11 @@ export class DesktopTaskDelivery {
         });
         return waitForProject();
       });
+    try {
+      return await register();
     } catch (error) {
       if (acquired || error.cause?.code !== "EEXIST") throw error;
+      if (await this.receipts.releaseStaleLock?.(key, STALE_PROJECT_LOCK_MS)) return register();
       return waitForProject();
     }
   }
@@ -938,7 +941,7 @@ export function createThreadDelivery({
       if (releaseAfterTurn && RELEASE_STATUSES.has(turn.status) && typeof codex.releaseThread === "function") {
         try {
           const released = await codex.releaseThread(threadId);
-          if (!released?.released) log("thread release pending: " + (released.reason ?? released.status ?? "awaiting unload"));
+          if (!released?.released) log("thread release pending: " + (released?.reason ?? released?.status ?? "awaiting unload"));
         } catch (err) {
           log("thread release failed: " + err.message);
         }

@@ -33,6 +33,19 @@ export const CREATE_CAPABILITY = "create-session-v1";
 export const CREATABLE_AGENTS = Object.freeze(["codex"]);
 const CREATOR_STALE_MS = 45000;
 const CREATOR_ATTEMPTS = 3;
+const RETAINED_RECEIPTS = 1000;
+export const MAX_PROMPT_BYTES = 65536;
+
+export const targetSlot = (cwd, target) => {
+  const { scopeFingerprint, ...identity } = targetIdentity(target);
+  return hash([cwd, identity]);
+};
+
+function withoutPrompt(result) {
+  if (result?.adapterReceipt?.prompt === undefined) return result;
+  const { prompt, ...adapterReceipt } = result.adapterReceipt;
+  return { ...result, adapterReceipt };
+}
 
 export function creationRequest(create) {
   const previous = create?.previous;
@@ -52,6 +65,7 @@ export function publicResult(requestId, target, host, result) {
 
 export class SessionReceipts {
   constructor(role, directory = path.join(os.userInfo().homedir, ".config", "GptClaudeBridge", "agent-relay", "session-deliveries")) {
+    this.role = role;
     privateRelayDirectory(directory);
     const file = path.join(directory, role === "source" ? "outbox.db" : "inbox.db");
     try { fs.closeSync(fs.openSync(file, "wx", 0o600)); } catch (error) { if (error.code !== "EEXIST") throw error; }
@@ -82,6 +96,9 @@ export class SessionReceipts {
     return this.db.prepare("UPDATE creators SET token=?,beat=?,attempts=attempts+1 WHERE id=? AND beat<? AND attempts<?")
       .run(token, now, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
   }
+  creatorAttempts(id) {
+    return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(id)?.attempts ?? 0;
+  }
   beat(id, token, now = Date.now()) {
     return Boolean(this.db.prepare("UPDATE creators SET beat=? WHERE id=? AND token=?").run(now, id, token).changes);
   }
@@ -92,11 +109,11 @@ export class SessionReceipts {
     const { prompt, ...route } = row.route;
     this.db.prepare("UPDATE deliveries SET route=? WHERE id=?").run(JSON.stringify(route), id);
   }
-  bindCreation(id, target, result) {
+  bindCreation(id, target, result, destination = null) {
     const row = this.creation(id);
     if (!row || terminal(row.state) || row.route.target) throw fail("RECEIPT", "The session creation receipt was already bound");
     const { prompt, ...route } = row.route;
-    this.db.prepare("UPDATE deliveries SET route=?,state='uncertain',result=? WHERE id=?").run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), id);
+    this.db.prepare("UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=?").run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, id);
   }
   occupied() {
     return new Set(this.db.prepare("SELECT destination FROM deliveries WHERE destination IS NOT NULL AND state NOT IN ('completed','failed')").all().map(row => row.destination));
@@ -115,9 +132,15 @@ export class SessionReceipts {
     return Boolean(inserted.changes);
   }
   update(id, status, result) {
-    const data = JSON.stringify(result);
+    const data = JSON.stringify(terminal(status) ? withoutPrompt(result) : result);
     if (Buffer.byteLength(data) > 1024 * 1024) throw fail("RECEIPT", "The session receipt exceeds its size limit");
     this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed')").run(status, data, id);
+    if (terminal(status)) this.prune();
+  }
+  prune(keep = RETAINED_RECEIPTS) {
+    this.db.prepare("DELETE FROM deliveries WHERE state IN ('completed','failed') AND rowid <= (SELECT MAX(rowid) FROM deliveries) - ?").run(keep);
+    if (this.role === "source") return;
+    this.db.exec("DELETE FROM recovery WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM creators WHERE id NOT IN (SELECT id FROM deliveries);");
   }
   close() { this.db.close(); }
 }

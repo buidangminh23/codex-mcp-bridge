@@ -23,6 +23,19 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
 });
 
+it("removes receipts after 30 days and abandoned partial files after a day", (t) => {
+  const f = fixture(t);
+  const old = f.store.create(f.delivered, f.context);
+  const recent = f.store.create(f.delivered, f.context);
+  const partial = path.join(f.directory, `${recent}.json.pending`);
+  const unrelated = path.join(f.directory, "notes.txt");
+  for (const file of [partial, unrelated]) fs.writeFileSync(file, "");
+  const month = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+  for (const file of [path.join(f.directory, `${old}.json`), partial, unrelated]) fs.utimesSync(file, month, month);
+  const id = new DesktopReplyReceipts({ directory: f.directory }).create(f.delivered, f.context);
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), [`${recent}.json`, `${id}.json`, "notes.txt"].sort());
+});
+
 it("preserves accepted delivery across restart without changing its observation binding", (t) => {
   const f = fixture(t);
   const prepared = { ...f.delivered, deliveryStatus: "unconfirmed" };

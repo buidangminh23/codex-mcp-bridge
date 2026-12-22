@@ -4,15 +4,11 @@ import { RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
 import { repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATE_CAPABILITY, creationRequest, fail, hash, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validText } from "./fleet-session-protocol.mjs";
+import { CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, targetIdentity, targetSlot, terminal, validText } from "./fleet-session-protocol.mjs";
 import { launchSessionCreator } from "./fleet-session-creator.mjs";
 
 const byteLimit = 256 * 1024;
 const availableMemory = () => Math.min(os.totalmem(), process.availableMemory?.() ?? os.freemem());
-const targetSlot = (cwd, target) => {
-  const { scopeFingerprint, ...identity } = targetIdentity(target);
-  return hash([cwd, identity]);
-};
 const sameTarget = (row, target) => row.agent === target.agent && row.id === target.id && row.accountFingerprint === target.accountFingerprint
   && row.taskId === target.taskId && (!target.scopeFingerprint || row.scopeFingerprint === target.scopeFingerprint);
 
@@ -42,7 +38,7 @@ async function observe(record, native, store, check) {
 async function handleCreation(input, { cwd, sender, check, native, store, launch }) {
   const { requestId, prompt } = input;
   const create = creationRequest(input.create);
-  if (!RELAY_UUID.test(requestId ?? "") || input.action === "create" && (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 65536 || prompt.includes("\0"))) throw fail("INPUT", "Invalid session creation request");
+  if (!RELAY_UUID.test(requestId ?? "") || input.action === "create" && (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES || prompt.includes("\0"))) throw fail("INPUT", "Invalid session creation request");
   if (sender.mode !== "bypass") throw fail("SENDER", "Creating a Codex session requires a verified full-access sender");
   const owner = hash([sender, input.repository, cwd, { create }]);
   const digest = input.action === "create" ? hash([owner, prompt]) : undefined;
@@ -124,7 +120,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
   const target = targetIdentity(input.target);
   const requestId = input.requestId;
   if (!RELAY_UUID.test(requestId ?? "") || input.action === "send" && (typeof input.prompt !== "string"
-      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 128 * 1024)) {
+      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES)) {
     throw fail("INPUT", "Invalid session request");
   }
   const owner = hash([sender, input.repository, cwd, target]);

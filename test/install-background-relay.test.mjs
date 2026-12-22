@@ -47,7 +47,7 @@ function fixture(t, platform = "win32") {
       return { status: 0, stdout: JSON.stringify(state.task) };
     }
     if (platform === "darwin") {
-      if (args[0] === "print-disabled") return { status: 0, stdout: state.macDisabled ? `"${state.label}" => true` : "{}" };
+      if (args[0] === "print-disabled") return { status: 0, stdout: state.macDisabled ? `"${state.label}" => ${state.macDisabledText ?? "disabled"}` : `"${state.label}" => enabled` };
       if (args[0] === "print") { state.label = args[1].split("/").at(-1); return { status: state.loaded ? 0 : 113, stdout: state.loaded ? "state = running" : "" }; }
       if (["bootstrap", "kickstart"].includes(args[0])) { state.loaded = true; running(); }
       return { status: 0, stdout: "" };

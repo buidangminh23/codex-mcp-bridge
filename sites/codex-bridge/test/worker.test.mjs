@@ -32,6 +32,8 @@ function fixture() {
     assert.equal(started.status, 200);
     const url = new URL(started.value.pairingUrl);
     const pairing = { connectorId: id, challenge: url.searchParams.get("challenge"), issued: Number(url.searchParams.get("issued")) };
+    assert.equal((await call("/api/pair", pairing, user(owner))).status, 400);
+    pairing.confirmation = `${pairing.challenge.slice(0, 4)}-${pairing.challenge.slice(4, 8)}`.toUpperCase();
     assert.equal((await call("/api/pair", pairing, user(owner))).status, 200);
     assert.equal((await call("/agent/poll", {}, headers)).value.paired, true);
     return { id, token, headers, pairing };

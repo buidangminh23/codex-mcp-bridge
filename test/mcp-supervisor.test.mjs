@@ -194,6 +194,18 @@ for (const entry of ["index.mjs", "claude-bridge.mjs", "native-relay-companion.m
   });
 }
 
+it("reads the whole installation only when a marker file changes or the long interval ends", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RELOAD_INSPECT_MS: "600000" });
+  assert.equal((await api.call()).structuredContent.version, "A");
+  await new Promise(resolve => setTimeout(resolve, 500));
+  fixture.update("B");
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal((await api.call()).structuredContent.version, "A");
+  fs.writeFileSync(path.join(fixture.root, "package.json"), '{"type":"module","version":"2"}');
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+});
+
 it("reports what changed in the tool list a client already holds", () => {
   const status = { name: "status", description: "old" };
   const removed = { name: "start_session" };

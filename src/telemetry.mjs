@@ -1,3 +1,4 @@
+import { constants } from 'node:fs';
 import { mkdir, readFile, open, rename, unlink, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
@@ -40,18 +41,37 @@ async function writeSettings(directory, settings) {
   }
 }
 
+function processEnded(pid) {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
+}
+
+async function discardAbandonedLock(filename) {
+  const holder = async () => {
+    const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try { return (await handle.stat()).isFile() ? await handle.readFile('utf8') : ''; }
+    finally { await handle.close(); }
+  };
+  try {
+    const token = await holder();
+    const pid = /^(\d+):[0-9a-f-]{36}$/.exec(token)?.[1];
+    if (pid && processEnded(Number(pid)) && await holder() === token) await unlink(filename);
+  } catch {}
+}
+
 async function locked(directory, action) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const filename = path.join(directory, '.telemetry.lock');
   let lock;
+  await discardAbandonedLock(filename);
   try {
     lock = await open(filename, 'wx', 0o600);
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
-    throw new Error('Telemetry settings are busy. Locks never expire automatically; inspect active telemetry processes before repairing a leftover lock.');
+    throw new Error('Telemetry settings are busy. Locks never expire by age; one left by a process that has ended is cleared. Inspect active telemetry processes before repairing a leftover lock.');
   }
   let owned;
-  const token = randomUUID();
+  const token = `${process.pid}:${randomUUID()}`;
   try { await lock.writeFile(token); owned = await lock.stat({ bigint: true }); return await action(); }
   finally {
     try {

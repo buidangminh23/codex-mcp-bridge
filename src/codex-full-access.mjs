@@ -110,12 +110,24 @@ function writeAtomically(filePath, contents) {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
+function overwriteInPlace(filePath, contents) {
+  let handle;
+  try { handle = fs.openSync(filePath, "r+"); }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  try {
+    const bytes = Buffer.from(contents, "utf8");
+    for (let offset = 0; offset < bytes.length;) offset += fs.writeSync(handle, bytes, offset, bytes.length - offset, offset);
+    fs.ftruncateSync(handle, bytes.length);
+    fs.fsyncSync(handle);
+  } finally { fs.closeSync(handle); }
+  return true;
+}
+
 function writeIfChanged(filePath, contents, transform, { keepAccess = false } = {}) {
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (keepAccess && process.platform === "win32" && fs.existsSync(filePath)) fs.writeFileSync(filePath, next, "utf8");
-  else writeAtomically(filePath, next);
+  if (!keepAccess || process.platform !== "win32" || !overwriteInPlace(filePath, next)) writeAtomically(filePath, next);
   return true;
 }
 

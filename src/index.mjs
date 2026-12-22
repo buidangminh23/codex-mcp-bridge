@@ -899,7 +899,7 @@ registerTool(
       if (cwd) {
         const workspace = resolveWorkspacePath(cwd);
         security.assertCwd(workspace.path);
-        params.cwd = { paths: [workspace.path] };
+        params.cwd = [workspace.path];
       }
       if (searchTerm) params.searchTerm = searchTerm;
       const method = loadedOnly ? "thread/loaded/list" : "thread/list";
@@ -925,7 +925,7 @@ registerTool(
         rows.push(...security.filterThreads(threads.flatMap((thread) => {
           try {
             const normalized = normalizeThreadCwd(thread, { strict: true });
-            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd.paths[0], normalized.cwd))) return [];
+            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd[0], normalized.cwd))) return [];
             if (loadedOnly && searchTerm && !String(normalized?.name ?? normalized?.preview ?? "").toLowerCase().includes(searchTerm.toLowerCase())) return [];
             return [normalized];
           } catch {

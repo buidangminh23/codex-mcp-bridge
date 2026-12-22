@@ -3,6 +3,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
+import { readClaudeSshContext } from "./claude-ssh-context.mjs";
 
 const execute = promisify(execFile);
 const MAX_ANCESTORS = 8;
@@ -296,7 +297,7 @@ function safeSenderDiagnostic(diagnostic) {
   return null;
 }
 
-export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, includePermissions = false } = {}) {
+export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, readSshContext = readClaudeSshContext, includePermissions = false } = {}) {
   if (account?.status !== "verified" || !account.fingerprint) return senderResult("unavailable", "The calling Claude account is not verified.");
   let stage = "session_registry";
   try {
@@ -321,14 +322,18 @@ export async function readClaudeSenderContext({ account, parentPid = process.ppi
     const process = ancestry.find((entry) => entry.pid === session.pid);
     if (session.processStart && session.processStart !== process.processStart) return senderResult("unavailable", "The calling Claude session's registered process identity changed.");
     stage = "task_metadata";
-    const context = readContext(session, { account });
+    const local = readContext(session, { account });
+    const remote = local.status === "missing" && !local.diagnostic ? await readSshContext(session) : null;
+    const context = remote?.status === "matched" ? remote : local;
     if (context.status !== "matched") {
       const code = context.diagnostic?.stage === "task_metadata" && METADATA_FAILURE_CODES.has(context.diagnostic.code)
         ? context.diagnostic.code
         : ["missing", "mismatch", "ambiguous"].includes(context.status) ? context.status.toUpperCase() : "UNAVAILABLE";
       return senderResult("unavailable", `The calling Claude Code session is not confirmed in the currently signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
     }
-    return senderResult("verified", "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
+    return senderResult("verified", remote?.status === "matched"
+      ? "The calling MCP process belongs to a live Claude Code session that Claude Desktop opened over SSH on this computer."
+      : "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
       pid: session.pid, sessionId: session.sessionId, taskId: context.taskId, cwd: context.cwd,
       processStart: process.processStart, accountFingerprint: account.fingerprint,
       ...(includePermissions ? { mode: context.permissionClass, permissionMode: context.permissionMode } : {}),

@@ -213,6 +213,7 @@ export function listClaudeSessions({ includeDead = false, includeBridges = false
       name: entry.name ?? null,
       sessionId: entry.sessionId ?? null,
       bridgeSessionId: entry.bridgeSessionId ?? null,
+      ...(typeof entry.hostSessionId === "string" ? { hostSessionId: entry.hostSessionId } : {}),
       cwd: entry.cwd ?? null,
       kind: entry.kind ?? null,
       entrypoint: entry.entrypoint ?? null,
@@ -295,6 +296,19 @@ function findTranscriptFile(sessionId, cwd) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return guess;
+}
+
+export function readTranscriptPermissionMode(sessionId, cwd) {
+  const file = findTranscriptFile(sessionId, cwd);
+  if (!file || !fs.existsSync(file)) return null;
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!lines[index].includes('"permissionMode"')) continue;
+    let entry;
+    try { entry = JSON.parse(lines[index]); } catch { continue; }
+    if (entry?.sessionId === sessionId && !entry.isSidechain && typeof entry.permissionMode === "string") return entry.permissionMode;
+  }
+  return null;
 }
 
 export function readTranscript(sessionId, cwd, limit = 10) {

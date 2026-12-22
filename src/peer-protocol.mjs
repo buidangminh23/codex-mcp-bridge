@@ -298,9 +298,20 @@ function findTranscriptFile(sessionId, cwd) {
   return guess;
 }
 
+function containedTranscript(file) {
+  try {
+    const root = fs.realpathSync.native(projectsDir());
+    const resolved = fs.realpathSync.native(file);
+    const relative = path.relative(root, resolved);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    return resolved;
+  } catch { return null; }
+}
+
 export function readTranscriptPermissionMode(sessionId, cwd) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file || !fs.existsSync(file)) return null;
+  const candidate = findTranscriptFile(sessionId, cwd);
+  const file = candidate && containedTranscript(candidate);
+  if (!file) return null;
   const lines = fs.readFileSync(file, "utf8").split("\n");
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (!lines[index].includes('"permissionMode"')) continue;

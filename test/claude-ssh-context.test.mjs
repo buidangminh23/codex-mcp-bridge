@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { readClaudeSshContext } from "../src/claude-ssh-context.mjs";
+import { readTranscriptPermissionMode } from "../src/peer-protocol.mjs";
 import { assertClaudeSenderContext, readClaudeSenderContext, requireClaudeSenderContext } from "../src/claude-sender-context.mjs";
 
 const posix = process.platform !== "win32";
@@ -95,4 +96,23 @@ describe("Claude sessions opened over SSH", { skip: !posix }, () => {
     options.readPermissionMode = () => "default";
     assert.equal((await readClaudeSshContext(session, options)).permissionClass, "prompting");
   });
+});
+
+it("reads the permission mode only from a transcript inside the projects path", (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "claude-mode-")));
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const row = JSON.stringify({ sessionId: SESSION, permissionMode: "bypassPermissions" }) + "\n";
+  const inside = path.join(root, "projects", "-work-inside");
+  const outside = path.join(root, "outside");
+  for (const directory of [inside, outside]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(outside, SESSION + ".jsonl"), row);
+  fs.symlinkSync(outside, path.join(root, "projects", "-work-linked"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal(readTranscriptPermissionMode(SESSION, "/work/linked"), null);
+  fs.writeFileSync(path.join(inside, SESSION + ".jsonl"), row);
+  assert.equal(readTranscriptPermissionMode(SESSION, "/work/inside"), "bypassPermissions");
 });

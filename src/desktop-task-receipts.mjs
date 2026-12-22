@@ -88,6 +88,7 @@ export class DesktopReceiptStore {
     let handle;
     try {
       const info = await fs.lstat(file, { bigint: true });
+      if (info.nlink === 0n) throw CHANGED;
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw unsafeReceipt(key);
       handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       const opened = await handle.stat({ bigint: true });
@@ -105,6 +106,7 @@ export class DesktopReceiptStore {
       }
       const after = await handle.stat({ bigint: true });
       const current = await fs.lstat(file, { bigint: true });
+      if (current.nlink === 0n) throw CHANGED;
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n) throw unsafeReceipt(key);
       if (!matches(opened, after) || !matches(after, current)) throw CHANGED;
       return this.validate(key, JSON.parse(data.toString("utf8")));

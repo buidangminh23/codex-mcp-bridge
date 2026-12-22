@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.1] - 2026-12-23
+
+### Fixed
+
+- **Healthy task receipts reported as corrupt on macOS and Linux:** when one bridge process replaced a Desktop task receipt at the moment another part read it, the read could fail with `unsafe or corrupt. Do not resend creation`. The receipt was fine. The bridge now reads it again.
+
 ## [2.10.0] - 2026-12-22
 
 ### Changed

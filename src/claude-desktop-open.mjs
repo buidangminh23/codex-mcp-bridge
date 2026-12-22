@@ -50,7 +50,7 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
     }
     if (ready.status !== "opened" || ready.reason !== "existing_trust_dialog") {
       await verify();
-      const selected = await call("/usr/bin/osascript", [...args, "select"], 36000);
+      const selected = await call("/usr/bin/osascript", [...args, "select"], 55000);
       if (selected.status === "blocked") return selected;
       if (selected.status !== "opened" || selected.reason !== "folder_selected") {
         throw new Error("Claude Desktop folder selection was not confirmed.");

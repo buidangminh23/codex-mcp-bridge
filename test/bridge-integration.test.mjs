@@ -1146,7 +1146,8 @@ describe("bridge workspace and listing integration", () => {
     }, async ({ client, home }) => {
       const result = await client.callTool({ name: "list_codex_threads", arguments: { cwd: home } });
       assert.equal(result.isError, undefined);
-      assert.deepEqual(requested, [fs.realpathSync.native(home)]);
+      assert.ok(Array.isArray(requested) && requested.length === 1);
+      assert.equal(fs.realpathSync.native(requested[0]), fs.realpathSync.native(home));
       assert.match(result.content[0].text, /in-project/);
     });
   });

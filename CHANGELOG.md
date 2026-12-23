@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.3] - 2026-12-23
+
+### Fixed
+
+- **Saving a task receipt could fail with `EPERM` on Windows:** Windows refuses to replace a file while another process has it open. The bridge tried 12 times with growing pauses and could miss every moment the file was free. It now tries more often with short random pauses, within about the same time limit. In a test with a file that was open almost all the time, failures went from 2 in 60 to none and the slowest save from 3 seconds to 0.3 seconds.
+
 ## [2.10.2] - 2026-12-23
 
 ### Fixed

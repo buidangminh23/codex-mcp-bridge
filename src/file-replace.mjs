@@ -3,7 +3,7 @@ import * as fsPromises from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const ATTEMPTS = 6;
-const ASYNC_ATTEMPTS = 12;
+const ASYNC_ATTEMPTS = 120;
 const BUSY = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 export function isSharingViolation(error, platform = process.platform) {
@@ -25,7 +25,7 @@ export async function replaceFile(from, to, { platform = process.platform, delay
     try { return await rename(from, to); }
     catch (error) {
       if (attempt === ASYNC_ATTEMPTS || !isSharingViolation(error, platform)) throw error;
-      await sleep(delayMs * (Math.min(attempt, 6) + Math.random()));
+      await sleep(delayMs * Math.random());
     }
   }
 }

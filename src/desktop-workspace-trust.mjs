@@ -72,7 +72,7 @@ function claudeTrust(raw, cwd, env) {
   return projects ? insertField(text, projects, key, trusted) : insertField(text, root, "projects", { [key]: trusted });
 }
 
-function codexTrust(raw, cwd) {
+function codexTrust(raw, cwd, only) {
   const text = raw ?? "";
   if (/\r(?!\n)/.test(text)) throw new Error("Invalid Codex configuration line ending");
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
@@ -88,8 +88,13 @@ function codexTrust(raw, cwd) {
       projects = true;
       continue;
     }
-    if (!samePath(parts[1], cwd)) continue;
-    if (key !== undefined && key !== parts[1]) throw new Error("Ambiguous Codex workspace trust paths");
+    if (!samePath(parts[1], cwd) || only !== undefined && parts[1] !== only) continue;
+    if (key !== undefined && key !== parts[1]) {
+      if ([key, parts[1]].every((name) => codexTrust(text, cwd, name) === text)) {
+        continue;
+      }
+      throw new Error("Ambiguous Codex workspace trust paths");
+    }
     key = parts[1];
     if (value && parts.length === 3) {
       if (fields.has(parts[2])) throw new Error("Duplicate Codex project key");
@@ -165,7 +170,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
   if ((app === "claude" && !samePath(selected, configFile)) || (policyFile && samePath(selected, policyFile))) {
     throw new Error("Invalid workspace configuration path");
   }
-  const edit = app === "claude" ? claudeTrust : codexTrust;
+  const edit = app === "claude" ? claudeTrust : (text, directory) => codexTrust(text, directory);
   const result = { app, cwd: project.path, changed: false };
   const check = () => {
     const verified = recheck();

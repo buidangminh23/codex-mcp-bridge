@@ -307,6 +307,15 @@ test("an existing relay routing opt-out is not forced back on during reinstall",
   assert.ok(!relayCall.args.includes("--desktop-tasks"));
 });
 
+test("an unreadable relay file does not stop the remaining setup steps", (t) => {
+  const setup = fixture(t);
+  fs.mkdirSync(setup.paths.codex, { recursive: true });
+  fs.writeFileSync(path.join(setup.paths.codex, "native-relay.json"), '{"relayThreadId":');
+  runSetup({ ...setup, args: ["--no-download"], platform: "win32", root });
+  const scripts = setup.calls.map((call) => path.basename(call.args[0] ?? ""));
+  for (const script of ["install-native-relay.mjs", "install-codex-mcp.mjs", "install-antigravity-bridge.mjs", "setup-background-relay.mjs"]) assert.ok(scripts.includes(script), script);
+});
+
 test("a failed Claude registration cannot be reported as successful or overwritten by later JSON installers", (t) => {
   const setup = fixture(t);
   const run = (command, args, env) => {
@@ -513,4 +522,27 @@ test("global postinstall failures return a failing exit status instead of report
     assert.match(child.stdout + child.stderr, /incomplete|configuration was not completed/);
   }
   assert.deepEqual(fs.readdirSync(setup.home), []);
+});
+
+test("setup repeats an installer that lost a race with another writer and names a lasting conflict", (t) => {
+  const setup = fixture(t);
+  const run = setup.run;
+  let conflicts = 1;
+  let calls = 0;
+  setup.run = (command, args, env) => {
+    if (path.basename(args[0]) === "install-claude-desktop.mjs") {
+      calls += 1;
+      if (calls <= conflicts) throw setupProcessFailure(command, args, { status: 1, stderr: "Error: Desktop configuration changed during installation; retry after the other writer finishes\n" });
+    }
+    return run(command, args, env);
+  };
+  const component = () => runSetup({ ...setup, args: ["--no-download"], platform: "win32", root }).components.find((item) => item.name === "Claude Desktop / codex-bridge-desktop");
+  assert.equal(component().status, "configured");
+  assert.equal(calls, 2);
+  calls = 0;
+  conflicts = Infinity;
+  const failed = component();
+  assert.equal(calls, 4);
+  assert.equal(failed.code, "SETUP_CONFIGURATION_BUSY");
+  assert.match(setupFailureSummary({ configured: false, components: [failed] }), /Another program kept changing/);
 });

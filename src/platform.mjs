@@ -35,12 +35,14 @@ const CODEX_THREAD_URL_PREFIX = "codex://threads/";
 const remapEnabled = () => process.env.CODEX_BRIDGE_REMAP !== "0";
 
 /**
- * `os.homedir()` reads HOME on macOS and Linux but USERPROFILE on Windows, so
- * a process that sets only HOME is obeyed on two platforms and ignored on the
- * third. Every module resolves the home directory through here so all three
- * behave the same.
+ * Every module resolves the home directory through here. Claude Code and Codex
+ * ignore HOME on Windows, where it can point to a network drive or a Git
+ * folder, so USERPROFILE comes first there and HOME comes first elsewhere.
  */
-export const homeDir = () => process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+export function homeDir(env = process.env, platform = process.platform) {
+  const names = platform === "win32" ? ["USERPROFILE", "HOME"] : ["HOME", "USERPROFILE"];
+  return env[names[0]] || env[names[1]] || os.homedir();
+}
 
 export function windowsPowerShell() {
   const executable = String.raw`System32\WindowsPowerShell\v1.0\powershell.exe`;
@@ -166,7 +168,7 @@ function windowsCodexCandidates(env, runnable) {
 }
 
 function unixCodexCandidates(env) {
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   return [
     path.join(home, ".local", "bin", "codex"),
     path.join(home, ".npm-global", "bin", "codex"),
@@ -195,7 +197,7 @@ function macosCodexCandidates(env) {
 function pathCandidates(env, platform) {
   const separator = platform === "win32" ? ";" : ":";
   const names = platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
-  return (env.PATH ?? "")
+  return (env.PATH ?? env.Path ?? "")
     .split(separator)
     .filter(Boolean)
     .flatMap((dir) => names.map((name) => path.join(dir, name)));

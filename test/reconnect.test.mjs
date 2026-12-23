@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import { describe, it } from "node:test";
 
-import { CodexAppServerClient, parseListeningPids, writerLockWarning } from "../src/app-server-client.mjs";
+import { CodexAppServerClient, listeningPids, parseListeningPids, writerLockWarning } from "../src/app-server-client.mjs";
 import { runTurn } from "../src/turn.mjs";
 import { startFakeAppServer } from "./helpers/fake-app-server.mjs";
 
@@ -31,6 +32,16 @@ describe("recovery from a dropped app-server connection", () => {
       "  TCP    [::]:8791        [::]:0       LISTENING    89140",
     ].join("\r\n");
     assert.deepEqual(parseListeningPids(output, "8791"), [89140]);
+  });
+
+  it("finds the listener on Windows in another language and skips connected sockets", () => {
+    for (const state of ["ABH\u00d6REN", "\u00c0 L'\u00c9COUTE", "ESCUCHANDO"]) {
+      const output = [
+        `  TCP    127.0.0.1:8791    0.0.0.0:0    ${state}    4242`,
+        "  TCP    127.0.0.1:8791    127.0.0.1:50812    HERGESTELLT    4343",
+      ].join("\r\n");
+      assert.deepEqual(parseListeningPids(output, "8791"), [4242], state);
+    }
   });
 
   it("reconnects on the next call after the server drops the socket", async () => {
@@ -143,4 +154,22 @@ describe("recovery from a dropped app-server connection", () => {
     const client = new CodexAppServerClient({ url: "ws://127.0.0.1:9", autoStart: false, log: () => {} });
     await assert.rejects(() => client.connect(), /No Codex app-server reachable/);
   });
+});
+
+it("a localhost app-server is looked up only on the address family that answers", async (t) => {
+  const server = await startFakeAppServer();
+  t.after(() => server.close());
+  const other = net.createServer((socket) => socket.end());
+  if (!await new Promise((resolve) => other.once("error", () => resolve(false)).listen(server.port, "::1", () => resolve(true)))) return t.skip("IPv6 loopback is unavailable");
+  t.after(() => other.close());
+  const client = new CodexAppServerClient({ url: `ws://localhost:${server.port}`, autoStart: false, log: () => {} });
+  assert.deepEqual(await client.answeringHosts(), ["127.0.0.1"]);
+});
+
+it("the listener lookup covers the IPv6 loopback address", async (t) => {
+  const server = net.createServer();
+  const listening = await new Promise((resolve) => server.once("error", () => resolve(false)).listen(0, "::1", () => resolve(true)));
+  if (!listening) return t.skip("IPv6 loopback is unavailable");
+  t.after(() => server.close());
+  assert.deepEqual(listeningPids(server.address().port, "[::1]"), [process.pid]);
 });

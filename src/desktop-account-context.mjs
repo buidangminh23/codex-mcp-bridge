@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claudeDesktopConfigPath } from "./platform.mjs";
+import { homeDir, claudeDesktopConfigPath } from "./platform.mjs";
 
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PACKAGE_NAME = /^Claude_[a-z0-9._-]+$/i;
@@ -65,7 +65,7 @@ function retiredRoot(root, candidates) {
 function candidateRoots({ platform, env, root }) {
   const selected = root !== undefined ? root : env.CLAUDE_DESKTOP_USER_DATA;
   if (selected !== undefined) return [absoluteDirectory(selected)];
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const config = platform === "darwin" ? path.join(home, "Library", "Application Support")
     : platform === "win32" ? env.APPDATA || path.join(home, "AppData", "Roaming")
       : env.XDG_CONFIG_HOME || path.join(home, ".config");
@@ -116,7 +116,7 @@ export function resolveClaudeDesktopConfigRoot({ platform = process.platform, en
   });
   if (existing.length === 1) return existing[0];
   if (!existing.length && roots.length === 2) {
-    const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+    const home = homeDir(env);
     const ordinary = path.resolve(env.APPDATA || path.join(home, "AppData", "Roaming"), "Claude");
     return roots.find((root) => root.toLowerCase() !== ordinary.toLowerCase());
   }

@@ -9,13 +9,14 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { NativeCreationReceipts, creationIdValid, creationRequestHash } from "./native-creation-receipts.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
+import { homeDir } from "./platform.mjs";
 
 const LIMIT = 128 * 1024;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const HASH = /^[a-f0-9]{64}$/;
 const ownObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const cleanPath = (value) => typeof value === "string" && value.length <= 4096 && !/[\0\r\n]/.test(value);
-const home = (env) => env.CODEX_HOME ?? path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+const home = (env) => env.CODEX_HOME ?? path.join(homeDir(env), ".codex");
 export const remoteCodexSocketPath = (env = process.env) => `${relaySocketPath(env)}-codex-remote-v1`;
 
 export function currentRemoteAccount() {

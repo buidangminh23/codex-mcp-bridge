@@ -9,6 +9,7 @@ import { privateRelayDirectory, readRelayConfiguration, relayPaths, writeRelayJs
 import { isMainModule, stableNodeBin } from "./install-paths.mjs";
 import { directoryBinding, readRegularConfigFile } from "./project-policy.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 export const RELAY_SERVICE_OWNER = "@minhspark/codex-mcp-bridge/background-relay-service/v1";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -66,6 +67,16 @@ function processIdentity(pid) {
   } catch { return null; }
 }
 
+function startedAfter(pid, time) {
+  if (process.platform !== "win32") return false;
+  try {
+    const output = execFileSync(windowsPowerShell(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", `([DateTimeOffset](Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CreationDate).ToUnixTimeMilliseconds()`],
+      { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] }).trim();
+    return /^\d{12,14}$/.test(output) && Number(output) > time + 1000;
+  } catch { return false; }
+}
+
 export function relayServiceRuntimeId(runtime) {
   return createHash("sha256").update(JSON.stringify([runtime.packageRoot, runtime.nodeExecutable, runtime.packageVersion ?? null, runtime.environment ?? {},
     ...(runtime.claudeDesktopUserData ? [runtime.claudeDesktopUserData] : [])])).digest("hex");
@@ -96,7 +107,7 @@ export function readRelayServiceRuntime(directory, { root = ROOT, nodeExecutable
   return allowMissingFiles ? { ...value, filesAvailable } : value;
 }
 
-export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = alive, identity = processIdentity } = {}) {
+export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = alive, identity = processIdentity, createdAfter = startedAfter } = {}) {
   if (!Number.isSafeInteger(pid) || pid < 1) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
   if (typeof root !== "string" || !path.isAbsolute(root) || /[\u0000-\u001f\u007f]/.test(root)) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
   privateRelayDirectory(root);
@@ -157,7 +168,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
           || typeof existing.processStart !== "string" || !existing.processStart) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
       if (isAlive(existing.pid)) {
         const currentIdentity = identity(existing.pid);
-        if (!currentIdentity) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
+        if (!currentIdentity && !createdAfter(existing.pid, Number(before.mtimeMs))) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
         if (currentIdentity === existing.processStart) return { acquired: false, release() {} };
       }
       assertDirectory();

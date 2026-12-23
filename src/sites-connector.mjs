@@ -256,9 +256,20 @@ export class SitesOperationJournal {
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
   }
+  async dropLeftoverLink(key) {
+    const entry = await fs.lstat(path.join(this.directory, `${key}.json`), { bigint: true });
+    if (entry.nlink === 1n) return;
+    for (const filename of await fs.readdir(this.directory)) {
+      if (!filename.startsWith(`${key}.`) || !filename.endsWith(".tmp")) continue;
+      const temporary = path.join(this.directory, filename);
+      const info = await fs.lstat(temporary, { bigint: true }).catch(() => null);
+      if (info?.dev === entry.dev && info.ino === entry.ino) await fs.rm(temporary, { force: true });
+    }
+  }
   async read(key, { foreign = false } = {}) {
     if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
     try {
+      await this.dropLeftoverLink(key);
       const entry = await readPrivateJson(path.join(this.directory, `${key}.json`));
       if (foreign && /^[a-f0-9]{64}$/.test(entry.binding) && entry.binding !== this.binding && entry.key === key) return entry;
       if (entry.binding !== this.binding || entry.key !== key || !["started", "finished"].includes(entry.state) || typeof entry.fingerprint !== "string" || typeof entry.id !== "string") throw new Error("Connector journal identity is invalid");

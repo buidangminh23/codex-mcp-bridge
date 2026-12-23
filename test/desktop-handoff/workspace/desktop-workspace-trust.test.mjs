@@ -286,3 +286,19 @@ test("Windows trust matching recognizes extended drive paths", { skip: process.p
   f.write(extended + "\ntrust_level = 'untrusted'");
   assert.throws(() => f.trust(), /untrusted/);
 });
+
+test("Codex accepts one folder saved under two spellings only when both are trusted", { skip: process.platform !== "win32" }, t => {
+  const f = fixture(t, "codex");
+  const other = f.key[0].toLowerCase() + f.key.slice(1).toUpperCase();
+  const table = (name, level) => "[projects." + JSON.stringify(name) + "]\ntrust_level = \"" + level + "\"\n";
+  const both = table(f.key, "trusted") + table(other, "trusted");
+  f.write(both);
+  assert.equal(f.trust().changed, false);
+  assert.equal(f.read(), both);
+  for (const raw of [table(f.key, "trusted") + table(other, "untrusted"), table(f.key, "untrusted") + table(other, "trusted"),
+    table(f.key, "trusted") + "[projects." + JSON.stringify(other) + "]\n"]) {
+    f.write(raw);
+    assert.throws(() => f.trust());
+    assert.equal(f.read(), raw);
+  }
+});

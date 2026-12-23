@@ -132,6 +132,8 @@ function mcpLabel(cmd) {
   return /@[\w.-]+\/[\w.-]*mcp|\bmcp-server-|\b[\w-]+-mcp\b|\/sidecars\/[\w-]+\//i.test(normalized) ? "MCP Server" : null;
 }
 
+const claudeDesktopPattern = /[\\/]AnthropicClaude[\\/]app-|[\\/]WindowsApps[\\/]Claude_[^\\/]+[\\/]app[\\/]Claude\.exe|^"?\/Applications\/Claude\.app\/Contents\/MacOS\/Claude(?:["\s]|$)/;
+
 export function describeCodeProcess(rawName, rawCmd = "") {
   const name = cleanText(String(rawName || "").replace(/\.exe$/i, ""), 128);
   if (!name || !trackedExecutablePattern.test(name)) return null;
@@ -144,7 +146,7 @@ export function describeCodeProcess(rawName, rawCmd = "") {
     if (mcp) return { category: "mcp", agent: "antigravity", label: mcp };
     return null;
   }
-  if (lower === "claude" && (!cmd.trim() || /[\\/]AnthropicClaude[\\/]app-/i.test(cmd) && !/\s(?:-p|--print|--output-format|mcp|serve|exec)\b/i.test(cmd))) {
+  if (lower === "claude" && (!cmd.trim() || claudeDesktopPattern.test(cmd) && !/\s(?:-p|--print|--output-format|mcp|serve|exec)\b/i.test(cmd))) {
     return null;
   }
   if ((lower === "pwsh" || lower === "powershell" || lower === "bash" || lower === "zsh" || lower === "sh")) {

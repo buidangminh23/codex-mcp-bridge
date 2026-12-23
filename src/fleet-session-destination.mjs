@@ -8,7 +8,7 @@ import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
-import { captureCodexRolloutWatermark, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
+import { captureCodexRolloutWatermark, readCodexNativeCreationResponse, replyHash, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext } from "./desktop-account-context.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
@@ -200,7 +200,7 @@ function codexAdapter(cwd, deps, check) {
       const final = await inspect(input.target, false);
       if (final.executorThreadId !== initial.executorThreadId || final.latestTurnId !== initial.latestTurnId) return { status: "running" };
       if (seen.status === "completed" && seen.threadId === input.target.id && uuid.test(seen.turnId) && typeof seen.text === "string"
-          && createHash("sha256").update(seen.text).digest("hex") === seen.replySha256) return { status: "completed", output: seen.text };
+          && replyHash(seen.text) === seen.replySha256) return { status: "completed", output: seen.text };
       if (seen.status === "completed_no_reply") return { status: "completed", output: "" };
       const settling = creation && (/check=lifecycle_completion_count; count=0;/.test(seen.reason) || isTransientRolloutRead(seen.reason) || isRolloutChangedDuringRead(seen.reason));
       return { status: seen.status === "pending" || settling ? "running" : "uncertain" };
@@ -253,7 +253,9 @@ function claudeAdapter(cwd, deps, check) {
           assertRecipientClass(now, input.sender);
           await check();
         } });
-      return { status: delivery.delivery?.status === "refused" ? "failed" : "running" };
+      return ["refused", "denied", "expired", "dropped"].includes(delivery.delivery?.status)
+        ? ended(delivery.delivery.reason, `Claude reported this message as ${delivery.delivery.status}`)
+        : { status: "running" };
     } finally { peer.stop(); await peer.closed; }
   }
   return {
@@ -322,7 +324,7 @@ function antigravityAdapter(cwd, { antigravity }, check) {
       await prepare({ instanceId, sender });
       const receipt = await call({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender });
       if (receipt?.requestId !== input.requestId || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
-      return { status: receipt.status === "failed" ? "failed" : "running" };
+      return receipt.status === "failed" ? ended(receipt.reason, ANTIGRAVITY_FAILED) : { status: "running" };
     },
     async read(input, binding) {
       const instanceId = await inspect(input.target, false);
@@ -332,10 +334,15 @@ function antigravityAdapter(cwd, { antigravity }, check) {
           || !isDeepStrictEqual(record.sender, binding.sender) || await instance() !== instanceId) throw unavailable("The Antigravity reply belongs to another delivery");
       if (record.status === "reply_received" && record.replyObservation?.status === "reply_received" && typeof record.result?.reply === "string"
           && createHash("sha256").update(record.result.reply).digest("hex") === record.replyObservation.replySha256) return { status: "completed", output: record.result.reply };
-      if (["failed", "refused"].includes(record.status)) return { status: "failed" };
+      if (["failed", "refused"].includes(record.status)) return ended(record.reason, ANTIGRAVITY_FAILED);
       return { status: record.status === "unknown" ? "uncertain" : "running" };
     },
   };
+}
+
+const ANTIGRAVITY_FAILED = "Antigravity did not complete this delivery";
+function ended(reason, fallback) {
+  return { status: "failed", output: typeof reason === "string" && reason.trim() ? reason.slice(0, 512) : fallback };
 }
 
 const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: antigravityAdapter };

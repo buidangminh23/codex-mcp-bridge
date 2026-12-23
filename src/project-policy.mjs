@@ -108,7 +108,7 @@ export function readProjectPolicy(file) {
 }
 
 export function parseProjectPolicy(raw) {
-  const policy = JSON.parse(raw);
+  const policy = JSON.parse(raw.replace(/^\uFEFF/, ""));
   if (policy.version !== 1 || !Array.isArray(policy.grants) || !Array.isArray(policy.denies) || policy.grants.length + policy.denies.length > 512) throw new Error("Invalid project policy schema");
   for (const entry of [...policy.grants, ...policy.denies]) {
     if (!["project", "parent"].includes(entry.kind)) throw new Error("Invalid project policy entry kind");

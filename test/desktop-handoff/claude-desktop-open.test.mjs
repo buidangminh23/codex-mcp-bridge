@@ -77,7 +77,7 @@ it("passes the UTF-8 Windows directory separately and pins Submit to the opened 
   assert.deepEqual(order, ["verify", "run", "verify", "run"]);
   assert.match(calls[0].file, /\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
   assert.equal(calls[1].file, calls[0].file);
-  const args = ["-NoProfile", "-NonInteractive", "-File", helper("ps1"), "-Nonce", nonce,
+  const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce,
     "-Directory64", Buffer.from(windowsCwd, "utf8").toString("base64"), "-Action"];
   assert.deepEqual(calls[0].args, [...args, "Open"]);
   assert.deepEqual(calls[1].args, [...args, "Submit", "-WindowId", String(windowId), "-TrustWorkspace"]);

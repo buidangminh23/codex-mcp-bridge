@@ -28,7 +28,7 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
   };
   let submit, windowId;
   if (windows) {
-    const args = ["-NoProfile", "-NonInteractive", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), "-Action"];
+    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), "-Action"];
     const shell = windowsPowerShell();
     await verify();
     const opened = await call(shell, [...args, "Open", ...(resume ? ["-ResumeDraft"] : [])]);

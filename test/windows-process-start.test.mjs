@@ -8,7 +8,7 @@ import {after, before, test} from 'node:test';
 import {PeerEndpoint, listClaudeSessions, assertClaudeSessionProcess, peerKeyPath} from '../src/peer-protocol.mjs';
 
 const windows=process.platform==='win32';
-const saved={HOME:process.env.HOME,CODEX_BRIDGE_HARDENED:process.env.CODEX_BRIDGE_HARDENED};
+const saved={HOME:process.env.HOME,USERPROFILE:process.env.USERPROFILE,CODEX_BRIDGE_HARDENED:process.env.CODEX_BRIDGE_HARDENED};
 const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'bridge-process-identity-'));
 const registry=path.join(scratch,'.claude','sessions');
 const shell=path.join(process.env.SystemRoot??'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
@@ -22,7 +22,7 @@ const shell=path.join(process.env.SystemRoot??'C:\\Windows','System32','WindowsP
  */
 const identity=windows?execFileSync(shell,['-NoProfile','-NonInteractive','-Command',`[System.Diagnostics.Process]::GetProcessById(${process.pid}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`],{windowsHide:true,timeout:30000}).toString().trim():'';
 const socket=`\\\\.\\pipe\\LOCAL\\bridge-identity-test-${process.pid}`;
-before(()=>{process.env.HOME=scratch;process.env.CODEX_BRIDGE_HARDENED='1';fs.mkdirSync(registry,{recursive:true});});
+before(()=>{process.env.HOME=scratch;process.env.USERPROFILE=scratch;process.env.CODEX_BRIDGE_HARDENED='1';fs.mkdirSync(registry,{recursive:true});});
 after(()=>{for(const [key,value] of Object.entries(saved)){if(value===undefined)delete process.env[key];else process.env[key]=value;}fs.rmSync(scratch,{recursive:true,force:true});});
 function writeEntry(fields){fs.writeFileSync(path.join(registry,`${process.pid}.json`),JSON.stringify({pid:process.pid,sessionId:'identity-test',cwd:scratch,messagingSocketPath:socket,...fields}));}
 function discovered(){return listClaudeSessions({includeBridges:true}).find(x=>x.sessionId==='identity-test');}

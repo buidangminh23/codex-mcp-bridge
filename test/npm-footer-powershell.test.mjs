@@ -57,7 +57,7 @@ if (args[0] === "root") {
 }
 `;
 
-function runFooter({ args = ["install", "-g", target], before, env = {}, application = false, prefix = false, chain = "" } = {}) {
+function runFooter({ args = ["install", "-g", target], before, env = {}, application = false, prefix = false, chain = "", command = "npm @npmArguments" } = {}) {
   assert.equal(pwshProbe.status, 0, pwshProbe.stderr || pwshProbe.error?.message);
   const sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-pwsh-footer-")));
   try {
@@ -84,7 +84,7 @@ function runFooter({ args = ["install", "-g", target], before, env = {}, applica
     }
     const effectiveArgs = args.map((argument) => argument.replaceAll("{PREFIX}", prefixDirectory));
     const suffix = chain === "and" ? " && Write-Output 'unexpected continuation'" : chain === "or" ? " || Write-Output 'failure handled'" : "";
-    fs.writeFileSync(runnerPath, `$resolvedNpm = Get-Command npm -CommandType Application,ExternalScript | Select-Object -First 1\nif ((Split-Path -Parent $resolvedNpm.Source) -ne $env:BRIDGE_FOOTER_BIN) { throw "Refusing to invoke npm outside the fixture: $($resolvedNpm.Source); expected directory: $env:BRIDGE_FOOTER_BIN" }\n. $env:BRIDGE_FOOTER_SCRIPT\n. $env:BRIDGE_FOOTER_SCRIPT\n$npmArguments = @($env:BRIDGE_FOOTER_ARGS | ConvertFrom-Json)\n$global:LASTEXITCODE = 91\nnpm @npmArguments${suffix}\n$npmSuccess = $?\n$npmExitCode = $LASTEXITCODE\n[System.IO.File]::WriteAllText($env:BRIDGE_FOOTER_RESULT, (@{ success = $npmSuccess; code = $npmExitCode } | ConvertTo-Json -Compress))\nexit $npmExitCode\n`);
+    fs.writeFileSync(runnerPath, `$resolvedNpm = Get-Command npm -CommandType Application,ExternalScript | Select-Object -First 1\nif ((Split-Path -Parent $resolvedNpm.Source) -ne $env:BRIDGE_FOOTER_BIN) { throw "Refusing to invoke npm outside the fixture: $($resolvedNpm.Source); expected directory: $env:BRIDGE_FOOTER_BIN" }\n. $env:BRIDGE_FOOTER_SCRIPT\n. $env:BRIDGE_FOOTER_SCRIPT\n$npmArguments = @($env:BRIDGE_FOOTER_ARGS | ConvertFrom-Json)\n$global:LASTEXITCODE = 91\n${command}${suffix}\n$npmSuccess = $?\n$npmExitCode = $LASTEXITCODE\n[System.IO.File]::WriteAllText($env:BRIDGE_FOOTER_RESULT, (@{ success = $npmSuccess; code = $npmExitCode } | ConvertTo-Json -Compress))\nexit $npmExitCode\n`);
     const result = spawnSync(pwshExecutable, ["-NoProfile", "-NonInteractive", "-File", runnerPath], {
       encoding: "utf8",
       timeout: 20_000,
@@ -137,6 +137,21 @@ describe("PowerShell npm installation footer", { skip: missingPwsh ? "pwsh is no
       assert.equal(fallback.status, 37);
       assert.match(fallback.stdout, /failure handled/);
     }
+  });
+  it("keeps the -- separator that PowerShell removes when it binds script arguments", () => {
+    for (const [command, expected] of [
+      ["npm run build -- --watch", ["run", "build", "--", "--watch"]],
+      ["npm exec tool -- -y -- 'a b'", ["exec", "tool", "--", "-y", "--", "a b"]],
+      ["npm -- run", ["--", "run"]],
+      ["npm run build --", ["run", "build", "--"]],
+      ["npm run build '--' last", ["run", "build", "--", "last"]],
+      ["$task = 'build'; npm run $task -- --watch", ["run", "build", "--", "--watch"]],
+      ["$first = @('run', 'build'); npm @first -- --watch", ["run", "build", "--", "--watch"]],
+      ["$rest = @('--watch', '--', 'x'); npm run build -- @rest", ["run", "build", "--", "--watch", "--", "x"]],
+      ["Set-StrictMode -Version Latest; npm run build -- --watch", ["run", "build", "--", "--watch"]],
+      ["$flags = $null; npm run build $flags -- --watch", ["run", "build", "--", "--watch"]],
+      ["npm run build", ["run", "build"]],
+    ]) assert.deepEqual(runFooter({ command }).calls, [expected], command);
   });
   it("reports a verified first installation after native output", () => {
     assertFooter(runFooter(), `Successfully installed: ${packageName} v1.13.2`);

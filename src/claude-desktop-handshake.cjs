@@ -1,6 +1,10 @@
 function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   const transientRead = new Error("accessibility_busy");
 
+  function composed(value) {
+    return typeof value === "string" ? value.normalize("NFC") : value;
+  }
+
   function readAttribute(element, name) {
     const value = Ref();
     const result = $.AXUIElementCopyAttributeValue(element, name, value);
@@ -183,7 +187,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     const title = label(dialog.element);
     if (title ? title !== heading : text.filter(node => node.value === heading).length !== 1) return { reason: "dialog_present" };
     const paths = text.filter(node => typeof node.value === "string" && node.value.startsWith("/"));
-    if (paths.length !== 1 || paths[0].value !== cwd) return { reason: "trust_directory_unverified", loading: paths.length === 0 };
+    if (paths.length !== 1 || composed(paths[0].value) !== cwd) return { reason: "trust_directory_unverified", loading: paths.length === 0 };
     const buttons = contents.filter(node => node.role === "AXButton");
     const trust = buttons.find(node => node.label === "Trust workspace");
     if (buttons.length !== 2 || contents.length !== text.length + 2 || !trust || !buttons.some(node => node.label === "Cancel")) {
@@ -214,10 +218,10 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified", loading: locations.length === 0 };
     if (folders.length > 1) return { reason: "folder_mismatch" };
     if (!choosing) {
-      if (folders.length !== 1 || folders[0].label !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
+      if (folders.length !== 1 || composed(folders[0].label) !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
       for (const name of ["AXHelp", "AXDescription", "AXValue", "AXFilename"]) {
         const value = readAttribute(folders[0].element, name);
-        if (typeof value === "string" && value.startsWith("/") && value !== cwd) return { reason: "folder_mismatch" };
+        if (typeof value === "string" && value.startsWith("/") && composed(value) !== cwd) return { reason: "folder_mismatch" };
       }
     }
     if (sends.length !== 1 || readAttribute(sends[0].element, "AXEnabled") !== true) return { reason: "send_unavailable" };
@@ -312,12 +316,12 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   function folderPath(element) {
     const ref = Ref();
     if ($.AXUIElementCopyAttributeValue(element, "AXURL", ref) !== 0 || !ref[0].isFileURL) return null;
-    const path = ref[0].path?.js;
+    const path = composed(ref[0].path?.js);
     return typeof path === "string" && path.length > 1 && path[0] === "/" && (path === cwd || cwd.startsWith(path + "/")) ? path : null;
   }
 
   function shownName(path) {
-    return $.NSFileManager.defaultManager.displayNameAtPath(path).js;
+    return composed($.NSFileManager.defaultManager.displayNameAtPath(path).js);
   }
 
   function sidebarPlace(sheet, deadline) {
@@ -337,7 +341,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (Date.now() >= deadline) return null;
       const texts = (readAttribute(row, "AXChildren") || []).flatMap(cell => readAttribute(cell, "AXChildren") || [])
         .filter(item => readAttribute(item, "AXRole") === "AXStaticText");
-      if (texts.length === 1 && readAttribute(texts[0], "AXIdentifier") !== "xSidebarHeader") places.push({ row, name: readAttribute(texts[0], "AXValue") });
+      if (texts.length === 1 && readAttribute(texts[0], "AXIdentifier") !== "xSidebarHeader") places.push({ row, name: composed(readAttribute(texts[0], "AXValue")) });
     }
     for (let path = cwd; path !== "/";) {
       path = path.slice(0, path.lastIndexOf("/")) || "/";
@@ -359,7 +363,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (["AXSheet", "AXDialog", "AXPopover", "AXMenu"].includes(node.role) && parent) return { reason: "dialog_present" };
       if (node.role === "AXTextField" && parent?.role === "AXGroup" && parent.parent?.role === "AXList") {
         const path = folderPath(element);
-        if (!path || ![path.slice(path.lastIndexOf("/") + 1), shownName(path)].includes(readAttribute(element, "AXValue"))) continue;
+        if (!path || ![path.slice(path.lastIndexOf("/") + 1), shownName(path)].includes(composed(readAttribute(element, "AXValue")))) continue;
         if (!best || path.length > best.path.length) {
           best = { element, path, row: parent.element, list: parent.parent.element };
           ambiguous = false;
@@ -421,7 +425,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       if (asked && !confirmed) {
         const field = go && inspectWhenReady(() => identified(go, "AXTextField", "PathTextField", deadline), deadline);
         if (!field) continue;
-        if (inspectWhenReady(() => readAttribute(field, "AXValue"), deadline) !== parent) {
+        if (composed(inspectWhenReady(() => readAttribute(field, "AXValue"), deadline)) !== parent) {
           if (!samePanel()) return stop("folder_panel_changed");
           $.AXUIElementSetAttributeValue(field, "AXValue", $(parent));
           continue;
@@ -473,7 +477,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
 
   const result = (status, reason) => JSON.stringify({ status, reason });
   const blocked = reason => result("blocked", reason);
-  const cwd = argv[0], nonce = argv[1], mode = argv[2];
+  const cwd = composed(argv[0]), nonce = argv[1], mode = argv[2];
   if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight", "resume", "select"].includes(mode))
       || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
@@ -549,7 +553,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
           || Date.now() >= deadline) return blocked("draft_changed");
       if (current.trust) {
         if (label(current.trust) !== "Trust workspace" || readAttribute(current.trust, "AXEnabled") !== true
-            || (readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
+            || composed(readAttribute(current.path, "AXValue") || label(current.path)) !== cwd) return blocked("draft_changed");
         const events = verifiedClick(current, pid, deadline, inspect);
         if (!events || !clickReady(pid, deadline)) return blocked("trust_target_unverified");
         attempted = "trust_unconfirmed";

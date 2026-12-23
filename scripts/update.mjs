@@ -86,11 +86,12 @@ function neutralDirectory(roots, env) {
 }
 
 function handedFailure(stdout, phase) {
-  let diagnostic;
-  try { ({ diagnostic } = JSON.parse(String(stdout ?? ""))); } catch { return null; }
+  let diagnostic, pending;
+  try { ({ diagnostic, pending } = JSON.parse(String(stdout ?? ""))); } catch { return null; }
   if (typeof diagnostic?.code !== "string" || !/^UPDATE_[A-Z_]+$/.test(diagnostic.code) || typeof diagnostic.reason !== "string" || !diagnostic.reason) return null;
   const causes = (Array.isArray(diagnostic.causeCodes) ? diagnostic.causeCodes : []).filter(code => typeof code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(code));
-  return failure(diagnostic.code, diagnostic.reason, phase, causes[0] ? Object.assign(new Error("The handed-over updater reported a failure."), { code: causes[0] }) : undefined);
+  const handed = failure(diagnostic.code, diagnostic.reason, phase, causes[0] ? Object.assign(new Error("The handed-over updater reported a failure."), { code: causes[0] }) : undefined);
+  return pending === true ? Object.assign(handed, { pending: true }) : handed;
 }
 
 function childFailure(result, phase, setupCommand = false) {

@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { scanRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
 import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { homeDir } from "./platform.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_ROLLOUT_BYTES = 16 * 1024 * 1024;
@@ -37,6 +38,10 @@ const FAILURE_CAUSES = [
   [/flagged for possible/i, "Codex stopped because the request was flagged by its safety check"],
 ];
 
+function failedEvent(payload) {
+  return Boolean(FAILED.has(payload.type) || payload.error || ["failed", "aborted", "interrupted"].includes(payload.status));
+}
+
 function failureCause(failures) {
   const text = failures.map(({ record: { payload: { error } } }) => typeof error === "string" ? error : [error?.message, error?.codex_error_info].filter((value) => typeof value === "string").join(" ")).join(" ");
   return FAILURE_CAUSES.find(([pattern]) => pattern.test(text))?.[1]
@@ -48,7 +53,7 @@ function recordOffsets(entries) {
 }
 
 function configuredSessions(env) {
-  const configuredHome = env.CODEX_HOME || path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+  const configuredHome = env.CODEX_HOME || path.join(homeDir(env), ".codex");
   if (!path.isAbsolute(configuredHome)) throw new Error("The configured Codex home must be absolute");
   const homeStatus = fs.lstatSync(configuredHome);
   if (!homeStatus.isDirectory() || homeStatus.isSymbolicLink()) throw new Error("The configured Codex home is not a regular directory");
@@ -131,6 +136,21 @@ function readStableOnce(found, maxBytes, options) {
   return { ...scanned, file, sessions };
 }
 
+function retainedTurnRecord(record) {
+  const { type, payload } = record;
+  if (type === "turn_context") return record;
+  if (type === "response_item") {
+    return payload.type === "message" || payload.type === "function_call_output" && payload.namespace === "codex_app" ? record : null;
+  }
+  if (type !== "event_msg") return null;
+  if (payload.type === "item_completed" && object(payload.item) && payload.item.type !== "AgentMessage") {
+    const { id, type: itemType, phase } = payload.item;
+    return { ...record, payload: { ...payload, item: { id, type: itemType, phase } } };
+  }
+  return payload.type === "item_completed" || payload.type === "user_message" || STARTED.has(payload.type) || COMPLETED.has(payload.type) || failedEvent(payload)
+    ? record : null;
+}
+
 function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset }) {
   const records = [];
   const dispatches = [];
@@ -166,9 +186,11 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
       }
       if (turnId && recordBelongsToTurn(entry, threadId, turnId)) {
         if (start < afterOffset) { turnBeforeWatermark = true; return; }
-        retainedBytes += bytes;
+        const retained = retainedTurnRecord(record);
+        if (!retained) return;
+        retainedBytes += retained === record ? bytes : Buffer.byteLength(JSON.stringify(retained));
         if (retainedBytes > maxBytes) throw new Error(`The selected native turn exceeds the ${maxBytes}-byte retained-record limit`);
-        records.push(entry);
+        records.push({ record: retained, start });
       }
     },
   });
@@ -230,7 +252,7 @@ function normalizedText(value) {
   return value.replace(/\r\n?/g, "\n").normalize("NFC");
 }
 
-function replyHash(text) {
+export function replyHash(text) {
   return crypto.createHash("sha256").update(normalizedText(text), "utf8").digest("hex");
 }
 
@@ -287,8 +309,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
   const starts = turns.filter(({ record }) => record.type === "event_msg" && STARTED.has(record.payload.type));
   const contexts = turns.filter(({ record }) => record.type === "turn_context");
   const completions = turns.filter(({ record }) => record.type === "event_msg" && COMPLETED.has(record.payload.type));
-  const failures = turns.filter(({ record }) => record.type === "event_msg" &&
-    (FAILED.has(record.payload.type) || record.payload.error || ["failed", "aborted", "interrupted"].includes(record.payload.status)));
+  const failures = turns.filter(({ record }) => record.type === "event_msg" && failedEvent(record.payload));
   const lifecycleError = (check, fields) => validationError("The native turn lifecycle is missing, ambiguous, failed, or out of order", check, fields);
   if (failures.length) {
     throw validationError(failureCause(failures) ?? "The Codex turn failed without a recognized cause", "lifecycle_failure", { count: failures.length, eventBytes: recordOffsets(failures) });
@@ -372,7 +393,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
         contextByte: contexts[0].start, completionByte: completions[0].start,
       });
     }
-    eventItems.set(id, { text, start, memoryCitation: completedMemoryCitation(eventItem) });
+    eventItems.set(id, { text, start, memoryCitation: completedMemoryCitation(eventItem), asynchronous: eventItem.delivery === "async" });
   }
   for (const item of assistantItems) {
     const event = eventItems.get(item.id);
@@ -381,7 +402,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
     });
   }
   for (const [id, event] of eventItems) {
-    if (!ids.has(id)) throw validationError("The native completed assistant item has no matching authoritative response item", "authoritative_response_missing", { completedEventByte: event.start });
+    if (!ids.has(id) && !event.asynchronous) throw validationError("The native completed assistant item has no matching authoritative response item", "authoritative_response_missing", { completedEventByte: event.start });
   }
 
   const text = assistantItems.map((item) => item.text).join("\n\n");

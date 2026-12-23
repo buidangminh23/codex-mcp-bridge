@@ -368,3 +368,15 @@ test("invalid identifiers options and MCP input fail before spawning", async (t)
     assert.equal(box.launches.length, 0);
   }
 });
+
+test("a finished result is returned when a leftover process keeps the output open", async (t) => {
+  const f = fixture(t, { exitOnEnd: false, settings: { timeoutMs: 20000 } });
+  const promise = f.run();
+  await new Promise((resolve) => setImmediate(resolve));
+  f.child.replay();
+  f.child.result();
+  await new Promise((resolve) => setImmediate(resolve));
+  f.child.emit("exit", 0, null);
+  assert.equal((await promise).output, "completed");
+  assert.equal(f.child.stdout.destroyed, true);
+});

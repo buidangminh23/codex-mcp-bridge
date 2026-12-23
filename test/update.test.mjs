@@ -644,6 +644,18 @@ test("a current updater stays on its version and an unreachable registry does no
   }
 });
 
+test("a pending update stays pending when the handed-over updater reports it", async t => {
+  const f = fixture(t, LATEST);
+  withLatest(f, LATEST);
+  const original = f.options.run;
+  f.options.run = async (command, args, settings) => {
+    const result = await original(command, args, settings);
+    return f.calls.at(-1)?.kind === "handoff"
+      ? { status: 1, stdout: JSON.stringify({ updated: false, pending: true, diagnostic: { code: "UPDATE_RELAY_PENDING", reason: "Work is still finishing" } }) } : result;
+  };
+  await assert.rejects(runUpdate({ ...f.options, followLatest: true }), error => error.code === "UPDATE_RELAY_PENDING" && error.pending === true);
+});
+
 test("a stale updater hands over to the newer installed bridge instead of refusing", async t => {
   for (const published of [LATEST, new Error("offline")]) {
     const f = fixture(t, LATEST);

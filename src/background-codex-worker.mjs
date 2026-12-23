@@ -14,6 +14,7 @@ const MCP_NAME = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_CAPTURE = 2 * 1024 * 1024;
 const MAX_FRAME = 2 * 1024 * 1024;
 const MAX_OUTPUT = 16 * 1024 * 1024;
+const EXIT_DRAIN_MS = 2000;
 const MAX_STDERR = 256 * 1024;
 const MCP_TOOLS = ["worker_status", "list_workers", "send_to_worker", "read_worker_delivery"];
 const ISOLATION_FLAGS = ["--disable", "plugins", "--disable", "apps"];
@@ -366,7 +367,7 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         if (stderrBytes > MAX_STDERR) return fail("OUTPUT_LIMIT");
         diagnostic += stderrDecoder.write(data);
       });
-      child.on("close", (code) => {
+      const conclude = (code) => {
         if (settled) return;
         buffer += decoder.end();
         diagnostic += stderrDecoder.end();
@@ -382,6 +383,16 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         }
         if (!completed || !accepted) return fail("INVALID_PROTOCOL", "result");
         pendingEvents.then(() => finish(), () => fail("EVENT_HANDLER_FAILED"));
+      };
+      child.on("close", conclude);
+      child.on("exit", (code) => {
+        const drain = setTimeout(() => {
+          if (settled || !completed) return;
+          conclude(code);
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, EXIT_DRAIN_MS);
+        child.once("close", () => clearTimeout(drain));
       });
       child.on("spawn", () => {
         if (settled) return;

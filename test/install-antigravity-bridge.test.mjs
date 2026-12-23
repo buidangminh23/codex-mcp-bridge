@@ -109,12 +109,14 @@ test("uses a separate Claude configuration directory without changing the home c
   assert.throws(() => planAntigravityInstallation({ ...installOptions, codeConfigDir: "relative" }), /absolute/);
 });
 
-test("CLI setup uses HOME and CLAUDE_CONFIG_DIR consistently on every platform", () => {
+test("CLI setup uses the platform home and CLAUDE_CONFIG_DIR on every platform", () => {
   const options = fixture();
   const script = fileURLToPath(new URL("../scripts/install-antigravity-bridge.mjs", import.meta.url));
   const codeConfigDir = path.join(options.home, "custom-claude");
+  const unused = path.join(options.home, "unused-home");
+  const homes = process.platform === "win32" ? { USERPROFILE: options.home, HOME: unused } : { HOME: options.home, USERPROFILE: unused };
   const output = execFileSync(process.execPath, [script, "--claude", "--desktop", "--setup", "--dry-run"], {
-    env: { ...process.env, HOME: options.home, USERPROFILE: path.join(options.home, "unused-profile"), CLAUDE_CONFIG_DIR: codeConfigDir, APPDATA: options.appData },
+    env: { ...process.env, ...homes, CLAUDE_CONFIG_DIR: codeConfigDir, APPDATA: options.appData },
     encoding: "utf8", windowsHide: true, timeout: 15000,
   });
   const plan = JSON.parse(output);

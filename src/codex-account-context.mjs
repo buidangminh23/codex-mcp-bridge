@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { homeDir } from "./platform.mjs";
 
 const MAX_AUTH_BYTES = 1024 * 1024;
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
@@ -82,7 +83,7 @@ export function readCodexAccountContext({ env = process.env, root } = {}) {
   let source = null;
   const result = (status, reason, values = {}) => ({ status, provider: "codex", accountId: null, userId: null, fingerprint: null, source, reason, ...values });
   try {
-    const home = root ?? env.CODEX_HOME ?? path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+    const home = root ?? env.CODEX_HOME ?? path.join(homeDir(env), ".codex");
     if (typeof home !== "string" || !path.isAbsolute(home)) return result("unavailable", "The configured Codex home must be absolute");
     source = path.join(home, "auth.json");
     configAllowsFile(path.join(home, "config.toml"));

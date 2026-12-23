@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { scanRollout, memoizeCompressedScan } from "./rollout-reader.mjs";
 import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { homeDir } from "./platform.mjs";
 
 const METADATA_KEY = "x-codex-turn-metadata";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -53,6 +54,19 @@ export function readTaskState(sessions, threadId, maxBytes) {
     const file = findRollout(sessions, threadId);
     return { ...readStateOnce(file, maxBytes), file };
   });
+}
+
+export function readTaskLifecycles(file, maxBytes) {
+  return retryRolloutRead(() => memoizeCompressedScan(file, `lifecycles:${maxBytes}`, () => {
+    const lifecycles = [];
+    const { version } = scanRollout(file, {
+      maxRecordBytes: maxBytes,
+      onRecord(record) {
+        if (record.type === "event_msg" && LIFECYCLE.has(record.payload.type)) lifecycles.push(record.payload);
+      },
+    });
+    return { lifecycles, version };
+  })).lifecycles;
 }
 
 function readStateOnce(file, maxBytes) {
@@ -185,7 +199,7 @@ export function readCodexSenderContext(meta, { env = process.env, maxRolloutByte
     // addition to the root rollout and the caller's own permission context.
     const agentCreated = metadata.thread_source === "agent_created_thread" && originator === "Codex Desktop";
     if (metadata.thread_source !== "user" && !agentCreated) throw new Error(`Unsupported calling task source (host thread_source: ${JSON.stringify(metadata.thread_source) ?? "missing"})`);
-    const configuredHome = env.CODEX_HOME || path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+    const configuredHome = env.CODEX_HOME || path.join(homeDir(env), ".codex");
     if (!path.isAbsolute(configuredHome)) throw new Error("The configured Codex home must be absolute");
     const sessions = path.join(configuredHome, "sessions");
     const matches = retryRolloutRead(() => {

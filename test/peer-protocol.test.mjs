@@ -28,7 +28,8 @@ import {
  * directory keeps the suite off the developer's real session registry - which
  * these tests would otherwise both read and litter.
  */
-const realHome = process.env.HOME;
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const realHome = process.env[homeKey];
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-peer-"));
 const sessionsDir = path.join(sandbox, ".claude", "sessions");
 const projectsDir = path.join(sandbox, ".claude", "projects");
@@ -60,13 +61,13 @@ function monitorReplyFixture(msgId = "request") {
 }
 
 before(() => {
-  process.env.HOME = sandbox;
+  process.env[homeKey] = sandbox;
   fs.mkdirSync(sessionsDir, { recursive: true });
   fs.mkdirSync(projectsDir, { recursive: true });
 });
 
 after(() => {
-  process.env.HOME = realHome;
+  process.env[homeKey] = realHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
@@ -523,6 +524,62 @@ describe("peer endpoint", () => {
     write([...rows.slice(0, -1), human, { ...answer, parentUuid: "human" }]);
     assert.equal(readTranscriptOutcome("image-companion", "unused", "request")?.status, "interrupted");
     assert.equal(readTranscriptReply("image-companion", "unused", "request"), null);
+  });
+
+  it("keeps skill instructions in the reply chain but rejects lookalikes", () => {
+    const dir = path.join(projectsDir, "skill-companion");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "skill-companion.jsonl");
+    const session = { sessionId: "skill-companion" };
+    const rows = [
+      { uuid: "request", message: { role: "user", content: "use the skill" } },
+      { ...session, uuid: "call", parentUuid: "request", type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "skill-1", name: "Skill" }] } },
+      { ...session, uuid: "result", parentUuid: "call", type: "user", sourceToolAssistantUUID: "call", toolUseResult: { success: true, commandName: "example" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "skill-1", content: "Launching skill" }] } },
+      { ...session, uuid: "companion", parentUuid: "result", type: "user", isMeta: true, turnCompanion: true, sourceToolUseID: "skill-1", message: { role: "user", content: [{ type: "text", text: "Base directory for this skill: example" }] } },
+      { uuid: "answer", parentUuid: "companion", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "skill finished" }] } },
+    ];
+    const write = values => fs.writeFileSync(file, values.map(JSON.stringify).join("\n") + "\n");
+    write(rows);
+    assert.equal(readTranscriptReply("skill-companion", "unused", "request")?.text, "skill finished");
+    for (const change of [
+      r => { r[3].isMeta = false; },
+      r => { delete r[3].sourceToolUseID; },
+      r => { r[3].sourceToolUseID = "other"; },
+      r => { r[3].origin = { kind: "human" }; },
+      r => { r[3].sessionId = "other"; },
+      r => { r[2].message.content[0].is_error = true; },
+      r => { r[2].sourceToolAssistantUUID = "other"; },
+      r => { r[1].message.content[0].name = "Bash"; },
+    ]) {
+      const changed = structuredClone(rows); change(changed); write(changed);
+      assert.equal(readTranscriptReply("skill-companion", "unused", "request"), null, String(change));
+    }
+  });
+
+  it("returns the reply after Claude stops its background command", () => {
+    const dir = path.join(projectsDir, "stopped-task");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "stopped-task.jsonl");
+    const session = { sessionId: "stopped-task" };
+    const rows = [
+      { uuid: "request", message: { role: "user", content: "run it" } },
+      { ...session, uuid: "call", parentUuid: "request", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tool-1", name: "Bash" }] } },
+      { ...session, uuid: "result", parentUuid: "call", type: "user", toolUseResult: { backgroundTaskId: "bg-1" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-1", content: "running" }] } },
+      { ...session, uuid: "stop", parentUuid: "result", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tool-2", name: "TaskStop" }] } },
+      { ...session, uuid: "stopped", parentUuid: "stop", type: "user", sourceToolAssistantUUID: "stop", toolUseResult: { task_id: "bg-1", task_type: "local_bash" }, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-2", content: "stopped" }] } },
+      { uuid: "answer", parentUuid: "stopped", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "stopped and finished" }] } },
+    ];
+    const write = values => fs.writeFileSync(file, values.map(JSON.stringify).join("\n") + "\n");
+    write(rows);
+    assert.equal(readTranscriptReply("stopped-task", "unused", "request")?.text, "stopped and finished");
+    for (const change of [
+      r => { r[4].toolUseResult.task_id = "bg-2"; },
+      r => { r[4].message.content[0].is_error = true; },
+      r => { r[3].message.content[0].name = "Bash"; },
+    ]) {
+      const changed = structuredClone(rows); change(changed); write(changed);
+      assert.equal(readTranscriptReply("stopped-task", "unused", "request"), null, String(change));
+    }
   });
 
   it("waits through a native background-task continuation instead of returning its interim end_turn", () => {

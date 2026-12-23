@@ -260,6 +260,35 @@ test("a reused PID cannot strand a stale lock or cause an unrelated process to b
   replacement.release();
 });
 
+test("a lock whose PID now belongs to an unreadable process is reclaimed only when that process started later", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-system-pid-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  const earliest = Date.now() - 5000;
+  acquireRelayServiceLock(root, { pid: 101, identity: () => "old-start" });
+  const identity = (pid) => pid === 102 ? "new-start" : null;
+  assert.throws(() => acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: () => false }), { code: "SERVICE_PROCESS_IDENTITY_UNAVAILABLE" });
+  assert.equal(JSON.parse(fs.readFileSync(file)).pid, 101);
+  const lock = acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: (pid, time) => {
+    assert.equal(pid, 101);
+    assert.ok(time > earliest && time < Date.now() + 5000);
+    return true;
+  } });
+  assert.equal(lock.acquired, true);
+  lock.release();
+});
+
+test("Windows reports when a live process started for a lock it cannot identify", { skip: process.platform !== "win32" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-start-time-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  const identity = (pid) => pid === 102 ? "new-start" : null;
+  acquireRelayServiceLock(root, { pid: process.pid, identity: () => "old-start" });
+  assert.throws(() => acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity }), { code: "SERVICE_PROCESS_IDENTITY_UNAVAILABLE" });
+  fs.utimesSync(file, new Date(0), new Date(1000));
+  assert.equal(acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity }).acquired, true);
+});
+
 test("lock creation rejects relative roots and directory replacement before writing", (t) => {
   assert.throws(() => acquireRelayServiceLock("relative-relay", { identity: () => "start" }), { code: "SERVICE_STORAGE_UNSAFE" });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-root-"));

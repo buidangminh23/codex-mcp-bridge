@@ -37,7 +37,7 @@ export function parseListeningPids(output, port) {
         .split(/\r?\n/)
         .map((line) => line.trim().split(/\s+/))
         .filter((fields) => fields[0]?.toUpperCase() === "TCP")
-        .filter((fields) => fields.some((field) => field.toUpperCase() === "LISTENING"))
+        .filter((fields) => fields[2]?.endsWith(":0"))
         .filter((fields) => fields[1]?.endsWith(suffix))
         .map((fields) => Number(fields.at(-1)))
         .filter((pid) => Number.isInteger(pid) && pid > 0),
@@ -49,10 +49,10 @@ function appServerPort(url) {
   return url.replace(/^wss?:\/\//, "").split("/")[0].split(":").pop();
 }
 
-function listeningPids(port) {
+export function listeningPids(port, host = "127.0.0.1") {
   if (process.platform === "win32") {
     return parseListeningPids(
-      execFileSync("netstat.exe", ["-ano", "-p", "tcp"], {
+      execFileSync("netstat.exe", ["-ano", "-p", host.startsWith("[") ? "tcpv6" : "tcp"], {
         env: spawnEnv(),
         windowsHide: true,
       }),
@@ -149,6 +149,17 @@ export class CodexAppServerClient {
     }
   }
 
+  async answeringHosts() {
+    const { hostname } = new URL(this.url);
+    if (hostname !== "localhost") return [hostname];
+    const answers = await Promise.all(["127.0.0.1", "[::1]"].map(async (host) => {
+      const url = new URL(this.url);
+      url.hostname = host;
+      return await new CodexAppServerClient({ url: url.href, autoStart: false, log: this.log }).isServerUp() ? host : null;
+    }));
+    return answers.filter(Boolean);
+  }
+
   async startServer() {
     const managedIssue = readManagedRequirementsIssue(this.requirementsPath);
     if (managedIssue) throw new AppServerError(managedIssue, "INVALID_MANAGED_CONFIG");
@@ -183,7 +194,8 @@ export class CodexAppServerClient {
       return { stopped: false, reason: "no app-server was listening" };
     }
     const port = appServerPort(this.url);
-    const pids = listeningPids(port);
+    const pids = [];
+    for (const host of await this.answeringHosts()) pids.push(...listeningPids(port, host).filter((pid) => !pids.includes(pid)));
     this.close();
     if (!pids.length) return { stopped: false, reason: `nothing is listening on port ${port}` };
     for (const pid of pids) {

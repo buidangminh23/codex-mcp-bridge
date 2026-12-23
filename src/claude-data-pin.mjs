@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { readClaudeAccountContext } from "./desktop-account-context.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { homeDir } from "./platform.mjs";
 
 const PIN = "CLAUDE_DESKTOP_USER_DATA";
 const PIN_VALUE = /CLAUDE_DESKTOP_USER_DATA["'\s]*[:=]\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g;
@@ -46,7 +47,7 @@ export function repairClaudeDataPin({ env = process.env, platform = process.plat
   const scanned = readClaudeAccountContext({ env: withoutPin(env), platform });
   if (!hasAccountState(scanned)) return env;
   if (env[PIN] !== undefined) return claudeDataPinUsable(env, platform) ? env : { ...env, [PIN]: scanned.root };
-  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const home = homeDir(env);
   const files = [path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"), path.join(env.CODEX_HOME || path.join(home, ".codex"), "config.toml"),
     path.join(scanned.root, "claude_desktop_config.json")];
   const stale = files.flatMap(pinnedRoots).some((root) => !hasAccountState(readClaudeAccountContext({ env: withoutPin(env), platform, root })));

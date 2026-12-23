@@ -2,6 +2,37 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.7] - 2026-12-23
+
+### Fixed
+
+- **Replies that were finished but never came back:**
+  - A Codex reply was withheld when Codex had also sent an asynchronous message or question during the same turn.
+  - A Codex reply was withheld when tool output pushed the turn past 16 MB. Only the records needed to verify the reply now count toward the limit.
+  - A Claude reply was missed when Claude used a skill, or stopped its own background command, before answering.
+  - A Codex reply in VS Code was missed when another turn was started in the same task, and the task then refused new messages.
+  - A Codex reply from another machine was reported as uncertain when it had Windows line endings or decomposed letters.
+  - A finished background Codex or Claude worker could wait until its time limit when a leftover process kept its output open.
+- **Failed handoffs now give the reason:** when Claude refuses, denies, expires or drops a message sent between machines, or Antigravity fails to deliver it, the handoff ends as failed with that reason instead of staying open or saying nothing.
+- **New Claude sessions on Windows with default settings:** opening a session no longer fails when Windows does not allow script files to run. The two PowerShell fallbacks for storage and pipe permissions start the same way.
+- **Setup and updates:**
+  - Setup tries again when another program changes a configuration file at the same moment, instead of ending the update.
+  - Setup no longer stops at an unreadable `native-relay.json`; that file is kept as a copy and replaced safely.
+  - A rollback no longer overwrites Codex settings that another program changed in the meantime.
+  - On macOS, reinstalling the launch agent waits for the previous one to stop. Before, macOS refused the new one and the service was gone.
+  - The updater finds bridge paths written in single quotes and keeps an update marked as pending when it was handed over.
+- **Background relay on Windows:** a lock left by a crash is released when its process number now belongs to an unrelated system process.
+- **Antigravity:** senders in folders with non-ASCII names are recognised without the native helper, and an existing request can be read again while four CLI sessions are open.
+- **Pairing page:** prompts of the advertised length are accepted in every language. A temporary link left by a crash no longer blocks the connector.
+- **Fleet dashboard:** the Claude Desktop app from the Microsoft Store package or on macOS is no longer listed as a Claude Code CLI session.
+- **Byte order marks:** fleet configuration and project policy files saved with one are accepted.
+- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found. With `localhost`, only the address that answers is used.
+- **Codex app-server on Windows in another language:** the listening process is found when `netstat` does not print `LISTENING`.
+- **Project folders with accents on macOS:** a folder with accented letters in its name is recognised in the folder panel and the trust dialog. macOS reports the same name with its letters decomposed, so the bridge treated it as a different folder.
+- **Home folder on Windows:** the bridge uses the Windows user profile, as Claude Code does, when `HOME` points somewhere else such as a network drive. Before, it found no Claude sessions. Bridge receipts and settings that were saved under `HOME` in that case are not moved.
+- **A folder that Codex saved under two spellings** no longer blocks workspace trust on Windows when both entries are trusted.
+- **npm in PowerShell:** with the optional install footer, `npm run build -- --watch` keeps its `--`. PowerShell removed it, so npm took the flag for itself.
+
 ## [2.10.6] - 2026-12-23
 
 ### Fixed

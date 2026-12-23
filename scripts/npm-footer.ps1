@@ -4,6 +4,44 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $npmArguments = @($args)
+$statement = if ($MyInvocation.PSObject.Properties['Statement']) { $MyInvocation.Statement }
+if (-not $statement) {
+    $positionProperty = [System.Management.Automation.InvocationInfo].GetProperty('ScriptPosition', [System.Reflection.BindingFlags]'Instance, NonPublic')
+    $position = if ($positionProperty) { $positionProperty.GetValue($MyInvocation) }
+    $statement = if ($position) { $position.Text }
+}
+if ($statement) {
+    $command = [System.Management.Automation.Language.Parser]::ParseInput($statement, [ref]$null, [ref]$null).Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true)
+    $elements = if ($command) { @($command.CommandElements | Select-Object -Skip 1) } else { @() }
+    $separator = -1
+    for ($elementIndex = 0; $elementIndex -lt $elements.Count -and $separator -lt 0; $elementIndex++) {
+        $element = $elements[$elementIndex]
+        if ($element.Extent.Text -ceq '--') {
+            $separator = $elementIndex
+        }
+    }
+    if ($separator -ge 0) {
+        $countArguments = {
+            param([object[]]$Nodes)
+            $total = 0
+            foreach ($node in $Nodes) {
+                if ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and $node.Splatted) { return -1 }
+                $total += if ($node -is [System.Management.Automation.Language.CommandParameterAst] -and $node.Argument) { 2 } else { 1 }
+            }
+            return $total
+        }
+        $offset = & $countArguments -Nodes @($elements | Select-Object -First $separator)
+        if ($offset -lt 0) {
+            $trailing = & $countArguments -Nodes @($elements | Select-Object -Skip ($separator + 1))
+            $offset = if ($trailing -ge 0) { $npmArguments.Count - $trailing } else { -1 }
+        }
+        if ($offset -ge 0 -and $offset -le $npmArguments.Count) {
+            $restored = [System.Collections.Generic.List[object]]::new([object[]]$npmArguments)
+            $restored.Insert($offset, '--')
+            $npmArguments = $restored.ToArray()
+        }
+    }
+}
 $nativeNpm = Get-Command npm -CommandType Application, ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $nativeNpm) {
     throw [System.Management.Automation.CommandNotFoundException]::new('The npm executable was not found on PATH.')

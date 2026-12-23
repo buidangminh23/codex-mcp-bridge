@@ -14,7 +14,8 @@ const MAX_CACHED_RECORD_BYTES = 1024 * 1024;
 const DESKTOP_ORIGINATORS = new Set(["Codex Desktop", "codex_work_desktop"]);
 const COMPLETED = new Set(["task_complete", "task_completed", "turn_complete", "turn_completed"]);
 const STARTED = new Set(["task_started", "turn_started"]);
-const FAILED = new Set(["task_aborted", "turn_aborted", "task_failed", "turn_failed"]);
+const ABORTED = new Set(["task_aborted", "turn_aborted"]);
+const FAILED = new Set([...ABORTED, "task_failed", "turn_failed"]);
 
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -27,6 +28,19 @@ function unavailable(reason) {
 function validationError(message, check, fields = {}) {
   const details = Object.entries({ check, ...fields }).map(([key, value]) => `${key}=${value}`).join("; ");
   return new Error(`${message} [${details}]`);
+}
+
+const FAILURE_CAUSES = [
+  [/usage limit|usage_limit/i, "Codex stopped because its account reached the usage limit. Wait for the reset before sending more work"],
+  [/access token could not be refreshed|logged out|unauthorized/i, "Codex stopped because its account needs to sign in again"],
+  [/network permission was revoked/i, "Codex stopped because the app withdrew its network permission"],
+  [/flagged for possible/i, "Codex stopped because the request was flagged by its safety check"],
+];
+
+function failureCause(failures) {
+  const text = failures.map(({ record: { payload: { error } } }) => typeof error === "string" ? error : [error?.message, error?.codex_error_info].filter((value) => typeof value === "string").join(" ")).join(" ");
+  return FAILURE_CAUSES.find(([pattern]) => pattern.test(text))?.[1]
+    ?? (failures.some(({ record }) => ABORTED.has(record.payload.type)) ? "The Codex turn was stopped before it finished" : null);
 }
 
 function recordOffsets(entries) {
@@ -276,7 +290,9 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
   const failures = turns.filter(({ record }) => record.type === "event_msg" &&
     (FAILED.has(record.payload.type) || record.payload.error || ["failed", "aborted", "interrupted"].includes(record.payload.status)));
   const lifecycleError = (check, fields) => validationError("The native turn lifecycle is missing, ambiguous, failed, or out of order", check, fields);
-  if (failures.length) throw lifecycleError("lifecycle_failure", { count: failures.length, eventBytes: recordOffsets(failures) });
+  if (failures.length) {
+    throw validationError(failureCause(failures) ?? "The Codex turn failed without a recognized cause", "lifecycle_failure", { count: failures.length, eventBytes: recordOffsets(failures) });
+  }
   for (const [kind, entries] of [["start", starts], ["context", contexts], ["completion", completions]]) {
     if (entries.length !== 1 && (kind !== "context" || !entries.length)) throw lifecycleError(`lifecycle_${kind}_count`, { count: entries.length, recordBytes: recordOffsets(entries) });
   }

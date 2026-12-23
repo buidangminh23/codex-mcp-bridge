@@ -2,6 +2,13 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.5] - 2026-12-23
+
+### Fixed
+
+- **Opening a new Claude Desktop session on Windows could stop with `desktop_accessibility_unavailable`:** the window can change while the bridge reads it, for example right after "Trust this workspace?" closes. The bridge now reads the window again within the same time limit. It still never presses Send twice. Checked on a real Windows desktop with the sidebar collapsed and other sessions running beside the new one.
+- **A failed Codex turn now says why:** a turn that ended because of the usage limit, an expired sign-in, a withdrawn network permission, a safety check or a manual stop is reported with that reason. The original error text still stays out of the message.
+
 ## [2.10.4] - 2026-12-23
 
 ### Fixed

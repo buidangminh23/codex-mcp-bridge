@@ -29,6 +29,8 @@ jobs:
         working-directory: native
       - run: cargo +stable clippy --release --locked --target x86_64-pc-windows-msvc -- -D warnings
         working-directory: native
+      - run: cargo +stable test --locked --target x86_64-pc-windows-msvc
+        working-directory: native
       - run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
         working-directory: native
       - run: node scripts/check-native.mjs --collect

@@ -17,7 +17,7 @@ import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
 import { MAX_PROMPT_BYTES } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
-import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome, transcriptHasMessage } from "./peer-protocol.mjs";
+import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { assertRecipientClass } from "./recipient-preflight.mjs";
 import { classifyDesktopProject, matchDesktopProject } from "./thread-delivery.mjs";
@@ -289,8 +289,8 @@ function claudeAdapter(cwd, deps, check) {
         return session;
       };
       await confirm();
-      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId);
-      const missing = !seen && deps.now() - binding.sentAt > ARRIVAL_WAIT_MS && !deps.claudeHasMessage(input.target.id, cwd, binding.msgId);
+      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
+      const missing = seen?.status === "missing" && deps.now() - binding.sentAt > ARRIVAL_WAIT_MS;
       const session = await confirm();
       if (missing && String(session.activity).toLowerCase() === "idle") return { status: "uncertain" };
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
@@ -369,7 +369,7 @@ const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: ant
 export function createSessionDestinations(overrides = {}) {
   const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
     claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
-    inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, claudeHasMessage: transcriptHasMessage, antigravity: callAntigravityDesktop,
+    inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
     observeCreation: readCodexNativeCreationResponse, openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
     now: Date.now, pause: delay, ...overrides };
   async function boundDestination(input, storedScope) {

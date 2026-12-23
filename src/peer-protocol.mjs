@@ -581,18 +581,10 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
 
 // Interruption closes reply observation, not execution. Never attach a later
 // user turn's answer to the original request or claim its side effects stopped.
-export function transcriptHasMessage(sessionId, cwd, msgId) {
+export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissing = false } = {}) {
+  const missing = reportMissing ? { status: "missing" } : null;
   const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return false;
-  return fs.readFileSync(file, "utf8").split("\n").some((line) => {
-    if (!line.includes(msgId)) return false;
-    try { return Boolean(injectedMessageRoot(JSON.parse(line), msgId)); } catch { return false; }
-  });
-}
-
-export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } = {}) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return null;
+  if (!file) return missing;
   let lines;
   try { lines = fs.readFileSync(file, "utf8").split("\n"); }
   catch (error) { if (strict) throw error; return null; }
@@ -616,6 +608,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     const root = injectedMessageRoot(entry, msgId);
     if (root) roots.push({ entry, absorbed: root === "absorbed" });
   }
+  if (!roots.length) return missing;
   if (roots.length !== 1) return null;
   const { entry: root, absorbed } = roots[0];
   const entriesById = new Map(entries.map((entry) => [entry.uuid, entry]));

@@ -53,8 +53,8 @@ function fixture(t) {
         return { msgId, ...(controls.delivery && options.timeoutMs >= 1000 ? { delivery: controls.delivery } : {}) };
       },
     }),
-    now: () => Date.now() + (controls.elapsed ?? 0), claudeHasMessage: () => Boolean(controls.arrived),
-    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.silent) return null; if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
+    now: () => Date.now() + (controls.elapsed ?? 0),
+    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.silent) return controls.arrived ? null : { status: "missing" }; if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
     antigravity: async request => {
       if (request.operation === "fleet-status") return { instanceId: controls.rotate ? randomUUID() : instanceId };
       assert.equal(request.instanceId, instanceId);

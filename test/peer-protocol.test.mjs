@@ -607,6 +607,14 @@ describe("peer endpoint", () => {
       assert.equal(reply([...rows, notification]), null, name);
       assert.equal(reply([...rows, notification, text("final", "notification", "build finished")]), "build finished", name);
       assert.equal(reply(rows.map((row) => row.uuid === "bg" ? { ...row, toolUseResult: undefined } : row)), "started", name);
+      const finished = [...rows, notification, text("final", "notification", "build finished")];
+      assert.equal(reply([...finished.slice(0, -1), rows.find((row) => row.uuid === "bg"), finished.at(-1)]), "build finished", `${name}: a repeated result row does not restart a finished task`);
+      const stopped = { ...notification, message: { ...notification.message, content: notification.message.content.replace("completed", "stopped") } };
+      assert.equal(reply([...rows, stopped, finished.at(-1)]), "build finished", `${name}: a stopped task is over`);
+      assert.equal(reply([...rows, { ...session, uuid: "next", parentUuid: "interim", type: "user", message: { role: "user", content: "something else" } }]), null, name);
+      const outcome = readTranscriptOutcome("parallel-task", "unused", "request");
+      assert.equal(outcome?.status, "interrupted", `${name}: a new command ends the wait`);
+      assert.deepEqual(outcome.backgroundTaskIds, ["bg-1"], name);
     }
   });
 

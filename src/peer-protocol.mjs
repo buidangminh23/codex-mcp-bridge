@@ -680,7 +680,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
         && hasField("summary") && hasField("event")
         && !/<\/?(?:status|tool-use-id)(?:\s|>)/.test(taskNotification);
       if (!outstanding.has(taskId) || outstanding.get(taskId) !== field("tool-use-id")
-        || !["completed", "failed", "killed"].includes(field("status"))) {
+        || !["completed", "failed", "killed", "stopped"].includes(field("status"))) {
         if (role === "user" && !monitorProgress) continue;
       } else outstanding.delete(taskId);
     }
@@ -696,7 +696,11 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
       const matches = content.filter((part) => !part.is_error && backgroundCalls.get(part.tool_use_id) === entry.parentUuid);
       if (matches.length === 1) {
         outstanding.set(taskId, matches[0].tool_use_id);
-        for (const id of parallelContinuations(entriesById.get(entry.parentUuid))) descendants.get(id).set(taskId, matches[0].tool_use_id);
+        if (!descendants.has(entry.uuid)) {
+          const reached = parallelContinuations(entriesById.get(entry.parentUuid));
+          for (const id of reached) descendants.get(id).set(taskId, matches[0].tool_use_id);
+          if (reached.size > 1) passiveLeaves.add(entry.uuid);
+        }
       }
     }
     const stoppedTask = entry.toolUseResult?.task_id;
@@ -717,7 +721,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
         && parentEntry.message.content.filter(call => call.type === "tool_use" && call.name === "Monitor" && call.id === part.tool_use_id).length === 1);
       if (matches.length === 1) {
         monitorTasks.add(monitorTaskId);
-        for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
+        if (!descendants.has(entry.uuid)) for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
       }
     }
     monitorTasksByEntry.set(entry.uuid, monitorTasks);

@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.9] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned while its agents were still working:** the bridge waited for background shell commands only. It now also waits for background agents, workflows, and agents resumed or messaged with `SendMessage`.
+- **Finished Claude replies that never came back:** the wait no longer breaks when a background task ends after a Claude restart, when an agent sends its report, when a local command such as `/model` or `/compact` runs, or when Claude Code adds a reminder after compacting the conversation.
+- **Another command's result is not used as the reply:** when an older background task finishes during the wait, its message is skipped.
+
 ## [2.10.8] - 2026-12-23
 
 ### Fixed

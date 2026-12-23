@@ -618,6 +618,98 @@ describe("peer endpoint", () => {
     }
   });
 
+  it("waits for background agents, workflows and resumed agents before returning the reply", () => {
+    const dir = path.join(projectsDir, "background-agents");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "background-agents.jsonl");
+    const reply = (rows) => {
+      fs.writeFileSync(file, rows.map(JSON.stringify).join("\n") + "\n");
+      return readTranscriptReply("background-agents", "unused", "request")?.text ?? null;
+    };
+    const root = { uuid: "request", message: { role: "user", content: "review it" } };
+    const text = (uuid, parentUuid, value) => ({ uuid, parentUuid, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: value }] } });
+    const launch = (name, toolUseResult, id = "tool-1", parentUuid = "request") => [
+      { uuid: `call-${id}`, parentUuid, message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id, name }] } },
+      { uuid: `result-${id}`, parentUuid: `call-${id}`, type: "user", toolUseResult, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "launched" }] } },
+    ];
+    const note = (header, extra = {}) => ({ uuid: "note", parentUuid: "interim", type: "user", origin: { kind: "task-notification", producer: "session-task" }, promptSource: "system", turnOrigin: "task_notification", message: { role: "user", content: `<task-notification>\n${header}\n<summary>Agent finished</summary>\n<result>Example: <status>running</status> <task-id>other</task-id></result>\n</task-notification>` }, ...extra });
+    const done = "<task-id>task-1</task-id>\n<tool-use-id>tool-1</tool-use-id>\n<status>completed</status>";
+    const final = text("final", "note", "review finished");
+    for (const [name, result] of [
+      ["Agent", { isAsync: true, status: "async_launched", agentId: "task-1" }],
+      ["Workflow", { status: "async_launched", taskId: "task-1", runId: "run-1" }],
+      ["SendMessage", { success: true, resumedAgentId: "task-1" }],
+      ["Bash", { backgroundTaskId: "task-1" }],
+    ]) {
+      const rows = [root, ...launch(name, result), text("interim", "result-tool-1", "agent is running")];
+      assert.equal(reply(rows), null, name);
+      assert.equal(reply([...rows, note(done), final]), "review finished", name);
+      assert.equal(reply([...rows, note(done, { turnOrigin: undefined }), final]), "review finished", `${name}: reported after a restart`);
+      const lost = "<task-id>other-1</task-id>\n<task-id>task-1</task-id>\n<status>stopped</status>";
+      assert.equal(reply([...rows, note(lost, { origin: { kind: "task-notification" }, turnOrigin: undefined }), final]), "review finished", `${name}: lost in a restart`);
+      assert.equal(reply([...rows, note(done.replace("task-1", "task-2")), final]), null, `${name}: another task does not finish this one`);
+      const local = (uuid, parentUuid, content, extra) => ({ uuid, parentUuid, type: "user", message: { role: "user", content }, ...extra });
+      const command = [
+        local("caveat", "interim", "<local-command-caveat>local</local-command-caveat>", { isMeta: true }),
+        local("command", "caveat", "<command-name>/model</command-name>"),
+        local("output", "command", "<local-command-stdout>Set model</local-command-stdout>"),
+      ];
+      assert.equal(reply([...rows, ...command, note(done, { parentUuid: "output" }), final]), "review finished", `${name}: a local command does not end the wait`);
+      const reminder = local("reminder", "interim", "<system-reminder>context was compacted</system-reminder>", { isMeta: true });
+      assert.equal(reply([...rows, reminder, note(done, { parentUuid: "reminder" }), final]), "review finished", `${name}: a host reminder does not end the wait`);
+      const peer = (origin) => local("peer", "interim", "Another Claude session sent a message:", { isMeta: true, promptSource: "system", turnOrigin: "peer", origin: { kind: "peer", ...origin } });
+      const handback = peer({ handback: true, senderTaskId: "task-1" });
+      assert.equal(reply([...rows, handback, text("early", "peer", "report received")]), null, name);
+      assert.equal(reply([...rows, handback, note(done, { parentUuid: "peer" }), final]), "review finished", `${name}: a report from this request's agent does not end the wait`);
+      const queued = { uuid: "peer", parentUuid: "interim", type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", origin: handback.origin, prompt: "report" } };
+      assert.equal(reply([...rows, queued, note(done, { parentUuid: "peer" }), final]), "review finished", `${name}: queued agent report`);
+      for (const origin of [{ from: "other-session" }, { handback: true, senderTaskId: "task-2" }]) {
+        assert.equal(reply([...rows, peer(origin), note(done, { parentUuid: "peer" }), final]), null, `${name}: another session's message still separates turns`);
+      }
+      const typed = command.map((row) => row.uuid === "command" ? { ...row, origin: { kind: "human" } } : row);
+      assert.equal(reply([...rows, ...typed, note(done, { parentUuid: "output" }), final]), "review finished", `${name}: a typed local command does not end the wait`);
+      reply([...rows, ...command, local("next", "output", "something else")]);
+      assert.equal(readTranscriptOutcome("background-agents", "unused", "request")?.status, "interrupted", name);
+      reply([...rows, { ...command[1], parentUuid: "interim" }]);
+      assert.equal(readTranscriptOutcome("background-agents", "unused", "request")?.status, "interrupted", `${name}: typed text is not a local command record`);
+    }
+    const from = (uuid, parentUuid, toolId) => ({ ...note(done.replace("tool-1", toolId)), uuid, parentUuid });
+    const agent = launch("Agent", { status: "async_launched", agentId: "task-1" });
+    const resume = (parentUuid) => launch("SendMessage", { success: true, resumedAgentId: "task-1" }, "tool-3", parentUuid);
+    const silent = { ...text("silent", "request", ""), message: { role: "assistant", stop_reason: "end_turn", content: [] } };
+    assert.equal(reply([root, silent, from("old", "silent", "tool-0"), text("other", "old", "the earlier build finished")]), null, "another request's task cannot answer this one");
+    const both = [root, ...agent, text("interim", "result-tool-1", "waiting"), { ...from("old", "interim", "tool-0"), message: { role: "user", content: note(done.replace("task-1", "task-0")).message.content } }, text("other", "old", "the earlier build finished")];
+    assert.equal(reply(both), null);
+    assert.equal(reply([...both, from("own", "other", "tool-1"), text("last", "own", "review finished")]), "review finished", "this request's task still answers after another task");
+    const stop = launch("TaskStop", { task_id: "task-1" }, "tool-2", "result-tool-1");
+    stop[1].sourceToolAssistantUUID = "call-tool-2";
+    assert.equal(reply([root, ...agent, ...stop, text("closed", "result-tool-2", "stopped it")]), "stopped it");
+    const restarted = [root, ...agent, ...stop, ...resume("result-tool-2"), text("closed", "result-tool-3", "resumed, waiting")];
+    assert.equal(reply(restarted), null, "a resumed agent is running again");
+    assert.equal(reply([...restarted, from("own", "closed", "tool-3"), text("last", "own", "all done")]), "all done");
+    const earlier = agent.map((row) => row.uuid === "call-tool-1" ? { ...row, parentUuid: "before" } : row);
+    const ask = launch("SendMessage", { success: true, message: "queued", pin: { id: "task-1", name: "reviewer", ref: "r" } }, "tool-4");
+    const asked = [{ uuid: "before", message: { role: "user", content: "start it" } }, ...earlier, root, ...ask, text("interim", "result-tool-4", "asked the agent")];
+    assert.equal(reply(asked), null, "a message to a running agent waits for that agent");
+    assert.equal(reply([...asked, from("own", "interim", "tool-1"), text("last", "own", "all done")]), "all done");
+    const unnamed = note("<task-id>task-1</task-id>\n<status>completed</status>");
+    assert.equal(reply([...asked, unnamed, final]), "review finished", "a completion without a tool call id finishes its task");
+    const late = [...asked.slice(0, 4), ...resume("request"), text("interim", "result-tool-3", "waiting"), from("first", "interim", "tool-1"), text("still", "first", "still waiting")];
+    assert.equal(reply(late), null);
+    assert.equal(reply([...late, from("second", "still", "tool-3"), text("last", "second", "all done")]), "all done", "a run started before the request reports late");
+    const older = (parentUuid) => ({ ...unnamed, uuid: "old", parentUuid, message: { role: "user", content: unnamed.message.content.replace("task-1", "task-0") } });
+    const waiting = [root, ...agent, text("interim", "result-tool-1", "waiting")];
+    assert.equal(reply([...waiting, note(done), older("note"), text("last", "old", "all done")]), "all done", "consecutive notifications share one turn");
+    const stopLater = stop.map((row) => row.uuid === "call-tool-2" ? { ...row, parentUuid: "old" } : row);
+    assert.equal(reply([...waiting, older("interim"), ...stopLater, text("last", "result-tool-2", "stopped it")]), "stopped it", "stopping its own task ends the wait in another task's turn");
+    assert.equal(reply(asked.slice(3)), "asked the agent", "a message to another session has no task to wait for");
+    const twice = [root, ...agent, ...resume("result-tool-1"), text("interim", "result-tool-3", "waiting"), from("first", "interim", "tool-1"), text("still", "first", "still waiting")];
+    assert.equal(reply(twice), null, "the first run does not finish the resumed run");
+    assert.equal(reply([...twice, from("second", "still", "tool-3"), text("last", "second", "all done")]), "all done");
+    assert.equal(reply([root, ...launch("Agent", { status: "completed", agentId: "task-1" }), text("interim", "result-tool-1", "agent answered")]), "agent answered");
+    assert.equal(reply([root, ...launch("Read", { status: "async_launched", agentId: "task-1" }), text("interim", "result-tool-1", "read")]), "read");
+  });
+
   it("waits through a native background-task continuation instead of returning its interim end_turn", () => {
     const dir = path.join(projectsDir, "background-replies");
     fs.mkdirSync(dir, { recursive: true });
@@ -661,7 +753,7 @@ describe("peer endpoint", () => {
       { ...notification, origin: undefined },
       { ...notification, origin: { kind: "peer", msg_id: "other" } },
       { ...notification, promptSource: "user" },
-      { ...notification, turnOrigin: undefined },
+      { ...notification, turnOrigin: "human" },
       { ...notification, message: { ...notification.message, content: notification.message.content.replace("bg-1", "bg-other") } },
       { ...notification, message: { ...notification.message, content: notification.message.content.replace("tool-1", "tool-other") } },
       { ...notification, message: { ...notification.message, content: notification.message.content.replace("completed", "running") } },

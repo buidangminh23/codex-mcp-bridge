@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.12] - 2026-12-23
+
+### Fixed
+
+- **On Windows, the native helper could read a few bytes past a malformed permission entry** while checking who can access a private file. It now checks the size of every entry and refuses the file when one does not fit.
+
 ## [2.10.11] - 2026-12-23
 
 ### Fixed

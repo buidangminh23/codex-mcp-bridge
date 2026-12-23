@@ -582,6 +582,34 @@ describe("peer endpoint", () => {
     }
   });
 
+  it("waits for a background command whose result sits beside the continuing reply", () => {
+    const dir = path.join(projectsDir, "parallel-task");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "parallel-task.jsonl");
+    const session = { sessionId: "parallel-task" };
+    const call = (uuid, parentUuid, id, name) => ({ ...session, uuid, parentUuid, message: { id: "msg-1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id, name }] } });
+    const answer = (uuid, parentUuid, tool, source, extra) => ({ ...session, uuid, parentUuid, type: "user", sourceToolAssistantUUID: source, ...extra, message: { role: "user", content: [{ type: "tool_result", tool_use_id: tool, content: "ok" }] } });
+    const text = (uuid, parentUuid, value) => ({ ...session, uuid, parentUuid, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: value }] } });
+    const background = { toolUseResult: { backgroundTaskId: "bg-1" } };
+    const root = { uuid: "request", message: { role: "user", content: "run it" } };
+    const notification = { uuid: "notification", parentUuid: "interim", type: "user", origin: { kind: "task-notification", producer: "session-task" }, promptSource: "system", turnOrigin: "task_notification", message: { role: "user", content: "<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>tool-1</tool-use-id>\n<status>completed</status>\n</task-notification>" } };
+    const layouts = {
+      "background call first": [root, call("one", "request", "tool-1", "Bash"), call("two", "one", "tool-2", "Read"), answer("bg", "one", "tool-1", "one", background), answer("read", "two", "tool-2", "two"), text("interim", "read", "started")],
+      "background result last": [root, call("one", "request", "tool-1", "Bash"), call("two", "one", "tool-2", "Read"), answer("read", "two", "tool-2", "two"), answer("bg", "one", "tool-1", "one", background), text("interim", "read", "started")],
+      "background call after the continuing one": [root, call("two", "request", "tool-2", "Read"), call("one", "two", "tool-1", "Bash"), answer("read", "two", "tool-2", "two"), answer("bg", "one", "tool-1", "one", background), text("interim", "read", "started")],
+    };
+    for (const [name, rows] of Object.entries(layouts)) {
+      const reply = (values) => {
+        fs.writeFileSync(file, values.map(JSON.stringify).join("\n") + "\n");
+        return readTranscriptReply("parallel-task", "unused", "request")?.text ?? null;
+      };
+      assert.equal(reply(rows), null, name);
+      assert.equal(reply([...rows, notification]), null, name);
+      assert.equal(reply([...rows, notification, text("final", "notification", "build finished")]), "build finished", name);
+      assert.equal(reply(rows.map((row) => row.uuid === "bg" ? { ...row, toolUseResult: undefined } : row)), "started", name);
+    }
+  });
+
   it("waits through a native background-task continuation instead of returning its interim end_turn", () => {
     const dir = path.join(projectsDir, "background-replies");
     fs.mkdirSync(dir, { recursive: true });

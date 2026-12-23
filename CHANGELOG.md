@@ -2,6 +2,15 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.8] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned as the final reply:** when Claude started a background command together with another tool call, the bridge lost track of that command and stopped at a line such as "Started the build, waiting for it". It now waits for the command to finish.
+- **Repeating an Antigravity CLI send after its session ended** returns the saved receipt. Before, it said `not_sent` even for a completed request, which invited doing the work twice.
+- **Relay settings survive a failed read:** when `native-relay.json` is briefly locked, the bridge reads it again and stops rather than saving over it. Setup also keeps a saved `desktopTasks: false` when the file is linked or cannot be read.
+- **`read_codex_thread`** now says that Desktop mode returns at most 10 turns.
+
 ## [2.10.7] - 2026-12-23
 
 ### Fixed

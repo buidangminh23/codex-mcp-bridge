@@ -159,7 +159,7 @@ registerTool(
       responsePreferences: responsePreferencesSchema.optional().describe("Opt in to versioned filtered responses and cursor delivery; omitted preserves existing behavior. Inspect the returned envelope and follow nextCursor with the same tool and selector."),
       threadId: z.string().describe("Codex thread id"),
       turnId: z.string().optional().describe("Exact turn id to inspect authoritatively in Codex Desktop mode"),
-      limit: z.number().int().min(1).max(50).optional().describe("How many recent messages to show (default 10)"),
+      limit: z.number().int().min(1).max(50).optional().describe("How many recent messages to show (default 10). Desktop mode shows recent turns and returns at most 10."),
     },
     annotations: {
       readOnlyHint: true,

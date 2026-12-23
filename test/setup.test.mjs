@@ -307,6 +307,16 @@ test("an existing relay routing opt-out is not forced back on during reinstall",
   assert.ok(!relayCall.args.includes("--desktop-tasks"));
 });
 
+test("a linked relay file keeps the saved routing opt-out", (t) => {
+  const setup = fixture(t);
+  const file = path.join(setup.paths.codex, "native-relay.json");
+  setup.write(file, { desktopTasks: false, relayThreadId: "existing" });
+  fs.linkSync(file, `${file}.link`);
+  runSetup({ ...setup, args: ["--no-download"], platform: "win32", root });
+  const relayCall = setup.calls.find((call) => path.basename(call.args[0]) === "install-native-relay.mjs");
+  assert.ok(!relayCall.args.includes("--desktop-tasks"));
+});
+
 test("an unreadable relay file does not stop the remaining setup steps", (t) => {
   const setup = fixture(t);
   fs.mkdirSync(setup.paths.codex, { recursive: true });

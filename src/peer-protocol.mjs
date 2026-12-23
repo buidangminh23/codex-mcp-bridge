@@ -597,6 +597,15 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
   const passiveLeaves = new Set();
   const interruptions = [];
   const compactSummaries = new Set();
+  const parallelContinuations = (launcher) => {
+    const messageId = launcher?.message?.id;
+    const reached = new Set();
+    for (const id of descendants.keys()) {
+      const current = entriesById.get(id);
+      if (current === launcher || messageId && current?.message?.id === messageId || reached.has(current?.parentUuid)) reached.add(id);
+    }
+    return reached;
+  };
   const interrupt = (entry, outstanding) => {
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return;
     openLeaves.delete(entry.parentUuid);
@@ -685,7 +694,10 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     const taskId = entry.toolUseResult?.backgroundTaskId;
     if (role === "user" && toolResults && typeof taskId === "string" && /^[\w-]{1,128}$/.test(taskId)) {
       const matches = content.filter((part) => !part.is_error && backgroundCalls.get(part.tool_use_id) === entry.parentUuid);
-      if (matches.length === 1) outstanding.set(taskId, matches[0].tool_use_id);
+      if (matches.length === 1) {
+        outstanding.set(taskId, matches[0].tool_use_id);
+        for (const id of parallelContinuations(entriesById.get(entry.parentUuid))) descendants.get(id).set(taskId, matches[0].tool_use_id);
+      }
     }
     const stoppedTask = entry.toolUseResult?.task_id;
     if (role === "user" && toolResults && content.length === 1 && outstanding.has(stoppedTask)
@@ -703,7 +715,10 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
       const matches = content.filter(part => !part.is_error && typeof part.tool_use_id === "string" && part.tool_use_id
         && Array.isArray(parentEntry.message.content)
         && parentEntry.message.content.filter(call => call.type === "tool_use" && call.name === "Monitor" && call.id === part.tool_use_id).length === 1);
-      if (matches.length === 1) monitorTasks.add(monitorTaskId);
+      if (matches.length === 1) {
+        monitorTasks.add(monitorTaskId);
+        for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
+      }
     }
     monitorTasksByEntry.set(entry.uuid, monitorTasks);
     const matchedResults = toolResults && !entry.toolUseResult?.backgroundTaskId

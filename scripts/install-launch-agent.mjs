@@ -94,8 +94,8 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 fs.writeFileSync(plistPath, plist, "utf8");
 bootout();
 for (let attempt = 0; attempt < 80 && loaded(); attempt += 1) await sleep(250);
-execFileSync("launchctl", ["bootstrap", domain, plistPath], { stdio: "inherit" });
 execFileSync("launchctl", ["enable", `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: "pipe" });
+execFileSync("launchctl", ["bootstrap", domain, plistPath], { stdio: "inherit" });
 
 console.log(`installed ${plistPath}`);
 console.log(`endpoint: ${url}`);

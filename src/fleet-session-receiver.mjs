@@ -143,8 +143,9 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     if (!record) {
       const { sessions } = await native.listSessionTargets(cwd, { sender });
       check();
-      if (!sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
-      const fresh = store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid, reservedAt: Date.now() }, targetSlot(cwd, target));
+      record = store.get(requestId, owner, digest);
+      if (!record && !sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
+      const fresh = !record && store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid, reservedAt: Date.now() }, targetSlot(cwd, target));
       if (fresh) {
         let prepared;
         const onPrepared = receipt => {

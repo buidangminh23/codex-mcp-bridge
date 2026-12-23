@@ -16,11 +16,12 @@ import { awaitBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeNative
 import { newerVersion } from "../src/current-install.mjs";
 import { repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { SETUP_INSPECTION, setupFailureSummary } from "../src/setup.mjs";
+import { acquireUpdateLock } from "../src/update-lock.mjs";
 
 const PACKAGE = "@minhspark/codex-mcp-bridge";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANAGED_ENV = new Set(["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"]);
-const RETRY = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved.";
+const RETRY = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved. If that command is missing, run npx -y @minhspark/codex-mcp-bridge@latest instead.";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function failure(code, message, phase, cause) {
@@ -300,7 +301,12 @@ export function updateSummary(result) {
 }
 
 export async function runUpdateCli(args = process.argv.slice(2)) {
+  let release = null;
   try {
+    if (process.env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1" && !args.includes("--help")) {
+      release = acquireUpdateLock();
+      if (!release) throw failure("UPDATE_IN_PROGRESS", "Another bridge update is running for this user. Nothing was changed. Wait for it to finish, then run codex-bridge-update again if it is still needed.", "preflight");
+    }
     process.chdir(neutralDirectory([ROOT], process.env));
     const result = await runUpdate({ args, onProgress: message => process.stderr.write(`${message}\n`), followLatest: true,
       discoverInstalls: discoverBridgeInstalls, verifyRuntimes: awaitBridgeRuntimes,
@@ -312,7 +318,7 @@ export async function runUpdateCli(args = process.argv.slice(2)) {
     if (args.includes("--json")) process.stdout.write(JSON.stringify({ updated: false, pending: error.pending === true, diagnostic: bridgeDiagnostic(error, options) }, null, 2) + "\n");
     else process.stderr.write(withBridgeDiagnostic({ isError: true, content: [] }, error, options).content.map(item => item.text ?? "").join("\n") + "\n");
     process.exitCode = 1;
-  }
+  } finally { release?.(); }
 }
 
 if (isMainModule(process.argv[1], import.meta.url)) {

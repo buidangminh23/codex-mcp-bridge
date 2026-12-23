@@ -187,14 +187,20 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         catch (error) {
           if (action !== "send" || frame.action !== "read" || error.code !== "FLEET_SESSION_MISSING" || !(Date.now() - route.sentAt < RESEND_MS)) throw error;
           await check(route);
+          store.update(requestId, "uncertain", describe(requestId, route, { status: "uncertain" }));
+          const latest = store.get(requestId, owner);
+          if (terminal(latest.state)) return describe(requestId, route, latest.result);
           result = await contact(route.host, { ...frame, nonce: randomUUID(), action: "send", prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
         }
       }
       catch (error) {
         await check(route);
-        const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"].includes(error.code);
+        const declined = dispatch && store.get(requestId, owner).state === "reserved" && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"].includes(error.code);
         const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
-        if (declined) store.update(requestId, reply.status, reply);
+        if (declined) {
+          store.update(requestId, reply.status, reply, "reserved");
+          if (!terminal(store.get(requestId, owner).state)) return { ...reply, status: "uncertain" };
+        }
         return reply;
       }
       await check(route);

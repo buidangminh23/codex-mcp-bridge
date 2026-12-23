@@ -12,6 +12,8 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **Retrying a handoff did nothing when SSH dropped before the other computer recorded it.** Within an hour, retrying the same request now sends it. The receiving computer still accepts each request only once.
 - **A session stayed blocked when a Claude message never arrived or its receiver stopped early:** a message still missing from an idle Claude session after a minute is now `uncertain`, and an abandoned reservation ends after 10 minutes, so later handoffs can use the session.
 - **Creating a Codex task stayed blocked after a brief account check failure**, although nothing had been created. The same request can now continue.
+- **Two updates running at once could remove the installed bridge.** A second `codex-bridge-update` now stops before changing anything, and a failed update also names the `npx` command that restores the bridge.
+- A damaged runtime copy now names the folder to delete, and on macOS a disabled Codex app-server launch agent can be installed again.
 
 ## [2.10.9] - 2026-12-23
 

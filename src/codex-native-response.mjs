@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { scanRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
 import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { homeDir } from "./platform.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_ROLLOUT_BYTES = 16 * 1024 * 1024;
@@ -52,7 +53,7 @@ function recordOffsets(entries) {
 }
 
 function configuredSessions(env) {
-  const configuredHome = env.CODEX_HOME || path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+  const configuredHome = env.CODEX_HOME || path.join(homeDir(env), ".codex");
   if (!path.isAbsolute(configuredHome)) throw new Error("The configured Codex home must be absolute");
   const homeStatus = fs.lstatSync(configuredHome);
   if (!homeStatus.isDirectory() || homeStatus.isSymbolicLink()) throw new Error("The configured Codex home is not a regular directory");

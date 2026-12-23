@@ -34,6 +34,16 @@ describe("recovery from a dropped app-server connection", () => {
     assert.deepEqual(parseListeningPids(output, "8791"), [89140]);
   });
 
+  it("finds the listener on Windows in another language and skips connected sockets", () => {
+    for (const state of ["ABH\u00d6REN", "\u00c0 L'\u00c9COUTE", "ESCUCHANDO"]) {
+      const output = [
+        `  TCP    127.0.0.1:8791    0.0.0.0:0    ${state}    4242`,
+        "  TCP    127.0.0.1:8791    127.0.0.1:50812    HERGESTELLT    4343",
+      ].join("\r\n");
+      assert.deepEqual(parseListeningPids(output, "8791"), [4242], state);
+    }
+  });
+
   it("reconnects on the next call after the server drops the socket", async () => {
     const server = await startFakeAppServer({ onRequest: respondToEverything });
     const client = new CodexAppServerClient({ url: server.url, autoStart: false, log: () => {} });

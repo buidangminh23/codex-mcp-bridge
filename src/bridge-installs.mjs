@@ -8,6 +8,7 @@ import { installedBridgeVersion, newerVersion } from "./current-install.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 import { nativeProcesses } from "./native-helper.mjs";
+import { homeDir } from "./platform.mjs";
 
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
 const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)(?:[^"'\r\n]|'(?![\s,\]}]))*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
@@ -31,7 +32,7 @@ function pathCandidates(env, platform) {
 }
 
 function configCandidates(env) {
-  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const home = homeDir(env);
   const files = [path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"), path.join(env.CODEX_HOME || path.join(home, ".codex"), "config.toml"),
     path.join(home, ".gemini", "config", "mcp_config.json"), env.CLAUDE_DESKTOP_CONFIG].filter(Boolean);
   return files.flatMap((file) => {

@@ -186,7 +186,7 @@ test("process inventory keeps only agent, CI, dev-server and hidden code runs wi
   assert.equal(describeCodeProcess("MsMpEng", ""), null);
   assert.equal(describeCodeProcess("Claude", String.raw`"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe"`), null);
   assert.equal(describeCodeProcess("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"), null);
-  for (const cli of ["/Users/fixture/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude --resume", String.raw`C:\Users\fixture\.local\bin\claude.exe`]) {
+  for (const cli of ["/Users/<user>/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude --resume", String.raw`C:\Users\fixture\.local\bin\claude.exe`]) {
     assert.equal(describeCodeProcess("claude", cli)?.agent, "claude");
   }
   assert.equal(describeCodeProcess("Antigravity", "Antigravity.exe --type=renderer"), null);

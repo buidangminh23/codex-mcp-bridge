@@ -27,6 +27,11 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **Fleet dashboard:** the Claude Desktop app from the Microsoft Store package or on macOS is no longer listed as a Claude Code CLI session.
 - **Byte order marks:** fleet configuration and project policy files saved with one are accepted.
 - **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found. With `localhost`, only the address that answers is used.
+- **Codex app-server on Windows in another language:** the listening process is found when `netstat` does not print `LISTENING`.
+- **Project folders with accents on macOS:** a folder such as `Dự án` is recognised in the folder panel and the trust dialog. macOS reports the same name with its letters decomposed, so the bridge treated it as a different folder.
+- **Home folder on Windows:** the bridge uses the Windows user profile, as Claude Code does, when `HOME` points somewhere else such as a network drive. Before, it found no Claude sessions.
+- **A folder that Codex saved under two spellings** no longer blocks workspace trust on Windows when both entries are trusted.
+- **npm in PowerShell:** with the optional install footer, `npm run build -- --watch` keeps its `--`. PowerShell removed it, so npm took the flag for itself.
 
 ## [2.10.6] - 2026-12-23
 

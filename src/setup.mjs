@@ -4,7 +4,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
+import { homeDir, resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 import { npmCliCandidates, stableInstallPath } from "./install-paths.mjs";
 import { resolveClaudeDesktopConfigRoot } from "./desktop-account-context.mjs";
@@ -92,7 +92,7 @@ export function automaticSetupEnabled(env = process.env) {
 }
 
 export function setupPaths(env = process.env, platform = process.platform) {
-  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const home = homeDir(env);
   const codeDirectory = env.CLAUDE_CONFIG_DIR || home;
   const configRoot = env.XDG_CONFIG_HOME || path.join(home, ".config");
   const desktop = env.CLAUDE_DESKTOP_CONFIG || path.join(resolveClaudeDesktopConfigRoot({ env, platform }), "claude_desktop_config.json");

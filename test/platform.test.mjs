@@ -12,6 +12,7 @@ import {
   claudeDesktopConfigPath,
   codexDesktopListed,
   codexThreadUrl,
+  homeDir,
   isCodexDesktopRunning,
   openCodexDesktopProject,
   startCodexDesktopIfClosed,
@@ -819,3 +820,12 @@ it("percent-encodes the thread id before opening a codex:// link", async () => {
      activate: false, platform: "win32", run: async () => assert.fail("must not launch Windows navigation"),
    }), { code: "BACKGROUND_NAVIGATION_UNAVAILABLE" });
  });
+
+it("uses the Windows profile as home even when HOME points elsewhere", () => {
+  const env = { HOME: "/tools/home", USERPROFILE: "/profiles/user" };
+  assert.equal(homeDir(env, "win32"), "/profiles/user");
+  for (const platform of ["darwin", "linux"]) assert.equal(homeDir(env, platform), "/tools/home");
+  assert.equal(homeDir({ HOME: "/tools/home" }, "win32"), "/tools/home");
+  assert.equal(homeDir({ USERPROFILE: "/profiles/user", HOME: "" }, "linux"), "/profiles/user");
+  assert.equal(homeDir({}), os.homedir());
+});

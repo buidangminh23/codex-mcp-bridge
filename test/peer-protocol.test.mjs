@@ -28,7 +28,8 @@ import {
  * directory keeps the suite off the developer's real session registry - which
  * these tests would otherwise both read and litter.
  */
-const realHome = process.env.HOME;
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const realHome = process.env[homeKey];
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-peer-"));
 const sessionsDir = path.join(sandbox, ".claude", "sessions");
 const projectsDir = path.join(sandbox, ".claude", "projects");
@@ -60,13 +61,13 @@ function monitorReplyFixture(msgId = "request") {
 }
 
 before(() => {
-  process.env.HOME = sandbox;
+  process.env[homeKey] = sandbox;
   fs.mkdirSync(sessionsDir, { recursive: true });
   fs.mkdirSync(projectsDir, { recursive: true });
 });
 
 after(() => {
-  process.env.HOME = realHome;
+  process.env[homeKey] = realHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 

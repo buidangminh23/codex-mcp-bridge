@@ -347,6 +347,25 @@ it("recognizes a folder shown under its localized name", () => {
   }, [cwd, nonce, "select"]), { status: "opened", reason: "folder_selected", actions: 2 });
 });
 
+it("matches an accented folder in either Unicode form and still refuses a different one", () => {
+  const run = (argument, shown, label = shown) => simulate(s => {
+    folderPicker(s);
+    const { actionResult } = s;
+    s.leaf.AXValue = shown;
+    s.leaf.AXURL.path.js = "/tmp/" + shown;
+    s.actionResult = element => {
+      const status = actionResult(element);
+      if (element === s.leaf) s.folder.AXDescription = "Folder: " + label;
+      return status;
+    };
+  }, ["/tmp/" + argument, nonce, "select"]);
+  const [composed, decomposed] = ["NFC", "NFD"].map(form => "D\u1ef1 \u00e1n".normalize(form));
+  for (const argument of [composed, decomposed]) {
+    for (const shown of [composed, decomposed]) assert.deepEqual(run(argument, shown), { status: "opened", reason: "folder_selected", actions: 2 });
+    assert.equal(run(argument, decomposed, "Du an").status, "blocked");
+  }
+});
+
 it("finishes the selection when the Trust dialog replaces the composer", () => {
   const run = change => simulate(s => {
     folderPicker(s);

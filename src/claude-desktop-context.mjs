@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { homeDir } from "./platform.mjs";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ACCOUNT_ID = new RegExp(`^${UUID}$`, "i");
@@ -32,7 +33,7 @@ function result(status, reason, task = {}) {
 }
 
 function sessionsRoot(platform, env) {
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const config = platform === "darwin"
     ? path.join(home, "Library", "Application Support")
     : platform === "win32"

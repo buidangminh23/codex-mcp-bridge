@@ -20,12 +20,13 @@ const delay = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // PeerEndpoint discovers its registry at call time; never publish test peers
 // into the developer's real Claude session registry.
-const originalHome = process.env.HOME;
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const originalHome = process.env[homeKey];
 const registryHome = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-hardened-home-"));
-before(() => { process.env.HOME = registryHome; });
+before(() => { process.env[homeKey] = registryHome; });
 after(() => {
-  if (originalHome === undefined) delete process.env.HOME;
-  else process.env.HOME = originalHome;
+  if (originalHome === undefined) delete process.env[homeKey];
+  else process.env[homeKey] = originalHome;
   fs.rmSync(registryHome, { recursive: true, force: true });
 });
 

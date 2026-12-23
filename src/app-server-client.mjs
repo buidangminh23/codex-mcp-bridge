@@ -37,7 +37,7 @@ export function parseListeningPids(output, port) {
         .split(/\r?\n/)
         .map((line) => line.trim().split(/\s+/))
         .filter((fields) => fields[0]?.toUpperCase() === "TCP")
-        .filter((fields) => fields.some((field) => field.toUpperCase() === "LISTENING"))
+        .filter((fields) => fields[2]?.endsWith(":0"))
         .filter((fields) => fields[1]?.endsWith(suffix))
         .map((fields) => Number(fields.at(-1)))
         .filter((pid) => Number.isInteger(pid) && pid > 0),

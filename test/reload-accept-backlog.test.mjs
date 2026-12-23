@@ -10,16 +10,17 @@ import { NativeDesktopRelay } from "../src/native-relay.mjs";
 import { PeerEndpoint, buildFrame } from "../src/peer-protocol.mjs";
 
 const skip = process.platform === "win32" && "named pipes cannot be withdrawn from the namespace before the listener closes";
-const realHome = process.env.HOME;
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const realHome = process.env[homeKey];
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "reload-backlog-"));
 
 before(() => {
-  process.env.HOME = sandbox;
+  process.env[homeKey] = sandbox;
   fs.mkdirSync(path.join(sandbox, ".claude", "sessions"), { recursive: true });
 });
 
 after(() => {
-  process.env.HOME = realHome;
+  process.env[homeKey] = realHome;
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 

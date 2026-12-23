@@ -146,6 +146,16 @@ describe("recovery from a dropped app-server connection", () => {
   });
 });
 
+it("a localhost app-server is looked up only on the address family that answers", async (t) => {
+  const server = await startFakeAppServer();
+  t.after(() => server.close());
+  const other = net.createServer((socket) => socket.end());
+  if (!await new Promise((resolve) => other.once("error", () => resolve(false)).listen(server.port, "::1", () => resolve(true)))) return t.skip("IPv6 loopback is unavailable");
+  t.after(() => other.close());
+  const client = new CodexAppServerClient({ url: `ws://localhost:${server.port}`, autoStart: false, log: () => {} });
+  assert.deepEqual(await client.answeringHosts(), ["127.0.0.1"]);
+});
+
 it("the listener lookup covers the IPv6 loopback address", async (t) => {
   const server = net.createServer();
   const listening = await new Promise((resolve) => server.once("error", () => resolve(false)).listen(0, "::1", () => resolve(true)));

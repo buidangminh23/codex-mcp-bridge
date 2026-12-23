@@ -14,6 +14,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
   - A Codex reply from another machine was reported as uncertain when it had Windows line endings or decomposed letters.
   - A finished background Codex or Claude worker could wait until its time limit when a leftover process kept its output open.
 - **Failed handoffs now give the reason:** when Claude refuses, denies, expires or drops a message sent between machines, or Antigravity fails to deliver it, the handoff ends as failed with that reason instead of staying open or saying nothing.
+- **New Claude sessions on Windows with default settings:** opening a session no longer fails when Windows does not allow script files to run. The two PowerShell fallbacks for storage and pipe permissions start the same way.
 - **Setup and updates:**
   - Setup tries again when another program changes a configuration file at the same moment, instead of ending the update.
   - Setup no longer stops at an unreadable `native-relay.json`; that file is kept as a copy and replaced safely.
@@ -23,7 +24,9 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **Background relay on Windows:** a lock left by a crash is released when its process number now belongs to an unrelated system process.
 - **Antigravity:** senders in folders with non-ASCII names are recognised without the native helper, and an existing request can be read again while four CLI sessions are open.
 - **Pairing page:** prompts of the advertised length are accepted in every language. A temporary link left by a crash no longer blocks the connector.
-- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found.
+- **Fleet dashboard:** the Claude Desktop app from the Microsoft Store package or on macOS is no longer listed as a Claude Code CLI session.
+- **Byte order marks:** fleet configuration and project policy files saved with one are accepted.
+- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found. With `localhost`, only the address that answers is used.
 
 ## [2.10.6] - 2026-12-23
 

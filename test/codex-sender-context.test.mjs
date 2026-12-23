@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, it } from "node:test";
 import zlib from "node:zlib";
-import { readCodexSenderContext, resolveCodexSenderContext, findRollout, readState, readTaskState } from "../src/codex-sender-context.mjs";
+import { readCodexSenderContext, resolveCodexSenderContext, findRollout, readState, readTaskLifecycles, readTaskState } from "../src/codex-sender-context.mjs";
 import { assertRecipientClass } from "../src/recipient-preflight.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-sender-"));
@@ -717,6 +717,7 @@ it("reads a compressed target task rollout and names the target, not the caller,
   const state = readState(file, 1024 * 1024);
   assert.equal(state.session.originator, "codex_vscode");
   assert.equal(state.lifecycle.type, "task_complete");
+  assert.deepEqual(readTaskLifecycles(file, 1024 * 1024), [records[2].payload]);
   fs.writeFileSync(path.join(directory, `rollout-2026-09-06T19-17-57-${threadId}_${otherId}.jsonl`), `${JSON.stringify(records[0])}\n`);
   assert.throws(() => findRollout(path.join(home, "sessions"), threadId), (error) => error.message === "Multiple rollouts match the Codex task");
 });

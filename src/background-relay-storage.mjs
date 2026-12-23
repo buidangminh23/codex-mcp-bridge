@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { nativeCallSync } from "./native-helper.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 const caches = new WeakMap();
 const writes = new WeakMap();
@@ -52,11 +53,11 @@ function runWindowsHelper(target, kind, mode, run, input, timeout = 15000) {
     timeout = Math.max(1, timeout - (Date.now() - started));
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
-  const windows = process.env.SystemRoot || "C:\\Windows";
-  env.PSModulePath = path.win32.join(windows, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  const powershell = windowsPowerShell();
+  env.PSModulePath = path.win32.join(path.win32.dirname(powershell), "Modules");
   try {
-    const response = run(path.win32.join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoProfile", "-NonInteractive", "-File", helper, "-LiteralPath", target, "-Kind", kind, "-Mode", mode],
+    const response = run(powershell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "-LiteralPath", target, "-Kind", kind, "-Mode", mode],
       { env, windowsHide: true, shell: false, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], input,
         timeout, maxBuffer: mode === "batch" ? 2 * 1024 * 1024 : 16384, encoding: "utf8" });
     if (response && typeof response === "object" && !Buffer.isBuffer(response) && (response.status ?? response.exitCode ?? 0) !== 0) throw unsafe();

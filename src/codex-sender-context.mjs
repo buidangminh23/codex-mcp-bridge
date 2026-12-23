@@ -58,14 +58,14 @@ export function readTaskState(sessions, threadId, maxBytes) {
 export function readTaskLifecycles(file, maxBytes) {
   return retryRolloutRead(() => memoizeCompressedScan(file, `lifecycles:${maxBytes}`, () => {
     const lifecycles = [];
-    scanRollout(file, {
+    const { version } = scanRollout(file, {
       maxRecordBytes: maxBytes,
       onRecord(record) {
         if (record.type === "event_msg" && LIFECYCLE.has(record.payload.type)) lifecycles.push(record.payload);
       },
     });
-    return lifecycles;
-  }));
+    return { lifecycles, version };
+  })).lifecycles;
 }
 
 function readStateOnce(file, maxBytes) {

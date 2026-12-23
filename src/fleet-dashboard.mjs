@@ -33,7 +33,7 @@ export function fleetOptions(args) {
     return { id, sshHost: profile.sshHost, cwd: profile.remoteCwd, platform: profile.remoteCwd.startsWith("/Users/") ? "darwin" : "linux", runtime };
   });
   if (values.config) {
-    const config = JSON.parse(readRegularConfigFile(path.resolve(values.config), { maxBytes: 65536 }));
+    const config = JSON.parse(readRegularConfigFile(path.resolve(values.config), { maxBytes: 65536 }).replace(/^\uFEFF/, ""));
     if (config.version !== 1 || !Array.isArray(config.hosts)) throw fail("Fleet configuration needs version 1 and a hosts array");
     for (const host of config.hosts) {
       if (host?.runtime !== undefined) throw fail("Custom host mappings use the installed worker-relay command");

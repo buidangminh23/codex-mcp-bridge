@@ -329,3 +329,11 @@ test("revocation retains saved denials when the common Git directory is corrupt"
   fs.renameSync(path.join(worktree, ".git"), path.join(f.root, "saved-worktree-pointer"));
   assert.equal(f.scope.allows(worktree), false);
 });
+
+test("a policy saved with a byte order mark is accepted", (t) => {
+  const f = fixture(t); const { main } = repo(f);
+  f.edit("allow-project", main);
+  fs.writeFileSync(f.file, `\uFEFF${fs.readFileSync(f.file, "utf8")}`);
+  assert.equal(readProjectPolicy(f.file).policy.grants.length, 1);
+  assert.equal(f.scope.allows(main), true);
+});

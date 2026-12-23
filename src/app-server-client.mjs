@@ -51,14 +51,13 @@ function appServerPort(url) {
 
 export function listeningPids(port, host = "127.0.0.1") {
   if (process.platform === "win32") {
-    const protocols = host === "localhost" ? ["tcp", "tcpv6"] : [host.startsWith("[") ? "tcpv6" : "tcp"];
-    return [...new Set(protocols.flatMap((protocol) => parseListeningPids(
-      execFileSync("netstat.exe", ["-ano", "-p", protocol], {
+    return parseListeningPids(
+      execFileSync("netstat.exe", ["-ano", "-p", host.startsWith("[") ? "tcpv6" : "tcp"], {
         env: spawnEnv(),
         windowsHide: true,
       }),
       port,
-    )))];
+    );
   }
   const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find((candidate) => existsSync(candidate));
   if (!lsof) throw new AppServerError(`lsof is required to find the app-server on port ${port}. Install it, or stop the codex app-server process yourself.`, "LSOF_UNAVAILABLE");
@@ -138,9 +137,9 @@ export class CodexAppServerClient {
     this.connectionEpoch = 0;
   }
 
-  async isServerUp() {
+  async isServerUp(url = this.url) {
     try {
-      const res = await fetch(`${httpBase(this.url)}/readyz`, {
+      const res = await fetch(`${httpBase(url)}/readyz`, {
         signal: AbortSignal.timeout(2000),
         redirect: "error",
       });
@@ -148,6 +147,17 @@ export class CodexAppServerClient {
     } catch {
       return false;
     }
+  }
+
+  async answeringHosts() {
+    const { hostname } = new URL(this.url);
+    if (hostname !== "localhost") return [hostname];
+    const answers = await Promise.all(["127.0.0.1", "[::1]"].map(async (host) => {
+      const url = new URL(this.url);
+      url.hostname = host;
+      return await this.isServerUp(url.href) ? host : null;
+    }));
+    return answers.filter(Boolean);
   }
 
   async startServer() {
@@ -184,7 +194,8 @@ export class CodexAppServerClient {
       return { stopped: false, reason: "no app-server was listening" };
     }
     const port = appServerPort(this.url);
-    const pids = listeningPids(port, new URL(this.url).hostname);
+    const pids = [];
+    for (const host of await this.answeringHosts()) pids.push(...listeningPids(port, host).filter((pid) => !pids.includes(pid)));
     this.close();
     if (!pids.length) return { stopped: false, reason: `nothing is listening on port ${port}` };
     for (const pid of pids) {

@@ -429,3 +429,16 @@ it("does not inherit a project policy from the surrounding environment", async (
   const f = await fixture(t);
   assert.equal(sitesHardenedEnv(f.config, { CODEX_BRIDGE_PROJECT_POLICY: "/elsewhere/policy.json" }).CODEX_BRIDGE_PROJECT_POLICY, "");
 });
+
+it("recovers an entry whose temporary link was left by a crash and keeps refusing foreign links", async (t) => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const { entry } = await f.journal.begin(job);
+  const file = path.join(f.journal.directory, `${entry.key}.json`);
+  const leftover = path.join(f.journal.directory, `${entry.key}.${randomUUID()}.tmp`);
+  await fs.link(file, leftover);
+  assert.deepEqual((await f.journal.pending()).map((item) => item.key), [entry.key]);
+  await assert.rejects(fs.lstat(leftover), { code: "ENOENT" });
+  await fs.link(file, path.join(f.directory, "foreign.json"));
+  await assert.rejects(f.journal.read(entry.key), /unsafe/);
+});

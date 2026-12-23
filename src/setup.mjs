@@ -28,8 +28,22 @@ const SETUP_FAILURES = Object.freeze({
   CLAUDE_DESKTOP_DATA_ROOT_UNAVAILABLE: "Data directory unavailable; check access and the CLAUDE_DESKTOP_USER_DATA override.",
   SETUP_ENTRYPOINT_CONFLICT: "Existing entrypoint could not be verified; review the preserved registration before migration.",
   SETUP_SIDECAR_DEFINITION_MISSING: "Sidecar settings remain without a verified definition; review both sidecar configuration files.",
+  SETUP_CONFIGURATION_BUSY: "Another program kept changing the configuration file during setup; it was left as it is.",
   SETUP_COMPONENT_INCOMPLETE: "Configuration could not be completed or verified.",
 });
+
+const CONCURRENT_CHANGE = /\bchanged (?:during|while)\b/;
+
+function retryConcurrentChange(action, delayMs = 500) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return action(); }
+    catch (error) {
+      if (error?.code || !CONCURRENT_CHANGE.test(error?.message)) throw error;
+      if (attempt === 4) throw Object.assign(new Error(error.message, { cause: error }), { code: "SETUP_CONFIGURATION_BUSY" });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * attempt);
+    }
+  }
+}
 
 function failureCode(error) {
   return typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code) ? error.code : "SETUP_COMPONENT_INCOMPLETE";
@@ -176,7 +190,7 @@ function codexInventoryFailure(error) {
 }
 
 function configurationCheck(label, check, components) {
-  try { const details = check(); components.push({ name: label, status: "configured", ...details }); }
+  try { const details = retryConcurrentChange(check); components.push({ name: label, status: "configured", ...details }); }
   catch (error) { components.push(failedComponent(label, error)); }
 }
 
@@ -275,7 +289,7 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   const install = (name, script, arguments_, environment = base) => {
     onProgress(name);
     try {
-      const output = run(process.execPath, [path.join(root, "scripts", script), ...arguments_], environment, 180000);
+      const output = retryConcurrentChange(() => run(process.execPath, [path.join(root, "scripts", script), ...arguments_], environment, 180000));
       let details = {};
       try { details = JSON.parse(output); } catch {}
       const notices = details.notices ?? [];
@@ -290,7 +304,8 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   });
   if (code) install(planned[1], "install-claude-desktop.mjs", ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"]);
   if (native) {
-    const relay = readJson(path.join(paths.codex, "native-relay.json"));
+    let relay = null;
+    try { relay = readJson(path.join(paths.codex, "native-relay.json")); } catch {}
     install("Codex / codex-native-relay and executor", "install-native-relay.mjs", ["--setup", ...(relay?.desktopTasks === undefined ? ["--desktop-tasks"] : [])]);
   }
   install("Codex / claude-bridge", "install-codex-mcp.mjs", ["--setup"]);

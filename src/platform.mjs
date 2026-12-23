@@ -195,7 +195,7 @@ function macosCodexCandidates(env) {
 function pathCandidates(env, platform) {
   const separator = platform === "win32" ? ";" : ":";
   const names = platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
-  return (env.PATH ?? "")
+  return (env.PATH ?? env.Path ?? "")
     .split(separator)
     .filter(Boolean)
     .flatMap((dir) => names.map((name) => path.join(dir, name)));

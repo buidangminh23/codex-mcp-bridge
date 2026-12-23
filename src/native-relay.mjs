@@ -9,6 +9,7 @@ import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, homeDir } from "./platform.mjs";
 import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -129,7 +130,7 @@ function isRelayEndpoint(target) {
 export function readRelayConfig(env = process.env) {
   const file = relayConfigPath(env);
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
@@ -1013,6 +1014,14 @@ export async function bootstrapRelayThread(client, { cwd = homeDir(), env = proc
 export function writeRelayConfig(config, env = process.env) {
   const file = relayConfigPath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  if (readRelayConfig(env) === null && fs.existsSync(file)) fs.copyFileSync(file, `${file}.unreadable-${randomUUID()}`);
+  const temporary = `${file}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    replaceFileSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
   return file;
 }

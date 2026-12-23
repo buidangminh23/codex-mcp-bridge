@@ -49,15 +49,16 @@ function appServerPort(url) {
   return url.replace(/^wss?:\/\//, "").split("/")[0].split(":").pop();
 }
 
-function listeningPids(port) {
+export function listeningPids(port, host = "127.0.0.1") {
   if (process.platform === "win32") {
-    return parseListeningPids(
-      execFileSync("netstat.exe", ["-ano", "-p", "tcp"], {
+    const protocols = host === "localhost" ? ["tcp", "tcpv6"] : [host.startsWith("[") ? "tcpv6" : "tcp"];
+    return [...new Set(protocols.flatMap((protocol) => parseListeningPids(
+      execFileSync("netstat.exe", ["-ano", "-p", protocol], {
         env: spawnEnv(),
         windowsHide: true,
       }),
       port,
-    );
+    )))];
   }
   const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find((candidate) => existsSync(candidate));
   if (!lsof) throw new AppServerError(`lsof is required to find the app-server on port ${port}. Install it, or stop the codex app-server process yourself.`, "LSOF_UNAVAILABLE");
@@ -183,7 +184,7 @@ export class CodexAppServerClient {
       return { stopped: false, reason: "no app-server was listening" };
     }
     const port = appServerPort(this.url);
-    const pids = listeningPids(port);
+    const pids = listeningPids(port, new URL(this.url).hostname);
     this.close();
     if (!pids.length) return { stopped: false, reason: `nothing is listening on port ${port}` };
     for (const pid of pids) {

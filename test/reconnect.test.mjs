@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import { describe, it } from "node:test";
 
-import { CodexAppServerClient, parseListeningPids, writerLockWarning } from "../src/app-server-client.mjs";
+import { CodexAppServerClient, listeningPids, parseListeningPids, writerLockWarning } from "../src/app-server-client.mjs";
 import { runTurn } from "../src/turn.mjs";
 import { startFakeAppServer } from "./helpers/fake-app-server.mjs";
 
@@ -143,4 +144,12 @@ describe("recovery from a dropped app-server connection", () => {
     const client = new CodexAppServerClient({ url: "ws://127.0.0.1:9", autoStart: false, log: () => {} });
     await assert.rejects(() => client.connect(), /No Codex app-server reachable/);
   });
+});
+
+it("the listener lookup covers the IPv6 loopback address", async (t) => {
+  const server = net.createServer();
+  const listening = await new Promise((resolve) => server.once("error", () => resolve(false)).listen(0, "::1", () => resolve(true)));
+  if (!listening) return t.skip("IPv6 loopback is unavailable");
+  t.after(() => server.close());
+  assert.deepEqual(listeningPids(server.address().port, "[::1]"), [process.pid]);
 });

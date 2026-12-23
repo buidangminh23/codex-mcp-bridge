@@ -382,9 +382,37 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     const records = f.turn();
-    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "progress", turn_id: TURN_ID, text: "x".repeat(100) } });
+    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID, message: "x".repeat(100) } });
     f.append(records);
     assert.match(f.read(watermark, {}, { maxRolloutBytes: 2048 }).reason, /retained-record limit/);
+  });
+
+  it("returns the reply when tool output alone exceeds the retained-record limit", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    for (let i = 0; i < 40; i++) {
+      records.splice(3, 0,
+        { type: "response_item", payload: { type: "function_call_output", call_id: `call-${i}`, output: "x".repeat(1000), turn_id: TURN_ID } },
+        { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: { type: "CommandExecution", id: `item-${i}`, output: "x".repeat(1000) } } });
+    }
+    f.append(records);
+    const result = f.read(watermark, {}, { maxRolloutBytes: 16384 });
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
+  it("returns the final reply when Codex also sent an asynchronous message during the turn", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    records.splice(3, 0, { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: {
+      type: "AgentMessage", id: "call_progress", phase: "final_answer", delivery: "async", content: [{ type: "Text", text: "Still working" }],
+    } } });
+    f.append(records);
+    const result = f.read(watermark);
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
   });
 
   it("captures and reads exact final replies from both native Desktop origins", (t) => {

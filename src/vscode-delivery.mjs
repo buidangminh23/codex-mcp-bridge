@@ -17,6 +17,15 @@ export function settledCodexTurn(pending, lifecycle) {
     : pending.previousTurnId !== lifecycle.turn_id ? lifecycle.turn_id : null;
 }
 
+export function findSettledTurn(pending, lifecycles) {
+  const after = pending?.turnId ? 0 : lifecycles.findLastIndex((lifecycle) => lifecycle.turn_id === pending?.previousTurnId) + 1;
+  for (const lifecycle of lifecycles.slice(after)) {
+    const turnId = settledCodexTurn(pending, lifecycle);
+    if (turnId) return turnId;
+  }
+  return null;
+}
+
 export function classifyCodexCompletion(lifecycle, turnId) {
   if (lifecycle?.turn_id !== turnId) return { status: "pending_or_unavailable", turnId };
   if (["turn_aborted", "task_aborted"].includes(lifecycle.type)) return { status: "interrupted", turnId };

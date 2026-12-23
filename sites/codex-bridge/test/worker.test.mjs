@@ -141,3 +141,16 @@ test("invalid and oversized calls are rejected without queuing work", async () =
     assert.equal((await f.call("/mcp", { padding: "x".repeat(100001) })).status, 400);
   } finally { f.close(); }
 });
+
+test("a prompt at the advertised length is accepted in any language", async () => {
+  const f = fixture();
+  try {
+    await f.pair("owner");
+    const prompt = "\u1ebf".repeat(48000);
+    const sent = await f.rpc("owner", "send_to_codex_thread", { threadId: "task", prompt, requestId: randomUUID() });
+    assert.equal(sent.status, 200);
+    assert.notEqual(sent.value.result.isError, true);
+    const long = await f.rpc("owner", "send_to_codex_thread", { threadId: "task", prompt: `${prompt}a`, requestId: randomUUID() });
+    assert.equal(long.value.result.isError, true);
+  } finally { f.close(); }
+});

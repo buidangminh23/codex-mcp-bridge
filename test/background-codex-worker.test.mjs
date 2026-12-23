@@ -567,3 +567,29 @@ test("does not report success before asynchronous receipt recording completes", 
   failed.job.start();
   await assert.rejects(next.pending, { code: "EVENT_HANDLER_FAILED", deliveryState: "unknown" });
 });
+
+test("a finished turn is returned when a leftover process keeps the output open", async () => {
+  const f = fixture({ settings: { timeoutMs: 20000 } });
+  const promise = f.run();
+  while (f.calls.at(-1)?.child !== f.job) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.start();
+  f.job.complete("final answer");
+  f.job.emit("exit", 0, null);
+  assert.equal((await promise).output, "final answer");
+  assert.equal(f.job.stdout.destroyed, true);
+});
+
+test("a process that exits without finishing its turn still waits for its output to close", async () => {
+  const f = fixture({ settings: { timeoutMs: 20000 } });
+  const promise = f.run();
+  while (f.calls.at(-1)?.child !== f.job) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.start();
+  f.job.emit("exit", 0, null);
+  await new Promise((resolve) => setTimeout(resolve, 2300));
+  f.job.complete("late answer");
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.close();
+  assert.equal((await promise).output, "late answer");
+});

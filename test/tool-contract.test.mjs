@@ -83,7 +83,7 @@ const PROCESS_IDENTITY_TIMEOUT_MS = 30000;
 const REPLY_WAIT_SEC = 30;
 
 describe("Claude message receipts", () => {
-  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "diagnostic"]) {
+  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "denied", "dropped", "diagnostic"]) {
     it(`reports ${scenario} from the actual MCP transport`, async () => {
       const desktop = scenario.startsWith("desktop");
       const relocated = scenario.endsWith("-relocated");
@@ -96,7 +96,7 @@ describe("Claude message receipts", () => {
       const accepted = scenario === "desktop-mismatch-accepted";
       const inboundHold = scenario === "desktop-inbound-hold";
       const inboundPolicy = accepted ? "accept" : inboundHold ? "hold" : null;
-      const controlStatus = scenario.endsWith("held") ? "held" : scenario.endsWith("refused") ? "refused" : null;
+      const controlStatus = scenario.endsWith("held") ? "held" : scenario.endsWith("refused") ? "refused" : ["denied", "dropped"].includes(scenario) ? scenario : null;
       const senderMode = prompting || managed ? "prompting" : "bypass";
       const approvalPolicy = managed ? "granular(mcp_elicitations,request_permissions,rules,sandbox_approval,skill_approval)" : prompting ? "on-request" : "never";
       const recipientMode = scenario === "desktop-unknown-mode" ? null : scenario === "desktop-managed-mismatch" ? "bypassPermissions" : mismatch || accepted ? "acceptEdits" : prompting || managed ? "default" : "bypassPermissions";
@@ -345,6 +345,11 @@ describe("Claude message receipts", () => {
           assert.equal(inspected.structuredContent.receipt.status, controlStatus === "held" ? "held" : "sent_unconfirmed");
           assert.equal(inspected.structuredContent.receipt.pending, true);
           assert.equal(count, 1);
+        }
+        if (controlStatus) {
+          const inspected = await client.callTool({ name: "read_claude_delivery", arguments: { msgId: result.structuredContent.receipt.msgId } });
+          assert.equal(inspected.isError, true, controlStatus);
+          assert.equal(inspected.structuredContent.diagnostic.code, `CLAUDE_${controlStatus.toUpperCase()}`);
         }
       } finally {
         await client.close();

@@ -10,7 +10,7 @@ import { readRegularConfigFile } from "./project-policy.mjs";
 import { nativeProcesses } from "./native-helper.mjs";
 
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
-const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)[^"'\r\n]*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
+const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)(?:[^"'\r\n]|'(?![\s,\]}]))*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
 const WORKER = /[\\/]bridge-runtimes[\\/]([0-9a-f]{64})[\\/]src[\\/]([\w.-]+\.mjs)/;
 const DAEMON = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs)/;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;

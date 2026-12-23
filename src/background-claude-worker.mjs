@@ -9,6 +9,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const FRAME_LIMIT = 2 * 1024 * 1024;
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
 const PROBE_LIMIT = 256 * 1024;
+const EXIT_DRAIN_MS = 2000;
 const TOOLS = ["worker_status", "list_workers", "send_to_worker", "read_worker_delivery"];
 const API_CODES = new Set(["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown"]);
 const STARTUP_CODES = new Set(["org_pin_api_key_conflict", "provider_not_allowed", "org_verify_failed", "org_pin_mismatch", "managed_settings_invalid", "remote_settings_required_unavailable", "gateway_signin_required", "gateway_access_denied", "proxy_invalid", "temp_dir_unusable", "cwd_unavailable", "shell_tool_missing", "session_held_by_background", "worktree_resume_refused", "worktree_unverified", "cli_version_too_old", "bypass_root", "org_config_required_unavailable", "org_config_refused"]);
@@ -221,8 +222,10 @@ export async function runClaudeWorker({ executable, cwd, prompt, requestId, sess
         try { child.stdin.write(input.frame, (error) => { if (error) fail(failure("CLAUDE_WORKER_STDIN_FAILED", "Claude Code CLI input write failed; delivery is uncertain.", "dispatch", "unknown")); }); }
         catch { fail(failure("CLAUDE_WORKER_STDIN_FAILED", "Claude Code CLI input write failed; delivery is uncertain.", "dispatch", "unknown")); }
       });
-      child.once("close", async (code, exitSignal) => {
-        if (settled) return;
+      let concluding = false;
+      const conclude = async (code, exitSignal) => {
+        if (settled || concluding) return;
+        concluding = true;
         consume(Buffer.alloc(0), true);
         if (settled) return;
         try { await Promise.all([...pendingEvents]); }
@@ -234,6 +237,16 @@ export async function runClaudeWorker({ executable, cwd, prompt, requestId, sess
         else if (code !== 0 || exitSignal) reject(failure("CLAUDE_WORKER_EXIT_FAILED", "Claude Code CLI exited abnormally; dispatched work is not replayed.", "execution", state()));
         else if (!result) reject(failure("CLAUDE_WORKER_RESULT_MISSING", "Claude Code CLI exited without a correlated result.", "response", state()));
         else resolve(result);
+      };
+      child.once("close", conclude);
+      child.once("exit", (code, exitSignal) => {
+        const drain = setTimeout(() => {
+          if (settled || !result && !terminalError) return;
+          void conclude(code, exitSignal);
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, EXIT_DRAIN_MS);
+        child.once("close", () => clearTimeout(drain));
       });
     } catch { fail(failure("CLAUDE_WORKER_SPAWN_FAILED", "Claude Code CLI could not be launched.", "startup", state())); }
   });

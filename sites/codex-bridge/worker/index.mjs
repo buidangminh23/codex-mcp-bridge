@@ -1,6 +1,7 @@
 const VERSION = "0.1.0";
 const TTL = 120000;
 const MAX_BYTES = 100000;
+const MAX_MCP_BYTES = 320000;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const text = (value, isError = false) => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const json = (value, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
@@ -85,8 +86,8 @@ export class Queue {
   }
 }
 
-async function body(request) {
-  if (Number(request.headers.get("Content-Length")) > MAX_BYTES) throw new Error("Payload too large");
+async function body(request, maxBytes = MAX_BYTES) {
+  if (Number(request.headers.get("Content-Length")) > maxBytes) throw new Error("Payload too large");
   const reader = request.body?.getReader();
   if (!reader) throw new Error("JSON body required");
   const chunks = [];
@@ -95,7 +96,7 @@ async function body(request) {
     const { value, done } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_BYTES) { await reader.cancel(); throw new Error("Payload too large"); }
+    if (size > maxBytes) { await reader.cancel(); throw new Error("Payload too large"); }
     chunks.push(value);
   }
   const bytes = new Uint8Array(size);
@@ -164,7 +165,7 @@ export function createWorker({ now = Date.now } = {}) {
       if (url.pathname === "/mcp") {
         if (request.method === "GET") return new Response(null, { status: 405, headers: { Allow: "POST" } });
         if (request.method !== "POST") return json({ error: "POST required" }, 405);
-        const rpc = await body(request);
+        const rpc = await body(request, MAX_MCP_BYTES);
         if (rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string" || Array.isArray(rpc)) return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } }, 400);
         const reply = (result) => json({ jsonrpc: "2.0", id: rpc.id, result });
         if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });

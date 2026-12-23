@@ -2535,3 +2535,25 @@ it("relay account context accepts Codex-only bindings and rejects Claude-only on
     assert.throws(() => relayAccountContext(bad), (error) => error.code === "RELAY_BAD_REQUEST" && error.sent === false);
   }
 });
+
+describe("native relay configuration file", () => {
+  it("keeps settings saved with a byte order mark", (t) => {
+    const env = { CODEX_HOME: fs.mkdtempSync(path.join(os.tmpdir(), "relay-config-")) };
+    t.after(() => fs.rmSync(env.CODEX_HOME, { recursive: true, force: true }));
+    fs.writeFileSync(relayConfigPath(env), `\uFEFF${JSON.stringify({ relayThreadId: "existing", desktopTasks: true })}`);
+    assert.deepEqual(readRelayConfig(env), { relayThreadId: "existing", desktopTasks: true });
+  });
+
+  it("keeps a copy of an unreadable file and leaves no temporary file", (t) => {
+    const env = { CODEX_HOME: fs.mkdtempSync(path.join(os.tmpdir(), "relay-config-")) };
+    t.after(() => fs.rmSync(env.CODEX_HOME, { recursive: true, force: true }));
+    const file = relayConfigPath(env);
+    fs.writeFileSync(file, '{"relayThreadId":"exist');
+    writeRelayConfig({ relayThreadId: "new" }, env);
+    writeRelayConfig({ relayThreadId: "newer" }, env);
+    assert.deepEqual(readRelayConfig(env), { relayThreadId: "newer" });
+    const others = fs.readdirSync(env.CODEX_HOME).filter((name) => name !== path.basename(file));
+    assert.equal(others.length, 1);
+    assert.equal(fs.readFileSync(path.join(env.CODEX_HOME, others[0]), "utf8"), '{"relayThreadId":"exist');
+  });
+});

@@ -36,7 +36,7 @@ function fixture(t) {
       return { result, executorThreadId: executor };
     } },
     watermark: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "available" }; },
-    observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: "native response", replySha256: digest(controls.substitute ? "another" : "native response") }; },
+    observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: controls.codexText ?? "native response", replySha256: digest(controls.substitute ? "another" : (controls.codexText ?? "native response").replace(/\r\n?/g, "\n").normalize("NFC")) }; },
     claudeAccount: account,
     claudeSessions: () => [{ sessionId: taskId, entrypoint: "claude-desktop", alive: true, pid: 11, processStart: "native-process", socket: "native-socket", cwd: controls.nativeCwd, activity: status() }],
     claudeContext: () => ({ status: "matched", accountFingerprint: account().fingerprint, taskId: "local_" + taskId, cwd: controls.nativeCwd, title: "Existing task", permissionClass: "bypass" }),
@@ -49,7 +49,7 @@ function fixture(t) {
         await options.beforeSend();
         wrote(text);
         peerMessage = msgId;
-        return { msgId };
+        return { msgId, ...(controls.delivery ? { delivery: controls.delivery } : {}) };
       },
     }),
     claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
@@ -65,6 +65,7 @@ function fixture(t) {
         sidecarReceipt = { requestId: request.requestId, conversationId: taskId, cwd: controls.nativeCwd, sender: request.sender, status: "pending" };
         return sidecarReceipt;
       }
+      if (controls.sidecarFailure) return { ...sidecarReceipt, ...controls.sidecarFailure };
       return { ...sidecarReceipt, status: "reply_received", result: { reply: "native response" }, replyObservation: { status: "reply_received", replySha256: digest(controls.substitute ? "another" : "native response") } };
     },
   });
@@ -84,6 +85,39 @@ test("a Claude API error ends the handoff with its reason", async t => {
   const input = await inputFor("codex", "claude");
   const sent = await api.dispatchSession(input);
   assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "failed", output: "Claude stopped with an API error" });
+});
+
+test("a message the receiving Claude session turned away ends the handoff", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  for (const status of ["refused", "denied", "expired", "dropped"]) {
+    controls.prepared.length = 0;
+    controls.delivery = { status, reason: status === "denied" ? "The user declined it" : "" };
+    const sent = await api.dispatchSession(await inputFor("codex", "claude"));
+    assert.equal(sent.status, "failed", status);
+    assert.equal(sent.output, status === "denied" ? "The user declined it" : `Claude reported this message as ${status}`);
+  }
+  controls.prepared.length = 0;
+  controls.delivery = { status: "delivered", reason: "" };
+  assert.equal((await api.dispatchSession(await inputFor("codex", "claude"))).status, "running");
+});
+
+test("a Codex reply keeps its text when it has CRLF line ends or decomposed letters", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  controls.codexText = "line one\r\nTie\u0302\u0301ng";
+  const input = await inputFor("claude", "codex");
+  const sent = await api.dispatchSession(input);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "completed", output: controls.codexText });
+});
+
+test("a failed Antigravity delivery carries its reason", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  const input = await inputFor("claude", "antigravity");
+  const sent = await api.dispatchSession(input);
+  const read = { ...input, receipt: sent.adapterReceipt };
+  controls.sidecarFailure = { status: "failed", reason: "Conversation is busy" };
+  assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Conversation is busy" });
+  controls.sidecarFailure = { status: "refused" };
+  assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Antigravity did not complete this delivery" });
 });
 
 for (const source of providers) {

@@ -472,6 +472,26 @@ function isImageToolCompanion(entry, entriesById) {
         && typeof tool.id === "string" && tool.id === part.tool_use_id));
 }
 
+function toolCallFor(result, toolUseId, name, entriesById) {
+  const call = entriesById.get(result?.sourceToolAssistantUUID);
+  return typeof toolUseId === "string" && toolUseId !== "" && result?.type === "user" && Array.isArray(result.message?.content)
+    && result.message.content.some((part) => part?.type === "tool_result" && !part.is_error && part.tool_use_id === toolUseId)
+    && call?.message?.role === "assistant" && call.sessionId === result.sessionId && Array.isArray(call.message.content)
+    && call.message.content.some((part) => part?.type === "tool_use" && part.name === name && part.id === toolUseId);
+}
+
+function isSkillCompanion(entry, entriesById) {
+  if (entry.type !== "user" || entry.message?.role !== "user" || entry.isMeta !== true
+      || entry.origin != null || entry.promptSource != null || entry.turnOrigin != null
+      || typeof entry.sourceToolUseID !== "string" || !entry.sourceToolUseID) return false;
+  let ancestor = entriesById.get(entry.parentUuid);
+  for (let depth = 0; depth < 64 && ancestor && ancestor.sessionId === entry.sessionId; depth++) {
+    if (toolCallFor(ancestor, entry.sourceToolUseID, "Skill", entriesById)) return true;
+    ancestor = entriesById.get(ancestor.parentUuid);
+  }
+  return false;
+}
+
 function compactContinuation(entry, root, entriesById, transcriptIds, sessionId, cwd) {
   if (entry.type !== "system" || entry.subtype !== "compact_boundary" || entry.parentUuid !== null
       || typeof entry.logicalParentUuid !== "string") return null;
@@ -572,6 +592,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
   const descendants = new Map();
   const monitorTasksByEntry = new Map();
   const backgroundCalls = new Map();
+  const stoppedTasks = new Set();
   const openLeaves = new Set();
   const passiveLeaves = new Set();
   const interruptions = [];
@@ -579,7 +600,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
   const interrupt = (entry, outstanding) => {
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return;
     openLeaves.delete(entry.parentUuid);
-    interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()] });
+    interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()].filter((id) => !stoppedTasks.has(id)) });
   };
   for (const entry of orderedEntries) {
     if (entry === root) { descendants.set(entry.uuid, new Map()); monitorTasksByEntry.set(entry.uuid, new Set()); openLeaves.add(entry.uuid); continue; }
@@ -613,8 +634,8 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     const outstanding = new Map(descendants.get(parentUuid));
     const monitorTasks = new Set(monitorTasksByEntry.get(parentUuid));
     const toolResults = Array.isArray(content) && content.length > 0 && content.every((part) => part?.type === "tool_result");
-    const imageCompanion = isImageToolCompanion(entry, entriesById);
-    if (role === "user" && !toolResults && !imageCompanion && !compactSummaries.has(entry.uuid)) {
+    const toolCompanion = isImageToolCompanion(entry, entriesById) || isSkillCompanion(entry, entriesById);
+    if (role === "user" && !toolResults && !toolCompanion && !compactSummaries.has(entry.uuid)) {
       const notificationText = typeof content === "string" ? content
         : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("\n") : "";
       const nativeHuman = entry.origin?.kind === "human" && entry.promptSource === "sdk" && entry.turnOrigin === "human";
@@ -666,6 +687,9 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
       const matches = content.filter((part) => !part.is_error && backgroundCalls.get(part.tool_use_id) === entry.parentUuid);
       if (matches.length === 1) outstanding.set(taskId, matches[0].tool_use_id);
     }
+    const stoppedTask = entry.toolUseResult?.task_id;
+    if (role === "user" && toolResults && content.length === 1 && outstanding.has(stoppedTask)
+      && toolCallFor(entry, content[0].tool_use_id, "TaskStop", entriesById)) stoppedTasks.add(stoppedTask);
     descendants.set(entry.uuid, outstanding);
     // Parallel tool results and hook records can be leaf siblings of the real
     // continuation. They are completed observations, not separate reply turns.
@@ -685,7 +709,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     const matchedResults = toolResults && !entry.toolUseResult?.backgroundTaskId
       && content.every((part) => Array.isArray(parentEntry?.message?.content)
         && parentEntry.message.content.some((call) => call.type === "tool_use" && call.id === part.tool_use_id));
-    if (matchedResults || imageCompanion || entry.type === "attachment"
+    if (matchedResults || toolCompanion || entry.type === "attachment"
       && ["hook_success", "total_tokens_reminder", "deferred_tools_record"].includes(entry.attachment?.type)) {
       passiveLeaves.add(entry.uuid);
     }
@@ -693,7 +717,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     openLeaves.add(entry.uuid);
     const apiError = entry.isApiErrorMessage === true;
     if (role !== "assistant" || !apiError && !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
-    if (outstanding.size > 0) continue;
+    if ([...outstanding.keys()].some((id) => !stoppedTasks.has(id))) continue;
     const text = Array.isArray(content) ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : typeof content === "string" ? content : "";
     if (apiError) {
       return { status: "interrupted", source: "transcript", inReplyTo: msgId,

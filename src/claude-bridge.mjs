@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.10.6";
+const VERSION = "2.10.7";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -608,7 +608,7 @@ registerTool(
     if (queued) return queued;
     if (!receipt) return failure(Object.assign(new Error("This MCP process has no receipt for that message ID. It may belong to a previous process; do not infer failure or resend. Inspect the original delivery through bridge diagnostics."), { code: "CLAUDE_RECEIPT_UNAVAILABLE", msgId, deliveryState: "unknown" }));
     const result = { ...textResult(JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
-    if (["send_failed", "held", "refused", "expired", "interrupted"].includes(receipt.status) || receipt.status === "sent_unconfirmed" && receipt.reasonCode) {
+    if (["send_failed", "held", "refused", "denied", "expired", "dropped", "interrupted"].includes(receipt.status) || receipt.status === "sent_unconfirmed" && receipt.reasonCode) {
       return withBridgeDiagnostic({ ...result, isError: true }, new Error(receipt.reason ?? `Claude receipt status: ${receipt.status}`), {
         component: "claude-bridge", operation: "read_claude_delivery", code: receipt.reasonCode ?? `CLAUDE_${receipt.status.toUpperCase()}`,
         deliveryState: receipt.status === "send_failed" ? "not_sent" : "unknown", msgId,

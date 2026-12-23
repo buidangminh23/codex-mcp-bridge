@@ -189,3 +189,14 @@ test("unquoted command lines are read when the executable is a separate argument
   assert.deepEqual(classifyBridgeRuntimes([`/usr/local/bin/node ${path.join(daemon, "src", "background-relay-daemon.mjs")}`]),
     [{ entry: "background-relay-daemon.mjs", version: "2.3.0" }]);
 });
+
+test("an installation under a path with an apostrophe is found in every client configuration", (t) => {
+  const { directory, env } = sandbox(t);
+  const first = install(directory, "O'Brien", "2.2.0");
+  const second = install(directory, "plain", "2.2.0");
+  const entry = (root) => path.join(root, "src", "mcp-supervisor.mjs");
+  fs.writeFileSync(path.join(directory, ".claude.json"), JSON.stringify({ mcpServers: { bridge: { command: "node", args: [entry(first)] } } }));
+  assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }), [first]);
+  fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), `args = ['${path.join(directory, "other")}','${entry(second)}']\n`);
+  assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }).sort(), [first, second].sort());
+});

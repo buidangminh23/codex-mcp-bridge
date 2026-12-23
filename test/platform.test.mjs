@@ -274,6 +274,7 @@ describe("platform facts", () => {
     fs.writeFileSync(override, "fixture", { mode: 0o755 });
     const options = { platform: "win32", env: { PATH: `${path.join(sandbox, "missing-path")};${directory}` }, packaged: () => null };
     assert.equal(resolveCodexBin(undefined, options), native);
+    assert.equal(resolveCodexBin(undefined, { ...options, env: { Path: options.env.PATH } }), native);
     assert.equal(resolveCodexBin(undefined, { ...options, env: { ...options.env, CODEX_CLI_PATH: override } }), override);
     const inspected = [];
     assert.equal(resolveCodexBin(undefined, { platform: "win32", env: {}, runnable: candidate => { inspected.push(candidate); return false; }, packaged: () => null }), "codex");

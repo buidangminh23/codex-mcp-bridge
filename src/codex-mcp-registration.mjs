@@ -126,6 +126,7 @@ function verificationErrors(before, after, registration, ensureEnvVars, timeout)
 export function applyStdioMcpRegistration({ name, registration, existing, run, configPath, ensureEnvVars = [], defaultToolTimeoutSec }) {
   const original = readConfigSnapshot(configPath);
   let backedUp = false;
+  let written = null;
   const ensureBackup = () => {
     if (!original || backedUp) return;
     backupRegularConfigFile(original.path, `${original.path}.backup-${randomUUID()}`, original.contents, 16 * 1024 * 1024);
@@ -140,6 +141,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
     if (next === current.contents) return false;
     ensureBackup();
     writeConfigAtomically(current, next);
+    written = next;
     return true;
   };
   let mode = registration.mode;
@@ -162,6 +164,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
       ensureBackup();
       run(registration.args);
       mutated = true;
+      written = readConfigSnapshot(configPath)?.contents ?? null;
       if (!envVarsAdded || timeout != null) {
         try {
           edited = editInPlace() || edited;
@@ -177,6 +180,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
   } catch (error) {
     if (!mutated) throw error;
     const current = readConfigSnapshot(configPath);
+    if (current && current.contents !== written) throw new Error(`${error.message}; another program changed the Codex configuration meanwhile, so it was left as it is. Review the ${name} entry in ${configPath}`);
     if (original === null) fs.rmSync(configPath, { force: true });
     else if (current) writeConfigAtomically(current, original.contents);
     else fs.writeFileSync(original.path, original.contents, { encoding: "utf8", mode: original.mode, flag: "wx" });

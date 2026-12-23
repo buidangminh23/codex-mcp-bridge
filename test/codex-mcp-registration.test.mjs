@@ -198,3 +198,21 @@ it("never falls back to CLI overwrite when Codex configuration changes after bac
   assert.equal(fs.readFileSync(stub.configPath, "utf8"), concurrent);
   assert.equal(stub.calls.length, 0);
 });
+
+it("restores a failed registration only while no other program has changed the configuration", (t) => {
+  const original = '[mcp_servers.r]\ncommand = "/old/node"\nargs = ["/old/entry.mjs"]\n';
+  const previous = { enabled: true, transport: { type: "stdio", command: "/old/node", args: ["/old/entry.mjs"], env: {} } };
+  const registration = stdioMcpRegistration({ ...defaults, name: "r", existing: previous });
+  for (const concurrent of [false, true]) {
+    const stub = codexStub(t, original);
+    const run = () => {
+      if (concurrent) fs.appendFileSync(stub.configPath, '[projects."/work"]\ntrust_level = "trusted"\n');
+      throw new Error("verification timed out");
+    };
+    assert.throws(() => applyStdioMcpRegistration({ name: "r", registration, existing: previous, run, configPath: stub.configPath }),
+      concurrent ? /left as it is/ : /previous Codex configuration was restored/);
+    const saved = fs.readFileSync(stub.configPath, "utf8");
+    if (concurrent) assert.match(saved, /trust_level = "trusted"/);
+    else assert.equal(saved, original);
+  }
+});

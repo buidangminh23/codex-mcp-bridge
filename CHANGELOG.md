@@ -2,6 +2,29 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.7] - 2026-12-23
+
+### Fixed
+
+- **Replies that were finished but never came back:**
+  - A Codex reply was withheld when Codex had also sent an asynchronous message or question during the same turn.
+  - A Codex reply was withheld when tool output pushed the turn past 16 MB. Only the records needed to verify the reply now count toward the limit.
+  - A Claude reply was missed when Claude used a skill, or stopped its own background command, before answering.
+  - A Codex reply in VS Code was missed when another turn was started in the same task, and the task then refused new messages.
+  - A Codex reply from another machine was reported as uncertain when it had Windows line endings or decomposed letters.
+  - A finished background Codex or Claude worker could wait until its time limit when a leftover process kept its output open.
+- **Failed handoffs now give the reason:** when Claude refuses, denies, expires or drops a message sent between machines, or Antigravity fails to deliver it, the handoff ends as failed with that reason instead of staying open or saying nothing.
+- **Setup and updates:**
+  - Setup tries again when another program changes a configuration file at the same moment, instead of ending the update.
+  - Setup no longer stops at an unreadable `native-relay.json`; that file is kept as a copy and replaced safely.
+  - A rollback no longer overwrites Codex settings that another program changed in the meantime.
+  - On macOS, reinstalling the launch agent waits for the previous one to stop. Before, macOS refused the new one and the service was gone.
+  - The updater finds bridge paths written in single quotes and keeps an update marked as pending when it was handed over.
+- **Background relay on Windows:** a lock left by a crash is released when its process number now belongs to an unrelated system process.
+- **Antigravity:** senders in folders with non-ASCII names are recognised without the native helper, and an existing request can be read again while four CLI sessions are open.
+- **Pairing page:** prompts of the advertised length are accepted in every language. A temporary link left by a crash no longer blocks the connector.
+- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found.
+
 ## [2.10.6] - 2026-12-23
 
 ### Fixed

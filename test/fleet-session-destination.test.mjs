@@ -111,6 +111,9 @@ test("a Claude message that never reached an idle session stops counting as runn
   const status = async () => (await api.readSessionReply({ ...input, receipt: sent.adapterReceipt })).status;
   controls.silent = true;
   assert.equal(await status(), "running");
+  const { sentAt, ...older } = sent.adapterReceipt;
+  assert.equal(typeof sentAt, "number");
+  assert.equal((await api.readSessionReply({ ...input, receipt: older })).status, "uncertain");
   controls.elapsed = 61000;
   assert.equal(await status(), "uncertain");
   controls.busy = true;

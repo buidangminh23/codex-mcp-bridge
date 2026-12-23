@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +35,18 @@ test("a lock from a stopped or very old update is taken over", (t) => {
   assert.equal(fs.existsSync(file), true);
   next();
   assert.deepEqual(fs.readdirSync(directory), []);
+});
+
+test("an interrupted update removes its lock", { skip: process.platform === "win32" }, async (t) => {
+  const { directory, file } = fixture(t);
+  const script = `import { acquireUpdateLock } from ${JSON.stringify(new URL("../src/update-lock.mjs", import.meta.url).href)}; acquireUpdateLock({ directory: ${JSON.stringify(directory)} }); console.log("held"); setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise(resolve => child.stdout.once("data", resolve));
+  assert.equal(fs.existsSync(file), true);
+  const ended = new Promise(resolve => child.once("exit", resolve));
+  child.kill("SIGINT");
+  await ended;
+  assert.equal(fs.existsSync(file), false);
 });
 
 test("the update command refuses to start while another one runs", (t) => {

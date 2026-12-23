@@ -290,7 +290,7 @@ function claudeAdapter(cwd, deps, check) {
       };
       await confirm();
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
-      const missing = seen?.status === "missing" && deps.now() - binding.sentAt > ARRIVAL_WAIT_MS;
+      const missing = seen?.status === "missing" && !(deps.now() - binding.sentAt <= ARRIVAL_WAIT_MS);
       const session = await confirm();
       if (missing && String(session.activity).toLowerCase() === "idle") return { status: "uncertain" };
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };

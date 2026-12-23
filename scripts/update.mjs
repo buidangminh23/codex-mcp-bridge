@@ -303,7 +303,8 @@ export function updateSummary(result) {
 export async function runUpdateCli(args = process.argv.slice(2)) {
   let release = null;
   try {
-    if (process.env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1" && !args.includes("--help")) {
+    const elevated = process.env.SUDO_USER && process.env.SUDO_USER !== "root" && process.getuid?.() === 0;
+    if (process.env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1" && !args.includes("--help") && !elevated) {
       release = acquireUpdateLock();
       if (!release) throw failure("UPDATE_IN_PROGRESS", "Another bridge update is running for this user. Nothing was changed. Wait for it to finish, then run codex-bridge-update again if it is still needed.", "preflight");
     }

@@ -186,6 +186,27 @@ test("a retry that overtakes a slow first send keeps the delivered outcome", asy
   }
 });
 
+test("a refused resend settles as failed once no earlier send can still arrive", async t => {
+  const f = fixture(t);
+  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let sends = 0;
+  f.peer = async (host, frame) => {
+    if (frame.action === "send") throw Object.assign(new Error("not delivered"), { code: sends++ ? "FLEET_SESSION_BUSY" : "FLEET_SESSION_UNAVAILABLE" });
+    return f.receive(host, frame);
+  };
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal(sends, 2);
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  t.mock.timers.tick(16 * 60 * 1000);
+  const settled = await f.router.read(args);
+  assert.equal(settled.status, "failed");
+  assert.match(settled.output, /Nothing was sent/);
+  assert.equal((await f.router.send(args)).status, "failed");
+  assert.equal(sends, 2);
+});
+
 test("a retry does not resend work whose first attempt is too old to rule out", async t => {
   const f = fixture(t);
   const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };

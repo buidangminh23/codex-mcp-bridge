@@ -423,3 +423,27 @@ test("CLI initialization failure is durably not sent without launching a substit
   assert.equal(repeated.structuredContent.diagnostic.reportId, response.structuredContent.diagnostic.reportId);
   assert.deepEqual(f.sidecarRequests, []);
 });
+
+test("retrying a CLI send after its session ended returns the saved receipt", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true });
+  const requestId = crypto.randomUUID();
+  const conversationId = crypto.randomUUID();
+  const send = (args = {}) => f.call("send_to_antigravity_conversation", { requestId, cwd: f.cwd, prompt: "Fixture only", surface: "cli", conversationId, ...args }, f.metadata);
+  const missing = await send();
+  assert.equal(missing.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_OWNER_MISMATCH");
+  assert.equal(missing.structuredContent.diagnostic.deliveryState, "not_sent");
+  const sender = { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint };
+  const prompt = `[Agent handoff from codex conversation ${f.threadId}. Native Antigravity permissions remain in effect.]\n\nFixture only`;
+  const identity = { cwd: f.cwd, prompt, surface: "cli", conversationId, sender };
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const directory = path.join(f.bridgeDirectory, "cli-deliveries");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, `${requestId}.json`), JSON.stringify({ requestId, digest, status: "completed", surface: "cli", conversationId, cwd: f.cwd, sender, result: { response: "done" } }));
+  const repeated = await send();
+  assert.equal(payload(repeated).status, "completed", JSON.stringify(payload(repeated)));
+  assert.equal(payload(repeated).result.response, "done");
+  const changed = await send({ prompt: "Different" });
+  assert.equal(changed.isError, true);
+  assert.match(payload(changed).error, /already used for a different delivery/);
+  assert.deepEqual(f.receipts(), [`${requestId}.json`]);
+});

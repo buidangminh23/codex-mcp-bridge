@@ -11,6 +11,7 @@ import { resolveClaudeDesktopConfigRoot } from "./desktop-account-context.mjs";
 import { activeClaudeDataRoot, repairClaudeDataPin } from "./claude-data-pin.mjs";
 import { newerVersion, writeCurrentInstall } from "./current-install.mjs";
 import { CODEX_MCP_TIMEOUT_MS } from "./codex-mcp-registration.mjs";
+import { readRelayConfig } from "./native-relay.mjs";
 
 const ROOT = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const CODEX_PACKAGE = "@openai/codex@0.166.0";
@@ -304,9 +305,9 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   });
   if (code) install(planned[1], "install-claude-desktop.mjs", ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"]);
   if (native) {
-    let relay = null;
-    try { relay = readJson(path.join(paths.codex, "native-relay.json")); } catch {}
-    install("Codex / codex-native-relay and executor", "install-native-relay.mjs", ["--setup", ...(relay?.desktopTasks === undefined ? ["--desktop-tasks"] : [])]);
+    let undecided = false;
+    try { undecided = readRelayConfig({ CODEX_HOME: paths.codex }, { strict: true })?.desktopTasks === undefined; } catch {}
+    install("Codex / codex-native-relay and executor", "install-native-relay.mjs", ["--setup", ...(undecided ? ["--desktop-tasks"] : [])]);
   }
   install("Codex / claude-bridge", "install-codex-mcp.mjs", ["--setup"]);
   if (code) install("Antigravity / all components", "install-antigravity-bridge.mjs", ["--all", "--setup"]);

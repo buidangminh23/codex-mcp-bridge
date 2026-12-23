@@ -373,6 +373,26 @@ describe("relay executor thread resolution", () => {
     );
   });
 
+  it("never replaces a config that could not be read", (t) => {
+    const home = tempHome();
+    const env = { CODEX_HOME: home };
+    const file = writeRelayConfig({ relayThreadId: "keep", desktopTasks: false }, env);
+    const saved = fs.readFileSync(file, "utf8");
+    const read = fs.readFileSync;
+    let failures = 1;
+    t.mock.method(fs, "readFileSync", (target, ...args) => {
+      if (target === file && failures-- > 0) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return read(target, ...args);
+    });
+    assert.equal(readRelayConfig(env, { strict: true }).relayThreadId, "keep");
+    failures = Infinity;
+    assert.throws(() => writeRelayConfig({ desktopTasks: true }, env), { code: "EBUSY" });
+    assert.equal(readRelayConfig(env), null);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(file, "utf8"), saved);
+    assert.deepEqual(fs.readdirSync(home), [path.basename(file)]);
+  });
+
   it("ignores a corrupt or non-object config instead of throwing", () => {
     const home = tempHome();
     fs.writeFileSync(relayConfigPath({ CODEX_HOME: home }), "not json at all");

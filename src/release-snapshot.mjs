@@ -628,7 +628,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   try {
     for (let attempt = 0; fs.existsSync(target); attempt++) {
       try {
-        if (!validate(target)) throw new Error("An existing immutable runtime failed integrity verification");
+        if (!validate(target)) throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
         const currentDependencies = dependencyFiles(root);
         if (sourceRevision(root) !== expectedRevision || metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
           throw new Error("The installation changed during snapshot verification");

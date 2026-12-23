@@ -23,5 +23,5 @@ esac
     encoding: "utf8", env: { HOME: home, PATH: `${bin}:/usr/bin:/bin`, CODEX_EXE: process.execPath },
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["bootout", "print", "print", "print", "bootstrap", "enable"]);
+  assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n"), ["bootout", "print", "print", "print", "enable", "bootstrap"]);
 });

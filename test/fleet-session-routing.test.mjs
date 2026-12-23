@@ -143,6 +143,60 @@ test("an ambiguous SSH result pins the destination and a duplicate only reads th
   await assert.rejects(f.router.read(args), { code: "FLEET_SESSION_CONFIG" });
 });
 
+test("a retry sends the work once when SSH dropped before the receiver recorded it", async t => {
+  const f = fixture(t);
+  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
+  f.peer = async (host, frame) => { if (frame.action === "send") throw Error("SSH dropped"); return f.receive(host, frame); };
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  assert.equal(f.sends.length, 0);
+  f.peer = null;
+  f.delay = true;
+  assert.equal((await f.router.send(args)).status, "running");
+  assert.equal((await f.router.send(args)).status, "running");
+  assert.equal(f.sends.length, 1);
+});
+
+test("a retry that overtakes a slow first send keeps the delivered outcome", async t => {
+  const f = fixture(t);
+  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
+  for (const receiverRechecks of [true, false]) {
+    const request = { ...args, requestId: randomUUID() };
+    const list = f.adapters.listSessionTargets;
+    let release, arrived;
+    const listing = new Promise(resolve => { arrived = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    let sends = 0;
+    f.delay = true;
+    f.peer = async (host, frame) => {
+      if (frame.action !== "send" || sends++) return f.receive(host, frame);
+      if (!receiverRechecks) { arrived(); await gate; throw Object.assign(new Error("busy"), { code: "FLEET_SESSION_BUSY" }); }
+      f.adapters.listSessionTargets = async (...input) => { f.adapters.listSessionTargets = list; arrived(); await gate; const result = await list(...input); return { ...result, sessions: [] }; };
+      return f.receive(host, frame);
+    };
+    const before = f.sends.length;
+    const first = f.router.send(request);
+    await listing;
+    assert.equal((await f.router.send(request)).status, "running");
+    release();
+    assert.notEqual((await first).status, "failed");
+    f.delay = false;
+    assert.equal((await f.router.read(request)).status, "completed");
+    assert.equal(f.sends.length, before + 1);
+  }
+});
+
+test("a retry does not resend work whose first attempt is too old to rule out", async t => {
+  const f = fixture(t);
+  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
+  f.peer = async (host, frame) => { if (frame.action === "send") throw Error("SSH dropped"); return f.receive(host, frame); };
+  await f.router.send(args);
+  f.peer = null;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 3 * 3600000 });
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal(f.sends.length, 0);
+});
+
 test("concurrent requests competing for a single idle session produce one native write", async t => {
   const f = fixture(t);
   let release;

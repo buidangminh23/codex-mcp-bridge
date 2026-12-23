@@ -523,6 +523,8 @@ describe("peer endpoint", () => {
     const human = { uuid: "human", parentUuid: "companion", message: { role: "user", content: "different task" } };
     write([...rows.slice(0, -1), human, { ...answer, parentUuid: "human" }]);
     assert.equal(readTranscriptOutcome("image-companion", "unused", "request")?.status, "interrupted");
+    assert.equal(readTranscriptOutcome("image-companion", "unused", "absent"), null);
+    assert.equal(readTranscriptOutcome("image-companion", "unused", "absent", { reportMissing: true })?.status, "missing");
     assert.equal(readTranscriptReply("image-companion", "unused", "request"), null);
   });
 

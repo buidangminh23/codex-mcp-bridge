@@ -140,10 +140,10 @@ export class SessionReceipts {
     if (!inserted.changes && !this.get(id, owner, digest)) throw fail("BUSY", "Another outstanding handoff already owns this receiving AI session");
     return Boolean(inserted.changes);
   }
-  update(id, status, result) {
+  update(id, status, result, from = null) {
     const data = JSON.stringify(terminal(status) ? withoutPrompt(result) : result);
     if (Buffer.byteLength(data) > 1024 * 1024) throw fail("RECEIPT", "The session receipt exceeds its size limit");
-    this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed')").run(status, data, id);
+    this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)").run(status, data, id, from, from);
     if (terminal(status)) this.prune();
   }
   prune(keep = RETAINED_RECEIPTS) {

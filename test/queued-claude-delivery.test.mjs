@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 
 import { buildFrame } from "../src/peer-protocol.mjs";
 import { createQueuedDeliveryDrain, createQueuedDeliveryStore, publicQueueReceipt, QUEUE_LIMITS, QUEUE_STATES, queuedDeliveryEnabled, queuedDeliveryText } from "../src/queued-claude-delivery.mjs";
@@ -66,6 +67,45 @@ test("a retried enqueue returns the same entry and never exposes the body in a r
   assert.equal(receipt.sent, false);
   assert.equal(receipt.message, undefined);
   assert.equal(receipt.dedupeKey, undefined);
+});
+
+test("bridges that queue the same message at once store it once", async (t) => {
+  const { root, store } = harness(t);
+  const gate = new Int32Array(new SharedArrayBuffer(8));
+  const source = `
+    const { workerData: { gate, module, root, input }, parentPort } = require("node:worker_threads");
+    import(module).then(({ createQueuedDeliveryStore }) => {
+      const store = createQueuedDeliveryStore({ root });
+      Atomics.add(gate, 0, 1);
+      Atomics.wait(gate, 1, 0);
+      parentPort.postMessage(store.enqueue(input).entry.id);
+    });`;
+  const input = { message: "Queued brief", sender: { threadId: "01a00000-0000-7000-8000-000000000001", turnId: "turn-1", cwd: root, accountFingerprint: CODEX_ACCOUNT }, recipient: { taskId: TASK, title: "Target", cwd: root, accountFingerprint: ACCOUNT } };
+  const workerData = { gate, root: path.join(root, "queue"), module: new URL("../src/queued-claude-delivery.mjs", import.meta.url).href, input };
+  const ids = Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
+    const worker = new Worker(source, { eval: true, workerData });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  }));
+  while (Atomics.load(gate, 0) < 6) await new Promise((resolve) => setTimeout(resolve, 5));
+  Atomics.store(gate, 1, 1);
+  Atomics.notify(gate, 1);
+  assert.equal(new Set(await Promise.all(ids)).size, 1);
+  assert.equal(store.list().length, 1);
+});
+
+test("a lock left by a stopped bridge is taken over, and a fresh one reports that nothing was queued", (t) => {
+  const { root, enqueue, store } = harness(t);
+  const lock = path.join(root, "queue", "enqueue.lock");
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, "other");
+  assert.throws(() => enqueue(), { code: "CLAUDE_QUEUE_LOCKED", sent: false });
+  assert.equal(fs.readFileSync(lock, "utf8"), "other");
+  const old = new Date(Date.now() - 20000);
+  fs.utimesSync(lock, old, old);
+  assert.equal(enqueue().duplicate, false);
+  assert.deepEqual(fs.readdirSync(path.dirname(lock)).filter((name) => !name.endsWith(".json")), []);
+  assert.equal(store.list().length, 1);
 });
 
 test("enqueue enforces the size and per-recipient limits", (t) => {

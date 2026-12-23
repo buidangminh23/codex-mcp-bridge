@@ -26,7 +26,10 @@ import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const fingerprint = /^[a-f0-9]{64}$/;
 const agents = ["codex", "claude", "antigravity"];
+const REFUSAL_WAIT_MS = 5000;
+const ARRIVAL_WAIT_MS = 60000;
 const unavailable = message => Object.assign(new Error(message), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
+const neverSent = error => Object.assign(new Error(String(error?.message ?? error)), { code: error?.code ?? "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent", nativeWriteStarted: false });
 
 function sameProject(directory, cwd) {
   try { return typeof directory === "string" && path.isAbsolute(directory) && path.relative(fs.realpathSync.native(directory), cwd) === ""; }
@@ -181,11 +184,19 @@ function codexAdapter(cwd, deps, check) {
         watermark: watermark({ threadId: input.target.id, expectedCwd: cwd, desktopEvidence: evidence }), accountContext: identity };
       if (binding.watermark?.status !== "available") throw unavailable("The exact Codex session has no verifiable reply watermark");
       await prepare(binding);
-      const { result, executorThreadId } = await call("send_message_to_thread", { threadId: input.target.id, prompt: text }, async () => {
-        const now = await inspect(input.target, true);
-        if (now.executorThreadId !== evidence.executorThreadId || now.latestTurnId !== evidence.latestTurnId) throw unavailable("Codex session changed before delivery");
+      let cleared = false;
+      let envelope;
+      try {
         await guard();
-      });
+        envelope = await codex.requestDesktop("send_message_to_thread", { threadId: input.target.id, prompt: text }, { accountContext: identity, timeoutMs: 8000, beforeSend: async () => {
+          const now = await inspect(input.target, true);
+          if (now.executorThreadId !== evidence.executorThreadId || now.latestTurnId !== evidence.latestTurnId) throw unavailable("Codex session changed before delivery");
+          await guard();
+          cleared = true;
+        } });
+      } catch (error) { throw !cleared || error.sent === false ? neverSent(error) : error; }
+      await guard();
+      const { result, executorThreadId } = envelope;
       if (executorThreadId !== evidence.executorThreadId || result?.threadId !== input.target.id || result.success === false || result.isError
           || result.status !== undefined && !["accepted", "sent"].includes(result.status) || result.firstTurn && result.firstTurn.status !== "accepted") return { status: "uncertain" };
       return { status: "running" };
@@ -245,8 +256,8 @@ function claudeAdapter(cwd, deps, check) {
     const peer = deps.peer({ name: "fleet-" + input.sender.agent, cwd, signalExit: false, protectSocket: protectCurrentUserPipe });
     try {
       await peer.start();
-      const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: 0, permissionMode: input.sender.mode, transcriptSession: selected,
-        onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart }),
+      const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: REFUSAL_WAIT_MS, permissionMode: input.sender.mode, transcriptSession: selected,
+        onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart, sentAt: deps.now() }),
         beforeSend: async () => {
           const now = await inspect(input.target, true);
           if (!sameClaudeDesktopRecipient(selected, now)) throw unavailable("The Claude process or socket changed");
@@ -256,6 +267,8 @@ function claudeAdapter(cwd, deps, check) {
       return ["refused", "denied", "expired", "dropped"].includes(delivery.delivery?.status)
         ? ended(delivery.delivery.reason, `Claude reported this message as ${delivery.delivery.status}`)
         : { status: "running" };
+    } catch (error) {
+      throw error.sent === false ? neverSent(error) : error;
     } finally { peer.stop(); await peer.closed; }
   }
   return {
@@ -273,10 +286,13 @@ function claudeAdapter(cwd, deps, check) {
         const session = await inspect(input.target, false);
         if (!uuid.test(binding.msgId) || session.pid !== binding.pid || session.processStart !== binding.processStart) throw unavailable("The receiving Claude process changed");
         assertRecipientClass(session, input.sender);
+        return session;
       };
       await confirm();
-      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId);
-      await confirm();
+      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
+      const missing = seen?.status === "missing" && deps.now() - binding.sentAt > ARRIVAL_WAIT_MS;
+      const session = await confirm();
+      if (missing && String(session.activity).toLowerCase() === "idle") return { status: "uncertain" };
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
       if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };
       return { status: seen?.status === "interrupted" ? "uncertain" : "running" };
@@ -287,7 +303,7 @@ function claudeAdapter(cwd, deps, check) {
 function antigravityAdapter(cwd, { antigravity }, check) {
   async function call(request) {
     await check();
-    const result = await antigravity(request, { timeoutMs: request.operation === "send" ? 20000 : 5000 });
+    const result = await antigravity(request, { timeoutMs: 5000 });
     await check();
     return result;
   }
@@ -322,7 +338,11 @@ function antigravityAdapter(cwd, { antigravity }, check) {
       const instanceId = await inspect(input.target, true);
       const sender = { provider: input.sender.agent, id: input.sender.id, host: input.sender.host, accountFingerprint: input.sender.account };
       await prepare({ instanceId, sender });
-      const receipt = await call({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender });
+      try { await check(); } catch (error) { throw neverSent(error); }
+      let receipt;
+      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: 20000 }); }
+      catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
+      await check();
       if (receipt?.requestId !== input.requestId || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
       return receipt.status === "failed" ? ended(receipt.reason, ANTIGRAVITY_FAILED) : { status: "running" };
     },

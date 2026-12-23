@@ -8,6 +8,7 @@ import { CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publi
 import { launchSessionCreator } from "./fleet-session-creator.mjs";
 
 const byteLimit = 256 * 1024;
+const RESERVATION_MS = 10 * 60 * 1000;
 const availableMemory = () => Math.min(os.totalmem(), process.availableMemory?.() ?? os.freemem());
 const sameTarget = (row, target) => row.agent === target.agent && row.id === target.id && row.accountFingerprint === target.accountFingerprint
   && row.taskId === target.taskId && (!target.scopeFingerprint || row.scopeFingerprint === target.scopeFingerprint);
@@ -22,10 +23,10 @@ async function observe(record, native, store, check) {
   if (hash([sender, repository, cwd, record.route.create ? { create: record.route.create } : target]) !== record.owner) return;
   if (!record.result?.adapterReceipt) {
     if (record.state === "reserved" && Number.isSafeInteger(record.route.receiverPid) && record.route.receiverPid > 0) {
+      let exited = Date.now() - record.route.reservedAt > RESERVATION_MS;
       try { process.kill(record.route.receiverPid, 0); }
-      catch (error) {
-        if (error.code === "ESRCH") store.update(record.id, "failed", { output: "The receiver exited before preparing a native delivery" });
-      }
+      catch (error) { exited ||= error.code === "ESRCH"; }
+      if (exited) store.update(record.id, "failed", { output: "The receiver exited before preparing a native delivery" });
     }
     return record.state === "uncertain" ? "uncertain" : undefined;
   }
@@ -142,13 +143,15 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     if (!record) {
       const { sessions } = await native.listSessionTargets(cwd, { sender });
       check();
-      if (!sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
-      const fresh = store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid }, targetSlot(cwd, target));
+      record = store.get(requestId, owner, digest);
+      if (!record && !sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
+      const fresh = !record && store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid, reservedAt: Date.now() }, targetSlot(cwd, target));
       if (fresh) {
         let prepared;
         const onPrepared = receipt => {
           check();
           store.update(requestId, "uncertain", { adapterReceipt: receipt });
+          if (store.get(requestId, owner).state !== "uncertain") throw fail("EXPIRED", "This handoff expired before delivery");
           prepared = receipt;
         };
         try {
@@ -158,8 +161,8 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
           publicResult(requestId, target, undefined, result);
           store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? prepared });
         } catch (error) {
-          const state = prepared || error.deliveryState === "unknown" ? "uncertain" : "failed";
-          store.update(requestId, state, { adapterReceipt: prepared, output: state === "failed" ? String(error.message).slice(0, 512) : undefined });
+          const state = error.nativeWriteStarted !== false && (prepared || error.deliveryState === "unknown") ? "uncertain" : "failed";
+          store.update(requestId, state, { adapterReceipt: prepared, output: state === "failed" ? ("Nothing was sent. " + error.message).slice(0, 512) : undefined });
         }
         check();
         return status(store.get(requestId, owner));

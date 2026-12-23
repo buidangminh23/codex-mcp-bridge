@@ -567,6 +567,27 @@ describe("native Codex response observation", () => {
     }
   });
 
+  it("names a known cause of a failed turn without returning the original error", (t) => {
+    const cases = [
+      [{ type: "task_complete", error: { message: "You\u2019ve hit your usage limit. private-error-text", codex_error_info: "usage_limit_exceeded" } }, /reached the usage limit/],
+      [{ type: "task_complete", error: { message: "Your access token could not be refreshed because private-error-text" } }, /sign in again/],
+      [{ type: "task_complete", error: { message: "Fatal error: application network permission was revoked private-error-text" } }, /network permission/],
+      [{ type: "turn_aborted", reason: "private-error-text" }, /was stopped before it finished/],
+      [{ type: "task_complete", error: { message: "private-error-text", codex_error_info: { private: true } } }, /without a recognized cause/],
+    ];
+    for (const [payload, expected] of cases) {
+      const f = fixture(t);
+      const records = f.turn();
+      records[records.length - 1] = { type: "event_msg", payload: { turn_id: TURN_ID, ...payload } };
+      f.append(records);
+      const result = inspectCodexNativeTurn({ threadId: THREAD_ID, turnId: TURN_ID, expectedCwd: f.cwd }, { env: f.env });
+      assert.equal(result.status, "unavailable");
+      assert.match(result.reason, expected);
+      assert.match(result.reason, /check=lifecycle_failure; count=1/);
+      assert.ok(!result.reason.includes("private-error-text"));
+    }
+  });
+
   it("locates both conflicting assistant representations using exact byte offsets", (t) => {
     const f = fixture(t);
     const watermark = f.capture();

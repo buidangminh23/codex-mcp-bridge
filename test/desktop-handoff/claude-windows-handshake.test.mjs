@@ -49,3 +49,24 @@ it("verifies Code mode on Windows with the sidebar open or collapsed", { skip: p
   });
   assert.deepEqual(JSON.parse(output), cases.map(([, expected]) => expected));
 });
+
+const goneProbe = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:BRIDGE_TEST_SCRIPT, [ref]$null, [ref]$null)
+$ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { Invoke-Expression $_.Extent.Text }
+$gone = [System.Windows.Automation.ElementNotAvailableException]::new('gone')
+$method = [PSCustomObject]@{} | Add-Member -PassThru ScriptMethod Read { throw $gone }
+$results = foreach ($read in @({ $method.Read() }, { throw $gone }, { throw 'other' }, { [IO.File]::ReadAllText('') })) {
+  try { & $read; $false } catch { [bool](Test-ElementGone $_.Exception) }
+}
+ConvertTo-Json -Compress @($results)
+`;
+
+it("reads the screen again only when an element disappeared", { skip: process.platform !== "win32" }, () => {
+  const output = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", goneProbe], {
+    encoding: "utf8", windowsHide: true, timeout: 60000, env: { ...process.env, BRIDGE_TEST_SCRIPT: script },
+  });
+  assert.deepEqual(JSON.parse(output), [true, true, false, false]);
+});

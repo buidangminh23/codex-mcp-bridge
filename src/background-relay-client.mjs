@@ -55,9 +55,10 @@ export async function callBackgroundRelay(method, params = {}, { env = process.e
         const transient = ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EBUSY", "EPIPE"].includes(error?.code)
           || connected && code === "WORKER_RELAY_INTERRUPTED";
         if (!sent && !received && attempts < 12 && transient) {
+          const wait = Math.min(250 * 2 ** (attempts - 1), 1000);
           const remaining = deadline - Date.now();
-          if (remaining <= 0) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }
-          retryTimer = setTimeout(attempt, Math.min(250 * 2 ** (attempts - 1), 1000, remaining));
+          if (remaining <= wait) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }
+          retryTimer = setTimeout(attempt, wait);
         } else finish(failed(code, "The independent relay connection ended before a verified receipt was received"));
       };
       try { current = socket = connect(connection.endpoint); }

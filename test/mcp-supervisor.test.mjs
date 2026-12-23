@@ -57,7 +57,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZE_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_INITIALIZE_DELAY)));
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZED_MARKER) fs.writeFileSync(process.env.TEST_INITIALIZED_MARKER, 'answered');
     if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:process.env.TEST_NO_LIST_CHANGED ? {} : {listChanged:true}},serverInfo:{name:'fixture',version:VERSION}};
-    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'}}]};
+    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]};
     else if (msg.method === 'ping') result = {};
     else result = await control.run(async () => {
       const name = msg.params.name;
@@ -67,6 +67,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
         catch(error) { return {content:[{type:'text',text:error.message}],isError:true,structuredContent:{code:error.code}}; }
       }
 
+      if (msg.params.arguments?.exit) process.exit(9);
       if (name === 'hold') pending = true;
       if (name === 'release') pending = false;
       if (name === 'waitForCancel') {
@@ -424,6 +425,18 @@ it("does not interrupt active calls and does not replay writes after a worker cr
   await assert.rejects(api.call("crash", {value:"uncertain"}), /not retried|may be unknown/);
   await assert.rejects(api.call("add", {value:"must-not-send"}), /unknown/);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\nuncertain\n");
+});
+
+it("asks for a repeat when the worker exits during a call that only reads", async t => {
+  const api = await connect(t, installation(t), { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  await api.client.listTools();
+  await assert.rejects(api.call("codex_bridge_status", { exit: true }), (error) => {
+    assert.match(error.message, /only reads and sent nothing\. Call it again/);
+    assert.doesNotMatch(error.message, /may already have been dispatched/);
+    assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+    assert.equal(error.data.diagnostic.deliveryState, "not_applicable");
+    return true;
+  });
 });
 
 it("recovers a crashed native relay on its original MCP connection without replaying writes", async t => {

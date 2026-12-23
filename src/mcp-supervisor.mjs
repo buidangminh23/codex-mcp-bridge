@@ -327,7 +327,10 @@ export async function runSupervisor(entry, options = {}) {
     exit(worker, error) {
       for (const [id, pending] of worker.clientPending) {
         requests.delete(idKey(pending.id));
-        output(errorMessage(pending.id, `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`, { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, deliveryState: "unknown" }));
+        const readOnly = pending.method !== "tools/call" || (currentTools ?? connectedTools)?.find((tool) => tool.name === pending.tool)?.annotations?.readOnlyHint === true;
+        output(errorMessage(pending.id, readOnly ? `${error.message}. This request only reads and sent nothing. Call it again.`
+          : `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`,
+        { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, ...(readOnly ? { readOnly } : { deliveryState: "unknown" }) }));
         worker.clientPending.delete(id);
       }
       for (const [id, pending] of reverse) if (pending.worker === worker) reverse.delete(id);

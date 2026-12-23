@@ -845,6 +845,28 @@ describe("peer endpoint", () => {
     assert.equal(readTranscriptOutcome("interrupted", "unused", "request"), null, "duplicate record identities are ambiguous");
   });
 
+  it("reports a Claude API error as an ended observation, never as a reply", () => {
+    const dir = path.join(projectsDir, "api-error-replies");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "api-error.jsonl");
+    const root = { uuid: "request", message: { role: "user", content: "do the work" } };
+    const write = (row) => fs.writeFileSync(file, [root, row].map((value) => JSON.stringify(value)).join("\n") + "\n");
+    const error = { uuid: "error", parentUuid: "request", isApiErrorMessage: true, message: { role: "assistant", stop_reason: "stop_sequence", content: [{ type: "text", text: "Prompt is too long" }] } };
+    for (const stop_reason of ["stop_sequence", "refusal", null]) {
+      write({ ...error, message: { ...error.message, stop_reason } });
+      const outcome = readTranscriptOutcome("api-error", "unused", "request");
+      assert.equal(outcome.status, "interrupted");
+      assert.equal(outcome.reasonCode, "CLAUDE_RECIPIENT_API_ERROR");
+      assert.match(outcome.reason, /"Prompt is too long".*do not resend/);
+      assert.deepEqual(outcome.interruptedBy, ["error"]);
+      assert.equal(readTranscriptReply("api-error", "unused", "request"), null);
+    }
+    assert.equal(readTranscript("api-error", "unused").messages[1].apiError, true);
+    write({ ...error, isApiErrorMessage: undefined });
+    assert.equal(readTranscriptReply("api-error", "unused", "request").text, "Prompt is too long");
+    assert.equal(readTranscript("api-error", "unused").messages[1].apiError, undefined);
+  });
+
   it("ends reply observation when another sender's peer message follows a background wait", () => {
     const dir = path.join(projectsDir, "peer-interrupted-replies");
     fs.mkdirSync(dir, { recursive: true });

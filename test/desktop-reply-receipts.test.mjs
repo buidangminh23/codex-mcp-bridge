@@ -58,7 +58,7 @@ it("refuses acknowledgement from another owner or for changed dispatch bindings"
   for (const [group, key] of [["caller", "sessionId"], ["caller", "taskId"], ["accounts", "claude"], ["accounts", "codex"]]) {
     const other = structuredClone(f.context);
     other[group][key] = "different";
-    assert.throws(() => f.store.acknowledge(id, accepted, other), /another sender or account/);
+    assert.throws(() => f.store.acknowledge(id, accepted, other), group === "accounts" ? { code: "REPLY_ACCOUNT_CHANGED" } : /another sender or account/);
   }
   for (const mutation of [
     { ...accepted, threadId: "other-target" },
@@ -75,7 +75,11 @@ it("refuses another sender, task or account even with the receipt identifier", (
   for (const [group, key] of [["caller", "sessionId"], ["caller", "taskId"], ["accounts", "claude"], ["accounts", "codex"]]) {
     const other = structuredClone(f.context);
     other[group][key] = "different";
-    assert.throws(() => f.store.read(id, other), /another sender or account/);
+    assert.throws(() => f.store.read(id, other), group === "accounts"
+      ? { code: "REPLY_ACCOUNT_CHANGED", message: new RegExp(`The ${key === "codex" ? "Codex" : "Claude"} account changed.*threadId target`) }
+      : /another sender or account/);
+    other.caller.taskId = "different";
+    assert.throws(() => f.store.read(id, other), (error) => !error.code && !error.message.includes("target"));
   }
 });
 

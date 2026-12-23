@@ -276,6 +276,7 @@ function claudeAdapter(cwd, deps, check) {
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId);
       await confirm();
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
+      if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };
       return { status: seen?.status === "interrupted" ? "uncertain" : "running" };
     },
   };

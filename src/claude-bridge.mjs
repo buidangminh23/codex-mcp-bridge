@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.10.3";
+const VERSION = "2.10.4";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -133,9 +133,10 @@ function priorDesktopStart(previous, accounts) {
   const outcome = live ? null : readTranscriptOutcome(previous.sessionId, previous.cwd, previous.msgId);
   const reply = live?.reply ?? outcome?.reply?.text;
   const status = live?.status ?? (reply ? "reply_received" : "delivery_unconfirmed");
-  const receipt = { ...previous, duplicate: true, status, ...(reply ? { reply } : {}) };
+  const ended = live?.status === "interrupted" ? live : outcome?.status === "interrupted" ? outcome : null;
+  const receipt = { ...previous, duplicate: true, status: ended ? "interrupted" : status, ...(reply ? { reply } : {}), ...(ended ? { reasonCode: ended.reasonCode, reason: ended.reason } : {}) };
   assertAccountIdentity(accounts);
-  return { ...textResult(`Existing Claude Desktop request in ${previous.cwd} (session ${previous.sessionId}, task ${previous.taskId}). No second message was sent.\nMessage id: ${previous.msgId}\nStatus: ${status}${reply ? "\n\n" + reply : "\nInspect read_claude_delivery before any follow-up."}`), structuredContent: { receipt } };
+  return { ...textResult(`Existing Claude Desktop request in ${previous.cwd} (session ${previous.sessionId}, task ${previous.taskId}). No second message was sent.\nMessage id: ${previous.msgId}\nStatus: ${receipt.status}${reply ? "\n\n" + reply : (ended ? "\n" + ended.reason : "") + "\nInspect read_claude_delivery before any follow-up."}`), structuredContent: { receipt } };
 }
 
 const queuedDeliveries = createQueuedDeliveryStore({ log });
@@ -167,7 +168,7 @@ function readQueuedReceipt(id) {
   const receipt = {
     ...publicQueueReceipt(entry),
     ...(outcome?.reply ? { status: "reply_received", reply: outcome.reply.text, source: outcome.reply.source, ...(outcome.reply.absorbed ? { replyAbsorbed: true } : {}) } : {}),
-    ...(outcome?.status === "interrupted" ? { status: "interrupted", outcome: "unknown" } : {}),
+    ...(outcome?.status === "interrupted" ? { status: "interrupted", outcome: "unknown", reasonCode: outcome.reasonCode, reason: outcome.reason } : {}),
   };
   const result = { ...textResult(JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
   if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown].includes(entry.state)) return result;
@@ -562,6 +563,9 @@ registerTool(
       }
       const targetLabel = `${session.desktop?.title ?? session.name ?? session.pid} (pid ${session.pid}, session ${session.sessionId ?? "?"}, via ${session.entrypoint ?? "unknown"}, cwd ${session.cwd ?? "?"})`;
 
+      if (!reply && delivery?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR") {
+        return result(`Claude did not answer in ${targetLabel}.\nMessage id: ${msgId}\n${delivery.reason}`, true, delivery.reasonCode);
+      }
       if (!reply && delivery?.status === "interrupted") {
         return result(`Reply waiting ended for ${targetLabel} because a new conversation command interrupted the original request.\nMessage id: ${msgId}\nThe original task was not cancelled and its result remains unknown. Inspect that existing session/card, then send a scoped follow-up if needed. Do not resend the original action or create a replacement task. This is not a permission rejection.`, true, "CLAUDE_REPLY_INTERRUPTED");
       }

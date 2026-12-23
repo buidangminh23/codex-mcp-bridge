@@ -8,20 +8,20 @@ import { it } from "node:test";
 
 import { createFleetQueue } from "../src/fleet-queue.mjs";
 import { relayFailure } from "../src/background-relay-config.mjs";
-import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
+import { hash, SessionReceipts, targetSlot } from "../src/fleet-session-protocol.mjs";
 import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
 import { VSCodeIpc } from "../src/vscode-ipc.mjs";
 
 const fingerprint = "a".repeat(64);
 
-function receiver(t, readSessionReply) {
+function receiver(t, readSessionReply, dispatchError) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-stuck-")));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const directory = path.join(cwd, "receipts");
   const row = { agent: "claude", id: randomUUID(), accountFingerprint: fingerprint, taskId: "local_x", scopeFingerprint: "b".repeat(64), status: "idle", title: "t" };
   const adapters = {
     listSessionTargets: async () => ({ sessions: [row] }),
-    dispatchSession: async ({ onPrepared }) => { const receipt = { msgId: randomUUID() }; await onPrepared(receipt); return { status: "running", adapterReceipt: receipt }; },
+    dispatchSession: async ({ onPrepared }) => { const receipt = { msgId: randomUUID() }; await onPrepared(receipt); if (dispatchError) throw dispatchError; return { status: "running", adapterReceipt: receipt }; },
     readSessionReply,
   };
   const options = { authorize: (value) => value, identify: () => "repo", capture: () => ({}), recheck() {}, adapters, receipts: () => new SessionReceipts("receiver", directory), env: {} };
@@ -33,7 +33,13 @@ function receiver(t, readSessionReply) {
     try { store.db.prepare("UPDATE recovery SET checked=checked-?").run(milliseconds); store.db.prepare("UPDATE unreadable SET since=since-?").run(milliseconds); }
     finally { store.close(); }
   };
-  return { age, inspect: async () => (await request({ action: "inspect", includeFreeBytes: false })).targets.length,
+  const strand = () => {
+    const store = new SessionReceipts("receiver", directory);
+    const id = randomUUID();
+    try { store.reserve(id, hash([sender, "repo", cwd, target]), "d", { target, sender, cwd, repository: "repo", receiverPid: process.pid, reservedAt: Date.now() - 660000 }, targetSlot(cwd, target)); }
+    finally { store.close(); }
+  };
+  return { age, strand, inspect: async () => (await request({ action: "inspect", includeFreeBytes: false })).targets.length,
     send: (requestId = randomUUID()) => request({ action: "send", target, requestId, prompt: "hello" }),
     read: (requestId) => request({ action: "read", target, requestId }) };
 }
@@ -52,6 +58,27 @@ for (const [name, reply] of [["throws", async () => { throw new Error("The recei
     assert.notEqual((await f.read(first).catch(() => ({ status: "unreadable" }))).status, "failed");
   });
 }
+
+it("ends a handoff that never started and frees its session", async (t) => {
+  const f = receiver(t, async () => ({ status: "running" }), Object.assign(new Error("Session changed"), { deliveryState: "not_sent", nativeWriteStarted: false }));
+  const requestId = randomUUID();
+  const sent = await f.send(requestId);
+  assert.deepEqual([sent.status, sent.output], ["failed", "Nothing was sent. Session changed"]);
+  assert.equal((await f.read(requestId)).status, "failed");
+  assert.equal(await f.inspect(), 1);
+});
+
+it("keeps an unknown outcome when a handoff fails after its write may have started", async (t) => {
+  const f = receiver(t, async () => ({ status: "uncertain" }), Object.assign(new Error("Project changed"), { deliveryState: "not_sent" }));
+  assert.equal((await f.send()).status, "uncertain");
+  assert.equal(await f.inspect(), 0);
+});
+
+it("frees a session whose receiver died even when its process ID is in use again", async (t) => {
+  const f = receiver(t, async () => ({ status: "running" }));
+  f.strand();
+  assert.equal(await f.inspect(), 1);
+});
 
 it("keeps a session reserved while its reply is still readable", async (t) => {
   const f = receiver(t, async ({ receipt }) => ({ status: "running", adapterReceipt: receipt }));

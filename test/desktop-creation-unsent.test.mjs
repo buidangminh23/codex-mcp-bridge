@@ -53,7 +53,7 @@ it("still blocks a resend when the failure came from the relay", async () => {
   assert.equal(f.state.created, 0);
 });
 
-for (const code of ["RELAY_RELOADING", "RELAY_STOPPING"]) it(`lets the same request continue after the companion refuses it without dispatching (${code})`, async () => {
+for (const code of ["RELAY_RELOADING", "RELAY_STOPPING", "BRIDGE_ACCOUNT_UNVERIFIED", "BRIDGE_ACCOUNT_CHANGED"]) it(`lets the same request continue after the companion refuses it without dispatching (${code})`, async () => {
   let failure = Object.assign(new NativeRelayError("relay refused", code), { sent: false });
   const f = fixture({ beforeRequest: async () => {}, failDispatch: () => { if (failure) throw failure; } });
   await assert.rejects(f.create(), /Continue with the same requestId/);

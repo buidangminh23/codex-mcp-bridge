@@ -581,6 +581,15 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
 
 // Interruption closes reply observation, not execution. Never attach a later
 // user turn's answer to the original request or claim its side effects stopped.
+export function transcriptHasMessage(sessionId, cwd, msgId) {
+  const file = findTranscriptFile(sessionId, cwd);
+  if (!file) return false;
+  return fs.readFileSync(file, "utf8").split("\n").some((line) => {
+    if (!line.includes(msgId)) return false;
+    try { return Boolean(injectedMessageRoot(JSON.parse(line), msgId)); } catch { return false; }
+  });
+}
+
 export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } = {}) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file) return null;

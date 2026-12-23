@@ -13,7 +13,7 @@ import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 
 const UNCONFIRMED_CODES = new Set(["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED", "NATIVE_DELIVERY_UNCONFIRMED"]);
-const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_STOPPING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE"]);
+const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_STOPPING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE", "BRIDGE_ACCOUNT_UNVERIFIED", "BRIDGE_ACCOUNT_CHANGED"]);
 
 /**
  * Which backend puts a message into a Codex thread.

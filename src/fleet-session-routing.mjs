@@ -112,6 +112,8 @@ function describe(requestId, route, result) {
     ...(previous ? { previousSessionId: previous.id, newSessionReason: "previous_session_too_long" } : {}) };
 }
 
+const RESEND_MS = 60 * 60 * 1000;
+
 export function createFleetSessionRouter({ config = sessionHostConfiguration, authorize = authorizedProject, identify = repositoryIdentity,
   capture = captureProjectScope, recheck = recheckProjectScope, contact = exchange, receipts = () => new SessionReceipts("source"), env = process.env } = {}) {
   async function run(action, { sender: raw, checkSender, requestId, prompt, host = "auto", agent = "auto", sessionId }) {
@@ -165,7 +167,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
           if (choice.length === "too_long") route = creationRoute(choice.host, { agent: choice.target.agent, previous: { id: choice.target.id, title: choice.title } }, choice.canCreate);
           else {
             if (choice.requiresMinFreeBytes) sendFields.minFreeBytes = 1;
-            route = { host: choice.host, target: choice.target, length: choice.length };
+            route = { host: choice.host, target: choice.target, length: choice.length, sentAt: Date.now(), ...sendFields.minFreeBytes ? { minFreeBytes: 1 } : {} };
           }
         }
         await check(route);
@@ -180,7 +182,14 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       const frame = { version: 1, nonce: randomUUID(), action: creating ? "create" : dispatch ? "send" : "read", cwd: route.host.cwd, repository,
         sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId, ...(dispatch || creating ? sendFields : {}) };
       let result;
-      try { result = await contact(route.host, frame); }
+      try {
+        try { result = await contact(route.host, frame); }
+        catch (error) {
+          if (action !== "send" || frame.action !== "read" || error.code !== "FLEET_SESSION_MISSING" || !(Date.now() - route.sentAt < RESEND_MS)) throw error;
+          await check(route);
+          result = await contact(route.host, { ...frame, nonce: randomUUID(), action: "send", prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
+        }
+      }
       catch (error) {
         await check(route);
         const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"].includes(error.code);

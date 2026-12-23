@@ -271,7 +271,7 @@ describe("Desktop task MCP integration", () => {
         return { polls: [{ thread: { id: "original-task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "original-turn", status: "completed" }, latestAssistantMessage: { turnId: "original-turn", phase: "final_answer", text: "PRIVATE_WAITED_REPLY" } }] };
       }
       throw new Error(`Unexpected operation ${operation}`);
-    }, async ({ client, desktopFixture }) => {
+    }, async ({ client, desktopFixture, env }) => {
       const sent = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "original-task", prompt: "Original work", timeoutSec: 10 } });
       assert.equal(sent.isError, undefined, JSON.stringify(sent));
       assert.equal(sent.structuredContent.nextAction, "wait_codex_reply");
@@ -287,6 +287,13 @@ describe("Desktop task MCP integration", () => {
       assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_WAITED_REPLY/);
       assert.match(waited.content[0].text, /The read result was withheld\. Keep the deliveryId and retry wait_codex_reply; do not resend the original message\.$/);
       assert.equal(waited.structuredContent.operation, undefined);
+      desktopFixture.setAccount(CLAUDE_ACCOUNT_A);
+      const authFile = path.join(env.CODEX_HOME, "auth.json");
+      const token = [Buffer.from("{}").toString("base64url"), Buffer.from(JSON.stringify({ sub: "other-user", "https://api.openai.com/auth": { chatgpt_account_id: "other-codex" } })).toString("base64url"), "fixture"].join(".");
+      fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "other-codex", id_token: token } }));
+      const refused = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId: sent.structuredContent.deliveryId, timeoutSec: 1 } });
+      assert.match(refused.content[0].text, /Codex account changed after this message was sent/);
+      assert.doesNotMatch(refused.content[0].text, /retry wait_codex_reply/);
       assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, sends);
     });
   });

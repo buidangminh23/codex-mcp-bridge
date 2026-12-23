@@ -195,6 +195,20 @@ test("Claude refuses ambiguous, invalid and explicitly declined project trust", 
   }
 });
 
+test("Claude leaves duplicate records alone and never trusts past a declined one", t => {
+  const f = fixture(t, "claude");
+  const records = (canonical, duplicate) => JSON.stringify({ projects: { [f.key + "/"]: duplicate, [f.key]: canonical } });
+  const accepted = { hasTrustDialogAccepted: true }, declined = { hasTrustDialogAccepted: false };
+  f.write(records(accepted, declined));
+  assert.equal(f.trust().changed, false);
+  assert.equal(f.read(), records(accepted, declined));
+  for (const raw of [records({}, declined), records(declined, accepted), records({}, accepted)]) {
+    f.write(raw);
+    assert.throws(() => f.trust(), /Ambiguous/);
+    assert.equal(f.read(), raw);
+  }
+});
+
 test("Claude records exact child trust even under a trusted Git root and respects root denials", t => {
   const f = fixture(t, "claude");
   execFileSync("git", ["-C", f.cwd, "init", "-b", "main"], { env: f.env, stdio: "pipe", windowsHide: true });

@@ -272,6 +272,22 @@ for (const entry of ['index.mjs', 'claude-bridge.mjs']) test(`${entry} reports i
 const trusted = f => fs.writeFileSync(f.config, JSON.stringify({ projects: { [key(f.cwd)]: { hasTrustDialogAccepted: true } } }));
 const noPolicy = f => { const env = { ...f.env }; delete env.CODEX_BRIDGE_PROJECT_POLICY; return env; };
 
+test("Claude's own path spelling decides when one folder is recorded twice", { skip: process.platform !== "win32" }, t => {
+  const f = fixture(t);
+  const canonical = key(f.cwd), older = canonical.split("/").join("\\");
+  const inspect = projects => {
+    fs.writeFileSync(f.config, JSON.stringify({ projects }));
+    return inspectBridgeProject({ cwd: f.cwd }, { env: f.env }).workspaceTrust;
+  };
+  const accepted = { hasTrustDialogAccepted: true }, pending = { hasTrustDialogAccepted: false };
+  assert.deepEqual([inspect({ [older]: pending, [canonical]: accepted }).status, inspect({ [older]: accepted, [canonical]: pending }).status], ["configured", "missing"]);
+  assert.equal(inspect({ [older]: accepted, [canonical]: pending }).key, canonical);
+  const recorded = fs.readFileSync(f.config, "utf8");
+  assert.throws(() => prepareBridgeProject({ cwd: f.cwd }, { env: f.env }), /accept the trust prompt/);
+  assert.equal(fs.readFileSync(f.config, "utf8"), recorded);
+  assert.throws(() => inspect({ [older]: accepted, [older.toUpperCase()]: accepted }), /Ambiguous duplicate/);
+});
+
 test("an active allowed-roots authorization is not reported as missing setup", t => {
   const f = fixture(t); trusted(f);
   const result = inspectBridgeProject({ cwd: f.cwd }, { env: noPolicy(f), evaluateAuthorization: () => ({ mode: "allowed-roots", authorized: true, threadPolicy: "roots", existingTasks: "in-scope" }) });

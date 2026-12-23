@@ -50,11 +50,13 @@ function claudeTrust(raw, cwd, env) {
   const projects = config.projects && jsonFields(text, root.fields.get("projects"));
   const entry = directory => {
     const keys = Object.keys(config.projects ?? {}).filter(key => samePath(key, directory));
-    if (keys.length > 1) throw new Error("Ambiguous Claude workspace trust paths");
+    const canonical = directory.split(path.sep).join("/");
+    if (keys.length > 1 && (!keys.includes(canonical) || config.projects[canonical]?.hasTrustDialogAccepted !== true)) throw new Error("Ambiguous Claude workspace trust paths");
     if (!keys.length) return null;
-    const project = config.projects[keys[0]];
+    const key = keys.length > 1 ? canonical : keys[0];
+    const project = config.projects[key];
     if (!object(project)) throw new Error("Invalid Claude project entry");
-    const location = jsonFields(text, projects.fields.get(keys[0]));
+    const location = jsonFields(text, projects.fields.get(key));
     if (Object.hasOwn(project, "hasTrustDialogAccepted") && project.hasTrustDialogAccepted !== true) {
       throw new Error("Claude workspace trust was declined or is invalid");
     }

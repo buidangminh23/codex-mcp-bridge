@@ -46,14 +46,17 @@ function target(cwd, options) {
   return { directory, root, repo, key: root.path.split(path.sep).join("/") };
 }
 
-function trustEntry(config, project) {
+function trustEntry(config, project, inspect) {
   if (config.projects !== undefined && !object(config.projects)) throw new Error("Invalid Claude projects configuration");
   const keys = Object.keys(config.projects ?? {}).filter(k => path.isAbsolute(k) && samePath(k, project.root.path));
-  if (keys.length > 1) throw new Error("Ambiguous duplicate Claude trust paths; review them before onboarding");
-  const key = keys[0] ?? project.key;
+  const canonical = keys.includes(project.key);
+  if (keys.length > 1 && !canonical) throw new Error("Ambiguous duplicate Claude trust paths; review them before onboarding");
+  const key = canonical ? project.key : keys[0] ?? project.key;
   const entry = config.projects?.[key];
   if (entry !== undefined && !object(entry)) throw new Error("Invalid Claude project configuration");
-  return { key, trusted: entry?.hasTrustDialogAccepted === true };
+  const trusted = entry?.hasTrustDialogAccepted === true;
+  if (keys.length > 1 && !trusted && !inspect) throw new Error("Ambiguous duplicate Claude trust paths; accept the trust prompt for this project in Claude Code before onboarding");
+  return { key, trusted };
 }
 
 function denied(policy, project) {
@@ -80,7 +83,7 @@ function load(cwd, options, { inspect = false } = {}) {
   const project = target(cwd, { ...options, home: files.home });
   const configRaw = read(files.configFile);
   const config = parse(configRaw);
-  const trust = trustEntry(config, project);
+  const trust = trustEntry(config, project, inspect);
   return { files, project, configRaw, config, trust, policyRegistration: options.policyRegistration, evaluateAuthorization: options.evaluateAuthorization, ...loadPolicy(files.policyFile, project, options, inspect) };
 }
 

@@ -2,6 +2,13 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.6] - 2026-12-23
+
+### Fixed
+
+- **A project that Claude recorded twice was refused:** on Windows, Claude's settings can hold the same folder under two spellings, with backslashes and with forward slashes. The bridge now reads the entry Claude itself uses. Setup still refuses to write workspace trust while that entry is not accepted, and says to accept the trust prompt in Claude Code first.
+- **No more advice to retry a read that cannot succeed:** after the Claude or Codex account changed, `wait_codex_reply` explained the change and then still suggested trying again. It now only explains how to read the reply.
+
 ## [2.10.5] - 2026-12-23
 
 ### Fixed

@@ -52,7 +52,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.10.5";
+const VERSION = "2.10.6";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -579,7 +579,7 @@ function registerTool(name, definition, handler) {
             }
             return result;
           } catch (error) {
-            return withheldDesktopResult(error, context, { readOnly, completed, guidance });
+            return withheldDesktopResult(error, context, { readOnly, completed, guidance: error?.code === "REPLY_ACCOUNT_CHANGED" ? null : guidance });
           }
         });
       }

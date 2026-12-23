@@ -36,7 +36,9 @@ if ($statement) {
             $offset = if ($trailing -ge 0) { $npmArguments.Count - $trailing } else { -1 }
         }
         if ($offset -ge 0 -and $offset -le $npmArguments.Count) {
-            $npmArguments = @($npmArguments | Select-Object -First $offset) + @('--') + @($npmArguments | Select-Object -Skip $offset)
+            $restored = [System.Collections.Generic.List[object]]::new([object[]]$npmArguments)
+            $restored.Insert($offset, '--')
+            $npmArguments = $restored.ToArray()
         }
     }
 }

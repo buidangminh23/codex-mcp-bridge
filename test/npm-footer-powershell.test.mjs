@@ -149,7 +149,7 @@ describe("PowerShell npm installation footer", { skip: missingPwsh ? "pwsh is no
       ["$first = @('run', 'build'); npm @first -- --watch", ["run", "build", "--", "--watch"]],
       ["$rest = @('--watch', '--', 'x'); npm run build -- @rest", ["run", "build", "--", "--watch", "--", "x"]],
       ["Set-StrictMode -Version Latest; npm run build -- --watch", ["run", "build", "--", "--watch"]],
-      ["$flags = $null; npm run build $flags -- --watch", ["run", "build", "", "--", "--watch"]],
+      ["$flags = $null; npm run build $flags -- --watch", ["run", "build", "--", "--watch"]],
       ["npm run build", ["run", "build"]],
     ]) assert.deepEqual(runFooter({ command }).calls, [expected], command);
   });

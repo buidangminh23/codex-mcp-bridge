@@ -21,7 +21,7 @@ test("a replacement blocked by another Windows process is retried a bounded numb
   assert.equal(calls, 3);
   calls = 0;
   await assert.rejects(replaceFile("a", "b", { platform: "win32", delayMs: 0, rename: async () => { calls++; throw busy(); } }), /busy/);
-  assert.equal(calls, 12);
+  assert.equal(calls, 120);
   calls = 0;
   await assert.rejects(replaceFile("a", "b", { platform: "linux", delayMs: 0, rename: async () => { calls++; throw busy(); } }), /busy/);
   assert.equal(calls, 1);

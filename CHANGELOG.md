@@ -2,6 +2,16 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.4] - 2026-12-23
+
+### Fixed
+
+- **A Claude error was passed on as Claude's answer:** when Claude stopped with `You've hit your 5-hour limit`, `Prompt is too long` or a sign-in error, the bridge returned that line as a normal reply. It now reports `CLAUDE_RECIPIENT_API_ERROR` with Claude's own message, says that work done before the error may already be complete, and does not suggest sending again.
+- **New Claude Desktop sessions looked stuck when Claude was out of quota:** the bridge kept reporting `CLAUDE_DESKTOP_HANDSHAKE_PENDING` and asked for another try. It now stops at once with `CLAUDE_DESKTOP_RECIPIENT_API_ERROR` and shows the limit and its reset time.
+- **Reading a Codex reply after switching accounts:** the error now says which account changed and names the Codex task to look at, instead of "another sender or account". The reply itself still stays with the account that sent the message.
+- **Status checks interrupted by a bridge restart:** a request that only reads is now reported as safe to call again. Requests that can send still say that the outcome is unknown.
+- **One extra connection attempt at the end of a relay call:** the bridge no longer starts an attempt in the last moment before the time limit.
+
 ## [2.10.3] - 2026-12-23
 
 ### Fixed

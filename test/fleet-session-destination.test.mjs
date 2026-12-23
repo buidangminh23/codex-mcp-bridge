@@ -52,7 +52,7 @@ function fixture(t) {
         return { msgId };
       },
     }),
-    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
+    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
     antigravity: async request => {
       if (request.operation === "fleet-status") return { instanceId: controls.rotate ? randomUUID() : instanceId };
       assert.equal(request.instanceId, instanceId);
@@ -77,6 +77,14 @@ function fixture(t) {
   }
   return { api, controls, cwd, inputFor };
 }
+
+test("a Claude API error ends the handoff with its reason", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  controls.apiError = true;
+  const input = await inputFor("codex", "claude");
+  const sent = await api.dispatchSession(input);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "failed", output: "Claude stopped with an API error" });
+});
 
 for (const source of providers) {
   for (const destination of providers) {

@@ -350,7 +350,7 @@ export function readTranscript(sessionId, cwd, limit = 10) {
           .join("\n")
       : String(content ?? "");
     if (!text.trim()) continue;
-    messages.push({ role, text: text.trim() });
+    messages.push({ role, text: text.trim(), ...(role === "assistant" && entry.isApiErrorMessage === true ? { apiError: true } : {}) });
   }
   return { file, messages: messages.slice(-limit) };
 }
@@ -382,9 +382,11 @@ function isOtherPeerInput(entry, msgId) {
     && origin.msg_id.trim().length > 0 && origin.msg_id !== msgId;
 }
 
+const OBSERVATION_END_CODES = new Set(["CLAUDE_REPLY_INTERRUPTED", "CLAUDE_RECIPIENT_API_ERROR"]);
+
 function isInterruptedDelivery(receipt) {
   return receipt?.status === "interrupted" && receipt.source === "transcript"
-    && receipt.reasonCode === "CLAUDE_REPLY_INTERRUPTED"
+    && OBSERVATION_END_CODES.has(receipt.reasonCode)
     && typeof receipt.inReplyTo === "string" && receipt.inReplyTo.length > 0
     && Number.isFinite(receipt.observedAt)
     && Array.isArray(receipt.interruptedBy) && receipt.interruptedBy.length > 0
@@ -689,9 +691,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } 
     }
     openLeaves.delete(parentUuid);
     openLeaves.add(entry.uuid);
-    if (role !== "assistant" || !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
+    const apiError = entry.isApiErrorMessage === true;
+    if (role !== "assistant" || !apiError && !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
     if (outstanding.size > 0) continue;
     const text = Array.isArray(content) ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : typeof content === "string" ? content : "";
+    if (apiError) {
+      return { status: "interrupted", source: "transcript", inReplyTo: msgId,
+        reasonCode: "CLAUDE_RECIPIENT_API_ERROR",
+        reason: `Claude stopped with an API error instead of a reply: ${JSON.stringify(text.trim().slice(0, 300) || "no details")}. Reply waiting ended. Work done before the error may already be complete, and Claude can continue it in a later turn. Inspect the existing task before sending a follow-up; do not resend the original action.`,
+        interruptedBy: [entry.uuid], backgroundTaskIds: [] };
+    }
     if (text.trim()) return { status: "reply_received", reply: { text: text.trim(), msgId: entry.uuid, source: "transcript", inReplyTo: msgId, absorbed } };
   }
   if (!ambiguous && interruptions.length && [...openLeaves].every((id) => passiveLeaves.has(id))) {

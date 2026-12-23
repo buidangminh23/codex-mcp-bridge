@@ -129,8 +129,14 @@ export class DesktopReplyReceipts {
       if (current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current) || BigInt(length) !== opened.size) throw new Error("Reply receipt changed while reading");
       const receipt = JSON.parse(buffer.subarray(0, length).toString("utf8"));
       const expected = owner(context);
-      if (receipt.version !== 1 || receipt.deliveryId !== id || !receipt.owner ||
-          Object.keys(expected).some((key) => expected[key] !== receipt.owner[key])) throw new Error("Reply receipt belongs to another sender or account");
+      const changed = Object.keys(expected).filter((key) => expected[key] !== receipt.owner?.[key]);
+      if (receipt.version !== 1 || receipt.deliveryId !== id || changed.length) {
+        if (receipt.version === 1 && receipt.deliveryId === id && changed.length && changed.every((key) => key === "claude" || key === "codex")) {
+          const threadId = receipt.delivered?.threadId;
+          throw Object.assign(new Error(`The ${changed.map((key) => ({ claude: "Claude", codex: "Codex" })[key]).join(" and ")} account changed after this message was sent, so this receipt cannot be read from the current account. Switch back to the account that sent it${typeof threadId === "string" ? `, or inspect the task with read_codex_thread (threadId ${threadId})` : ""}`), { code: "REPLY_ACCOUNT_CHANGED" });
+        }
+        throw new Error("Reply receipt belongs to another sender or account");
+      }
       const d = receipt.delivered;
       if (d?.creationObservation) {
         const c = d.creationObservation;

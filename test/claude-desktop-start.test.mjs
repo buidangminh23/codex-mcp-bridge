@@ -60,6 +60,25 @@ test("a message that was never sent releases its reserved session receipt", asyn
   assert.equal(state().msgId, undefined);
 });
 
+test("reports the error Claude answered with instead of an endless pending handshake", async t => {
+  const f = fixture(t);
+  let nonce, opened = 0;
+  const text = "You've hit your 5-hour limit · resets 9:30pm";
+  const session = { pid: 1, name: "s", sessionId: randomUUID(), cwd: f.cwd, alive: true, entrypoint: "claude-desktop", status: "idle", startedAt: Date.now() + 60000 };
+  const reply = { role: "assistant", text, apiError: true };
+  const dependencies = { ...f.dependencies,
+    open: async value => { opened++; nonce = value.nonce; return { status: "submitted", reason: "fixture" }; },
+    sessions: () => nonce ? [session] : [],
+    transcript: () => ({ messages: [{ role: "user", text: handshakeText(nonce) }, reply] }) };
+  const failure = error => error.code === "CLAUDE_DESKTOP_RECIPIENT_API_ERROR" && error.sent === false
+    && error.message.includes(text) && error.message.includes("new requestId");
+  await assert.rejects(prepareClaudeDesktopStart(f.input, dependencies), failure);
+  await assert.rejects(prepareClaudeDesktopStart(f.input, dependencies), failure);
+  assert.equal(opened, 1);
+  delete reply.apiError;
+  await assert.rejects(prepareClaudeDesktopStart(f.input, dependencies), { code: "CLAUDE_DESKTOP_HANDSHAKE_PENDING" });
+});
+
 test("a desktop that could not be opened leaves the request retryable", async t => {
   const f = fixture(t);
   let attempts = 0;

@@ -53,12 +53,15 @@ function projectSessions(list, cwd) {
   });
 }
 
-export function handshakeReady(messages, nonce) {
-  if (messages.length !== 2 || messages[0].role !== "user" || messages[1].role !== "assistant" || messages[1].text !== "READY") return false;
+function answersHandshake(messages, nonce) {
+  if (messages.length !== 2 || messages[0].role !== "user" || messages[1].role !== "assistant") return false;
   const text = messages[0].text;
   const wrapped = text.match(/^<pasted_content id="([a-f0-9]+)">\r?\n([^\r\n]+)\r?\n<\/pasted_content id="\1">$/i);
   return (wrapped?.[2] ?? text) === handshakeText(nonce);
 }
+
+export const handshakeReady = (messages, nonce) => messages[1]?.text === "READY" && !messages[1].apiError && answersHandshake(messages, nonce);
+export const handshakeError = (messages, nonce) => messages[1]?.apiError && answersHandshake(messages, nonce) ? messages[1].text : null;
 
 function receiptInfo(record, requestId) {
   return { createdSession: true, createdDirectory: record.created, workspaceTrustUpdated: record.trusted, ...(requestId ? { requestId } : {}) };
@@ -151,14 +154,19 @@ export async function prepareClaudeDesktopStart({
     if (!prepared) return null;
   }
 
-  const ready = session => handshakeReady(transcript(session.sessionId, workspace.cwd, 3).messages, record.nonce);
+  const handshake = session => transcript(session.sessionId, workspace.cwd, 3).messages;
+  const ready = session => handshakeReady(handshake(session), record.nonce);
   const deadline = now() + timeoutMs;
   do {
     recheck();
     const candidates = [];
     for (const session of projectSessions(sessions(), workspace.cwd)) {
       if (previous.has(session.sessionId) || !Number.isSafeInteger(session.startedAt) || session.startedAt < record.startedAt ||
-          session.activity === "busy" || !ready(session)) continue;
+          session.activity === "busy") continue;
+      const messages = handshake(session);
+      const failed = handshakeError(messages, record.nonce);
+      if (failed) throw preflightFailure("CLAUDE_DESKTOP_RECIPIENT_API_ERROR", `The new Claude Desktop session opened, but Claude answered with an API error: ${JSON.stringify(failed.slice(0, 300))}. The work message was withheld. Resolve that error first, for example by waiting until the stated limit resets, then send again with a new requestId; repeating this requestId reads the same failed session.`);
+      if (!handshakeReady(messages, record.nonce)) continue;
       const desktop = context(session);
       if (desktop.status !== "matched" || previous.has(desktop.taskId) || desktop.accountFingerprint !== accounts.claude) continue;
       checkProcess(session);

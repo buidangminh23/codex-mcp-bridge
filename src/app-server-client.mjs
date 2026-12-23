@@ -137,9 +137,9 @@ export class CodexAppServerClient {
     this.connectionEpoch = 0;
   }
 
-  async isServerUp(url = this.url) {
+  async isServerUp() {
     try {
-      const res = await fetch(`${httpBase(url)}/readyz`, {
+      const res = await fetch(`${httpBase(this.url)}/readyz`, {
         signal: AbortSignal.timeout(2000),
         redirect: "error",
       });
@@ -155,7 +155,7 @@ export class CodexAppServerClient {
     const answers = await Promise.all(["127.0.0.1", "[::1]"].map(async (host) => {
       const url = new URL(this.url);
       url.hostname = host;
-      return await this.isServerUp(url.href) ? host : null;
+      return await new CodexAppServerClient({ url: url.href, autoStart: false, log: this.log }).isServerUp() ? host : null;
     }));
     return answers.filter(Boolean);
   }

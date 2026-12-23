@@ -9,6 +9,7 @@ import { privateRelayDirectory, readRelayConfiguration, relayPaths, writeRelayJs
 import { isMainModule, stableNodeBin } from "./install-paths.mjs";
 import { directoryBinding, readRegularConfigFile } from "./project-policy.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 export const RELAY_SERVICE_OWNER = "@minhspark/codex-mcp-bridge/background-relay-service/v1";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -69,7 +70,7 @@ function processIdentity(pid) {
 function startedAfter(pid, time) {
   if (process.platform !== "win32") return false;
   try {
-    const output = execFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    const output = execFileSync(windowsPowerShell(),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", `([DateTimeOffset](Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CreationDate).ToUnixTimeMilliseconds()`],
       { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] }).trim();
     return /^\d{12,14}$/.test(output) && Number(output) > time + 1000;

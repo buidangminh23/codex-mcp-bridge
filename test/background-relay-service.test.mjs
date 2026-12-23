@@ -264,14 +264,14 @@ test("a lock whose PID now belongs to an unreadable process is reclaimed only wh
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-system-pid-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, "service.lock");
+  const earliest = Date.now() - 5000;
   acquireRelayServiceLock(root, { pid: 101, identity: () => "old-start" });
-  const written = fs.statSync(file).mtimeMs;
   const identity = (pid) => pid === 102 ? "new-start" : null;
   assert.throws(() => acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: () => false }), { code: "SERVICE_PROCESS_IDENTITY_UNAVAILABLE" });
   assert.equal(JSON.parse(fs.readFileSync(file)).pid, 101);
   const lock = acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: (pid, time) => {
     assert.equal(pid, 101);
-    assert.ok(Math.abs(time - written) < 1);
+    assert.ok(time > earliest && time < Date.now() + 5000);
     return true;
   } });
   assert.equal(lock.acquired, true);

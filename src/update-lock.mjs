@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const STALE_MS = 45 * 60 * 1000;
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 function running(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
@@ -22,7 +23,13 @@ export function acquireUpdateLock({ directory = path.join(os.homedir(), ".config
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       fs.writeFileSync(file, JSON.stringify({ pid: process.pid, token }), { flag: "wx", mode: 0o600 });
-      return () => { if (owner(file)?.token === token) fs.rmSync(file, { force: true }); };
+      const release = () => {
+        for (const signal of SIGNALS) process.removeListener(signal, stop);
+        if (owner(file)?.token === token) fs.rmSync(file, { force: true });
+      };
+      const stop = () => { release(); process.exit(1); };
+      for (const signal of SIGNALS) process.once(signal, stop);
+      return release;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
     }

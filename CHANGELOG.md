@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.11] - 2026-12-23
+
+### Fixed
+
+- **A Claude session blocked by a message lost before 2.10.10 stayed blocked after the update.** Older receipts without a send time now become `uncertain` too, so the session can receive handoffs again.
+- **A retried handoff that the other computer refused never got a final result.** It now settles as `failed`, with nothing sent, once no earlier attempt can still arrive.
+- Stopping an update with Ctrl+C removes its lock, and running the updater with `sudo` no longer creates a settings folder owned by root.
+
 ## [2.10.10] - 2026-12-23
 
 ### Fixed

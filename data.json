@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-24T10:41:14.190Z",
+  "updatedAt": "2026-12-24T16:49:58.664Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -54970,20 +54970,16 @@
       }
     },
     {
-      "collectedAt": "2026-12-24T10:41:14.190Z",
+      "collectedAt": "2026-12-24T16:49:58.664Z",
       "repository": {
-        "stars": 47,
+        "stars": 48,
         "forks": 13,
         "subscribers": 0
       },
       "npm": {
-        "start": "2026-11-23",
-        "end": "2026-12-22",
+        "start": "2026-11-24",
+        "end": "2026-12-23",
         "downloads": [
-          {
-            "day": "2026-11-23",
-            "downloads": 226
-          },
           {
             "day": "2026-11-24",
             "downloads": 588
@@ -55099,6 +55095,10 @@
           {
             "day": "2026-12-22",
             "downloads": 1179
+          },
+          {
+            "day": "2026-12-23",
+            "downloads": 2835
           }
         ]
       },
@@ -55107,6 +55107,10 @@
         "license": "MIT"
       },
       "releases": [
+        {
+          "tag": "v2.11.0",
+          "assets": []
+        },
         {
           "tag": "v2.10.12",
           "assets": []
@@ -55756,10 +55760,10 @@
         }
       ],
       "sourceCollectedAt": {
-        "npm": "2026-12-24T10:41:14.190Z",
-        "npmMetadata": "2026-12-24T10:41:14.190Z",
-        "repository": "2026-12-24T10:41:14.190Z",
-        "releases": "2026-12-24T10:41:14.190Z"
+        "npm": "2026-12-24T16:49:58.664Z",
+        "npmMetadata": "2026-12-24T16:49:58.664Z",
+        "repository": "2026-12-24T16:49:58.664Z",
+        "releases": "2026-12-24T16:49:58.664Z"
       }
     }
   ],
@@ -57030,6 +57034,9 @@
       },
       "2026-12-22": {
         "downloads": 1179
+      },
+      "2026-12-23": {
+        "downloads": 2835
       }
     }
   },

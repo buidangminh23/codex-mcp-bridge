@@ -644,3 +644,49 @@ test("create supports starting a new Claude Desktop session and delivering the i
   const reply = await backend.read({ target: "claude", msgId, sender });
   assert.equal(reply.reply, "new claude session answer");
 });
+
+test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-prune-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  const oldJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const recentJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const oldTmp = path.join(obsDir, `${crypto.randomUUID()}.json.stale.tmp`);
+  fs.writeFileSync(oldJson, "{}");
+  fs.writeFileSync(recentJson, "{}");
+  fs.writeFileSync(oldTmp, "{}");
+  const thirtyOneDaysAgo = new Date(baseTime - 31 * 24 * 60 * 60 * 1000);
+  const twoDaysAgo = new Date(baseTime - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldJson, thirtyOneDaysAgo, thirtyOneDaysAgo);
+  fs.utimesSync(recentJson, twoDaysAgo, twoDaysAgo);
+  fs.utimesSync(oldTmp, twoDaysAgo, twoDaysAgo);
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    now: () => clock,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") return { result: { success: true } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const reqId = crypto.randomUUID();
+  const sent = await backend.send({ target: "codex", threadId: f.thread.id, requestId: reqId, cwd: f.cwd, prompt: "Trigger prune", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(sent.conversationId, f.thread.id);
+  assert.equal(fs.existsSync(oldJson), false);
+  assert.equal(fs.existsSync(oldTmp), false);
+  assert.equal(fs.existsSync(recentJson), true);
+  assert.equal(fs.existsSync(path.join(obsDir, `${reqId}.json`)), true);
+});

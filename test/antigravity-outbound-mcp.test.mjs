@@ -413,4 +413,9 @@ test("auto-routed send retries remain idempotent after recipient turns busy and 
   assert.equal(secondErrRead.isError, true);
   assert.equal(secondErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
   assert.equal(secondErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+
+  const claudeRetryWithoutId = await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  assert.equal(claudeRetryWithoutId.isError, true);
+  assert.equal(claudeRetryWithoutId.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(claudeRetryWithoutId.conversationId, claudeId);
 });

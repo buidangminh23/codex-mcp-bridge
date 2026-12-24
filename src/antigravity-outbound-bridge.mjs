@@ -349,7 +349,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
           throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
         }
         scope(cwd, existing.cwd);
-        resolved = { conversationId: existing.conversationId, taskId: args.taskId ?? existing.taskId };
+        resolved = { conversationId: existing.conversationId, taskId: args.taskId ?? existing.taskId ?? existing.result?.taskId };
       } else {
         resolved = await resolveAutoDestination(args.target, cwd, identity, extra);
       }

@@ -22,6 +22,9 @@ import { replaceFileSync } from "./file-replace.mjs";
 import { prepareClaudeDesktopStart } from "./claude-desktop-start.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const OBSERVATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const OBSERVATION_TMP_RETENTION_MS = 24 * 60 * 60 * 1000;
+const OBSERVATION_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 function codexThreadState(thread) {
   const type = thread?.status?.type ?? thread?.status;
@@ -105,6 +108,26 @@ export function createAntigravityOutboundTargets(options = {}) {
   const pause = options.pause ?? delay;
   const receipts = new Map();
   const codexReceipts = new Map();
+  let lastObservationPruneAt = 0;
+
+  function pruneCodexObservations(currentMs = now()) {
+    if (!observationDirectory || currentMs - lastObservationPruneAt < OBSERVATION_PRUNE_INTERVAL_MS) return;
+    lastObservationPruneAt = currentMs;
+    let names;
+    try { names = fs.readdirSync(observationDirectory); }
+    catch { return; }
+    for (const name of names) {
+      const temporary = name.endsWith(".tmp");
+      if (!temporary && !(name.endsWith(".json") && UUID.test(name.slice(0, -5)))) continue;
+      const candidate = path.join(observationDirectory, name);
+      try {
+        const stat = fs.lstatSync(candidate);
+        if (stat.isFile() && !stat.isSymbolicLink() && currentMs - stat.mtimeMs > (temporary ? OBSERVATION_TMP_RETENTION_MS : OBSERVATION_RETENTION_MS)) {
+          fs.rmSync(candidate, { force: true });
+        }
+      } catch {}
+    }
+  }
 
   function persistCodexReceipt(requestId, record) {
     codexReceipts.set(requestId, record);
@@ -117,6 +140,7 @@ export function createAntigravityOutboundTargets(options = {}) {
     } catch {} finally {
       fs.rmSync(temporary, { force: true });
     }
+    pruneCodexObservations();
   }
 
   function loadCodexReceipt(requestId) {
@@ -355,13 +379,14 @@ export function createAntigravityOutboundTargets(options = {}) {
         if (requestId && UUID.test(requestId)) {
           persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
         }
-        return { target, threadId, cwd: context.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: true } : {}), result };
+        return { target, threadId, conversationId: threadId, cwd: context.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: true } : {}), result };
       } catch (error) {
         if (!error.deliveryState) error.deliveryState = error.sent === false || error.reachedCompanion === false ? "not_sent" : "unknown";
         if (error.deliveryState === "unknown") {
           if (requestId && UUID.test(requestId)) {
             persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
           }
+          error.conversationId = threadId;
           error.accountContext = context.accountContext;
         }
         throw error;
@@ -391,13 +416,16 @@ export function createAntigravityOutboundTargets(options = {}) {
       msgId = outcome.msgId;
       receipts.set(msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
       await context.check();
-      return { target, sessionId: recipient.sessionId, taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, accountContext: context.accountContext };
+      return { target, sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, accountContext: context.accountContext };
     } catch (error) {
       if (error.msgId && error.code !== "PEER_REPLY_PENDING") receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
       if (msgId) error.msgId = msgId;
       if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
       else if (!error.deliveryState) error.deliveryState = "not_sent";
-      if (error.deliveryState === "unknown") error.accountContext = context.accountContext;
+      if (error.deliveryState === "unknown") {
+        error.conversationId = recipient.sessionId;
+        error.accountContext = context.accountContext;
+      }
       throw error;
     }
   }

@@ -339,7 +339,7 @@ register("read_antigravity_conversation", "Read an Antigravity Desktop conversat
   return { ...state, surface: "cli", ...(includeMessages ? { messages: entry.session.readTranscript(limit).messages } : {}) };
 });
 
-async function existingInboundConversationId(surface, requestId, identity) {
+async function existingInboundReceipt(surface, requestId, identity) {
   let existing = null;
   if (surface === "cli") existing = deliveries.read(requestId);
   else {
@@ -348,15 +348,17 @@ async function existingInboundConversationId(surface, requestId, identity) {
   }
   if (!existing) return null;
   owns(existing, identity);
-  return typeof existing.conversationId === "string" ? existing.conversationId : null;
+  return { found: true, conversationId: typeof existing.conversationId === "string" ? existing.conversationId : null };
 }
 
 register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...schema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const cwd = sameCwd(identity.cwd, args.cwd);
-  const conversationId = args.conversationId
-    ?? await existingInboundConversationId(args.surface, args.requestId, identity)
-    ?? await resolveConversationId(args.surface, cwd, identity);
+  let conversationId = args.conversationId;
+  if (!conversationId) {
+    const existing = await existingInboundReceipt(args.surface, args.requestId, identity);
+    conversationId = existing ? existing.conversationId : await resolveConversationId(args.surface, cwd, identity);
+  }
   const prompt = handoff(args.prompt, identity);
   if (args.surface === "desktop" && (prompt.length > 30000 || prompt.includes("\0"))) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Desktop handoff must fit within 30000 characters and contain no NUL");
   if (args.surface === "desktop") {

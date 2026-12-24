@@ -56,8 +56,8 @@ export function stdioMcpRegistration({ name, existing, node, entry, entryArgs = 
   return { ...plan, ...add, mode: "add" };
 }
 
-export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], env, desktopOnly }) {
-  const values = { ...existing?.transport?.env };
+export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], env, account = {}, desktopOnly }) {
+  const values = { ...existing?.transport?.env, ...account };
   for (const key of ["CLAUDE_BRIDGE_PEER_NAME", "CLAUDE_BRIDGE_PERMISSION_MODE", "CODEX_BRIDGE_DESKTOP_TASKS", "CLAUDE_DESKTOP_USER_DATA", "CODEX_BRIDGE_PROJECT_POLICY"]) {
     if (env[key] !== undefined) values[key] = env[key];
   }

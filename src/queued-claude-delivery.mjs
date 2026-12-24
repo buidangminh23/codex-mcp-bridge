@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { accountIdentity } from "./bridge-account-context.mjs";
+import { accountIdentity, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
@@ -312,10 +312,10 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
 
   const readIdentity = async () => {
     const accounts = readAccounts();
-    const identity = accountIdentity(accounts);
-    if (!identity) return null;
-    const context = await readSender({ account: accounts.claude });
-    return context?.status === "verified" ? { context, identity } : null;
+    const context = await readSender({ account: accounts.claude, profiles: accounts.claudeProfiles });
+    if (context?.status !== "verified") return null;
+    const identity = accountIdentity(selectClaudeAccount(accounts, context.accountFingerprint));
+    return identity ? { context, identity } : null;
   };
 
   const sameRecipient = (entry, { context, identity }) => entry.recipient.taskId === context.taskId

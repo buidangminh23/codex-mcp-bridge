@@ -9,6 +9,7 @@ const PACKAGE_NAME = /^Claude_[a-z0-9._-]+$/i;
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_PACKAGES = 512;
 const MAX_ROOTS = 16;
+const PROFILE_NAME = /^Claude[-_ ].+/i;
 const READ_ATTEMPTS = 4;
 const READ_RETRY_MS = 25;
 const VERSION_FIELDS = ["size", "mtimeNs", "ctimeNs", "ino", "dev"];
@@ -208,4 +209,32 @@ export function readClaudeAccountContext({ platform = process.platform, env = pr
     if (!transient || attempt >= READ_ATTEMPTS) return context;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, READ_RETRY_MS);
   }
+}
+
+function profileParents({ platform, env }) {
+  const home = homeDir(env);
+  if (platform === "darwin") return [path.join(home, "Library", "Application Support")];
+  if (platform !== "win32") return [env.XDG_CONFIG_HOME || path.join(home, ".config")];
+  const packages = path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packages");
+  let entries = [];
+  try { entries = fs.readdirSync(packages, { withFileTypes: true }); } catch {}
+  return [env.APPDATA || path.join(home, "AppData", "Roaming"),
+    ...entries.filter((entry) => entry.isDirectory() && PACKAGE_NAME.test(entry.name))
+      .map((entry) => path.join(packages, entry.name, "LocalCache", "Roaming"))];
+}
+
+export function readClaudeAccountProfiles({ platform = process.platform, env = process.env, parents = profileParents({ platform, env }) } = {}) {
+  const roots = [];
+  for (const parent of parents) {
+    if (!path.isAbsolute(parent)) continue;
+    let entries;
+    try { entries = fs.readdirSync(parent, { withFileTypes: true }); }
+    catch { continue; }
+    for (const entry of entries) {
+      if (entry.isDirectory() && PROFILE_NAME.test(entry.name)) roots.push(path.join(parent, entry.name));
+    }
+  }
+  return roots.sort().slice(0, MAX_ROOTS)
+    .map((root) => readClaudeAccountContext({ platform, env, root }))
+    .filter((account) => account.status === "verified");
 }

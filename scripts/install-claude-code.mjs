@@ -76,7 +76,7 @@ try {
   if (args.includes("--install")) {
     if (args.includes("--check") || args.includes("--apply")) throw new Error("Use --install separately from --check or --apply");
     const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-    const plan = planInitialCodeRegistration({ code, desktop, root, node: stableNodeBin(), environment: process.env, setup: args.includes("--setup") });
+    const plan = planInitialCodeRegistration({ code, desktop, root, node: stableNodeBin(), environment: process.env, name: option("--name", "codex-bridge"), setup: args.includes("--setup") });
     const dryRun = args.includes("--dry-run");
     const writtenFiles = dryRun ? 0 : apply(plan);
     console.log(JSON.stringify({ action: dryRun ? "plan" : "install", configured: !dryRun, liveVerified: false,

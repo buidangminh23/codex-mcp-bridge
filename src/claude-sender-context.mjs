@@ -302,8 +302,9 @@ function safeSenderDiagnostic(diagnostic) {
   return null;
 }
 
-export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, readSshContext = readClaudeSshContext, includePermissions = false } = {}) {
-  if (account?.status !== "verified" || !account.fingerprint) return senderResult("unavailable", "The calling Claude account is not verified.");
+export async function readClaudeSenderContext({ account, profiles = [], parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, readSshContext = readClaudeSshContext, includePermissions = false } = {}) {
+  const candidates = [account, ...profiles].filter((entry) => entry?.status === "verified" && entry.fingerprint);
+  if (!candidates.length) return senderResult("unavailable", "The calling Claude account is not verified.");
   let stage = "session_registry";
   try {
     const registered = listSessions();
@@ -327,20 +328,27 @@ export async function readClaudeSenderContext({ account, parentPid = process.ppi
     const process = ancestry.find((entry) => entry.pid === session.pid);
     if (session.processStart && session.processStart !== process.processStart) return senderResult("unavailable", "The calling Claude session's registered process identity changed.");
     stage = "task_metadata";
-    const local = readContext(session, { account });
+    let owner = candidates[0];
+    let local = readContext(session, { account: owner });
+    if (local.status === "missing") {
+      const matches = candidates.slice(1).map((entry) => ({ owner: entry, local: readContext(session, { account: entry }) }))
+        .filter((entry) => entry.local.status === "matched");
+      if (new Set(matches.map((entry) => entry.owner.fingerprint)).size > 1) return senderResult("ambiguous", "Several signed-in Claude accounts claim the calling session.");
+      if (matches.length) ({ owner, local } = matches[0]);
+    }
     const remote = local.status === "missing" && !local.diagnostic ? await readSshContext(session) : null;
     const context = remote?.status === "matched" ? remote : local;
     if (context.status !== "matched") {
       const code = context.diagnostic?.stage === "task_metadata" && METADATA_FAILURE_CODES.has(context.diagnostic.code)
         ? context.diagnostic.code
         : ["missing", "mismatch", "ambiguous"].includes(context.status) ? context.status.toUpperCase() : "UNAVAILABLE";
-      return senderResult("unavailable", `The calling Claude Code session is not confirmed in the currently signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
+      return senderResult("unavailable", `The calling Claude Code session is not confirmed in any signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
     }
     return senderResult("verified", remote?.status === "matched"
       ? "The calling MCP process belongs to a live Claude Code session that Claude Desktop opened over SSH on this computer."
       : "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
       pid: session.pid, sessionId: session.sessionId, taskId: context.taskId, cwd: context.cwd,
-      processStart: process.processStart, accountFingerprint: account.fingerprint,
+      processStart: process.processStart, accountFingerprint: owner.fingerprint,
       ...(includePermissions ? { mode: context.permissionClass, permissionMode: context.permissionMode } : {}),
       lineage: ancestry.map((entry) => ({ ...entry })),
     });

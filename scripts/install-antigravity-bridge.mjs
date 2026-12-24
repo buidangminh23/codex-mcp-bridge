@@ -22,7 +22,7 @@ function object(value, label) {
   return value;
 }
 
-function snapshot(file, jsonLabel) {
+export function snapshot(file, jsonLabel) {
   let descriptor;
   try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
   catch (error) {
@@ -55,6 +55,19 @@ function snapshot(file, jsonLabel) {
     }
     return { file, text, value, ...(jsonLabel ? { jsonLabel } : {}), mode: opened.mode & 0o777, dev: opened.dev, ino: opened.ino };
   } finally { fs.closeSync(descriptor); }
+}
+
+export function planOutboundCodexAccount({ home, root, node, name, codexHome }) {
+  const original = snapshot(path.join(home, ".gemini", "config", "mcp_config.json"));
+  if (original.text === null) return null;
+  const value = structuredClone(original.value);
+  if (value.mcpServers !== undefined) object(value.mcpServers, "Antigravity mcpServers");
+  const entry = `${OUTBOUND}-${name}`;
+  const existing = value.mcpServers?.[entry];
+  ownEntry(existing, path.join(root, "src", "antigravity-outbound-bridge.mjs"), `Antigravity ${entry}`, true, true, node);
+  value.mcpServers ??= {};
+  value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome } };
+  return changed(original, value);
 }
 
 export function validateCodexExecutable(executable, { platform = process.platform } = {}) {

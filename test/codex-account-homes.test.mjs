@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import { planCodexAccount } from "../scripts/add-codex-account.mjs";
+import { applyJsonEdits, planOutboundCodexAccount } from "../scripts/install-antigravity-bridge.mjs";
 import { accountRelaySocketPath, codexAccountName, relaySocketPath } from "../src/native-relay.mjs";
 import { codexMcpRegistration } from "../src/codex-mcp-registration.mjs";
 import { homeDir } from "../src/platform.mjs";
@@ -43,4 +45,21 @@ it("names the second Codex peer and binds its own home", () => {
   const plan = codexMcpRegistration({ name: "claude-bridge", existing: null, node: "/node", entry: "/entry", env: {}, desktopOnly: true, account: { CODEX_HOME: "/h/.codex-acc2", CLAUDE_BRIDGE_PEER_NAME: "codex-desktop-acc2" } });
   assert.equal(plan.environment.CODEX_HOME, "/h/.codex-acc2");
   assert.equal(plan.environment.CLAUDE_BRIDGE_PEER_NAME, "codex-desktop-acc2");
+});
+
+it("adds a separate Antigravity entry for the second Codex account and keeps the first", (t) => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "codex-account-antigravity-")));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.resolve(import.meta.dirname, "..");
+  const plan = () => planOutboundCodexAccount({ home: directory, root, node: process.execPath, name: "acc2", codexHome: path.join(directory, ".codex-acc2") });
+  assert.equal(plan(), null);
+  const file = path.join(directory, ".gemini", "config", "mcp_config.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const first = { command: process.execPath, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"] };
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: { "agent-bridge": first } }));
+  applyJsonEdits([plan()]);
+  const { mcpServers } = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(mcpServers["agent-bridge"], first);
+  assert.deepEqual(mcpServers["agent-bridge-acc2"], { ...first, env: { CODEX_HOME: path.join(directory, ".codex-acc2") } });
+  assert.equal(plan(), null);
 });

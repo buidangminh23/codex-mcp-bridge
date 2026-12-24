@@ -5,8 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
-import { isMainModule, stableInstallPath } from "../src/install-paths.mjs";
+import { isMainModule, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
 import { homeDir } from "../src/platform.mjs";
+import { applyJsonEdits, planOutboundCodexAccount } from "./install-antigravity-bridge.mjs";
 
 const NAME = /^[a-z0-9]{1,32}$/;
 const USAGE = "Usage: codex-bridge-add-account <name>\nRegister another Codex Desktop account whose data is in ~/.codex-<name>. Sign in to that Codex window first. Lowercase letters and digits only.";
@@ -44,6 +45,9 @@ if (isMainModule(process.argv[1], import.meta.url)) {
       if (result.error || result.status !== 0) throw new Error(`${script} failed: ${(result.stderr || result.error?.message || `exit ${result.status}`).trim().slice(0, 600)}`);
       console.log(`configured: ${script}`);
     }
-    console.log(`Codex account ${process.argv[2]} is registered as codex-bridge-${process.argv[2]} in Claude Code. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
+    const name = process.argv[2];
+    const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex });
+    if (outbound) applyJsonEdits([outbound]);
+    console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code and agent-bridge-${name} in Antigravity. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

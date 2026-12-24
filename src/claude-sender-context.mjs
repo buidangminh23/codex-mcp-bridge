@@ -342,7 +342,7 @@ export async function readClaudeSenderContext({ account, profiles = [], parentPi
       const code = context.diagnostic?.stage === "task_metadata" && METADATA_FAILURE_CODES.has(context.diagnostic.code)
         ? context.diagnostic.code
         : ["missing", "mismatch", "ambiguous"].includes(context.status) ? context.status.toUpperCase() : "UNAVAILABLE";
-      return senderResult("unavailable", `The calling Claude Code session is not confirmed in any signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
+      return senderResult("unavailable", `The calling Claude Code session is not confirmed in any currently signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
     }
     return senderResult("verified", remote?.status === "matched"
       ? "The calling MCP process belongs to a live Claude Code session that Claude Desktop opened over SSH on this computer."

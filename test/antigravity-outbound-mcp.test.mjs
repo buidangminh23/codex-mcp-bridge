@@ -43,7 +43,7 @@ async function fixture(t, outcomes = {}) {
 
 test("outbound MCP advertises native tools and rejects missing caller before target access", async (t) => {
   const f = await fixture(t);
-  assert.deepEqual((await f.client.listTools()).tools.map((x) => x.name).sort(), ["agent_bridge_status", "list_agent_tasks", "send_to_agent_task", "read_agent_delivery", "read_agent_task", "worker_status", "list_workers", "send_to_worker", "read_worker_delivery", "send_to_fleet_session", "read_fleet_session_delivery"].sort());
+  assert.deepEqual((await f.client.listTools()).tools.map((x) => x.name).sort(), ["agent_bridge_status", "list_agent_tasks", "create_agent_task", "send_to_agent_task", "read_agent_delivery", "list_agent_deliveries", "read_agent_task", "worker_status", "list_workers", "send_to_worker", "read_worker_delivery", "send_to_fleet_session", "read_fleet_session_delivery"].sort());
   f.change({ status: "unverified", reason: "Missing native metadata" });
   const status = await f.call("agent_bridge_status");
   assert.equal(status.isError, true);
@@ -248,4 +248,174 @@ test("outbound reload waits for dispatch, transfers state and reads durable rece
   assert.deepEqual(next.calls, []);
   await previous.bridge.reload.control("resume");
   assert.equal(previous.lifecycle.activated, 1);
+});
+
+test("outbound auto-routing, create_agent_task, and waitSec reply elevation work for Codex and Claude", async (t) => {
+  const f = await fixture(t);
+  const codexId = crypto.randomUUID();
+  const claudeId = crypto.randomUUID();
+  const claudeMsgId = crypto.randomUUID();
+  const createdId = crypto.randomUUID();
+  let codexReads = 0;
+  let claudeReads = 0;
+
+  const customTargets = {
+    list: async () => [
+      { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex A", ready: true, compatible: true },
+      { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_1", cwd: f.directory, title: "Claude A", status: "ready", ready: true, compatible: true },
+    ],
+    send: async (req) => req.target === "codex"
+      ? { status: "accepted", threadId: req.threadId, codexTracked: true }
+      : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId },
+    create: async (req) => req.target === "claude"
+      ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true }
+      : { target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true },
+    read: async (req) => {
+      if (req.target === "codex" && req.requestId) {
+        codexReads++;
+        return codexReads >= 2
+          ? { target: "codex", threadId: req.threadId ?? createdId, status: "reply_received", completed: true, response: "codex waited reply", reply: "codex waited reply" }
+          : { target: "codex", threadId: req.threadId ?? createdId, status: "accepted", completed: false, replyObservation: { status: "pending" } };
+      }
+      if (req.target === "claude" && req.msgId) {
+        claudeReads++;
+        return claudeReads >= 2
+          ? { msgId: claudeMsgId, status: "reply_received", reply: "claude waited reply" }
+          : { msgId: claudeMsgId, status: "sent_unconfirmed" };
+      }
+      return { status: "idle" };
+    },
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b2 = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r2")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const c2 = new Client({ name: "t2", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b2.server.connect(tA);
+  await c2.connect(tB);
+  t.after(async () => { await c2.close(); await b2.close(); });
+  const call2 = async (name, args = {}) => {
+    const res = await c2.callTool({ name, arguments: args });
+    return { ...JSON.parse(res.content[0].text), isError: res.isError };
+  };
+
+  codexReads = 0;
+  const sentCodex = await call2("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto codex", waitSec: 3 });
+  assert.equal(sentCodex.conversationId, codexId);
+  assert.equal(sentCodex.status, "reply_received");
+  assert.equal(sentCodex.reply, "codex waited reply");
+
+  claudeReads = 0;
+  const sentClaude = await call2("send_to_agent_task", { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto claude", waitSec: 3 });
+  assert.equal(sentClaude.conversationId, claudeId);
+  assert.equal(sentClaude.status, "reply_received");
+  assert.equal(sentClaude.reply, "claude waited reply");
+
+  codexReads = 0;
+  const createReqId = crypto.randomUUID();
+  const created = await call2("create_agent_task", { target: "codex-desktop", requestId: createReqId, cwd: f.directory, prompt: "Build feature", name: "Feature task", waitSec: 3 });
+  assert.equal(created.status, "reply_received");
+  assert.equal(created.reply, "codex waited reply");
+  assert.equal((await call2("read_agent_delivery", { requestId: createReqId })).status, "reply_received");
+
+  const deliveriesList = await c2.callTool({ name: "list_agent_deliveries", arguments: { limit: 10 } });
+  const parsedList = JSON.parse(deliveriesList.content[0].text);
+  assert.equal(parsedList.length, 3);
+  assert.equal(parsedList.every((row) => row.status === "reply_received" && row.hasReply === true), true);
+
+  customTargets.readiness = async () => ({ accounts: { codex: "verified", claude: "verified" }, codex: { available: true, total: 1, ready: 1, canCreate: true }, claude: { available: true, total: 1, ready: 1, compatible: 1, dormant: 0 } });
+  const readyStatus = await call2("agent_bridge_status", { checkReadiness: true });
+  assert.equal(readyStatus.readiness.codex.ready, 1);
+  assert.equal(readyStatus.readiness.claude.compatible, 1);
+  assert.deepEqual(readyStatus.creatableTargets, ["codex-desktop", "claude-desktop"]);
+
+  claudeReads = 0;
+  const createdClaude = await call2("create_agent_task", { target: "claude-desktop", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "New Claude task", waitSec: 3 });
+  assert.equal(createdClaude.status, "reply_received");
+  assert.equal(createdClaude.reply, "claude waited reply");
+});
+
+test("auto-routed send retries remain idempotent after recipient turns busy and terminal API errors preserve exact diagnostic codes", async (t) => {
+  const f = await fixture(t);
+  const codexId = crypto.randomUUID();
+  const claudeId = crypto.randomUUID();
+  const apiErrMsgId = crypto.randomUUID();
+  let codexReady = true;
+  let sends = 0;
+  const customTargets = {
+    list: async () => [
+      { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex Single", ready: codexReady, compatible: true },
+      { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_err", cwd: f.directory, title: "Claude Err", status: "ready", ready: true, compatible: true },
+    ],
+    send: async (req) => {
+      sends++;
+      if (req.target === "codex") {
+        codexReady = false;
+        return { status: "accepted", threadId: req.threadId, conversationId: req.threadId, codexTracked: false };
+      }
+      return { status: "sent_unconfirmed", sessionId: req.sessionId, conversationId: req.sessionId, msgId: apiErrMsgId };
+    },
+    read: async (req) => {
+      if (req.target === "claude" && req.msgId === apiErrMsgId) {
+        return { msgId: apiErrMsgId, status: "sent_unconfirmed", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", reason: "You've hit your 5-hour limit" };
+      }
+      return { status: "idle" };
+    },
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const c = new Client({ name: "t3", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b.server.connect(tA);
+  await c.connect(tB);
+  t.after(async () => { await c.close(); await b.close(); });
+  const call = async (name, args = {}) => {
+    const res = await c.callTool({ name, arguments: args });
+    return { ...JSON.parse(res.content[0].text), isError: res.isError, structuredContent: res.structuredContent };
+  };
+
+  const autoReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once", waitSec: 1 });
+  assert.equal(codexReady, false);
+  assert.equal(sends, 1);
+
+  const retryWithoutId = await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithoutId.isError, undefined);
+  assert.equal(retryWithoutId.status, "accepted");
+  assert.equal(retryWithoutId.conversationId, codexId);
+
+  const retryWithId = await call("send_to_agent_task", { target: "codex", conversationId: codexId, requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithId.isError, undefined);
+  assert.equal(retryWithId.status, "accepted");
+  assert.equal(sends, 1);
+
+  const errReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  await new Promise(setImmediate);
+  const firstErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(firstErrRead.isError, true);
+  assert.equal(firstErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(firstErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(firstErrRead.structuredContent.diagnostic.retrySafe, false);
+
+  const secondErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(secondErrRead.isError, true);
+  assert.equal(secondErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(secondErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+
+  const claudeRetryWithoutId = await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  assert.equal(claudeRetryWithoutId.isError, true);
+  assert.equal(claudeRetryWithoutId.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(claudeRetryWithoutId.conversationId, claudeId);
 });

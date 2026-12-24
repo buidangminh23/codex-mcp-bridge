@@ -101,7 +101,22 @@ function decodeNativeStep(row) {
   return step;
 }
 
-async function readNativeSteps({ home, conversationId, boundaryOnly = false, afterStepIndex = -1, findRoot }) {
+function decodeUserMessage(row) {
+  try {
+    if (!Number.isSafeInteger(row.idx) || row.idx < 0 || row.step_format !== 0) return null;
+    const fields = protobufFields(row.step_payload);
+    const rawMetadata = protobufField(fields, 5, 2);
+    const metadata = rawMetadata ? protobufFields(rawMetadata) : [];
+    const createdAt = rawMetadata ? protobufTime(metadata, 1) : null;
+    const container = protobufField(fields, 19, 2);
+    if (!container) return null;
+    const inner = protobufFields(container);
+    const content = protobufText(inner, 2) || protobufText(inner, 1);
+    return content ? { index: row.idx, role: "user", content, createdAt } : null;
+  } catch { return null; }
+}
+
+async function readNativeSteps({ home, conversationId, boundaryOnly = false, afterStepIndex = -1, findRoot, transcriptLimit }) {
   if (!UUID.test(conversationId ?? "")) throw transcriptFailure();
   let directory = fs.realpathSync.native(home);
   for (const segment of [".gemini", "antigravity", "conversations"]) {
@@ -136,16 +151,65 @@ async function readNativeSteps({ home, conversationId, boundaryOnly = false, aft
     };
     let steps = [];
     let roots;
+    let messages;
     if (!boundaryOnly) {
-      if (findRoot) {
+      if (transcriptLimit) {
+        const metaRows = db.prepare("SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE step_type IN (14, 15, 101) ORDER BY idx DESC LIMIT ?").all(Math.min(512, Math.max(transcriptLimit * 16, 64)));
+        if (metaRows.some((row) => row.metadata_bytes > 2 * 1024 * 1024 || row.payload_bytes > 2 * 1024 * 1024)
+            || metaRows.reduce((sum, row) => sum + row.metadata_bytes + row.payload_bytes, 0) > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+        const rawRows = metaRows.length ? db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx >= ? AND idx <= ? AND step_type IN (14, 15, 101) ORDER BY idx").all(metaRows.at(-1).idx, metaRows[0].idx) : [];
+        messages = [];
+        for (const row of rawRows) {
+          if (row.step_type === 14) {
+            const msg = decodeUserMessage(row);
+            if (msg) messages.push(msg);
+          } else {
+            let decoded;
+            try { decoded = decodeNativeStep(row); } catch { continue; }
+            if (decoded.type === 101 && decoded.message && !decoded.message.hidden && decoded.message.content) {
+              messages.push({ index: decoded.index, role: "user", kind: "handoff", sender: decoded.message.sender, content: decoded.message.content, createdAt: decoded.createdAt });
+            } else if (decoded.type === 15 && !decoded.hasTools && decoded.response) {
+              messages.push({ index: decoded.index, role: "assistant", content: decoded.response, status: decoded.status, stopReason: decoded.stopReason, createdAt: decoded.createdAt, completedAt: decoded.completedAt });
+            }
+          }
+        }
+        messages = messages.slice(-transcriptLimit);
+      } else if (findRoot) {
         roots = readSteps(-1, true).filter(findRoot);
         if (roots.length === 1) steps = readSteps(roots[0].index - 1);
       } else steps = readSteps(afterStepIndex);
     }
     const after = fs.lstatSync(filename, { bigint: true });
     if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino || before.birthtimeNs !== after.birthtimeNs) throw transcriptFailure();
-    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}) };
+    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}), ...(messages ? { messages } : {}) };
   } finally { db.close(); }
+}
+
+function capTranscriptText(text, maxBytes = 32768) {
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let end = Math.min(text.length, maxBytes);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > maxBytes) end = Math.floor(end * 0.9);
+  return `${text.slice(0, end)}\n[Message truncated]`;
+}
+
+export async function readAntigravityTranscript({ home = os.homedir(), conversationId, limit = 10 } = {}) {
+  const count = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 10;
+  try {
+    const snapshot = await readNativeSteps({ home, conversationId, transcriptLimit: count });
+    const bounded = [];
+    let totalBytes = 0;
+    const raw = snapshot.messages ?? [];
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const entry = { ...raw[i], content: capTranscriptText(raw[i].content) };
+      const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+      if (totalBytes + bytes > 1024 * 1024 && bounded.length > 0) break;
+      totalBytes += bytes;
+      bounded.unshift(entry);
+    }
+    return { available: true, trajectoryId: snapshot.trajectoryId, lastStepIndex: snapshot.lastStepIndex, messages: bounded };
+  } catch (error) {
+    return { available: false, code: error.code ?? "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE", messages: [] };
+  }
 }
 
 function workspaceDigest(paths) {

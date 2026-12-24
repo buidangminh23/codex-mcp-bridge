@@ -442,3 +442,251 @@ test("target reload rejects missing or mismatched receipt ownership before start
     assert.equal(next.state.peerCalls.length, 0);
   }
 });
+
+test("list supports target all, searchTerm, status filters and partial provider availability", async (t) => {
+  const f = fixture(t);
+  f.thread.status = { type: "idle", activeFlags: [] };
+  const all = await f.backend.list({ target: "all", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(all.length, 2);
+  assert.equal(all.some((r) => r.target === "codex" && r.conversationId === f.thread.id && r.ready === true), true);
+  assert.equal(all.some((r) => r.target === "claude" && r.conversationId === f.session.sessionId && r.compatible === true), true);
+  const filtered = await f.backend.list({ target: "all", sender: f.sender, searchTerm: "Codex", status: "ready", limit: 1 });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].target, "codex");
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "signed out" };
+  const codexOnly = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(codexOnly.length, 1);
+  assert.equal(codexOnly[0].target, "codex");
+});
+
+test("Codex send binds watermark, observes correlated replies across reload, and supports create + turn inspection", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-codex-obs-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const project = { projectId: "p1", projectKind: "local", hostId: "local", path: cwd };
+  const threadId = crypto.randomUUID();
+  const createdThreadId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const createdTurnId = crypto.randomUUID();
+  const threads = [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "Existing", status: { type: "idle", activeFlags: [] } }];
+  let creationReceiptStatus = "missing";
+  const makeRelay = () => ({
+    async requestDesktop(name, args, options) {
+      await options.beforeSend();
+      if (name === "list_projects") return { result: { projects: [project] } };
+      if (name === "list_threads") return { result: { threads, pinnedThreads: [] } };
+      if (name === "read_thread") {
+        const found = threads.find((item) => item.id === args.threadId);
+        return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: found?.id === createdThreadId ? createdTurnId : turnId }] } };
+      }
+      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "get_creation_receipt") {
+        return { executorThreadId: "exec-1", result: creationReceiptStatus === "missing" ? { status: "missing" } : { status: "completed", result: { threadId: createdThreadId, hostId: "local", status: "accepted" } } };
+      }
+      if (name === "create_thread") {
+        creationReceiptStatus = "completed";
+        threads.push({ id: createdThreadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: args.title, status: { type: "idle", activeFlags: [] } });
+        return { result: { threadId: createdThreadId } };
+      }
+      throw new Error(`Unexpected ${name}`);
+    },
+  });
+  const opts = {
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [],
+    listTasks: () => [],
+    captureWatermark: ({ threadId: tid }) => ({ status: "available", threadId: tid, size: 10, prefixSha256: "0".repeat(64) }),
+    observeDispatch: (binding) => ({ status: "completed", threadId: binding.threadId, turnId, text: "Codex correlated answer", source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [{ id: "a1", text: "Codex correlated answer" }] }),
+    observeCreation: (binding) => ({ status: "completed", threadId: binding.threadId, turnId: createdTurnId, text: "Codex created answer", source: "codex_desktop_rollout", replySha256: "2".repeat(64), assistantItems: [{ id: "a2", text: "Codex created answer" }] }),
+    inspectTurn: ({ threadId: tid, turnId: trn }) => ({ status: "completed", threadId: tid, turnId: trn, text: "Specific turn text", assistantItems: [{ id: "a3", text: "Specific turn text" }] }),
+    relay: makeRelay(),
+  };
+  const backend = createAntigravityOutboundTargets(opts);
+  const reqId = crypto.randomUUID();
+  const sent = await backend.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Check", sender, beforeSend: async () => sender });
+  assert.equal(sent.codexTracked, true);
+
+  await backend.quiesce();
+  const exported = backend.exportReloadState();
+  const restored = createAntigravityOutboundTargets(opts);
+  restored.restoreReloadState(exported);
+  await restored.activate();
+  t.after(() => restored.close());
+
+  const reply = await restored.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
+  assert.equal(reply.status, "reply_received");
+  assert.equal(reply.reply, "Codex correlated answer");
+
+  const inspected = await restored.read({ target: "codex", threadId, turnId, cwd, sender });
+  assert.equal(inspected.text, "Specific turn text");
+
+  const createReqId = crypto.randomUUID();
+  const created = await restored.create({ target: "codex", requestId: createReqId, cwd, prompt: "New work", name: "Created task", sender, beforeSend: async () => sender });
+  assert.equal(created.threadId, createdThreadId);
+  assert.equal(created.newTask, true);
+  const createReply = await restored.read({ target: "codex", threadId: createdThreadId, requestId: createReqId, cwd, sender });
+  assert.equal(createReply.status, "reply_received");
+  assert.equal(createReply.reply, "Codex created answer");
+});
+
+test("durable Codex observations and Claude transcript recovery survive full process restart", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-crash-recover-")));
+  const obsDir = path.join(cwd, "obs");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const project = { projectId: "p1", projectKind: "local", hostId: "local", path: cwd };
+  const threadId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const claudeSessionId = crypto.randomUUID();
+  const claudeTaskId = `local_${crypto.randomUUID()}`;
+  const msgId = crypto.randomUUID();
+  const relay = {
+    async requestDesktop(name, args, options) {
+      await options.beforeSend();
+      if (name === "list_projects") return { result: { projects: [project] } };
+      if (name === "list_threads") return { result: { threads: [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }], pinnedThreads: [] } };
+      if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }, turns: [{ id: turnId }] } };
+      if (name === "send_message_to_thread") return { result: { success: true } };
+      throw new Error(`Unexpected ${name}`);
+    },
+  };
+  const shared = {
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [],
+    listTasks: () => [{ taskId: claudeTaskId, fileTaskId: claudeTaskId, cliSessionId: claudeSessionId, cwd, title: "Dormant Claude", isArchived: false }],
+    readClaudeTranscript: () => ({ messages: [{ role: "assistant", text: "previous dormant answer" }] }),
+    readClaudeOutcome: (sid, _cwd, mid) => sid === claudeSessionId && mid === msgId ? { status: "reply_received", reply: { inReplyTo: msgId, text: "recovered after crash" } } : { status: "missing" },
+    captureWatermark: ({ threadId: tid }) => ({ status: "available", threadId: tid, size: 10, prefixSha256: "0".repeat(64) }),
+    observeDispatch: (binding) => ({ status: "completed", threadId: binding.threadId, turnId, text: "Codex survived restart", source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [{ id: "a1", text: "Codex survived restart" }] }),
+    relay,
+  };
+  const first = createAntigravityOutboundTargets(shared);
+  const reqId = crypto.randomUUID();
+  await first.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Persist me", sender, beforeSend: async () => sender });
+  await first.close();
+
+  const restarted = createAntigravityOutboundTargets(shared);
+  t.after(() => restarted.close());
+  const codexReply = await restarted.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
+  assert.equal(codexReply.status, "reply_received");
+  assert.equal(codexReply.reply, "Codex survived restart");
+
+  const claudeRecovered = await restarted.read({ target: "claude", msgId, sessionId: claudeSessionId, cwd, sender });
+  assert.equal(claudeRecovered.status, "reply_received");
+  assert.equal(claudeRecovered.reply, "recovered after crash");
+  assert.equal(claudeRecovered.source, "transcript-recovery");
+
+  await assert.rejects(
+    restarted.read({ target: "claude", msgId, sessionId: crypto.randomUUID(), cwd, sender }),
+    { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" },
+  );
+
+  const dormantHistory = await restarted.read({ target: "claude", sessionId: claudeSessionId, taskId: claudeTaskId, includeTranscript: true, cwd, sender });
+  assert.equal(dormantHistory.status, "dormant");
+  assert.equal(dormantHistory.messages[0].text, "previous dormant answer");
+
+  const probe = await restarted.readiness({ sender });
+  assert.equal(probe.accounts.codex, "verified");
+  assert.equal(probe.codex.ready, 1);
+  assert.equal(probe.claude.dormant, 1);
+});
+
+test("create supports starting a new Claude Desktop session and delivering the initial prompt", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-create-claude-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "prompting", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const newSessionId = crypto.randomUUID();
+  const newTaskId = `local_${crypto.randomUUID()}`;
+  const msgId = crypto.randomUUID();
+  let prepared = false;
+  const peer = {
+    async start() {},
+    async sendAndWait(_socket, _text, options) {
+      await options.beforeSend();
+      await options.onPrepared?.(msgId);
+      return { msgId, delivery: { status: "sent_unconfirmed" } };
+    },
+    readDelivery(mid) { return { msgId: mid, status: "reply_received", reply: "new claude session answer" }; },
+    stop() {},
+    closed: Promise.resolve(),
+  };
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    readInbound: () => ({ value: null, source: null }),
+    peerFactory: () => peer,
+    prepareClaudeStart: async () => ({
+      session: { sessionId: newSessionId, socket: "new-socket", cwd, desktop: { taskId: newTaskId, permissionClass: "prompting", permissionMode: "default" } },
+      assertReady() {},
+      onPrepared: async () => { prepared = true; },
+      onUnsent: async () => {},
+    }),
+  });
+  t.after(() => backend.close());
+  const created = await backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Start fresh Claude task", sender, beforeSend: async () => sender });
+  assert.equal(prepared, true);
+  assert.equal(created.newTask, true);
+  assert.equal(created.sessionId, newSessionId);
+  assert.equal(created.taskId, newTaskId);
+  assert.equal(created.msgId, msgId);
+  const reply = await backend.read({ target: "claude", msgId, sender });
+  assert.equal(reply.reply, "new claude session answer");
+});
+
+test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-prune-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  const oldJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const recentJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const oldTmp = path.join(obsDir, `${crypto.randomUUID()}.json.stale.tmp`);
+  fs.writeFileSync(oldJson, "{}");
+  fs.writeFileSync(recentJson, "{}");
+  fs.writeFileSync(oldTmp, "{}");
+  const thirtyOneDaysAgo = new Date(baseTime - 31 * 24 * 60 * 60 * 1000);
+  const twoDaysAgo = new Date(baseTime - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldJson, thirtyOneDaysAgo, thirtyOneDaysAgo);
+  fs.utimesSync(recentJson, twoDaysAgo, twoDaysAgo);
+  fs.utimesSync(oldTmp, twoDaysAgo, twoDaysAgo);
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    now: () => clock,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") return { result: { success: true } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const reqId = crypto.randomUUID();
+  const sent = await backend.send({ target: "codex", threadId: f.thread.id, requestId: reqId, cwd: f.cwd, prompt: "Trigger prune", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(sent.conversationId, f.thread.id);
+  assert.equal(fs.existsSync(oldJson), false);
+  assert.equal(fs.existsSync(oldTmp), false);
+  assert.equal(fs.existsSync(recentJson), true);
+  assert.equal(fs.existsSync(path.join(obsDir, `${reqId}.json`)), true);
+});

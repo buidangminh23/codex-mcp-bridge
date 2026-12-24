@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries } from "./antigravity-deliveries.mjs";
-import { listAntigravityConversations, observeAntigravityDelivery, runAgentApi, sanitizeAntigravityMetadata } from "./antigravity-desktop.mjs";
+import { listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { homeDir } from "./platform.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
 import { HUMAN_SENDER, humanDeliveryInput, humanReceipt, humanWorkspace } from "./antigravity-human.mjs";
@@ -41,7 +42,7 @@ export async function createAntigravityParentGuard({ parentPid = process.ppid, i
   };
 }
 
-export async function startAntigravitySidecar({ directory = antigravityBridgeDirectory(), env = process.env, createParentGuard = createAntigravityParentGuard, serve = serveAntigravityDesktop, parentCheckIntervalMs = 5000, onParentLost = () => {}, list = listAntigravityConversations, runNative = runAgentApi, observeDelivery = observeAntigravityDelivery } = {}) {
+export async function startAntigravitySidecar({ directory = antigravityBridgeDirectory(), env = process.env, createParentGuard = createAntigravityParentGuard, serve = serveAntigravityDesktop, parentCheckIntervalMs = 5000, onParentLost = () => {}, list = listAntigravityConversations, runNative = runAgentApi, observeDelivery = observeAntigravityDelivery, readTranscript = readAntigravityTranscript } = {}) {
   if (!env.ANTIGRAVITY_AGENTAPI_EXE || !env.ANTIGRAVITY_LS_ADDRESS) throw new Error("Antigravity must launch this sidecar. Do not run it as a replacement app server.");
   const assertParent = await createParentGuard();
   const instanceId = randomUUID();
@@ -100,16 +101,35 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       return records.map(publicConversation);
     }
     if (request.operation === "read") {
-      const { conversationId } = request;
+      const { conversationId, includeMessages, limit } = request;
       const records = await list({ surface: "desktop", conversationId });
       const matches = records.filter(item => item.conversationId === conversationId && item.surface === "desktop");
       if (matches.length !== 1) throw new Error("Exact Antigravity Desktop conversation not found");
       const [record] = matches;
       const native = sanitizeAntigravityMetadata(await runNative({ command: "metadata", conversationId, env }), conversationId, record);
       await checkParent();
-      return { ...record, ...native };
+      if (!includeMessages) return { ...record, ...native };
+      const transcript = await readTranscript({ home: homeDir(env), conversationId, limit });
+      await checkParent();
+      return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages } : { transcriptUnavailable: transcript.code, messages: [] }) };
     }
     if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
+    if (request.operation === "list-receipts") {
+      return deliveries.list({
+        limit: request.limit ?? 50,
+        filter: (record) => {
+          if (request.status && request.status !== "all" && record.status !== request.status) return false;
+          if (request.sender) {
+            if (record.sender?.provider !== request.sender.provider || record.sender?.id !== request.sender.id) return false;
+            if (Object.hasOwn(record.sender, "accountFingerprint") && record.sender.accountFingerprint !== request.sender.accountFingerprint) return false;
+          }
+          return true;
+        },
+      }).map(({ nativeObservation: _obs, replyObservation: _replyObs, result, ...summary }) => {
+        const preview = typeof result?.reply === "string" ? result.reply.slice(0, 256) : typeof result?.response === "string" ? result.response.slice(0, 256) : undefined;
+        return { ...summary, ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}) };
+      });
+    }
     if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")
       || typeof request.cwd !== "string" || !path.isAbsolute(request.cwd) || !request.sender || !["codex", "claude", "antigravity"].includes(request.sender.provider)
       || typeof request.sender.id !== "string" || !request.sender.id) throw new Error("Invalid Antigravity delivery request");

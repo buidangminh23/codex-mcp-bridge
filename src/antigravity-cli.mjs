@@ -73,6 +73,22 @@ export class AntigravityCliSession {
     this.buffer = "";
     this.decoder = new StringDecoder("utf8");
     this.exited = false;
+    this.messages = [];
+  }
+
+  recordMessage(entry) {
+    this.messages.push(entry);
+    if (this.messages.length > 100) this.messages.shift();
+  }
+
+  readTranscript(limit = 10) {
+    const count = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 10;
+    return {
+      conversationId: this.conversationId,
+      cwd: this.cwd,
+      status: this.status,
+      messages: structuredClone(this.messages.slice(-count)),
+    };
   }
 
   read() {
@@ -172,6 +188,7 @@ export class AntigravityCliSession {
         || typeof result.response !== "string" || result.error !== undefined && typeof result.error !== "string") throw new Error("Invalid Antigravity event");
     this.onEvent?.(structuredClone(event));
     this.lastResult = { conversation_id: result.conversation_id, status: result.status, response: result.response, ...(result.error === undefined ? {} : { error: result.error }) };
+    this.recordMessage({ role: "assistant", content: result.response, status: result.status, ...(result.error === undefined ? {} : { error: result.error }), timestamp: new Date().toISOString() });
     this.awaitingResult = false;
     this.deliveryState = "completed";
     if (this.pending) {
@@ -209,6 +226,7 @@ export class AntigravityCliSession {
         this.child.stdin.write(frame, (error) => {
           if (error) this.fail(failure("Antigravity CLI input write failed; delivery may have started", "STDIN_ERROR", "unknown"));
         });
+        this.recordMessage({ role: "user", content: prompt, timestamp: new Date().toISOString() });
       } catch {
         this.fail(failure("Antigravity CLI input write failed; delivery may have started", "STDIN_ERROR", "unknown"));
       }

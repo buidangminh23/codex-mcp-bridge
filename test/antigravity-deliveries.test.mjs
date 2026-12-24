@@ -246,3 +246,29 @@ test("receipt observation rejects scope changes and never overwrites a concurren
   assert.equal(result.status, "refused");
   assert.equal(store.read(request.requestId).status, "refused");
 });
+
+test("refresh recovers reply_received from an orphaned pending receipt after restart and strips stale unknown diagnostics", async (t) => {
+  const { store, request, directory } = fixture(t);
+  let release;
+  await store.dispatch({ ...request, taskId: "local_task_1" }, () => new Promise((resolve) => { release = resolve; }));
+  const restarted = new AntigravityDeliveries(directory);
+  const before = restarted.read(request.requestId);
+  assert.equal(before.status, "unknown");
+  assert.equal(before.taskId, "local_task_1");
+  assert.equal(before.diagnostic.code, "ANTIGRAVITY_WORKER_UNAVAILABLE");
+  const refreshed = await restarted.refresh(request.requestId, (record) => ({
+    ...record,
+    status: "reply_received",
+    result: { status: "reply_received", completed: true, response: "recovered after crash", reply: "recovered after crash" },
+  }));
+  assert.equal(refreshed.status, "reply_received");
+  assert.equal(refreshed.reason, undefined);
+  assert.equal(refreshed.diagnostic, undefined);
+  assert.equal(refreshed.taskId, "local_task_1");
+  const persisted = new AntigravityDeliveries(directory).read(request.requestId);
+  assert.equal(persisted.status, "reply_received");
+  assert.equal(persisted.reason, undefined);
+  assert.equal(persisted.diagnostic, undefined);
+  assert.equal(persisted.result.reply, "recovered after crash");
+  release({});
+});

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
+import { captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
@@ -374,4 +374,26 @@ test("native observation rejects symlinked conversation directories", async (t) 
   const result = await observeAntigravityDelivery(f.record, { home: aliasHome, list: async () => [f.row] });
   assert.equal(result.status, "accepted");
   assert.equal(result.replyObservation.status, "unavailable");
+});
+
+test("readAntigravityTranscript extracts public user, handoff, and assistant messages without internals", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14 }));
+  f.insert(nativeStep({ index: 1, type: 101, prompt: "handoff ask" }));
+  f.insert(nativeStep({ index: 2, type: 101, hidden: true, prompt: "hidden system notice" }));
+  f.insert(nativeStep({ index: 3, tools: true, response: "intermediate tool text" }));
+  f.insert(nativeStep({ index: 4, response: "public assistant answer" }));
+  const transcript = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
+  assert.equal(transcript.available, true);
+  assert.equal(transcript.lastStepIndex, 4);
+  assert.deepEqual(transcript.messages.map((m) => [m.role, m.content]), [
+    ["user", "another user message"],
+    ["user", "handoff ask"],
+    ["assistant", "public assistant answer"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(transcript), /PRIVATE_|hidden system notice|intermediate tool text/);
+  f.insert(nativeStep({ index: 5, response: "X".repeat(40000) }));
+  const capped = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
+  assert.match(capped.messages.at(-1).content, /\[Message truncated\]$/);
+  assert.ok(Buffer.byteLength(capped.messages.at(-1).content, "utf8") < 34000);
 });

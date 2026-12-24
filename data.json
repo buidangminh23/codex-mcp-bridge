@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-24T17:46:40.675Z",
+  "updatedAt": "2026-12-24T20:10:20.502Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -54970,7 +54970,7 @@
       }
     },
     {
-      "collectedAt": "2026-12-24T17:46:40.675Z",
+      "collectedAt": "2026-12-24T20:10:20.502Z",
       "repository": {
         "stars": 48,
         "forks": 13,
@@ -55107,6 +55107,10 @@
         "license": "MIT"
       },
       "releases": [
+        {
+          "tag": "v2.12.0",
+          "assets": []
+        },
         {
           "tag": "v2.11.0",
           "assets": []
@@ -55760,10 +55764,10 @@
         }
       ],
       "sourceCollectedAt": {
-        "npm": "2026-12-24T17:46:40.675Z",
-        "npmMetadata": "2026-12-24T17:46:40.675Z",
-        "repository": "2026-12-24T17:46:40.675Z",
-        "releases": "2026-12-24T17:46:40.675Z"
+        "npm": "2026-12-24T20:10:20.502Z",
+        "npmMetadata": "2026-12-24T20:10:20.502Z",
+        "repository": "2026-12-24T20:10:20.502Z",
+        "releases": "2026-12-24T20:10:20.502Z"
       }
     }
   ],

@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.12.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` splits a job across Claude, Codex and Antigravity.** It assigns each task by the kind of work, the quota left on every signed-in account, and the newest suitable model that account offers. Tasks that change the same files never run at once, and reviews go to a different agent when one is available. It only plans: the calling agent then sends the work with the existing tools. Quota comes from Quota Control on the same computer; without it, tasks are assigned by fit alone.
+
 ## [2.11.0] - 2026-12-24
 
 ### Added

@@ -1,0 +1,159 @@
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { resolveAntigravityCliBinary } from "./antigravity-cli.mjs";
+import { claudeAccounts, readBridgeAccounts } from "./bridge-account-context.mjs";
+import { readCodexAccountContext } from "./codex-account-context.mjs";
+import { homeDir } from "./platform.mjs";
+import { readRegularConfigFile } from "./project-policy.mjs";
+
+export const QUOTA_URL = "http://127.0.0.1:6736/v1/limits";
+const MAX_QUOTA_BYTES = 1024 * 1024;
+const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
+const ANTIGRAVITY_CATALOG_MS = 60 * 60 * 1000;
+const ACCOUNT_HOME = /^\.codex(?:-[a-z0-9][a-z0-9-]{0,31})?$/;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const run = promisify(execFile);
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+let antigravityCatalog = null;
+
+function readText(file) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try { return readRegularConfigFile(file, { missing: true, maxBytes: MAX_CONFIG_BYTES }) ?? ""; } catch {}
+  }
+  return "";
+}
+
+function readJson(file) {
+  try { return JSON.parse(readText(file)); } catch { return null; }
+}
+
+export async function readQuota({ request = fetch, now = Date.now() } = {}) {
+  try {
+    const response = await request(QUOTA_URL, { redirect: "error", signal: AbortSignal.timeout(2500) });
+    if (!response.ok) return null;
+    const text = await response.text();
+    if (text.length > MAX_QUOTA_BYTES) return null;
+    const providers = JSON.parse(text).providers;
+    if (!providers || typeof providers !== "object") return null;
+    const quota = new Map();
+    for (const [id, provider] of Object.entries(providers)) {
+      const windows = {};
+      for (const [name, value] of Object.entries(provider?.resources ?? {})) {
+        if (value?.unit !== "percent" || !Number.isFinite(value.remaining)) continue;
+        const resetsAt = Number.isFinite(Date.parse(value.resetsAt)) ? new Date(value.resetsAt).toISOString() : null;
+        windows[name] = resetsAt && Date.parse(resetsAt) <= now ? { remaining: 100, resetsAt: null } : { remaining: Math.max(0, Math.round(value.remaining)), resetsAt };
+      }
+      if (Object.keys(windows).length) quota.set(id, { windows, stale: provider.stale === true });
+    }
+    return quota;
+  } catch {
+    return null;
+  }
+}
+
+export function readCodexCatalog(root) {
+  const models = readJson(path.join(root, "models_cache.json"))?.models;
+  if (!Array.isArray(models)) return [];
+  return models.filter((model) => typeof model?.slug === "string" && Number.isFinite(model.priority)).map((model) => ({
+    slug: model.slug, visibility: model.visibility, priority: model.priority, description: String(model.description ?? ""),
+    efforts: (model.supported_reasoning_levels ?? []).map((level) => level?.effort).filter((effort) => typeof effort === "string"),
+  }));
+}
+
+export async function readAntigravityCatalog({ env = process.env, execute = run, now = Date.now() } = {}) {
+  if (antigravityCatalog && now - antigravityCatalog.readAt < ANTIGRAVITY_CATALOG_MS) return antigravityCatalog.models;
+  try {
+    const { stdout } = await execute(resolveAntigravityCliBinary({ env }), ["models"], { env, timeout: 12000, windowsHide: true, maxBuffer: 256 * 1024 });
+    const models = stdout.split(/\r?\n/).map((line) => line.split("\t")[0].trim()).filter((slug) => /^[a-z0-9][a-z0-9.-]+$/.test(slug));
+    if (models.length) antigravityCatalog = { readAt: now, models };
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+function sameFile(left, right) {
+  const resolve = (value) => {
+    try { return fs.realpathSync.native(value); } catch { return path.resolve(value); }
+  };
+  return typeof left === "string" && typeof right === "string" && path.relative(resolve(left), resolve(right)) === "";
+}
+
+function runsBridge(args, entry) {
+  const files = args.filter((argument) => typeof argument === "string").map((argument) => argument.replaceAll("\\", "/"));
+  const script = files.find((file) => path.posix.basename(file) === entry);
+  return Boolean(script) && (files.some((file) => path.posix.basename(file) === "mcp-supervisor.mjs")
+    || path.isAbsolute(script) && fs.existsSync(path.join(path.dirname(script), "mcp-supervisor.mjs")));
+}
+
+export function registeredServers(config, entry, home) {
+  return Object.entries(config?.mcpServers ?? {}).filter(([, server]) => server && !server.disabled && Array.isArray(server.args) && runsBridge(server.args, entry))
+    .map(([name, server]) => ({ name, codexHome: server.env?.CODEX_HOME ?? path.join(home, ".codex") }));
+}
+
+function codexRunsAntigravityBridge(root) {
+  return /^\s*args\s*=[^#\r\n]*antigravity-bridge\.mjs["']/m.test(readText(path.join(root, "config.toml")));
+}
+
+function codexHomes(home, own) {
+  let names = [];
+  try { names = fs.readdirSync(home, { withFileTypes: true }).filter((item) => item.isDirectory() && ACCOUNT_HOME.test(item.name)).map((item) => path.join(home, item.name)); } catch {}
+  return [own, ...names.filter((root) => !sameFile(root, own))];
+}
+
+export function claudeQuotaId(account, quota) {
+  if (!account?.root || !account.accountId || !quota) return null;
+  let organizations = [];
+  try { organizations = fs.readdirSync(path.join(account.root, "claude-code-sessions", account.accountId)).filter((name) => UUID.test(name)); } catch {}
+  const known = organizations.map((organization) => `claude@${digest(`${account.accountId.toLowerCase()}|${organization.toLowerCase()}`)}`).filter((id) => quota.has(id));
+  return known.length === 1 ? known[0] : null;
+}
+
+function antigravityQuota(quota) {
+  const accounts = [...(quota ?? new Map())].filter(([id]) => id.startsWith("antigravity@"));
+  if (accounts.length !== 1) return null;
+  const windows = Object.fromEntries(Object.entries(accounts[0][1].windows).filter(([name]) => /^gemini/i.test(name)));
+  return Object.keys(windows).length ? { ...accounts[0][1], windows } : null;
+}
+
+export async function readWorkers({ caller, claudeFingerprint = null, env = process.env, accounts = readBridgeAccounts({ env }), quota: readQuotas = readQuota, antigravityModels = readAntigravityCatalog } = {}) {
+  const home = homeDir(env);
+  const own = env.CODEX_HOME ?? path.join(home, ".codex");
+  const [quota, geminiCatalog] = await Promise.all([readQuotas(), antigravityModels({ env })]);
+  const workers = [];
+
+  const signedIn = claudeAccounts(accounts);
+  const claude = caller === "claude" ? signedIn.find((account) => account.fingerprint === claudeFingerprint) : signedIn[0];
+  if (caller === "claude" || claude) workers.push({ id: "claude", agent: "claude", quota: quota?.get(claudeQuotaId(claude, quota)) ?? null });
+  for (const worker of workers) {
+    worker.route = caller === "claude"
+      ? { tool: "Agent", modelApplied: true, how: "Run it in this session with the Agent tool and pass this model. Do it yourself when it is only a few steps." }
+      : { ...(caller === "codex" ? { tool: "send_to_claude_session", target: "new" } : { tool: "create_agent_task", target: "claude" }), modelApplied: false, how: "Claude Desktop keeps its own session model. Ask the recipient to run the work with the Agent tool on this model." };
+  }
+
+  const claudeConfig = caller === "claude" ? readJson(path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json")) : null;
+  const registered = caller === "claude" ? registeredServers(claudeConfig, "index.mjs", home)
+    : caller === "antigravity" ? registeredServers(readJson(path.join(home, ".gemini", "config", "mcp_config.json")), "antigravity-outbound-bridge.mjs", home) : [];
+  for (const root of caller === "codex" ? [own] : codexHomes(home, own)) {
+    const server = registered.find((item) => sameFile(item.codexHome, root))?.name ?? null;
+    if (!sameFile(root, own) && !server) continue;
+    const account = readCodexAccountContext({ env, root });
+    if (account.status !== "verified" && caller !== "codex") continue;
+    const id = path.basename(root) === ".codex" ? "codex" : `codex-${path.basename(root).replace(/^\.codex-?/, "") || "custom"}`;
+    workers.push({ id, agent: "codex", quota: account.status !== "verified" ? null : quota?.get(`codex@${digest(`${account.accountId}|${account.userId}`)}`) ?? null, catalog: readCodexCatalog(root),
+      route: caller === "codex" ? { tool: "self", modelApplied: false, how: "Run it in this task. Use a subagent on this model when your tools allow choosing one." }
+        : caller === "claude" ? { tool: "delegate_to_codex", server, modelApplied: true, how: "Pass this model and effort with a fresh requestId." }
+          : { tool: "create_agent_task", server, target: "codex", modelApplied: false, how: "The new Codex task starts on its default model; name the preferred model in the brief." } });
+  }
+
+  const reachesAntigravity = caller === "antigravity" || (caller === "claude" ? registeredServers(claudeConfig, "antigravity-bridge.mjs", home).length > 0 : codexRunsAntigravityBridge(own));
+  if (reachesAntigravity) {
+    workers.push({ id: "antigravity", agent: "antigravity", quota: antigravityQuota(quota), catalog: geminiCatalog,
+      route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
+        : { tool: "send_to_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Antigravity Desktop runs the model selected in that conversation. List conversations first; if none fits this project, move the task to another agent." } });
+  }
+  return { workers, quotaAvailable: quota !== null };
+}

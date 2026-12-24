@@ -43,6 +43,7 @@ import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { DesktopReplyReceipts } from "./desktop-reply-receipts.mjs";
 import { registerDesktopReadTools } from "./desktop-read-tools.mjs";
+import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { PROJECT_SETUP_TOOLS, registerProjectOnboardingTools } from "./project-onboarding-tools.mjs";
 import { createRelayWake, relayWakeEnabled } from "./relay-wake.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -52,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.11.0";
+const VERSION = "2.12.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -532,7 +533,7 @@ const server = new McpServer(
       "Use send_to_codex_thread only when an existing threadId is intentional; use " +
       "list_codex_threads or read_codex_thread to inspect sessions and codex_bridge_status to inspect wiring. " +
       "When a Desktop send returns nextAction=wait_codex_reply, continue observing with that tool and the returned deliveryId until completion, user input is required, or the user stops the task. Never resend to obtain a reply. Each observation is bounded, and the receipt survives reconnection. " +
-      BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
+      WORK_ROUTER_GUIDANCE + BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
   },
 );
 
@@ -605,6 +606,8 @@ registerFleetSessionTools(registerTool, { identify: async () => {
   security.assertCwd(identity.cwd);
   return fleetSender("claude", identity, identity.accountFingerprint);
 } });
+
+registerWorkRouterTools(registerTool, { caller: "claude", identify: async () => ({ claudeFingerprint: desktopOperation.getStore()?.accounts?.claude ?? null }) });
 
 registerDesktopReadTools(registerTool, {
   desktopTasksEnabled, desktopTasks, replyReceipts, security, client,

@@ -124,6 +124,34 @@ function handoff(prompt, identity) {
   return `[Agent handoff from ${identity.provider} conversation ${identity.id}. Native Antigravity permissions remain in effect.]\n\n${prompt}`;
 }
 
+function desktopSidecarError(cause) {
+  if (typeof cause?.code === "string" && cause.code.startsWith("ANTIGRAVITY_") && !["ANTIGRAVITY_IPC_TIMEOUT", "ANTIGRAVITY_IPC_DISCONNECTED"].includes(cause.code)) {
+    return cause;
+  }
+  return Object.assign(new Error("The native Antigravity sidecar could not be reached. This does not prove that the App is closed. Inspect its codex-bridge sidecar configuration and include the diagnostic in the report; do not open a chat to load the relay."), {
+    code: "ANTIGRAVITY_SIDECAR_UNAVAILABLE",
+    phase: cause?.phase ?? "connect",
+    deliveryState: cause?.deliveryState ?? "not_sent",
+    cause,
+  });
+}
+
+function listingUnavailableEntry(source, error, operation) {
+  const diagnostic = bridgeDiagnostic(error, { component: "antigravity-bridge", operation, readOnly: true });
+  return { source, code: diagnostic.code, reason: diagnostic.reason };
+}
+
+function formatListingResult(items, unavailable, requestedCount) {
+  if (!unavailable.length) return items;
+  if (unavailable.length >= requestedCount) {
+    throw Object.assign(new Error(unavailable.map((entry) => `${entry.source} (${entry.code}): ${entry.reason}`).join("; ")), {
+      code: unavailable[0].code,
+      unavailable,
+    });
+  }
+  return { partial: true, items, unavailable };
+}
+
 async function readOwnedReceipt(surface, requestId, identity, extra) {
   const record = surface === "desktop" ? await callAntigravityDesktop({ operation: "receipt", requestId }) : deliveries.read(requestId);
   owns(record, identity);
@@ -204,26 +232,42 @@ register("antigravity_bridge_status", "Inspect native sidecar connectivity and s
   let desktop;
   try { desktop = await callAntigravityDesktop({ operation: "status" }, { timeoutMs: 5000 }); }
   catch (cause) {
-    const error = Object.assign(new Error("The native Antigravity sidecar could not be reached. This does not prove that the App is closed. Inspect its codex-bridge sidecar configuration and include the diagnostic in the report; do not open a chat to load the relay."), { code: "ANTIGRAVITY_SIDECAR_UNAVAILABLE", phase: cause.phase ?? "connect", cause });
+    const error = desktopSidecarError(cause);
     const diagnostic = bridgeDiagnostic(error, { component: "antigravity-bridge", operation: "antigravity_bridge_status", readOnly: true });
     desktop = { available: false, code: diagnostic.code, reason: diagnostic.reason, diagnostic };
   }
   let projectSummary;
-  if (includeSummary && desktop?.available) {
-    try {
-      const identity = await sender(extra);
-      const desktopList = (await callAntigravityDesktop({ operation: "list" })).filter((record) => {
-        try { sameCwd(identity.cwd, record.cwd); return true; } catch { return false; }
-      });
+  if (includeSummary) {
+    let identity;
+    try { identity = await sender(extra); }
+    catch (error) {
+      const diagnostic = bridgeDiagnostic(error, { component: "antigravity-bridge", operation: "antigravity_bridge_status", readOnly: true });
+      projectSummary = { available: false, code: diagnostic.code, reason: diagnostic.reason };
+    }
+    if (identity) {
       const cliList = [...sessions.values()].filter((entry) => {
         try { sameCwd(identity.cwd, entry.session.read().cwd); return sameSender(entry.sender, identity); } catch { return false; }
       });
-      projectSummary = {
-        cwd: identity.cwd,
-        desktop: { total: desktopList.length, idle: desktopList.filter((record) => record.status === "CASCADE_RUN_STATUS_IDLE").length },
-        cli: { total: cliList.length, idle: cliList.filter((entry) => entry.session.read().status === "idle").length },
-      };
-    } catch {}
+      const cliSummary = { total: cliList.length, idle: cliList.filter((entry) => entry.session.read().status === "idle").length };
+      if (!desktop?.available) {
+        projectSummary = { available: false, cwd: identity.cwd, desktop: { available: false, code: desktop.code, reason: desktop.reason }, cli: cliSummary };
+      } else {
+        try {
+          const desktopList = (await callAntigravityDesktop({ operation: "list" })).filter((record) => {
+            try { sameCwd(identity.cwd, record.cwd); return true; } catch { return false; }
+          });
+          projectSummary = {
+            available: true,
+            cwd: identity.cwd,
+            desktop: { total: desktopList.length, idle: desktopList.filter((record) => record.status === "CASCADE_RUN_STATUS_IDLE").length },
+            cli: cliSummary,
+          };
+        } catch (cause) {
+          const diagnostic = bridgeDiagnostic(desktopSidecarError(cause), { component: "antigravity-bridge", operation: "antigravity_bridge_status", readOnly: true });
+          projectSummary = { available: false, cwd: identity.cwd, desktop: { available: false, code: diagnostic.code, reason: diagnostic.reason }, cli: cliSummary };
+        }
+      }
+    }
   }
   return {
     version,
@@ -252,6 +296,8 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
 }, true, async ({ surface = "all", status = "all", limit = 20 } = {}, extra) => {
   const identity = await sender(extra);
   const rows = [];
+  const unavailable = [];
+  const requestedCount = surface === "all" ? 2 : 1;
   if (surface === "desktop" || surface === "all") {
     try {
       const desktopRows = await callAntigravityDesktop({ operation: "list-receipts", sender: identity, status, limit });
@@ -262,23 +308,30 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
           rows.push(safe);
         } catch {}
       }
-    } catch (error) {
+    } catch (cause) {
+      const error = desktopSidecarError(cause);
       if (surface === "desktop") throw error;
+      unavailable.push(listingUnavailableEntry("desktop", error, "list_antigravity_deliveries"));
     }
   }
   if (surface === "cli" || surface === "all") {
-    const cliRows = deliveries.list({
-      limit,
-      filter: (record) => {
-        try { owns(record, identity); } catch { return false; }
-        if (status !== "all" && record.status !== status) return false;
-        return true;
-      },
-    });
-    rows.push(...cliRows);
+    try {
+      const cliRows = deliveries.list({
+        limit,
+        filter: (record) => {
+          try { owns(record, identity); } catch { return false; }
+          if (status !== "all" && record.status !== status) return false;
+          return true;
+        },
+      });
+      rows.push(...cliRows);
+    } catch (error) {
+      if (surface === "cli") throw error;
+      unavailable.push(listingUnavailableEntry("cli", error, "list_antigravity_deliveries"));
+    }
   }
   rows.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
-  return rows.slice(0, limit).map((record) => {
+  const items = rows.slice(0, limit).map((record) => {
     const replyText = typeof record.result?.reply === "string" ? record.result.reply : typeof record.result?.response === "string" ? record.result.response : null;
     return {
       requestId: record.requestId,
@@ -292,16 +345,24 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
       ...(record.reason ? { reason: record.reason } : {}),
     };
   });
+  return formatListingResult(items, unavailable, requestedCount);
 });
 
 register("list_antigravity_conversations", "List native Desktop conversations and bridge-owned CLI sessions in the sending project.", { surface: z.enum(["all", "desktop", "cli"]).optional(), searchTerm: z.string().max(200).optional(), idleOnly: z.boolean().optional(), limit: z.number().int().min(1).max(100).optional() }, true, async ({ surface = "all", searchTerm, idleOnly, limit } = {}, extra) => {
   const identity = await sender(extra);
   const cliRecords = () => [...sessions.values()].map((entry) => ({ ...entry.session.read(), surface: "cli", sender: entry.sender }));
-  let records = [];
-  if (surface === "desktop") records = await callAntigravityDesktop({ operation: "list" });
-  else if (surface === "cli") records = cliRecords();
-  else {
-    try { records.push(...await callAntigravityDesktop({ operation: "list" })); } catch {}
+  const records = [];
+  const unavailable = [];
+  const requestedCount = surface === "all" ? 2 : 1;
+  if (surface === "desktop" || surface === "all") {
+    try { records.push(...await callAntigravityDesktop({ operation: "list" })); }
+    catch (cause) {
+      const error = desktopSidecarError(cause);
+      if (surface === "desktop") throw error;
+      unavailable.push(listingUnavailableEntry("desktop", error, "list_antigravity_conversations"));
+    }
+  }
+  if (surface === "cli" || surface === "all") {
     records.push(...cliRecords());
   }
   const needle = searchTerm?.trim().toLowerCase();
@@ -320,7 +381,8 @@ register("list_antigravity_conversations", "List native Desktop conversations an
       return true;
     } catch { return false; }
   });
-  return limit ? filtered.slice(0, limit) : filtered;
+  const items = limit ? filtered.slice(0, limit) : filtered;
+  return formatListingResult(items, unavailable, requestedCount);
 });
 
 register("read_antigravity_conversation", "Read an Antigravity Desktop conversation or bridge-owned CLI session status and recent public messages without sending anything.", { surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid(), limit: z.number().int().min(1).max(50).optional(), includeMessages: z.boolean().optional() }, true, async ({ surface, conversationId, limit = 10, includeMessages = true }, extra) => {
@@ -344,7 +406,11 @@ async function existingInboundReceipt(surface, requestId, identity) {
   if (surface === "cli") existing = deliveries.read(requestId);
   else {
     try { existing = await callAntigravityDesktop({ operation: "receipt", requestId }); }
-    catch { return null; }
+    catch (cause) {
+      const error = desktopSidecarError(cause);
+      error.deliveryState = "not_sent";
+      throw error;
+    }
   }
   if (!existing) return null;
   owns(existing, identity);

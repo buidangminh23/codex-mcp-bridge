@@ -15,34 +15,68 @@ function publicConversation({ workspacePaths, ...record }) {
   return record;
 }
 
-export async function createAntigravityParentGuard({ parentPid = process.ppid, inspect = readProcessAncestry } = {}) {
+function isPosixMissingProcess(error, platform) {
+  return platform !== "win32" && error?.code === 1 && !error.killed && !error.signal
+    && typeof error.stdout === "string" && error.stdout.trim() === ""
+    && String(error.stderr ?? "").trim() === "";
+}
+
+function parentFailure(message, code, parentOutcome) {
+  return Object.assign(new Error(message), { code, parentOutcome, deliveryState: "not_sent" });
+}
+
+export async function createAntigravityParentGuard({ parentPid = process.ppid, inspect = readProcessAncestry, platform = process.platform, maxInspectionFailures = 6 } = {}) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 1 || parentPid > 0xffffffff) throw new Error("Antigravity sidecar parent is unavailable; relaunch it from the native app");
+  const failureLimit = Number.isSafeInteger(maxInspectionFailures) && maxInspectionFailures >= 1 ? maxInspectionFailures : 6;
   const read = async () => {
     const rows = await inspect({ parentPid, maxDepth: 1 });
-    const row = rows?.[0];
-    return rows?.length === 1 && row?.pid === parentPid && typeof row.processStart === "string" && row.processStart ? { pid: row.pid, processStart: row.processStart } : null;
+    if (!Array.isArray(rows)) throw new Error("Invalid process ancestry response");
+    const row = rows[0];
+    return rows.length === 1 && row?.pid === parentPid && typeof row.processStart === "string" && row.processStart ? { pid: row.pid, processStart: row.processStart } : null;
   };
   let initial;
   try { initial = await read(); } catch {}
   if (!initial) throw new Error("Antigravity sidecar parent is unavailable; relaunch it from the native app");
-  let unavailable = false;
+  let lost = false;
+  let exhausted = false;
+  let consecutiveFailures = 0;
   let pending;
   return async () => {
-    if (!unavailable) {
-      pending ??= (async () => {
-        try {
-          const current = await read();
-          unavailable = !current || current.pid !== initial.pid || current.processStart !== initial.processStart;
-        } catch { unavailable = true; }
-      })();
-      await pending;
-      pending = undefined;
-    }
-    if (unavailable) throw Object.assign(new Error("Antigravity sidecar parent exited or changed; relaunch it from the native app"), { deliveryState: "not_sent" });
+    if (lost) throw parentFailure("Antigravity sidecar parent exited or changed; relaunch it from the native app", "ANTIGRAVITY_PARENT_LOST", "lost");
+    if (exhausted) throw parentFailure("Antigravity sidecar parent could not be verified after repeated inspection failures", "ANTIGRAVITY_PARENT_INSPECTION_EXHAUSTED", "exhausted");
+    pending ??= (async () => {
+      try {
+        const current = await read();
+        if (!current || current.pid !== initial.pid || current.processStart !== initial.processStart) {
+          lost = true;
+          return "lost";
+        }
+        consecutiveFailures = 0;
+        return "alive";
+      } catch (error) {
+        if (isPosixMissingProcess(error, platform)) {
+          lost = true;
+          return "lost";
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= failureLimit) {
+          exhausted = true;
+          return "exhausted";
+        }
+        return "failed";
+      }
+    })();
+    let outcome;
+    try { outcome = await pending; }
+    finally { pending = undefined; }
+    if (outcome === "alive") return;
+    if (outcome === "lost") throw parentFailure("Antigravity sidecar parent exited or changed; relaunch it from the native app", "ANTIGRAVITY_PARENT_LOST", "lost");
+    if (outcome === "exhausted") throw parentFailure("Antigravity sidecar parent could not be verified after repeated inspection failures", "ANTIGRAVITY_PARENT_INSPECTION_EXHAUSTED", "exhausted");
+    throw parentFailure("Antigravity sidecar parent inspection failed temporarily; no message was sent", "ANTIGRAVITY_PARENT_UNVERIFIED", "failed");
   };
 }
 
-export async function startAntigravitySidecar({ directory = antigravityBridgeDirectory(), env = process.env, createParentGuard = createAntigravityParentGuard, serve = serveAntigravityDesktop, parentCheckIntervalMs = 5000, onParentLost = () => {}, list = listAntigravityConversations, runNative = runAgentApi, observeDelivery = observeAntigravityDelivery, readTranscript = readAntigravityTranscript } = {}) {
+export async function startAntigravitySidecar({ directory = antigravityBridgeDirectory(), env = process.env, createParentGuard = createAntigravityParentGuard, serve = serveAntigravityDesktop, parentCheckIntervalMs = 5000, onParentLost = () => {}, onInspectionFailure = () => {}, list = listAntigravityConversations, runNative = runAgentApi, observeDelivery = observeAntigravityDelivery, readTranscript = readAntigravityTranscript } = {}) {
   if (!env.ANTIGRAVITY_AGENTAPI_EXE || !env.ANTIGRAVITY_LS_ADDRESS) throw new Error("Antigravity must launch this sidecar. Do not run it as a replacement app server.");
   const assertParent = await createParentGuard();
   const instanceId = randomUUID();
@@ -52,7 +86,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
   let timer;
   let closing;
   let closed = false;
-  let parentLost = false;
+  let terminated = false;
   const close = () => {
     closed = true;
     clearTimeout(timer);
@@ -61,7 +95,14 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
   const checkParent = async () => {
     try { await assertParent(); }
     catch (error) {
-      if (!parentLost) { parentLost = true; void close().then(onParentLost); }
+      const outcome = error?.parentOutcome ?? "lost";
+      if (outcome === "lost" && !terminated) {
+        terminated = true;
+        void close().then(onParentLost);
+      } else if (outcome === "exhausted" && !terminated) {
+        terminated = true;
+        void close().then(() => onInspectionFailure(error));
+      }
       throw error;
     }
   };
@@ -149,12 +190,12 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       finally { sending.delete(request.conversationId); }
     });
   }, { directory });
-  try { await checkParent(); } catch (error) { await close(); throw error; }
+  try { await checkParent(); } catch (error) { if (error?.parentOutcome !== "failed") { await close(); throw error; } }
   const schedule = () => {
     if (closed) return;
     timer = setTimeout(async () => {
-      try { await checkParent(); } catch { return; }
-      schedule();
+      try { await checkParent(); } catch {}
+      if (!closed) schedule();
     }, parentCheckIntervalMs);
     timer.unref();
   };
@@ -164,6 +205,6 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   exitForVersionRequest(import.meta.url);
-  const sidecar = await startAntigravitySidecar({ onParentLost: () => process.exit(0) });
+  const sidecar = await startAntigravitySidecar({ onParentLost: () => process.exit(0), onInspectionFailure: () => process.exit(1) });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void sidecar.close().then(() => process.exit(0)); });
 }

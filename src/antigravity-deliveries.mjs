@@ -120,9 +120,14 @@ export class AntigravityDeliveries {
 
   list({ filter, limit = 20 } = {}) {
     const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
-    let entries;
-    try { entries = fs.readdirSync(this.directory); }
-    catch { return []; }
+    let dirStat;
+    try { dirStat = fs.lstatSync(this.directory); }
+    catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
+    const entries = fs.readdirSync(this.directory);
     const records = [];
     for (const name of entries) {
       if (!name.endsWith(".json")) continue;

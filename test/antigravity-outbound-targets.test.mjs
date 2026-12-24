@@ -446,17 +446,21 @@ test("target reload rejects missing or mismatched receipt ownership before start
 test("list supports target all, searchTerm, status filters and partial provider availability", async (t) => {
   const f = fixture(t);
   f.thread.status = { type: "idle", activeFlags: [] };
+  f.state.sessions[0].activity = "idle";
   const all = await f.backend.list({ target: "all", sender: f.sender, beforeSend: f.beforeSend });
   assert.equal(all.length, 2);
   assert.equal(all.some((r) => r.target === "codex" && r.conversationId === f.thread.id && r.ready === true), true);
-  assert.equal(all.some((r) => r.target === "claude" && r.conversationId === f.session.sessionId && r.compatible === true), true);
+  assert.equal(all.some((r) => r.target === "claude" && r.conversationId === f.session.sessionId && r.ready === true && r.compatible === true), true);
   const filtered = await f.backend.list({ target: "all", sender: f.sender, searchTerm: "Codex", status: "ready", limit: 1 });
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0].target, "codex");
   f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "signed out" };
   const codexOnly = await f.backend.list({ target: "all", sender: f.sender });
-  assert.equal(codexOnly.length, 1);
-  assert.equal(codexOnly[0].target, "codex");
+  assert.equal(codexOnly.partial, true);
+  assert.equal(codexOnly.items.length, 1);
+  assert.equal(codexOnly.items[0].target, "codex");
+  assert.equal(codexOnly.unavailable[0].source, "claude");
+  assert.equal(codexOnly.unavailable[0].code, "BRIDGE_ACCOUNT_UNVERIFIED");
 });
 
 test("Codex send binds watermark, observes correlated replies across reload, and supports create + turn inspection", async (t) => {
@@ -689,4 +693,103 @@ test("persistCodexReceipt prunes expired observation files and stale temporary f
   assert.equal(fs.existsSync(oldTmp), false);
   assert.equal(fs.existsSync(recentJson), true);
   assert.equal(fs.existsSync(path.join(obsDir, `${reqId}.json`)), true);
+});
+
+test("D3: busy, waiting, and unknown-activity Claude sessions are excluded from ready and idle filters and readiness ready counts", async (t) => {
+  const f = fixture(t);
+  const list = (status) => f.backend.list({ target: "claude", sender: f.sender, status });
+
+  assert.equal((await list("all"))[0].state, "unknown");
+  assert.equal((await list("all"))[0].ready, false);
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+  assert.equal((await list("busy")).length, 0);
+
+  f.state.sessions[0].activity = "starting";
+  assert.equal((await list("all"))[0].state, "unknown");
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+
+  f.state.sessions[0].activity = "busy";
+  assert.equal((await list("busy")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+  const busyReadiness = await f.backend.readiness({ sender: f.sender });
+  assert.deepEqual({ idle: (await list("idle")).length, ready: busyReadiness.claude.ready }, { idle: 0, ready: 0 });
+
+  f.state.sessions[0].activity = "waiting";
+  assert.equal((await list("all"))[0].state, "waiting");
+  assert.equal((await list("busy")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+
+  f.state.sessions[0].activity = "idle";
+  assert.equal((await list("idle")).length, 1);
+  assert.equal((await list("ready")).length, 1);
+  assert.equal((await f.backend.readiness({ sender: f.sender })).claude.ready, 1);
+
+  f.desktop.permissionClass = "bypass";
+  assert.equal((await list("idle")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+  const mismatchReadiness = await f.backend.readiness({ sender: f.sender });
+  assert.equal(mismatchReadiness.claude.ready, 0);
+  assert.equal(mismatchReadiness.claude.compatible, 0);
+});
+
+test("D4: listing all targets surfaces partial provider failures with diagnostic code and reason and rejects naming all failures when every provider fails", async (t) => {
+  const f = fixture(t);
+  f.state.sessions[0].activity = "idle";
+  f.state.projects = [];
+  const partialCodexDown = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(partialCodexDown.partial, true);
+  assert.equal(partialCodexDown.items.length, 1);
+  assert.equal(partialCodexDown.items[0].target, "claude");
+  assert.equal(partialCodexDown.unavailable.length, 1);
+  assert.equal(partialCodexDown.unavailable[0].source, "codex");
+  assert.match(partialCodexDown.unavailable[0].code, /^[A-Z][A-Z0-9_]+$/);
+  assert.match(partialCodexDown.unavailable[0].reason, /project/i);
+
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Claude signed out" };
+  await assert.rejects(
+    f.backend.list({ target: "all", sender: f.sender }),
+    (error) => /codex/i.test(error.message) && /claude/i.test(error.message) && Array.isArray(error.unavailable) && error.unavailable.length === 2,
+  );
+});
+
+test("S1: failed observation persistence on Codex send fails closed before dispatch and on Codex create reports non-durable tracking", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-fail-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const sendReqId = crypto.randomUUID();
+  fs.mkdirSync(path.join(obsDir, `${sendReqId}.json`));
+  let dispatched = 0;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") { dispatched++; return { result: { success: true } }; }
+        if (name === "get_creation_receipt") return { executorThreadId: "exec-1", result: { status: "completed", result: { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } } } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  await assert.rejects(
+    backend.send({ target: "codex", threadId: f.thread.id, requestId: sendReqId, cwd: f.cwd, prompt: "Must not dispatch without durable observation", sender: f.sender, beforeSend: f.beforeSend }),
+    (error) => error.deliveryState === "not_sent" && error.code === "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED",
+  );
+  assert.equal(dispatched, 0);
+
+  const createReqId = crypto.randomUUID();
+  fs.mkdirSync(path.join(obsDir, `${createReqId}.json`));
+  const created = await backend.create({ target: "codex", requestId: createReqId, cwd: f.cwd, prompt: "Created thread with blocked observation write", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.codexObservationDurable, false);
+  assert.equal(created.replyObservation.code, "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED");
 });

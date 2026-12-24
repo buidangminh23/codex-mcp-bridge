@@ -682,6 +682,42 @@ Uncertain delivery is never retried automatically or routed through another back
 
 The companion carries no work of its own. Its job is the socket and the dispatch; everything a human asks for still goes through the two bridges above.
 
+## Tools — `antigravity-bridge` and `agent-bridge`
+
+`antigravity-bridge` runs inside Codex and Claude to inspect and send authorized handoffs to Antigravity Desktop (through its app-launched native sidecar) or to bridge-owned headless Antigravity CLI streaming sessions in the same project. `agent-bridge` runs inside Antigravity Desktop to discover, create, message, and read Codex Desktop tasks and connected Claude Desktop Code sessions in the same project.
+
+| Server | Tool | What it does | Hints |
+|---|---|---|---|
+| `antigravity-bridge` | `antigravity_bridge_status` | Checks sidecar connectivity and supported routes (`includeSummary: true` adds project conversation counts or a structured summary diagnostic). | read-only |
+| `antigravity-bridge` | `list_antigravity_conversations` | Lists Desktop conversations and owned CLI sessions in the sender's project (`surface`, `searchTerm`, `idleOnly`, `limit`). | read-only |
+| `antigravity-bridge` | `read_antigravity_conversation` | Reads status and bounded recent public messages of an exact Desktop conversation or owned CLI session. | read-only |
+| `antigravity-bridge` | `send_to_antigravity_conversation` | Sends one authorized handoff to an existing Desktop conversation or owned CLI session (`conversationId` may be omitted only when one idle target matches; supports `waitSec`). | destructive |
+| `antigravity-bridge` | `start_antigravity_cli_session` | Starts a bridge-owned headless CLI streaming session and sends the initial prompt (`waitSec` optional). | destructive |
+| `antigravity-bridge` | `read_antigravity_delivery` | Reads an owned delivery receipt and observes correlated native Desktop replies (`waitSec` optional). | read-only |
+| `antigravity-bridge` | `list_antigravity_deliveries` | Lists recent owned inbound delivery receipts across Desktop and CLI (`surface`, `status`, `limit`). | read-only |
+| `antigravity-bridge` | `close_antigravity_cli_session` | Closes an idle CLI session owned by the caller. | destructive |
+| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
+| `agent-bridge` | `list_agent_tasks` | Lists Codex Desktop tasks and Claude Desktop sessions in the caller's project (`target`, `searchTerm`, `status`, `limit`). | read-only |
+| `agent-bridge` | `create_agent_task` | Creates a new Codex Desktop or Claude Desktop task in the caller's project and sends the initial prompt (`waitSec` optional). | destructive |
+| `agent-bridge` | `send_to_agent_task` | Sends an authorized handoff to an existing Codex task or connected Claude Desktop session (`conversationId` may be omitted only when a single `ready: true` task matches; supports `waitSec`). | destructive |
+| `agent-bridge` | `read_agent_delivery` | Reads an owned outbound delivery receipt and correlated Codex rollout or Claude transcript reply (`waitSec` optional). | read-only |
+| `agent-bridge` | `list_agent_deliveries` | Lists recent owned outbound delivery receipts in the caller's project (`target`, `status`, `limit`). | read-only |
+| `agent-bridge` | `read_agent_task` | Reads an exact Codex task or Claude session state and bounded recent messages or turn output. | read-only |
+
+### Listing result shape and partial availability
+
+`list_antigravity_conversations`, `list_antigravity_deliveries`, and `list_agent_tasks` share one result contract so an empty project is never confused with an unreachable sidecar or unavailable provider:
+
+- **All requested sources succeeded:** returns a JSON array of matching rows (`[]` means every requested source was checked and had no matching entries).
+- **Some sources succeeded and at least one failed** (for example `surface: "all"` when the Desktop sidecar is unreachable, or `target: "all"` when one provider is signed out or has no matching saved local Codex project): returns `{ "partial": true, "items": [...], "unavailable": [{ "source": "desktop" | "cli" | "codex" | "claude", "code": "...", "reason": "..." }] }`.
+- **Every requested source failed:** returns a tool error (`isError: true`) with structured bridge diagnostics naming every failed source.
+
+### Readiness, activity state, and sidecar parent checks
+
+For outbound targets, `row.state` is `"idle"`, `"running"`, `"waiting"`, `"unknown"`, or `"dormant"`. A Claude session whose activity is missing or unrecognized reports `state: "unknown"` and `ready: false`. Only confirmed `"idle"` tasks with compatible permissions set `ready: true`, match `status: "ready"`, count toward `readiness.<provider>.ready`, or qualify for automatic destination selection when `conversationId` is omitted. `status: "idle"` matches `row.state === "idle"`, and `status: "busy"` matches `row.state === "running"` or `"waiting"`.
+
+The app-launched Antigravity sidecar checks its parent `language_server` process identity before handling requests and on a 5-second timer. A confirmed parent exit or PID reuse closes the sidecar with exit status `0`. A transient process-inspection timeout or helper error refuses the active request with `deliveryState: "not_sent"`, keeps the sidecar listening, and resets the failure count on the next verified check; reaching six consecutive inspection failures exits with status `1` so `restart_policy: "on-failure"` restarts the sidecar.
+
 ## macOS notes
 
 ### Watch a thread in the Codex desktop app

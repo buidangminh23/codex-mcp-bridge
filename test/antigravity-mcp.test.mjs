@@ -556,3 +556,53 @@ test("list_antigravity_deliveries returns only owned receipts across CLI and Des
   assert.equal(listed[1].replyPreview, "cli answer");
   assert.doesNotMatch(JSON.stringify(listed), /SECRET_FOREIGN/);
 });
+
+test("D2: an unreachable sidecar reports partial unavailability across listing tools and summary status instead of an empty list", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarAvailable: false });
+  const cliReqId = crypto.randomUUID();
+  const convId = crypto.randomUUID();
+  const cliDir = path.join(f.bridgeDirectory, "cli-deliveries");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.writeFileSync(path.join(cliDir, `${cliReqId}.json`), JSON.stringify({ requestId: cliReqId, status: "completed", surface: "cli", conversationId: convId, cwd: f.cwd, sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint }, createdAt: "2026-12-24T09:00:00Z", result: { response: "cli preserved" } }));
+
+  const convResponse = await f.call("list_antigravity_conversations", {}, f.metadata);
+  assert.equal(convResponse.isError, undefined);
+  const convPayload = payload(convResponse);
+  assert.equal(convPayload.partial, true);
+  assert.deepEqual(convPayload.items, []);
+  assert.equal(convPayload.unavailable.length, 1);
+  assert.equal(convPayload.unavailable[0].source, "desktop");
+  assert.equal(convPayload.unavailable[0].code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+  assert.match(convPayload.unavailable[0].reason, /could not be reached/i);
+
+  const delivResponse = await f.call("list_antigravity_deliveries", {}, f.metadata);
+  assert.equal(delivResponse.isError, undefined);
+  const delivPayload = payload(delivResponse);
+  assert.equal(delivPayload.partial, true);
+  assert.equal(delivPayload.items.length, 1);
+  assert.equal(delivPayload.items[0].requestId, cliReqId);
+  assert.equal(delivPayload.unavailable.length, 1);
+  assert.equal(delivPayload.unavailable[0].source, "desktop");
+  assert.equal(delivPayload.unavailable[0].code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+
+  const desktopOnly = await f.call("list_antigravity_conversations", { surface: "desktop" }, f.metadata);
+  assert.equal(desktopOnly.isError, true);
+  assert.equal(desktopOnly.structuredContent.diagnostic.code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+
+  const statusWithSummary = payload(await f.call("antigravity_bridge_status", { includeSummary: true }, f.metadata));
+  assert.equal(statusWithSummary.projectSummary.available, false);
+  assert.equal(statusWithSummary.projectSummary.desktop.available, false);
+  assert.equal(statusWithSummary.projectSummary.desktop.code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+
+  const autoDesktopSend = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Must fail closed on receipt check", surface: "desktop" }, f.metadata);
+  assert.equal(autoDesktopSend.isError, true);
+  assert.equal(autoDesktopSend.structuredContent.diagnostic.code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+  assert.equal(autoDesktopSend.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  fs.rmSync(cliDir, { recursive: true, force: true });
+  fs.writeFileSync(cliDir, "corrupted-cli-deliveries-file");
+  const bothDown = await f.call("list_antigravity_deliveries", {}, f.metadata);
+  assert.equal(bothDown.isError, true);
+  assert.match(bothDown.content[0].text, /desktop/i);
+  assert.match(bothDown.content[0].text, /cli/i);
+});

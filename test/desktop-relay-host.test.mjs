@@ -203,7 +203,7 @@ it("serves only the Codex window that uses its own home", (t) => {
   const home = (name) => path.join(user, name);
   const server = (pid, directory) => ({ pid, args: `"C:\\app\\resources\\codex.exe" app-server --plugin-mcp-launch-cwd tools repl "${directory}"` });
   const windows = [server(20, home(".codex-acc2")), server(10, home(".codex")), server(30, home(".codex-acc3"))];
-  assert.deepEqual(desktopAppServerCandidates(windows, env), [10]);
+  assert.deepEqual(desktopAppServerCandidates(windows, { ...env, CODEX_HOME: home(".codex") }), [10]);
   assert.deepEqual(desktopAppServerCandidates(windows, { ...env, CODEX_HOME: home(".codex-acc2") }), [20]);
   assert.deepEqual(desktopAppServerCandidates([{ pid: 5, args: "C:\\app\\codex.exe app-server" }], env), [5]);
   assert.deepEqual(desktopAppServerCandidates([{ pid: 5, args: "C:\\app\\codex.exe app-server" }], { ...env, CODEX_HOME: home(".codex-acc2") }), []);

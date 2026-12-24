@@ -9,10 +9,16 @@ import path from "node:path";
 
 async function startDesktopRelay({ env, statusFile }) {
   try {
-    const { startDesktopRelayHost } = await import("./desktop-relay-host.mjs");
-    return startDesktopRelayHost({ env,
-      log: message => process.stderr.write(`[desktop-relay-host] ${message}\n`),
-      onState: status => { try { writeRelayJson(statusFile, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } });
+    const { desktopRelayEnvironments, startDesktopRelayHost } = await import("./desktop-relay-host.mjs");
+    const { codexAccountName } = await import("./native-relay.mjs");
+    const hosts = desktopRelayEnvironments(env).map((hostEnv, index) => {
+      const account = index ? codexAccountName(hostEnv) : null;
+      const file = account ? statusFile.replace(/\.json$/, `-${account}.json`) : statusFile;
+      return startDesktopRelayHost({ env: hostEnv,
+        log: message => process.stderr.write(`[desktop-relay-host${account ? ` ${account}` : ""}] ${message}\n`),
+        onState: status => { try { writeRelayJson(file, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } });
+    });
+    return { async stop() { await Promise.all(hosts.map(host => host.stop())); } };
   } catch (error) {
     process.stderr.write(`[desktop-relay-host] unavailable: ${error.message}\n`);
     return null;

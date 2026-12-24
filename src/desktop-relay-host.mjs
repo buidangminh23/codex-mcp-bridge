@@ -4,9 +4,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { CLIENT_CLOSE_DRAIN_MS } from "./reload-control.mjs";
-import { NativeToolsClient, readRelayConfig, relayConfigPath, resolveNativeToolsPipePath } from "./native-relay.mjs";
+import { NativeToolsClient, codexAccountName, codexHome, readRelayConfig, relayConfigPath, resolveNativeToolsPipePath } from "./native-relay.mjs";
 import { createNativeRelayLifecycle, createRelayServers } from "./native-relay-companion.mjs";
 import { nativeProcesses } from "./native-helper.mjs";
+import { homeDir } from "./platform.mjs";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_POLL_MS = 15000;
@@ -16,6 +17,7 @@ const NATIVE_PIPE_PREFIX = "\\\\.\\pipe\\";
 const NATIVE_PIPE_NAME = /^codex-(?:app-tools|browser-use)-[a-z0-9-]+$/i;
 const LISTENING_APP_SERVER = /\s--listen(?:\s|=)/;
 const APP_SERVER_ARGUMENT = /\sapp-server(?:\s|$)/;
+const CODEX_HOME_ARGUMENT = /"([^"]*[\\/]\.codex(?:-[a-z0-9]{1,32})?)"|(?:^|\s)([^\s"]*[\\/]\.codex(?:-[a-z0-9]{1,32})?)(?=\s|$)/gi;
 const WINDOWS_CODEX = /^"?[^"]*[\\/]codex\.exe"?\s/i;
 
 function hardenedProfileConfigured(env) {
@@ -32,10 +34,24 @@ export function relayHostEnabled(env = process.env, platform = process.platform)
   return config?.desktopTasks === true && typeof config.relayThreadId === "string" && Boolean(config.relayThreadId.trim()) && !hardenedProfileConfigured(env);
 }
 
-export function desktopAppServerCandidates(processes) {
+function belongsToHome(args, env) {
+  const homes = [...args.matchAll(CODEX_HOME_ARGUMENT)].map((match) => path.win32.normalize(match[1] ?? match[2]).toLowerCase());
+  return homes.length ? homes.includes(path.win32.normalize(codexHome(env)).toLowerCase()) : codexAccountName(env) === null;
+}
+
+export function desktopRelayEnvironments(env = process.env) {
+  if (codexAccountName(env) !== null) return [env];
+  let names;
+  try { names = fs.readdirSync(homeDir(env)); }
+  catch { return [env]; }
+  return [env, ...names.map((name) => ({ ...env, CODEX_HOME: path.join(homeDir(env), name) }))
+    .filter((candidate) => codexAccountName(candidate) !== null && relayHostEnabled(candidate))];
+}
+
+export function desktopAppServerCandidates(processes, env = process.env) {
   return processes
     .filter(({ pid, args }) => Number.isSafeInteger(pid) && pid > 0 && typeof args === "string"
-      && WINDOWS_CODEX.test(args) && APP_SERVER_ARGUMENT.test(args) && !LISTENING_APP_SERVER.test(args))
+      && WINDOWS_CODEX.test(args) && APP_SERVER_ARGUMENT.test(args) && !LISTENING_APP_SERVER.test(args) && belongsToHome(args, env))
     .map(({ pid }) => pid);
 }
 
@@ -52,7 +68,7 @@ async function listWindowsCodexProcesses() {
 export async function discoverDesktopToolsPipe({ env = process.env } = {}) {
   const pipes = fs.readdirSync(NATIVE_PIPE_PREFIX);
   if (!pipes.some((name) => NATIVE_PIPE_NAME.test(name))) return null;
-  for (const pid of desktopAppServerCandidates(await listWindowsCodexProcesses())) {
+  for (const pid of desktopAppServerCandidates(await listWindowsCodexProcesses(), env)) {
     const pipe = await resolveNativeToolsPipePath({
       env: { ...env, CODEX_APP_TOOLS_PIPE_PATH: undefined }, parentPid: pid, platform: "win32", readParentCommandLine: async () => null,
     });

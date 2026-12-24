@@ -2,6 +2,26 @@
 
 [Quick start](README.md)
 
+### Split work across agents
+
+`plan_work` is available in Claude, Codex and Antigravity. The calling agent splits the job into tasks and the tool decides who does each one. It is read-only: the agent then sends the work with the usual tools, so every send keeps its own project, account and permission checks.
+
+Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `review`, `tests`, `docs`, `research`, `visual`) and a `difficulty`:
+
+| Difficulty | Claude | Codex | Antigravity (Gemini) |
+|---|---|---|---|
+| `critical` | `fable`, or `opus` when the account has no Fable quota | strongest current model, `xhigh` | first family the app lists, highest effort |
+| `complex` | `opus` | strongest current model, `high` | first family, `high` |
+| `routine` | `sonnet` | everyday model, `medium` | first family, `medium` |
+| `mechanical` | `haiku` | light model, `low` | first family, `low` |
+
+Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped.
+
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Without Quota Control, tasks are assigned by fit alone.
+- **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
+- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account is out of quota until `resetsAt`.
+- **`modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation.
+
 ### Cross-machine AI sessions
 
 From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session.

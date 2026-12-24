@@ -149,7 +149,12 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
   const deadline = Date.now() + timeout;
   while (!settledDelivery(current, surface) && Date.now() < deadline && !extra?.signal?.aborted) {
     const stepMs = current?.status === "pending" ? 25 : 400;
-    await delay(Math.min(stepMs, Math.max(10, deadline - Date.now())), undefined, { signal: extra?.signal });
+    try {
+      await delay(Math.min(stepMs, Math.max(10, deadline - Date.now())), undefined, { signal: extra?.signal });
+    } catch (error) {
+      if (extra?.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") break;
+      throw error;
+    }
     const latestIdentity = await sender(extra);
     if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
     current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
@@ -334,10 +339,24 @@ register("read_antigravity_conversation", "Read an Antigravity Desktop conversat
   return { ...state, surface: "cli", ...(includeMessages ? { messages: entry.session.readTranscript(limit).messages } : {}) };
 });
 
+async function existingInboundConversationId(surface, requestId, identity) {
+  let existing = null;
+  if (surface === "cli") existing = deliveries.read(requestId);
+  else {
+    try { existing = await callAntigravityDesktop({ operation: "receipt", requestId }); }
+    catch { return null; }
+  }
+  if (!existing) return null;
+  owns(existing, identity);
+  return typeof existing.conversationId === "string" ? existing.conversationId : null;
+}
+
 register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...schema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const cwd = sameCwd(identity.cwd, args.cwd);
-  const conversationId = args.conversationId ?? await resolveConversationId(args.surface, cwd, identity);
+  const conversationId = args.conversationId
+    ?? await existingInboundConversationId(args.surface, args.requestId, identity)
+    ?? await resolveConversationId(args.surface, cwd, identity);
   const prompt = handoff(args.prompt, identity);
   if (args.surface === "desktop" && (prompt.length > 30000 || prompt.includes("\0"))) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Desktop handoff must fit within 30000 characters and contain no NUL");
   if (args.surface === "desktop") {

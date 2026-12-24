@@ -115,8 +115,9 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         if (failure) return withBridgeDiagnostic({ ...result(value), isError: true }, failure, { ...options, readOnly: false, msgId: value.result?.msgId });
         if (CLAUDE_TERMINAL_FAILURES.has(value?.status) || value?.nativeReceipt?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR") {
           const reason = value.reason ?? value.nativeReceipt?.reason ?? `Recipient delivery ended with status ${value.status}`;
-          const code = value.nativeReceipt?.reasonCode ?? `CLAUDE_${String(value.status).toUpperCase()}`;
-          return withBridgeDiagnostic({ ...result(value), isError: true }, Object.assign(new Error(reason), { code, deliveryState: value.status === "failed" ? "not_sent" : "unknown" }), { ...options, readOnly: false, msgId: value.result?.msgId });
+          const code = value.diagnostic?.code ?? value.nativeReceipt?.reasonCode ?? `CLAUDE_${String(value.status).toUpperCase()}`;
+          const deliveryState = value.diagnostic?.deliveryState ?? (value.nativeReceipt?.status === "send_failed" ? "not_sent" : "unknown");
+          return withBridgeDiagnostic({ ...result(value), isError: true }, value.diagnostic ? { diagnostic: value.diagnostic } : Object.assign(new Error(reason), { code, deliveryState }), { ...options, readOnly: false, msgId: value.result?.msgId });
         }
         if (value?.diagnostic && (value.nativeReceipt === null || value.sender?.status !== "verified")) return withBridgeDiagnostic({ ...result(value), isError: true }, { diagnostic: value.diagnostic }, options);
         return result(value);
@@ -169,10 +170,15 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         }
         if (CLAUDE_TERMINAL_FAILURES.has(nativeReceipt?.status) || nativeReceipt?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR") {
           const mappedStatus = nativeReceipt.status === "send_failed" ? "failed" : CLAUDE_TERMINAL_FAILURES.has(nativeReceipt.status) ? nativeReceipt.status : "failed";
+          const code = nativeReceipt.reasonCode ?? `CLAUDE_${String(nativeReceipt.status).toUpperCase()}`;
+          const reason = nativeReceipt.reason ?? `Claude delivery ended with status ${mappedStatus}`;
+          const deliveryState = nativeReceipt.status === "send_failed" ? "not_sent" : "unknown";
+          const diagnostic = bridgeDiagnostic(Object.assign(new Error(reason), { code, deliveryState }), { component: "agent-bridge", operation: record.operation ?? "send_to_agent_task", requestId, conversationId: record.conversationId, msgId: record.result.msgId });
           const updated = await deliveries.refresh(requestId, () => ({
             ...record,
             status: mappedStatus,
-            ...(nativeReceipt.reason ? { reason: nativeReceipt.reason } : {}),
+            reason: diagnostic.reason,
+            diagnostic,
             result: { ...record.result, status: mappedStatus, completed: false, ...(nativeReceipt.reasonCode ? { reasonCode: nativeReceipt.reasonCode } : {}) },
           }));
           return { ...updated, nativeReceipt };
@@ -196,10 +202,14 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         }));
       }
       if (observed?.status === "failed") {
+        const code = observed.replyObservation?.code ?? "CODEX_TURN_FAILED";
+        const reason = observed.reason ?? "The Codex turn did not complete successfully";
+        const diagnostic = bridgeDiagnostic(Object.assign(new Error(reason), { code, deliveryState: "unknown" }), { component: "agent-bridge", operation: record.operation ?? "send_to_agent_task", requestId, conversationId: record.conversationId });
         return deliveries.refresh(requestId, () => ({
           ...record,
           status: "failed",
-          reason: observed.reason,
+          reason: diagnostic.reason,
+          diagnostic,
           result: { ...record.result, ...observed, completed: false },
         }));
       }
@@ -233,7 +243,12 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     }
     while (!settledOutbound(current) && Date.now() < deadline && !extra?.signal?.aborted) {
       const stepMs = current?.status === "pending" ? 25 : 400;
-      await delay(Math.min(stepMs, Math.max(10, deadline - Date.now())), undefined, { signal: extra?.signal });
+      try {
+        await delay(Math.min(stepMs, Math.max(10, deadline - Date.now())), undefined, { signal: extra?.signal });
+      } catch (error) {
+        if (extra?.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") break;
+        throw error;
+      }
       const latest = await sender(extra);
       if (JSON.stringify(latest) !== JSON.stringify(identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Antigravity sender identity or permissions changed while waiting");
       current = await readOnce(requestId, latest, extra);
@@ -302,7 +317,17 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
     const target = args.target ?? "codex";
     const prompt = `[From Antigravity Desktop · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
-    const dispatched = await deliveries.dispatch({ requestId: args.requestId, target, ...(args.name ? { name: args.name } : {}), cwd, surface: target, sender: { provider: identity.provider, id: identity.id }, prompt, operation: "create_agent_task" }, async () => {
+    const dispatched = await deliveries.dispatch({
+      requestId: args.requestId,
+      target,
+      ...(args.name !== undefined ? { name: args.name } : {}),
+      ...(args.prepareProject !== undefined ? { prepareProject: args.prepareProject } : {}),
+      cwd,
+      surface: target,
+      sender: { provider: identity.provider, id: identity.id },
+      prompt,
+      operation: "create_agent_task",
+    }, async () => {
       await recheck(identity, extra)();
       const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend: recheck(identity, extra) });
       return { ...created, completed: false };
@@ -314,10 +339,32 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const identity = await sender(extra);
     const cwd = scope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
-    const resolved = args.conversationId ? { conversationId: args.conversationId, taskId: args.taskId } : await resolveAutoDestination(args.target, cwd, identity, extra);
+    let resolved;
+    if (args.conversationId) {
+      resolved = { conversationId: args.conversationId, taskId: args.taskId };
+    } else {
+      const existing = deliveries.read(args.requestId);
+      if (existing) {
+        if (existing.sender?.provider !== "antigravity" || existing.sender.id !== identity.id) {
+          throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
+        }
+        scope(cwd, existing.cwd);
+        resolved = { conversationId: existing.conversationId, taskId: args.taskId ?? existing.taskId };
+      } else {
+        resolved = await resolveAutoDestination(args.target, cwd, identity, extra);
+      }
+    }
     const prompt = `[From Antigravity Desktop · ${path.basename(cwd)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
-    const { waitSec: _waitSec, ...dispatchArgs } = args;
-    const dispatched = await deliveries.dispatch({ ...dispatchArgs, conversationId: resolved.conversationId, ...(resolved.taskId ? { taskId: resolved.taskId } : {}), cwd, surface: args.target, sender: { provider: identity.provider, id: identity.id }, prompt }, async () => {
+    const dispatched = await deliveries.dispatch({
+      requestId: args.requestId,
+      target: args.target,
+      conversationId: resolved.conversationId,
+      ...(resolved.taskId !== undefined ? { taskId: resolved.taskId } : {}),
+      cwd,
+      surface: args.target,
+      sender: { provider: identity.provider, id: identity.id },
+      prompt,
+    }, async () => {
       await recheck(identity, extra)();
       const sent = await targets.send({ target: args.target, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend: recheck(identity, extra) });
       return { ...sent, completed: false };

@@ -392,4 +392,8 @@ test("readAntigravityTranscript extracts public user, handoff, and assistant mes
     ["assistant", "public assistant answer"],
   ]);
   assert.doesNotMatch(JSON.stringify(transcript), /PRIVATE_|hidden system notice|intermediate tool text/);
+  f.insert(nativeStep({ index: 5, response: "X".repeat(40000) }));
+  const capped = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
+  assert.match(capped.messages.at(-1).content, /\[Message truncated\]$/);
+  assert.ok(Buffer.byteLength(capped.messages.at(-1).content, "utf8") < 34000);
 });

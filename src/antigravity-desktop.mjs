@@ -185,11 +185,28 @@ async function readNativeSteps({ home, conversationId, boundaryOnly = false, aft
   } finally { db.close(); }
 }
 
+function capTranscriptText(text, maxBytes = 32768) {
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let end = Math.min(text.length, maxBytes);
+  while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > maxBytes) end = Math.floor(end * 0.9);
+  return `${text.slice(0, end)}\n[Message truncated]`;
+}
+
 export async function readAntigravityTranscript({ home = os.homedir(), conversationId, limit = 10 } = {}) {
   const count = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 50) : 10;
   try {
     const snapshot = await readNativeSteps({ home, conversationId, transcriptLimit: count });
-    return { available: true, trajectoryId: snapshot.trajectoryId, lastStepIndex: snapshot.lastStepIndex, messages: snapshot.messages ?? [] };
+    const bounded = [];
+    let totalBytes = 0;
+    const raw = snapshot.messages ?? [];
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const entry = { ...raw[i], content: capTranscriptText(raw[i].content) };
+      const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+      if (totalBytes + bytes > 1024 * 1024 && bounded.length > 0) break;
+      totalBytes += bytes;
+      bounded.unshift(entry);
+    }
+    return { available: true, trajectoryId: snapshot.trajectoryId, lastStepIndex: snapshot.lastStepIndex, messages: bounded };
   } catch (error) {
     return { available: false, code: error.code ?? "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE", messages: [] };
   }

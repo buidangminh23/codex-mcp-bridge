@@ -154,6 +154,7 @@ export class AntigravityDeliveries {
       record.diagnostic = diagnose(error);
       record.status = record.diagnostic.deliveryState === "not_sent" ? "failed" : "unknown";
       record.reason = record.diagnostic.reason;
+      if (typeof error.conversationId === "string" && UUID.test(error.conversationId)) record.conversationId ??= error.conversationId;
       if (typeof error.msgId === "string" && UUID.test(error.msgId)) record.result = { msgId: error.msgId, completed: false };
       if (error.accountContext) record.result = { ...record.result, accountContext: error.accountContext };
     }).finally(() => {

@@ -452,7 +452,7 @@ test("retrying a CLI send after its session ended returns the saved receipt", { 
 test("list filtering, conversation reading, auto-selection and waitSec work cleanly", { timeout: 20000 }, async (t) => {
   const convA = crypto.randomUUID();
   const convB = crypto.randomUUID();
-  let receiptsRead = 0;
+  const sentReceipts = new Map();
   let listRows = [];
   const f = await fixture(t, {
     caller: "codex",
@@ -464,22 +464,21 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
         return { result: { conversationId: request.conversationId, cwd: f.cwd, projectId: "p1", surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", lastStepIndex: 4, messages: [{ index: 1, role: "user", content: "hi" }, { index: 2, role: "assistant", content: "hello" }] } };
       }
       if (request.operation === "send") {
-        return { result: { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } } };
+        const prev = sentReceipts.get(request.requestId);
+        if (prev) return { result: prev.record };
+        const record = { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
+        sentReceipts.set(request.requestId, { reads: 0, record });
+        return { result: record };
       }
       if (request.operation === "receipt") {
-        receiptsRead++;
-        const done = receiptsRead >= 2;
+        const entry = sentReceipts.get(request.requestId);
+        if (!entry) return { result: null };
+        entry.reads++;
+        const done = entry.reads >= 2;
         return {
           result: {
-            requestId: request.requestId,
-            digest: "a".repeat(64),
+            ...entry.record,
             status: done ? "reply_received" : "accepted",
-            surface: "desktop",
-            conversationId: convA,
-            cwd: f.cwd,
-            sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint },
-            createdAt: new Date().toISOString(),
-            finishedAt: new Date().toISOString(),
             result: done ? { status: "reply_received", completed: true, response: "final answer", reply: "final answer" } : { status: "accepted", completed: false },
           },
         };
@@ -512,6 +511,13 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   assert.equal(waited.conversationId, convA);
   assert.equal(waited.status, "reply_received");
   assert.equal(waited.result.reply, "final answer");
+
+  const retryReqId = crypto.randomUUID();
+  await f.call("send_to_antigravity_conversation", { requestId: retryReqId, cwd: f.cwd, prompt: "Idempotent auto", surface: "desktop" }, f.metadata);
+  listRows[0].status = "CASCADE_RUN_STATUS_RUNNING";
+  const retriedBusy = payload(await f.call("send_to_antigravity_conversation", { requestId: retryReqId, cwd: f.cwd, prompt: "Idempotent auto", surface: "desktop" }, f.metadata));
+  assert.equal(retriedBusy.conversationId, convA);
+  listRows[0].status = "CASCADE_RUN_STATUS_IDLE";
 
   listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
   const ambiguous = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Ambiguous", surface: "desktop" }, f.metadata);

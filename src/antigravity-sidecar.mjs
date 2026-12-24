@@ -125,6 +125,9 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
           }
           return true;
         },
+      }).map(({ nativeObservation: _obs, replyObservation: _replyObs, result, ...summary }) => {
+        const preview = typeof result?.reply === "string" ? result.reply.slice(0, 256) : typeof result?.response === "string" ? result.response.slice(0, 256) : undefined;
+        return { ...summary, ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}) };
       });
     }
     if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")

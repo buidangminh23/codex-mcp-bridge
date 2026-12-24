@@ -585,6 +585,11 @@ test("durable Codex observations and Claude transcript recovery survive full pro
   assert.equal(claudeRecovered.reply, "recovered after crash");
   assert.equal(claudeRecovered.source, "transcript-recovery");
 
+  await assert.rejects(
+    restarted.read({ target: "claude", msgId, sessionId: crypto.randomUUID(), cwd, sender }),
+    { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" },
+  );
+
   const dormantHistory = await restarted.read({ target: "claude", sessionId: claudeSessionId, taskId: claudeTaskId, includeTranscript: true, cwd, sender });
   assert.equal(dormantHistory.status, "dormant");
   assert.equal(dormantHistory.messages[0].text, "previous dormant answer");

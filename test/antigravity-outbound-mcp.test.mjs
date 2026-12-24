@@ -340,3 +340,77 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
   assert.equal(createdClaude.status, "reply_received");
   assert.equal(createdClaude.reply, "claude waited reply");
 });
+
+test("auto-routed send retries remain idempotent after recipient turns busy and terminal API errors preserve exact diagnostic codes", async (t) => {
+  const f = await fixture(t);
+  const codexId = crypto.randomUUID();
+  const claudeId = crypto.randomUUID();
+  const apiErrMsgId = crypto.randomUUID();
+  let codexReady = true;
+  let sends = 0;
+  const customTargets = {
+    list: async () => [
+      { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex Single", ready: codexReady, compatible: true },
+      { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_err", cwd: f.directory, title: "Claude Err", status: "ready", ready: true, compatible: true },
+    ],
+    send: async (req) => {
+      sends++;
+      if (req.target === "codex") {
+        codexReady = false;
+        return { status: "accepted", threadId: req.threadId, conversationId: req.threadId, codexTracked: false };
+      }
+      return { status: "sent_unconfirmed", sessionId: req.sessionId, conversationId: req.sessionId, msgId: apiErrMsgId };
+    },
+    read: async (req) => {
+      if (req.target === "claude" && req.msgId === apiErrMsgId) {
+        return { msgId: apiErrMsgId, status: "sent_unconfirmed", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", reason: "You've hit your 5-hour limit" };
+      }
+      return { status: "idle" };
+    },
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const c = new Client({ name: "t3", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b.server.connect(tA);
+  await c.connect(tB);
+  t.after(async () => { await c.close(); await b.close(); });
+  const call = async (name, args = {}) => {
+    const res = await c.callTool({ name, arguments: args });
+    return { ...JSON.parse(res.content[0].text), isError: res.isError, structuredContent: res.structuredContent };
+  };
+
+  const autoReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once", waitSec: 1 });
+  assert.equal(codexReady, false);
+  assert.equal(sends, 1);
+
+  const retryWithoutId = await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithoutId.isError, undefined);
+  assert.equal(retryWithoutId.status, "accepted");
+  assert.equal(retryWithoutId.conversationId, codexId);
+
+  const retryWithId = await call("send_to_agent_task", { target: "codex", conversationId: codexId, requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithId.isError, undefined);
+  assert.equal(retryWithId.status, "accepted");
+  assert.equal(sends, 1);
+
+  const errReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  await new Promise(setImmediate);
+  const firstErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(firstErrRead.isError, true);
+  assert.equal(firstErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(firstErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(firstErrRead.structuredContent.diagnostic.retrySafe, false);
+
+  const secondErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(secondErrRead.isError, true);
+  assert.equal(secondErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(secondErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+});

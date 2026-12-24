@@ -124,14 +124,33 @@ export function createAntigravityOutboundTargets(options = {}) {
     if (cached) return cached;
     if (!observationDirectory || !UUID.test(requestId)) return null;
     const file = path.join(observationDirectory, `${requestId}.json`);
+    let descriptor;
+    try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
+    catch { return null; }
     try {
       const stat = fs.lstatSync(file, { bigint: true });
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > 2n * 1024n * 1024n) return null;
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (!parsed || typeof parsed !== "object" || !parsed.sender || !parsed.accountContext) return null;
-      codexReceipts.set(requestId, parsed);
-      return parsed;
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) return null;
+      const buffer = Buffer.alloc(Number(opened.size) + 1);
+      let bytes = 0;
+      while (bytes < buffer.length) {
+        const count = fs.readSync(descriptor, buffer, bytes, buffer.length - bytes, bytes);
+        if (!count) break;
+        bytes += count;
+      }
+      const after = fs.fstatSync(descriptor, { bigint: true });
+      if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) return null;
+      const parsed = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || typeof parsed.cwd !== "string" || !path.isAbsolute(parsed.cwd)
+          || !parsed.accountContext || typeof parsed.accountContext.codex !== "string" || !parsed.accountContext.codex) return null;
+      const identity = senderIdentity(parsed.sender);
+      if (!sameDirectory(parsed.cwd, identity.cwd)) return null;
+      const normalized = { ...parsed, sender: identity };
+      codexReceipts.set(requestId, normalized);
+      return normalized;
     } catch { return null; }
+    finally { fs.closeSync(descriptor); }
   }
   let peer;
   let peerCwd;
@@ -441,7 +460,10 @@ export function createAntigravityOutboundTargets(options = {}) {
         if (msgId) error.msgId = msgId;
         if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
         else if (!error.deliveryState) error.deliveryState = "not_sent";
-        if (error.deliveryState === "unknown") error.accountContext = context.accountContext;
+        if (error.deliveryState === "unknown") {
+          error.conversationId = recipient.sessionId;
+          error.accountContext = context.accountContext;
+        }
         throw error;
       }
     }
@@ -509,6 +531,13 @@ export function createAntigravityOutboundTargets(options = {}) {
     }
     if (executorThreadId && turnId) {
       persistCodexReceipt(requestId, { operation: "create_thread", threadId, turnId, expectedCwd: context.cwd, executorThreadId, prompt: text, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+    }
+    try { await context.check(); }
+    catch (error) {
+      error.deliveryState = "unknown";
+      error.conversationId = threadId;
+      error.accountContext = context.accountContext;
+      throw error;
     }
     return { target: "codex", threadId, conversationId: threadId, turnId, cwd: context.cwd, title, status: "accepted", completed: false, newTask: true, codexTracked: Boolean(executorThreadId && turnId), accountContext: context.accountContext };
   }
@@ -578,16 +607,34 @@ export function createAntigravityOutboundTargets(options = {}) {
     const receipt = receipts.get(msgId);
     if (!receipt) {
       if (UUID.test(sessionId ?? "")) {
-        const seen = readClaudeOutcome(sessionId, context.cwd, msgId, { reportMissing: true });
-        await context.check();
-        if (seen?.status === "reply_received" && seen.reply?.inReplyTo === msgId && typeof seen.reply.text === "string") {
-          return { msgId, status: "reply_received", reply: seen.reply.text, source: "transcript-recovery", sessionId, cwd: context.cwd };
-        }
-        if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === msgId) {
-          return { msgId, status: "failed", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
-        }
-        if (seen?.status === "interrupted") {
-          return { msgId, status: "interrupted", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
+        let verifiedSession = false;
+        try {
+          const live = listSessions().find((item) => item.sessionId === sessionId && item.alive);
+          if (live) {
+            const desktop = readContext(live, context.accounts.claude);
+            claudeRecipient(context, sessionId, desktop?.taskId);
+            verifiedSession = true;
+          } else {
+            const tasks = await listTasks(context.accounts.claude);
+            const matchedTask = Array.isArray(tasks) ? tasks.find((item) => item.cliSessionId === sessionId && item.isArchived === false) : null;
+            if (matchedTask) {
+              savedClaudeTask(context, tasks, sessionId, matchedTask.taskId);
+              verifiedSession = true;
+            }
+          }
+        } catch { verifiedSession = false; }
+        if (verifiedSession) {
+          const seen = readClaudeOutcome(sessionId, context.cwd, msgId, { reportMissing: true });
+          await context.check();
+          if (seen?.status === "reply_received" && seen.reply?.inReplyTo === msgId && typeof seen.reply.text === "string") {
+            return { msgId, status: "reply_received", reply: seen.reply.text, source: "transcript-recovery", sessionId, cwd: context.cwd };
+          }
+          if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === msgId) {
+            return { msgId, status: "failed", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
+          }
+          if (seen?.status === "interrupted") {
+            return { msgId, status: "interrupted", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
+          }
         }
       }
       throw Object.assign(blocked("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });

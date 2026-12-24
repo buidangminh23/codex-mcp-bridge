@@ -7,10 +7,11 @@ import { resolveAntigravityCliBinary } from "./antigravity-cli.mjs";
 import { claudeAccounts, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { homeDir } from "./platform.mjs";
+import { readRegularConfigFile } from "./project-policy.mjs";
 
 export const QUOTA_URL = "http://127.0.0.1:6736/v1/limits";
 const MAX_QUOTA_BYTES = 1024 * 1024;
-const MAX_JSON_BYTES = 32 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
 const ANTIGRAVITY_CATALOG_MS = 60 * 60 * 1000;
 const ACCOUNT_HOME = /^\.codex(?:-[a-z0-9][a-z0-9-]{0,31})?$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -18,13 +19,15 @@ const run = promisify(execFile);
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 let antigravityCatalog = null;
 
-function readJson(file) {
-  try {
-    if (fs.statSync(file).size > MAX_JSON_BYTES) return null;
-    return JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    return null;
+function readText(file) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try { return readRegularConfigFile(file, { missing: true, maxBytes: MAX_CONFIG_BYTES }) ?? ""; } catch {}
   }
+  return "";
+}
+
+function readJson(file) {
+  try { return JSON.parse(readText(file)); } catch { return null; }
 }
 
 export async function readQuota({ request = fetch, now = Date.now() } = {}) {
@@ -92,7 +95,7 @@ export function registeredServers(config, entry, home) {
 }
 
 function codexRunsAntigravityBridge(root) {
-  try { return /^\s*args\s*=[^#\r\n]*antigravity-bridge\.mjs["']/m.test(fs.readFileSync(path.join(root, "config.toml"), "utf8")); } catch { return false; }
+  return /^\s*args\s*=[^#\r\n]*antigravity-bridge\.mjs["']/m.test(readText(path.join(root, "config.toml")));
 }
 
 function codexHomes(home, own) {

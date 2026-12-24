@@ -123,9 +123,9 @@ describe("sources", () => {
 
   it("reads percent windows, treats a passed reset as full and never fails", async () => {
     const percent = (remaining, resetsAt) => ({ unit: "percent", remaining, resetsAt });
-    const read = await readQuota({ now, request: response({ providers: { "codex@a": { displayName: "someone@example.com", resources: { weekly: percent(12.4, "2030-01-03T00:00:00Z"), session: percent(0, "2029-12-31T00:00:00Z"), credits: { unit: "usd", remaining: 0 } } } } }) });
+    const read = await readQuota({ now, request: response({ providers: { "codex@a": { displayName: "private-label", resources: { weekly: percent(12.4, "2030-01-03T00:00:00Z"), session: percent(0, "2029-12-31T00:00:00Z"), credits: { unit: "usd", remaining: 0 } } } } }) });
     assert.deepEqual(read.get("codex@a").windows, { weekly: { remaining: 12, resetsAt: "2030-01-03T00:00:00.000Z" }, session: { remaining: 100, resetsAt: null } });
-    assert.equal(JSON.stringify([...read]).includes("example.com"), false);
+    assert.equal(JSON.stringify([...read]).includes("private-label"), false);
     assert.equal(await readQuota({ request: response("not json") }), null);
     assert.equal(await readQuota({ request: async () => { throw new Error("refused"); } }), null);
   });

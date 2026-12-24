@@ -9,7 +9,7 @@ import { accountRelaySocketPath, codexAccountName, relaySocketPath } from "../sr
 import { codexMcpRegistration } from "../src/codex-mcp-registration.mjs";
 import { homeDir } from "../src/platform.mjs";
 
-const home = path.join(os.tmpdir(), "codex-accounts-home");
+const home = path.join(path.parse(process.cwd()).root, "codex-accounts-home");
 const accounts = (map) => ({ root }) => map[path.basename(root)] ?? { status: "signed_out", reason: "no login" };
 const verified = (fingerprint) => ({ status: "verified", fingerprint });
 

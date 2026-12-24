@@ -214,6 +214,30 @@ Claude detection reads its Desktop sign-in snapshot, including Windows Store ins
 
 After installing this update, reconnect both MCP clients once. Codex may defer its MCP reload until the next active turn; verify the loaded version and `runtime state: current` from that task. Subsequent account changes are detected without a source reload. Account-bound requests use protocol v2 through a separate `-accounts-v2` companion endpoint, so a previous companion holding the legacy socket does not need to be killed and cannot silently ignore the identity checks. Automatically discovered native relay endpoints are discarded after disconnect so the next request discovers the new endpoint; explicit endpoint overrides remain fixed.
 
+### Using several accounts at the same time
+
+Several Claude Desktop accounts and several Codex Desktop accounts can stay signed in on one computer. The bridge identifies each session by the account that owns it and never moves a message to another account.
+
+**Claude.** Nothing to set up. Besides the main data folder, the bridge reads sibling folders named `Claude-<name>`, for example a window started with `--user-data-dir` pointing to `Claude-Work`. A session is accepted only when exactly one signed-in account owns it. `new` and automatic selection use the main account; name the task or session to reach another one.
+
+**Codex.** Start the second Codex window with `CODEX_HOME` set to `~/.codex-<name>` and its own app data folder, sign in to the other account there, then run:
+
+```
+codex-bridge-add-account <name>
+```
+
+The name takes lowercase letters and digits. The command adds these entries and leaves the first account unchanged:
+
+| Where | Entry |
+|---|---|
+| Claude Code | `codex-bridge-<name>` |
+| Antigravity | `agent-bridge-<name>` |
+| The second Codex | `claude-bridge`, `codex-native-relay`, `antigravity-bridge` |
+
+Reopen the second Codex window once, and start a new Claude Code session. Automatic setup updates only the first account, so run the command again if the bridge moves to another folder.
+
+**Antigravity.** The app stores one sign-in per operating system user and allows one running copy, so only one Antigravity account can be active at a time. The bridge follows whichever account is signed in.
+
 ## Architecture
 
 Two MCP servers, one living inside each agent:

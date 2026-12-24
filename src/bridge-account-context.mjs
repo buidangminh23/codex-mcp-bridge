@@ -1,4 +1,4 @@
-import { readClaudeAccountContext } from "./desktop-account-context.mjs";
+import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions } from "./peer-protocol.mjs";
@@ -8,7 +8,28 @@ const unsolicitedAccountInspections = new WeakSet();
 const MAX_SESSION_CANDIDATES = 8192;
 
 export function readBridgeAccounts({ env = process.env } = {}) {
-  return { claude: readClaudeAccountContext({ env }), codex: readCodexAccountContext({ env }) };
+  return { claude: readClaudeAccountContext({ env }), codex: readCodexAccountContext({ env }), claudeProfiles: readClaudeAccountProfiles({ env }) };
+}
+
+export function claudeAccounts(accounts) {
+  return [accounts?.claude, ...(accounts?.claudeProfiles ?? [])].filter((account) => account?.status === "verified" && account.fingerprint);
+}
+
+export function selectClaudeAccount(accounts, fingerprint) {
+  if (!fingerprint || accounts?.claude?.fingerprint === fingerprint) return accounts;
+  const claude = claudeAccounts(accounts).find((account) => account.fingerprint === fingerprint);
+  return claude ? { ...accounts, claude } : accounts;
+}
+
+export function matchClaudeAccount(accounts, session, readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
+  const matches = [];
+  for (const account of claudeAccounts(accounts)) {
+    const context = readContext(session, account);
+    if (context?.status !== "matched") continue;
+    if (account === accounts.claude) return { account, context };
+    if (!matches.some((match) => match.account.fingerprint === account.fingerprint)) matches.push({ account, context });
+  }
+  return matches.length === 1 ? matches[0] : null;
 }
 
 const PROVIDERS = Object.freeze(["claude", "codex"]);
@@ -40,7 +61,7 @@ export function accountIdentity(accounts, providers = PROVIDERS) {
 export function sameAccountIdentity(expected, accounts) {
   const providers = identityProviders(expected);
   if (!providers) return false;
-  const current = accountIdentity(accounts, providers);
+  const current = accountIdentity(selectClaudeAccount(accounts, expected.claude), providers);
   return Boolean(current && providers.every((provider) => expected[provider] === current[provider]));
 }
 
@@ -83,16 +104,17 @@ export function bindUnsolicitedClaudeMessageAccount(record, {
   try {
     if (hasPendingSource(record.fromSocket)) return false;
     const accounts = readAccounts();
-    const selected = accountIdentity(accounts);
-    if (!selected) return false;
+    if (!claudeAccounts(accounts).length) return false;
     const sessions = listSessions();
     if (!Array.isArray(sessions) || sessions.length > MAX_SESSION_CANDIDATES) return false;
     const matches = sessions.filter((session) => session?.alive === true && session.socket === record.fromSocket);
     if (matches.length !== 1 || matches[0].entrypoint !== "claude-desktop") return false;
     const session = matches[0];
     assertProcess(session);
-    const context = readContext(session, accounts.claude);
-    if (context?.status !== "matched" || context.accountFingerprint !== selected.claude) return false;
+    const match = matchClaudeAccount(accounts, session, readContext);
+    if (!match) return false;
+    const selected = accountIdentity(selectClaudeAccount(accounts, match.account.fingerprint));
+    if (!selected || match.context.accountFingerprint !== selected.claude) return false;
     if (!sameAccountIdentity(selected, readAccounts())) return false;
     record.accountContext = selected;
     return true;

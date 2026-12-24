@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.11.0] - 2026-12-24
+
+### Added
+
+- **Every signed-in Claude Desktop account can use the bridge.** A second Claude window that keeps its data in its own `Claude-<name>` folder is recognised as itself. It can send to Codex and Antigravity and receive from them, and each message stays bound to the account that owns the session. Before, only the first account was accepted.
+- **A second Codex account can be registered** with `codex-bridge-add-account <name>`, for a Codex window that keeps its data in `~/.codex-<name>`. It gets its own relay and its own entries, so the two accounts never share a connection. The command refuses a folder that is signed out or signed in to the same account.
+- **Antigravity can create Codex and Claude tasks, wait for replies, read conversation history and list earlier deliveries** (#260).
+
 ## [2.10.12] - 2026-12-23
 
 ### Fixed

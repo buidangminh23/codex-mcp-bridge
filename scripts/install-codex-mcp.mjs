@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { PLATFORM_LABEL, resolveCodexBin, spawnEnv } from "../src/platform.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
-import { desktopTasksConfigured } from "../src/native-relay.mjs";
+import { codexAccountName, desktopTasksConfigured } from "../src/native-relay.mjs";
 import { applyStdioMcpRegistration, codexMcpRegistration, readCodexMcpServer } from "../src/codex-mcp-registration.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { codexAccessPaths, enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
@@ -38,7 +38,8 @@ if (remove) {
 }
 
 const existing = readCodexMcpServer(run, serverName);
-const registration = codexMcpRegistration({ name: serverName, existing, node: nodeBin, entry, entryArgs, env: process.env, desktopOnly: desktopTasksConfigured() });
+const account = codexAccountName();
+const registration = codexMcpRegistration({ name: serverName, existing, node: nodeBin, entry, entryArgs, env: process.env, account: account ? { CODEX_HOME: process.env.CODEX_HOME, CLAUDE_BRIDGE_PEER_NAME: `codex-desktop-${account}` } : {}, desktopOnly: desktopTasksConfigured() });
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...registration.environment }) });
 const defaultToolTimeoutSec = process.platform === "darwin" && registration.environment.CODEX_BRIDGE_DESKTOP_TASKS === "1" ? 360 : undefined;
 const applied = applyStdioMcpRegistration({ name: serverName, registration, existing, run, configPath: codexAccessPaths().config, defaultToolTimeoutSec });

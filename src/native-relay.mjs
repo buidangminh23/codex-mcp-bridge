@@ -71,8 +71,15 @@ export function codexHome(env = process.env) {
   return env.CODEX_HOME ?? path.join(homeDir(), ".codex");
 }
 
+export function codexAccountName(env = process.env) {
+  const home = path.resolve(codexHome(env));
+  if (path.relative(path.dirname(home), path.resolve(homeDir(env))) !== "") return null;
+  return /^\.codex-([a-z0-9]{1,32})$/i.exec(path.basename(home))?.[1].toLowerCase() ?? null;
+}
+
 export function relaySocketPath(env = process.env) {
-  return env.CODEX_NATIVE_RELAY_SOCKET ?? (IS_WINDOWS ? WINDOWS_RELAY_SOCKET : path.join(codexHome(env), RELAY_SOCKET_NAME));
+  const account = IS_WINDOWS ? codexAccountName(env) : null;
+  return env.CODEX_NATIVE_RELAY_SOCKET ?? (IS_WINDOWS ? `${WINDOWS_RELAY_SOCKET}${account ? `-account-${account}` : ""}` : path.join(codexHome(env), RELAY_SOCKET_NAME));
 }
 
 export function desktopTaskSocketPath(env = process.env) {

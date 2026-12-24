@@ -1,9 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { listAntigravityConversations } from "./antigravity-desktop.mjs";
-import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
-import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
-import { readClaudeAccountContext } from "./desktop-account-context.mjs";
+import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions } from "./peer-protocol.mjs";
 import { RELAY_UUID } from "./background-relay-config.mjs";
@@ -43,7 +41,8 @@ async function codexSnapshot() {
 function claudeSnapshot(cwd, authorize) {
   const rows = listClaudeSessions({ includeActivity: true }).filter(session => session.alive && RELAY_UUID.test(session.sessionId) && sameProject(session, cwd, authorize));
   if (!rows.length) return { rows: [] };
-  const account = readClaudeAccountContext();
+  const accounts = readBridgeAccounts();
+  const used = new Set();
   const sessions = [];
   let incomplete = rows.length > 50;
   for (const session of rows.slice(0, 50)) {
@@ -51,13 +50,15 @@ function claudeSnapshot(cwd, authorize) {
     catch { incomplete = true; continue; }
     let title = session.name;
     if (session.entrypoint === "claude-desktop") {
-      const native = readClaudeDesktopContext(session, { account });
-      if (native.status !== "matched") { incomplete = true; continue; }
-      title = native.title;
+      const match = matchClaudeAccount(accounts, session);
+      if (!match) { incomplete = true; continue; }
+      used.add(match.account.fingerprint);
+      title = match.context.title;
     }
     sessions.push({ id: session.sessionId, title, cwd: session.cwd, activity: session.activity });
   }
-  if (rows.some(session => session.entrypoint === "claude-desktop") && account.fingerprint !== readClaudeAccountContext().fingerprint) {
+  const current = new Set(claudeAccounts(readBridgeAccounts()).map(account => account.fingerprint));
+  if ([...used].some(fingerprint => !current.has(fingerprint))) {
     throw new Error("Claude Desktop account changed");
   }
   return { rows: sessions, ...(incomplete ? { note: "Một số phiên Claude chưa xác minh được trong lần kiểm tra này." } : {}) };

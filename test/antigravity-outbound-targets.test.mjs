@@ -45,14 +45,15 @@ function fixture(t) {
     env: {},
     readAccounts: () => accounts,
     assertAccounts(identity) {
+      if (state.assertAccounts) return state.assertAccounts(identity);
       assert.equal(identity.codex, accounts.codex.fingerprint);
       if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
     listSessions: () => { state.onListSessions?.(); return state.sessions; },
-    listTasks: () => state.tasks ?? [],
+    listTasks: (account) => state.listTasks?.(account) ?? state.tasks ?? [],
     openTask: async () => assert.fail("must not open an app or chat to load a relay"),
-    readContext: () => desktop,
+    readContext: (session, account) => state.readContext ? state.readContext(session, account) : desktop,
     readInbound: () => inbound,
     assertProcess(candidate) { assert.equal(candidate.processStart, "fixture-start"); },
     peerFactory(settings) { state.peerSettings = settings; return peer; },
@@ -689,4 +690,42 @@ test("persistCodexReceipt prunes expired observation files and stale temporary f
   assert.equal(fs.existsSync(oldTmp), false);
   assert.equal(fs.existsSync(recentJson), true);
   assert.equal(fs.existsSync(path.join(obsDir, `${reqId}.json`)), true);
+});
+
+test("Claude sessions of a second signed-in account are listed, read and sent to with their own account", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const other = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 902, socket: "second-socket" };
+  const contexts = new Map([
+    [f.state.sessions[0].sessionId, { account: f.accounts.claude, value: f.desktop }],
+    [other.sessionId, { account: second, value: { ...f.desktop, taskId: crypto.randomUUID(), title: "Second account", accountFingerprint: second.fingerprint } }],
+  ]);
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.sessions.push(other);
+  f.state.readContext = (session, account) => {
+    const entry = contexts.get(session.sessionId);
+    return entry.account.fingerprint === account.fingerprint ? entry.value : { status: "missing" };
+  };
+  f.state.assertAccounts = (identity) => assert.ok([f.accounts.claude.fingerprint, second.fingerprint].includes(identity.claude));
+  const rows = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.deepEqual(rows.map((row) => row.title).sort(), ["Fixture Claude", "Second account"]);
+  const { taskId } = contexts.get(other.sessionId).value;
+  const sent = await f.backend.send({ target: "claude", sessionId: other.sessionId, taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender });
+  assert.deepEqual(sent.accountContext, { claude: second.fingerprint, codex: f.accounts.codex.fingerprint });
+  assert.equal(f.state.peerCalls[0].socket, "second-socket");
+  assert.equal((await f.backend.read({ target: "claude", sessionId: other.sessionId, taskId, sender: f.sender })).title, "Second account");
+  await assert.rejects(f.backend.send({ target: "claude", sessionId: other.sessionId, taskId: f.desktop.taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender }), /identity or current account does not match/);
+  assert.equal(f.state.peerCalls.length, 1);
+});
+
+test("a dormant task is attributed to the account that saved it", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const taskId = `local_${crypto.randomUUID()}`;
+  const task = { taskId, fileTaskId: taskId, isArchived: false, cliSessionId: crypto.randomUUID(), cwd: f.cwd, title: "Saved elsewhere" };
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.assertAccounts = () => {};
+  f.state.listTasks = (account) => account.fingerprint === second.fingerprint ? [task] : [];
+  assert.equal((await f.backend.read({ target: "claude", sessionId: task.cliSessionId, taskId, sender: f.sender })).title, "Saved elsewhere");
+  assert.equal((await f.backend.list({ target: "claude", sender: f.sender, status: "dormant" })).length, 1);
 });

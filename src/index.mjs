@@ -31,7 +31,7 @@ import { desktopTasksConfigured } from "./native-relay.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
 import { assertRoutingReload, clientReloadReason, createReloadControl } from "./reload-control.mjs";
-import { accountIdentity, assertAccountIdentity, publicAccountState, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { accountIdentity, assertAccountIdentity, claudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { createQueuedDeliveryDrain, createQueuedDeliveryStore, queuedDeliveryEnabled } from "./queued-claude-delivery.mjs";
 import { PeerEndpoint, assertClaudeSessionCwd, listClaudeSessions, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
@@ -52,7 +52,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.10.12";
+const VERSION = "2.11.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -108,7 +108,7 @@ async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   const accounts = readBridgeAccounts();
   assertAccountIdentity(context.accounts, accounts);
   await assertClaudeSenderContext(context.caller, {
-    account: accounts.claude,
+    account: selectClaudeAccount(accounts, context.accounts.claude).claude,
     ...(!verifyProcess ? { readAncestry: async () => context.caller.lineage } : {}),
   });
   context.signal?.throwIfAborted();
@@ -561,8 +561,9 @@ function registerTool(name, definition, handler) {
         const startedAt = Date.now();
         const deadline = startedAt + callBudgetMs;
         const accounts = readBridgeAccounts();
-        const identity = requireBridgeAccounts(accounts);
-        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude }));
+        requireBridgeAccounts(selectClaudeAccount(accounts, claudeAccounts(accounts)[0]?.fingerprint));
+        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude, profiles: accounts.claudeProfiles }));
+        const identity = requireBridgeAccounts(selectClaudeAccount(accounts, caller.accountFingerprint));
         const readOnly = definition.annotations?.readOnlyHint === true;
         const context = { name, accounts: identity, caller, dispatched: false, startedAt, deadline, signal: args.at(-1)?.signal, readOnly, projectSetup: PROJECT_SETUP_TOOLS.has(name) };
         const guidance = deliveryReadGuidance(name, args[0]);
@@ -599,8 +600,8 @@ function registerTool(name, definition, handler) {
 registerBackgroundTools(registerTool);
 registerFleetSessionTools(registerTool, { identify: async () => {
   runtime.assertCurrent();
-  const { claude } = readBridgeAccounts();
-  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, includePermissions: true }));
+  const { claude, claudeProfiles } = readBridgeAccounts();
+  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, profiles: claudeProfiles, includePermissions: true }));
   security.assertCwd(identity.cwd);
   return fleetSender("claude", identity, identity.accountFingerprint);
 } });
@@ -1133,7 +1134,8 @@ registerTool(
       const targetCwd = cwd ? resolveWorkspacePath(cwd).path : undefined;
       const authorization = security.effectiveAccessScope(targetCwd);
       const native = await desktopTasks.status({ cwd: targetCwd });
-      const sender = await readClaudeSenderContext({ account: readBridgeAccounts().claude });
+      const { claude, claudeProfiles } = readBridgeAccounts();
+      const sender = await readClaudeSenderContext({ account: claude, profiles: claudeProfiles });
       const readiness = bridgeReadiness({ sender, scope: security.hardenedRoots.mode === "project-policy" ? security.hardenedRoots : { assert: (candidate) => { security.assertCwd(candidate); return candidate; } }, targetCwd, nativeAvailable: native.available, nativeDiagnostic: native.diagnostic, verifyTargetProject: captureDesktopProjectScope, authorizationMode: authorization.mode, existingTasks: authorization.existingTasks, savedProject: native.targetProject });
       const { targetProject: _targetProject, ...nativeStatus } = native;
       return { ...textResult([

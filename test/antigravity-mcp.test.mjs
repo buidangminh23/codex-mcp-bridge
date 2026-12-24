@@ -14,8 +14,9 @@ import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 
 const entry = fileURLToPath(new URL("../src/antigravity-bridge.mjs", import.meta.url));
 const TOOLS = [
-  "antigravity_bridge_status", "list_antigravity_conversations", "send_to_antigravity_conversation",
-  "start_antigravity_cli_session", "read_antigravity_delivery", "close_antigravity_cli_session",
+  "antigravity_bridge_status", "list_antigravity_conversations", "read_antigravity_conversation",
+  "send_to_antigravity_conversation", "start_antigravity_cli_session", "read_antigravity_delivery",
+  "list_antigravity_deliveries", "close_antigravity_cli_session",
 ];
 
 function payload(response) {
@@ -91,7 +92,7 @@ test("real stdio bridge advertises all tools and reads status without starting a
   const f = await fixture(t);
   const inventory = await f.client.listTools();
   assert.deepEqual(inventory.tools.map((tool) => tool.name).sort(), [...TOOLS].sort());
-  for (const name of ["antigravity_bridge_status", "list_antigravity_conversations", "read_antigravity_delivery"]) {
+  for (const name of ["antigravity_bridge_status", "list_antigravity_conversations", "read_antigravity_conversation", "read_antigravity_delivery", "list_antigravity_deliveries"]) {
     assert.equal(inventory.tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
   }
   const response = await f.call("antigravity_bridge_status", {});
@@ -446,4 +447,106 @@ test("retrying a CLI send after its session ended returns the saved receipt", { 
   assert.equal(changed.isError, true);
   assert.match(payload(changed).error, /already used for a different delivery/);
   assert.deepEqual(f.receipts(), [`${requestId}.json`]);
+});
+
+test("list filtering, conversation reading, auto-selection and waitSec work cleanly", { timeout: 20000 }, async (t) => {
+  const convA = crypto.randomUUID();
+  const convB = crypto.randomUUID();
+  let receiptsRead = 0;
+  let listRows = [];
+  const f = await fixture(t, {
+    caller: "codex",
+    verified: true,
+    sidecarResponse: (request) => {
+      if (request.operation === "status") return { result: { available: true, transport: "native-agentapi" } };
+      if (request.operation === "list") return { result: listRows };
+      if (request.operation === "read") {
+        return { result: { conversationId: request.conversationId, cwd: f.cwd, projectId: "p1", surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", lastStepIndex: 4, messages: [{ index: 1, role: "user", content: "hi" }, { index: 2, role: "assistant", content: "hello" }] } };
+      }
+      if (request.operation === "send") {
+        return { result: { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } } };
+      }
+      if (request.operation === "receipt") {
+        receiptsRead++;
+        const done = receiptsRead >= 2;
+        return {
+          result: {
+            requestId: request.requestId,
+            digest: "a".repeat(64),
+            status: done ? "reply_received" : "accepted",
+            surface: "desktop",
+            conversationId: convA,
+            cwd: f.cwd,
+            sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint },
+            createdAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            result: done ? { status: "reply_received", completed: true, response: "final answer", reply: "final answer" } : { status: "accepted", completed: false },
+          },
+        };
+      }
+      return { result: {} };
+    },
+  });
+  const { DatabaseSync } = await import("node:sqlite");
+  const { pathToFileURL } = await import("node:url");
+  const agDir = path.join(f.home, ".gemini", "antigravity");
+  fs.mkdirSync(agDir, { recursive: true });
+  const db = new DatabaseSync(path.join(agDir, "conversation_summaries.db"));
+  db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT, last_modified_time TEXT, source TEXT DEFAULT '')");
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, 'Target Alpha', ?, 'p1', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 'antigravity', '2026-12-24', '')").run(convA, JSON.stringify([pathToFileURL(f.cwd).href]));
+  db.close();
+  listRows = [
+    { conversationId: convA, cwd: f.cwd, title: "Target Alpha", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+    { conversationId: convB, cwd: f.cwd, title: "Target Beta", status: "CASCADE_RUN_STATUS_RUNNING", surface: "desktop" },
+    { conversationId: crypto.randomUUID(), cwd: f.otherCwd, title: "Other Project", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+  ];
+  const listed = payload(await f.call("list_antigravity_conversations", { idleOnly: true, searchTerm: "alpha", limit: 5 }, f.metadata));
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].conversationId, convA);
+
+  const read = payload(await f.call("read_antigravity_conversation", { surface: "desktop", conversationId: convA, limit: 5 }, f.metadata));
+  assert.equal(read.messages.length, 2);
+  assert.equal(read.messages[1].content, "hello");
+
+  const waited = payload(await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Auto pick", surface: "desktop", waitSec: 3 }, f.metadata));
+  assert.equal(waited.conversationId, convA);
+  assert.equal(waited.status, "reply_received");
+  assert.equal(waited.result.reply, "final answer");
+
+  listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
+  const ambiguous = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Ambiguous", surface: "desktop" }, f.metadata);
+  assert.equal(ambiguous.isError, true);
+  assert.equal(payload(ambiguous).code, "ANTIGRAVITY_RECIPIENT_AMBIGUOUS");
+
+  const statusWithSummary = payload(await f.call("antigravity_bridge_status", { includeSummary: true }, f.metadata));
+  assert.equal(statusWithSummary.projectSummary.desktop.total, 2);
+  assert.equal(statusWithSummary.projectSummary.desktop.idle, 2);
+});
+
+test("list_antigravity_deliveries returns only owned receipts across CLI and Desktop", { timeout: 20000 }, async (t) => {
+  const desktopReqId = crypto.randomUUID();
+  const cliReqId = crypto.randomUUID();
+  const foreignReqId = crypto.randomUUID();
+  const convId = crypto.randomUUID();
+  let desktopReceipts = [];
+  const f = await fixture(t, {
+    caller: "codex",
+    verified: true,
+    sidecarResponse: (request) => {
+      if (request.operation === "list-receipts") return { result: desktopReceipts };
+      return { result: {} };
+    },
+  });
+  desktopReceipts = [
+    { requestId: desktopReqId, status: "reply_received", surface: "desktop", conversationId: convId, cwd: f.cwd, sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint }, createdAt: "2026-12-24T10:00:00Z", result: { reply: "desktop answer" } },
+    { requestId: foreignReqId, status: "reply_received", surface: "desktop", conversationId: convId, cwd: f.cwd, sender: { provider: "codex", id: crypto.randomUUID(), cwd: f.cwd, accountFingerprint: f.accountFingerprint }, createdAt: "2026-12-24T11:00:00Z", result: { reply: "SECRET_FOREIGN" } },
+  ];
+  const cliDir = path.join(f.bridgeDirectory, "cli-deliveries");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.writeFileSync(path.join(cliDir, `${cliReqId}.json`), JSON.stringify({ requestId: cliReqId, status: "completed", surface: "cli", conversationId: convId, cwd: f.cwd, sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint }, createdAt: "2026-12-24T09:00:00Z", result: { response: "cli answer" } }));
+  const listed = payload(await f.call("list_antigravity_deliveries", { surface: "all", limit: 10 }, f.metadata));
+  assert.deepEqual(listed.map((r) => r.requestId), [desktopReqId, cliReqId]);
+  assert.equal(listed[0].replyPreview, "desktop answer");
+  assert.equal(listed[1].replyPreview, "cli answer");
+  assert.doesNotMatch(JSON.stringify(listed), /SECRET_FOREIGN/);
 });

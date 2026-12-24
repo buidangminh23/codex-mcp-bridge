@@ -86,7 +86,10 @@ export class AntigravityDeliveries {
         || refreshed.conversationId !== record.conversationId || refreshed.surface !== record.surface || JSON.stringify(refreshed.sender) !== JSON.stringify(record.sender)) throw new Error("Observation changed the delivery identity");
     const current = this.read(requestId);
     if (this.active.has(requestId) || JSON.stringify(current) !== JSON.stringify(record)) return current;
-    if (refreshed.status === "reply_received") this.write(refreshed);
+    const persistable = ["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"].includes(refreshed.status);
+    if (persistable && (refreshed.status === "reply_received" || ["pending", "accepted", "sent_unconfirmed", "unknown"].includes(current.status))) {
+      this.write(refreshed);
+    }
     return refreshed;
   }
 
@@ -96,6 +99,27 @@ export class AntigravityDeliveries {
       fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
       replaceFileSync(temporary, this.file(record.requestId));
     } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
+  list({ filter, limit = 20 } = {}) {
+    const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
+    let entries;
+    try { entries = fs.readdirSync(this.directory); }
+    catch { return []; }
+    const records = [];
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!UUID.test(id)) continue;
+      let record;
+      try { record = this.read(id); }
+      catch { continue; }
+      if (!record) continue;
+      if (filter && !filter(record)) continue;
+      records.push(record);
+    }
+    records.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
+    return records.slice(0, max);
   }
 
   async dispatch(request, operation, diagnosticOptions = {}) {

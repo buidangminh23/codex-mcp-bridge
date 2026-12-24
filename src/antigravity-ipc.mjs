@@ -57,7 +57,7 @@ export function callAntigravityDesktop(request, { directory = antigravityBridgeD
       if (error) {
         error.deliveryState ??= dispatched ? "unknown" : "not_sent";
         error.phase ??= dispatched ? "dispatch" : "connect";
-        error.diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt"].includes(request?.operation) });
+        error.diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt", "list-receipts"].includes(request?.operation) });
         reject(error);
       } else resolve(result);
     };
@@ -113,7 +113,7 @@ export async function serveAntigravityDesktop(handler, { directory = antigravity
         if (Buffer.byteLength(frame) > LIMIT) throw Object.assign(new Error("Sidecar response exceeds size limit"), { code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response" });
         socket.end(frame);
       } catch (error) {
-        const diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt"].includes(request?.operation), deliveryState: error.deliveryState ?? "unknown" });
+        const diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt", "list-receipts"].includes(request?.operation), deliveryState: error.deliveryState ?? "unknown" });
         socket.end(JSON.stringify({ error: diagnostic.reason, code: diagnostic.code, phase: diagnostic.phase, deliveryState: diagnostic.deliveryState, diagnostic }) + "\n");
       }
     });

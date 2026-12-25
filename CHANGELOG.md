@@ -2,6 +2,16 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.13.1] - 2026-12-25
+
+### Changed
+
+- **Optional usage statistics are sent to a new service at `bridge-stats.minhspark.com`,** a Cloudflare Worker that replaces the paused previous one. Reporting is still off by default and sends the same fields: a random installation ID, UTC day, version and OS. Rows are deleted after 90 days and only totals can be read. Installations that enabled reporting need this version for their reports to arrive.
+
+### Fixed
+
+- **The "Used by" badge has a working source again:** Libraries.io started to require an API key, so the number now comes from the GitHub dependents page.
+
 ## [2.13.0] - 2026-12-25
 
 ### Added

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { publicFiles, sanitizeAnalytics, publishAnalytics, renderGithubViewsBadge, renderNpmDownloadsBadge } from '../scripts/publish-repo-analytics.mjs';
+import { TELEMETRY_PUBLIC_KEY, TELEMETRY_STATS_URL } from '../src/telemetry-config.mjs';
 import { mergeHistory } from '../scripts/collect-repo-analytics.mjs';
 
 const history = {
@@ -135,7 +136,11 @@ test('live page script is syntactically valid and uses safe rendering with delay
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   assert.doesNotThrow(() => new vm.Script(script));
   assert.ok(script.includes('30000'));
-  assert.ok(script.includes('bridge-stats'));
+  assert.match(html, /Checks every 30 seconds while visible; values update about every 5 minutes\./);
+  assert.match(files['README.md'], /\[Live dashboard · values update about every 5 minutes\]/);
+  assert.ok(!files['README.md'].includes('30 seconds'));
+  assert.ok(script.includes(`fetch('${TELEMETRY_STATS_URL}',{headers:{apikey:'${TELEMETRY_PUBLIC_KEY}'}`));
+  assert.ok(html.includes(`connect-src ${new URL(TELEMETRY_STATS_URL).origin};`));
   assert.ok(script.includes('textContent'));
   assert.ok(script.includes('Reporting installations / 30 days'));
   assert.ok(script.includes('Release downloads'));

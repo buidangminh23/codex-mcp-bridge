@@ -73,21 +73,21 @@ test('first publication creates an isolated ten-file tree and analytics ref only
 test('package badges survive failed refreshes across days and sanitized persistence', () => {
   const options = { repo: history.repo, package: history.package };
   const time = '2026-09-15T12:00:00Z';
-  let stored = mergeHistory(null, options, { collectedAt: time, npmMetadata: { version: '2.7.5', license: 'MIT', token: 'private-token' }, librariesio: { dependentRepos: 0, token: 'private-token' }, errors: [] });
+  let stored = mergeHistory(null, options, { collectedAt: time, npmMetadata: { version: '2.7.5', license: 'MIT', token: 'private-token' }, dependents: { dependentRepos: 0, token: 'private-token' }, errors: [] });
   const original = publicFiles(stored);
   assert.match(original['stats-npm-version.svg'], /npm: v2\.7\.5/);
   assert.match(original['stats-npm-license.svg'], /license: MIT/);
   assert.match(original['stats-used-by.svg'], /Used by: 0/);
   for (const collectedAt of ['2026-09-15T14:00:00Z', '2026-09-16T14:00:00Z', '2026-09-17T14:00:00Z']) {
     stored = JSON.parse(publicFiles(stored)['data.json']);
-    stored = mergeHistory(stored, options, { collectedAt, errors: [{ source: 'npmMetadata' }, { source: 'librariesio' }] });
+    stored = mergeHistory(stored, options, { collectedAt, errors: [{ source: 'npmMetadata' }, { source: 'dependents' }] });
     const files = publicFiles(stored);
     for (const name of ['stats-npm-version.svg', 'stats-npm-license.svg', 'stats-used-by.svg']) assert.equal(files[name], original[name]);
     assert.ok(!files['data.json'].includes('private-token'));
     assert.equal(JSON.parse(files['data.json']).snapshots[0].sourceCollectedAt.npmMetadata, time);
-    assert.equal(JSON.parse(files['data.json']).snapshots[0].sourceCollectedAt.librariesio, time);
+    assert.equal(JSON.parse(files['data.json']).snapshots[0].sourceCollectedAt.dependents, time);
   }
-  stored = mergeHistory(stored, options, { collectedAt: '2026-09-17T15:00:00Z', npmMetadata: { version: '2.7.6', license: 'MIT' }, librariesio: { dependentRepos: 4 }, errors: [] });
+  stored = mergeHistory(stored, options, { collectedAt: '2026-09-17T15:00:00Z', npmMetadata: { version: '2.7.6', license: 'MIT' }, dependents: { dependentRepos: 4 }, errors: [] });
   assert.match(publicFiles(stored)['stats-npm-version.svg'], /npm: v2\.7\.6/);
   assert.match(publicFiles(stored)['stats-used-by.svg'], /Used by: 4/);
 });
@@ -102,9 +102,9 @@ test('package badges distinguish unavailable data, escape text, and discard inva
   assert.match(files['stats-npm-license.svg'], /&lt;MIT&gt;&amp;&quot;/);
   assert.ok(!files['stats-npm-license.svg'].includes('<MIT>'));
   input.snapshots[0].npmMetadata.version = '<script>';
-  input.snapshots[0].librariesio = { dependentRepos: -1 };
+  input.snapshots[0].dependents = { dependentRepos: -1 };
   assert.equal(sanitizeAnalytics(input).snapshots[0].npmMetadata, undefined);
-  assert.equal(sanitizeAnalytics(input).snapshots[0].librariesio, undefined);
+  assert.equal(sanitizeAnalytics(input).snapshots[0].dependents, undefined);
 });
 
 test('existing branch publication is non-forced and concurrent update failure propagates', async () => {

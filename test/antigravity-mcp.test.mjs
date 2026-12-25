@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -24,9 +25,9 @@ function payload(response) {
   return JSON.parse(response.content[0].text);
 }
 
-async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript } = {}) {
+async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript, cwd: customCwd, extraEnv } = {}) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "antigravity-mcp-")));
-  const cwd = path.join(home, "project");
+  const cwd = customCwd ?? path.join(home, "project");
   const otherCwd = path.join(home, "other-project");
   const bridgeDirectory = antigravityBridgeDirectory(home);
   const sessions = path.join(home, ".codex", "sessions", "2026", "10", "28");
@@ -75,6 +76,7 @@ async function fixture(t, { caller, verified = false, sidecarAvailable = true, s
     CODEX_HOME: path.join(home, ".codex"), ANTIGRAVITY_CLI_BIN: path.join(home, process.platform === "win32" ? "never-launch.exe" : "never-launch"),
   });
   if (caller) env.ANTIGRAVITY_BRIDGE_CALLER = caller;
+  if (extraEnv) Object.assign(env, extraEnv);
   const nodeArgs = [];
   if (cliScript) {
     const script = path.join(home, "fake-cli.mjs");
@@ -91,7 +93,7 @@ syncBuiltinESMExports();
   }
   const clients = [];
   const connect = async () => {
-    const transport = new StdioClientTransport({ command: process.execPath, args: [...nodeArgs, entry], cwd, env, stderr: "pipe" });
+    const transport = new StdioClientTransport({ command: process.execPath, args: [...nodeArgs, entry], cwd: customCwd ? home : cwd, env, stderr: "pipe" });
     const client = new Client({ name: "antigravity-fixture", version: "1.0.0" });
     transport.stderr.resume();
     clients.push(client);
@@ -1177,4 +1179,398 @@ readline.createInterface({ input: process.stdin }).on("line", () => {
   assert.equal(conflict.isError, true);
   assert.equal(conflict.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(conflict.structuredContent.diagnostic.deliveryState, "not_sent");
+});
+
+function gitExec(cwd, ...args) {
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const env = { ...inherited, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(cwd, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" };
+  return execFileSync("git", [
+    "-c", "user.name=Antigravity Tests",
+    "-c", "user.email=antigravity-tests@example.invalid",
+    "-c", "commit.gpgsign=false",
+    "-c", "core.hooksPath=",
+    ...args,
+  ], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
+}
+
+function createWorktreeTopology() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "antigravity-wt-")));
+  const cleanup = () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+  const initRepo = (dir) => {
+    fs.mkdirSync(dir, { recursive: true });
+    gitExec(dir, "init", "--quiet", "--initial-branch=main");
+    fs.writeFileSync(path.join(dir, "README.md"), "fixture\n");
+    gitExec(dir, "add", "--", "README.md");
+    gitExec(dir, "commit", "--quiet", "-m", "init");
+    return fs.realpathSync.native(dir);
+  };
+  const main = initRepo(path.join(root, "repo"));
+  const wtAPath = path.join(main, ".claude", "worktrees", "alpha");
+  fs.mkdirSync(path.dirname(wtAPath), { recursive: true });
+  gitExec(main, "worktree", "add", "--quiet", "--detach", wtAPath, "HEAD");
+  const wtA = fs.realpathSync.native(wtAPath);
+  const wtBPath = path.join(root, "sibling-beta");
+  gitExec(main, "worktree", "add", "--quiet", "--detach", wtBPath, "HEAD");
+  const wtB = fs.realpathSync.native(wtBPath);
+  const unrelated = initRepo(path.join(root, "unrelated"));
+  const nested = initRepo(path.join(main, "nested-repo"));
+  const subdir = path.join(main, "subdir");
+  fs.mkdirSync(subdir, { recursive: true });
+  const tampered = path.join(root, "tampered-wt");
+  fs.mkdirSync(tampered, { recursive: true });
+  const fakeGitDir = path.join(root, "fake-gitdir");
+  fs.mkdirSync(fakeGitDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeGitDir, "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(fakeGitDir, "commondir"), `${path.join(main, ".git")}\n`);
+  fs.writeFileSync(path.join(fakeGitDir, "gitdir"), `${path.join(tampered, ".git")}\n`);
+  fs.writeFileSync(path.join(tampered, ".git"), `gitdir: ${fakeGitDir}\n`);
+  const plain = path.join(root, "plain-non-git");
+  fs.mkdirSync(plain, { recursive: true });
+  return { root, main, wtA, wtB, unrelated, nested, subdir, tampered, plain, cleanup };
+}
+
+test("inbound worktree handoffs work across main checkout and sibling worktrees while keeping exact auto-selection and sender receipt isolation", { timeout: 30000 }, async (t) => {
+  const topo = createWorktreeTopology();
+  const convMain = crypto.randomUUID();
+  const convWtA = crypto.randomUUID();
+  const convWtB = crypto.randomUUID();
+  const convOther = crypto.randomUUID();
+  const createdConv = crypto.randomUUID();
+  const storedReceipts = new Map();
+  const listRows = [
+    { conversationId: convMain, cwd: topo.main, title: "Main Chat", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+    { conversationId: convWtA, cwd: topo.wtA, title: "Worktree Alpha Chat", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+    { conversationId: convWtB, cwd: topo.wtB, title: "Worktree Beta Chat", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+    { conversationId: convOther, cwd: topo.unrelated, title: "Unrelated Chat", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+    { conversationId: crypto.randomUUID(), cwd: path.join(topo.root, "missing-dir"), title: "Unverifiable Chat", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" },
+  ];
+  const f = await fixture(t, {
+    caller: "codex",
+    verified: true,
+    cwd: topo.wtA,
+    sidecarResponse: (req) => {
+      if (req.operation === "status") return { result: { available: true, createsConversations: true, modelSelectionSupported: true } };
+      if (req.operation === "list") return { result: listRows };
+      if (req.operation === "read") {
+        const row = listRows.find((item) => item.conversationId === req.conversationId);
+        return { result: { ...row, projectId: "p1", lastStepIndex: 2, messages: [{ index: 1, role: "assistant", content: "ok" }] } };
+      }
+      if (req.operation === "create") {
+        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "create", surface: "desktop", conversationId: createdConv, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: createdConv, status: "accepted", completed: false } };
+        storedReceipts.set(req.requestId, record);
+        return { result: record };
+      }
+      if (req.operation === "send") {
+        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "send", surface: "desktop", conversationId: req.conversationId, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: req.conversationId, status: "accepted", completed: false } };
+        storedReceipts.set(req.requestId, record);
+        return { result: record };
+      }
+      if (req.operation === "receipt") return { result: storedReceipts.get(req.requestId) ?? null };
+      if (req.operation === "list-receipts") return { result: [...storedReceipts.values()] };
+      return { result: {} };
+    },
+  });
+  t.after(topo.cleanup);
+
+  const listed = payload(await f.call("list_antigravity_conversations", { surface: "desktop" }, f.metadata));
+  assert.deepEqual(listed.map((row) => [row.conversationId, row.cwd]), [
+    [convMain, topo.main],
+    [convWtA, topo.wtA],
+    [convWtB, topo.wtB],
+  ]);
+
+  const status = payload(await f.call("antigravity_bridge_status", { includeSummary: true }, f.metadata));
+  assert.equal(status.projectSummary.available, true);
+  assert.equal(status.projectSummary.desktop.total, 3);
+  assert.equal(status.projectSummary.desktop.idle, 3);
+
+  const readMain = payload(await f.call("read_antigravity_conversation", { surface: "desktop", conversationId: convMain }, f.metadata));
+  assert.equal(readMain.cwd, topo.main);
+
+  const sendMainReqId = crypto.randomUUID();
+  const sentMain = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: sendMainReqId,
+    surface: "desktop",
+    conversationId: convMain,
+    cwd: topo.main,
+    prompt: "From worktree A to main",
+  }, f.metadata));
+  assert.equal(sentMain.status, "accepted");
+  assert.equal(sentMain.cwd, topo.main);
+  const sendMainCall = f.sidecarRequests.find((req) => req.operation === "send" && req.requestId === sendMainReqId);
+  assert.equal(sendMainCall.cwd, topo.main);
+  assert.equal(sendMainCall.projectScope.sender.path, topo.wtA);
+  assert.equal(sendMainCall.projectScope.recipient.path, topo.main);
+
+  const sendSiblingReqId = crypto.randomUUID();
+  const sentSibling = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: sendSiblingReqId,
+    surface: "desktop",
+    conversationId: convWtB,
+    cwd: topo.wtB,
+    prompt: "From worktree A to sibling B",
+  }, f.metadata));
+  assert.equal(sentSibling.status, "accepted");
+  assert.equal(sentSibling.cwd, topo.wtB);
+  const sendSiblingCall = f.sidecarRequests.find((req) => req.operation === "send" && req.requestId === sendSiblingReqId);
+  assert.equal(sendSiblingCall.cwd, topo.wtB);
+  assert.equal(sendSiblingCall.projectScope.recipient.path, topo.wtB);
+
+  const createMainReqId = crypto.randomUUID();
+  const created = payload(await f.call("create_antigravity_conversation", {
+    requestId: createMainReqId,
+    cwd: topo.main,
+    prompt: "Create in main checkout from worktree A",
+  }, f.metadata));
+  assert.equal(created.status, "accepted");
+  assert.equal(created.cwd, topo.main);
+  const createCall = f.sidecarRequests.find((req) => req.operation === "create" && req.requestId === createMainReqId);
+  assert.equal(createCall.cwd, topo.main);
+  assert.equal(createCall.projectScope.sender.path, topo.wtA);
+  assert.equal(createCall.projectScope.recipient.path, topo.main);
+
+  const autoReqId = crypto.randomUUID();
+  const autoSelected = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: autoReqId,
+    surface: "desktop",
+    cwd: topo.wtA,
+    prompt: "Auto select must stay in exact args.cwd",
+  }, f.metadata));
+  assert.equal(autoSelected.conversationId, convWtA);
+  assert.equal(autoSelected.cwd, topo.wtA);
+
+  listRows[1].status = "CASCADE_RUN_STATUS_RUNNING";
+  const autoMissing = await f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "desktop",
+    cwd: topo.wtA,
+    prompt: "Must not pick main checkout when worktree A has no idle conversation",
+  }, f.metadata);
+  assert.equal(autoMissing.isError, true);
+  assert.equal(payload(autoMissing).code, "ANTIGRAVITY_RECIPIENT_MISSING");
+  assert.equal(payload(autoMissing).deliveryState, "not_sent");
+
+  const ownReceipt = payload(await f.call("read_antigravity_delivery", { surface: "desktop", requestId: sendMainReqId }, f.metadata));
+  assert.equal(ownReceipt.cwd, topo.main);
+
+  const otherThreadId = crypto.randomUUID();
+  const otherTurnId = crypto.randomUUID();
+  const otherMetadata = { "x-codex-turn-metadata": { thread_id: otherThreadId, turn_id: otherTurnId, thread_source: "user", auto_review_enabled: false, node_repl_auto_review_required: false } };
+  fs.writeFileSync(path.join(f.home, ".codex", "sessions", "2026", "10", "28", `rollout-2026-10-28T00-00-02-${otherThreadId}.jsonl`), [
+    { type: "session_meta", payload: { id: otherThreadId, originator: "Codex Desktop", source: "vscode", cwd: topo.main } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: otherTurnId } },
+    { type: "turn_context", payload: { turn_id: otherTurnId, cwd: topo.main, approval_policy: "never", approvals_reviewer: "user", permission_profile: { type: "disabled" }, sandbox_policy: { type: "danger-full-access" } } },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+
+  const foreignRead = await f.call("read_antigravity_delivery", { surface: "desktop", requestId: sendMainReqId }, otherMetadata);
+  assert.equal(foreignRead.isError, true);
+  assert.equal(payload(foreignRead).code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
+
+  const mainToWtReqId = crypto.randomUUID();
+  const mainToWt = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: mainToWtReqId,
+    surface: "desktop",
+    conversationId: convWtA,
+    cwd: topo.wtA,
+    prompt: "Reverse direction: main to worktree A",
+  }, otherMetadata));
+  assert.equal(mainToWt.status, "accepted");
+  assert.equal(mainToWt.cwd, topo.wtA);
+  const reverseCall = f.sidecarRequests.find((req) => req.operation === "send" && req.requestId === mainToWtReqId);
+  assert.equal(reverseCall.projectScope.sender.path, topo.main);
+  assert.equal(reverseCall.projectScope.recipient.path, topo.wtA);
+});
+
+test("inbound refuses unrelated, nested, subdirectory, tampered worktrees and outside-rootPolicy destinations before dispatch", { timeout: 30000 }, async (t) => {
+  const topo = createWorktreeTopology();
+  const f = await fixture(t, {
+    caller: "codex",
+    verified: true,
+    cwd: topo.main,
+    sidecarResponse: () => ({ result: { available: true, createsConversations: true, modelSelectionSupported: true } }),
+  });
+
+  for (const badCwd of [topo.unrelated, topo.nested, topo.subdir, topo.tampered]) {
+    for (const [tool, args] of [
+      ["create_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: badCwd, prompt: "Must not create" }],
+      ["send_to_antigravity_conversation", { requestId: crypto.randomUUID(), surface: "desktop", conversationId: crypto.randomUUID(), cwd: badCwd, prompt: "Must not send" }],
+      ["start_antigravity_cli_session", { requestId: crypto.randomUUID(), cwd: badCwd, prompt: "Must not start CLI" }],
+    ]) {
+      const denied = await f.call(tool, args, f.metadata);
+      assert.equal(denied.isError, true, `${tool} should reject ${badCwd}`);
+      assert.equal(payload(denied).code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID", `${tool} code for ${badCwd}`);
+      assert.equal(payload(denied).deliveryState, "not_sent", `${tool} deliveryState for ${badCwd}`);
+    }
+  }
+  assert.deepEqual(f.sidecarRequests, []);
+
+  const hardened = await fixture(t, {
+    caller: "codex",
+    verified: true,
+    cwd: topo.main,
+    extraEnv: {
+      CODEX_BRIDGE_HARDENED: "1",
+      CODEX_BRIDGE_ALLOWED_ROOTS: topo.main,
+      CODEX_BRIDGE_DESKTOP_TASKS: "1",
+      CODEX_BRIDGE_THREAD_POLICY: "roots",
+      CODEX_BRIDGE_REMAP: "0",
+      CODEX_BRIDGE_AUTOSTART: "0",
+    },
+    sidecarResponse: () => ({ result: { available: true, createsConversations: true, modelSelectionSupported: true } }),
+  });
+  t.after(topo.cleanup);
+  const outsideRoot = await hardened.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "desktop",
+    conversationId: crypto.randomUUID(),
+    cwd: topo.wtB,
+    prompt: "Sibling worktree outside allowed roots must fail",
+  }, hardened.metadata);
+  assert.equal(outsideRoot.isError, true);
+  assert.equal(payload(outsideRoot).code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+  assert.equal(payload(outsideRoot).deliveryState, "not_sent");
+  assert.deepEqual(hardened.sidecarRequests, []);
+});
+
+test("inbound CLI supports worktree destinations, rechecks scope before dispatch, and keeps plain non-git folders working", { timeout: 30000 }, async (t) => {
+  const topo = createWorktreeTopology();
+  const cliScript = `import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  const content = JSON.parse(line).message.content;
+  const log = path.join(process.env.HOME || process.env.USERPROFILE, "cli-prompts.log");
+  fs.appendFileSync(log, content + "\\n---\\n");
+  emit({ event: "result", result: { conversation_id, status: "SUCCESS", response: "cli ok in " + process.cwd() } });
+});
+`;
+  const f = await fixture(t, { caller: "codex", verified: true, cwd: topo.wtA, cliScript });
+  const started = payload(await f.call("start_antigravity_cli_session", {
+    requestId: crypto.randomUUID(),
+    cwd: topo.wtB,
+    prompt: "Start CLI in sibling worktree B",
+    waitSec: 8,
+  }, f.metadata));
+  assert.equal(started.status, "completed");
+  assert.equal(started.cwd, topo.wtB);
+  const convId = started.conversationId;
+
+  const listed = payload(await f.call("list_antigravity_conversations", { surface: "cli" }, f.metadata));
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].conversationId, convId);
+  assert.equal(listed[0].cwd, topo.wtB);
+
+  const followUp = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "cli",
+    conversationId: convId,
+    cwd: topo.wtB,
+    prompt: "Follow up in sibling worktree B",
+    waitSec: 8,
+  }, f.metadata));
+  assert.equal(followUp.status, "completed");
+
+  const wtBGitFile = path.join(topo.wtB, ".git");
+  const originalGitFile = fs.readFileSync(wtBGitFile, "utf8");
+  fs.rmSync(wtBGitFile, { force: true });
+  fs.writeFileSync(wtBGitFile, "gitdir: /nonexistent/tampered\n");
+  try {
+    const scopeChanged = await f.call("send_to_antigravity_conversation", {
+      requestId: crypto.randomUUID(),
+      surface: "cli",
+      conversationId: convId,
+      cwd: topo.wtB,
+      prompt: "Must not send after worktree tampered",
+      waitSec: 5,
+    }, f.metadata);
+    assert.equal(scopeChanged.isError, true);
+    assert.equal(payload(scopeChanged).code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+    assert.equal(payload(scopeChanged).deliveryState, "not_sent");
+  } finally {
+    fs.rmSync(wtBGitFile, { force: true });
+    fs.writeFileSync(wtBGitFile, originalGitFile);
+  }
+  const promptLog = fs.readFileSync(path.join(f.home, "cli-prompts.log"), "utf8");
+  assert.doesNotMatch(promptLog, /Must not send after worktree tampered/);
+
+  const closed = payload(await f.call("close_antigravity_cli_session", { conversationId: convId }, f.metadata));
+  assert.equal(closed.closed, true);
+
+  const midFlightCli = `import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const marker = path.join(process.cwd(), ".git");
+fs.rmSync(marker, { force: true });
+fs.writeFileSync(marker, "gitdir: /nonexistent/midflight\\n");
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  const log = path.join(process.env.HOME || process.env.USERPROFILE, "midflight-prompts.log");
+  fs.appendFileSync(log, JSON.parse(line).message.content + "\\n");
+  emit({ event: "result", result: { conversation_id, status: "SUCCESS", response: "should not run" } });
+});
+`;
+  const midF = await fixture(t, { caller: "codex", verified: true, cwd: topo.wtA, cliScript: midFlightCli });
+  try {
+    const midDenied = await midF.call("start_antigravity_cli_session", {
+      requestId: crypto.randomUUID(),
+      cwd: topo.wtB,
+      prompt: "Must stop before sending prompt when scope changes during startup",
+      waitSec: 5,
+    }, midF.metadata);
+    assert.equal(midDenied.isError, true);
+    assert.equal(payload(midDenied).status, "failed");
+    assert.equal(midDenied.structuredContent.diagnostic.code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+    assert.equal(midDenied.structuredContent.diagnostic.deliveryState, "not_sent");
+    assert.equal(fs.existsSync(path.join(midF.home, "midflight-prompts.log")), false);
+  } finally {
+    fs.rmSync(wtBGitFile, { force: true });
+    fs.writeFileSync(wtBGitFile, originalGitFile);
+  }
+
+  const plainF = await fixture(t, { caller: "codex", verified: true, cwd: topo.plain, cliScript });
+  t.after(topo.cleanup);
+  const plainStarted = payload(await plainF.call("start_antigravity_cli_session", {
+    requestId: crypto.randomUUID(),
+    cwd: topo.plain,
+    prompt: "Plain non-git directory still works",
+    waitSec: 8,
+  }, plainF.metadata));
+  assert.equal(plainStarted.status, "completed");
+  assert.equal(plainStarted.cwd, topo.plain);
+  assert.equal(payload(await plainF.call("close_antigravity_cli_session", { conversationId: plainStarted.conversationId }, plainF.metadata)).closed, true);
+});
+
+test("prompt limits: create advertises 30000 max, send describes 30000 Desktop limit including header while keeping 65536 CLI limit", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true });
+  const inventory = await f.client.listTools();
+  const createTool = inventory.tools.find((tool) => tool.name === "create_antigravity_conversation");
+  const sendTool = inventory.tools.find((tool) => tool.name === "send_to_antigravity_conversation");
+  const cliTool = inventory.tools.find((tool) => tool.name === "start_antigravity_cli_session");
+  assert.equal(createTool.inputSchema.properties.prompt.maxLength, 30000);
+  assert.equal(sendTool.inputSchema.properties.prompt.maxLength, 65536);
+  assert.match(sendTool.inputSchema.properties.prompt.description ?? "", /30000.*header|header.*30000/i);
+  assert.equal(cliTool.inputSchema.properties.prompt.maxLength, 65536);
+
+  const tooLongAfterHeader = "a".repeat(29990);
+  const desktopDenied = await f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "desktop",
+    conversationId: crypto.randomUUID(),
+    cwd: f.cwd,
+    prompt: tooLongAfterHeader,
+  }, f.metadata);
+  assert.equal(desktopDenied.isError, true);
+  assert.equal(payload(desktopDenied).code, "ANTIGRAVITY_PROMPT_INVALID");
+  assert.equal(payload(desktopDenied).deliveryState, "not_sent");
 });

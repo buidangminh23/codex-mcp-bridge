@@ -14,6 +14,8 @@ const MODEL_SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const LOOPBACK_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/i;
 const TRANSCRIPT_ROW_LIMIT = 4096;
 const TRANSCRIPT_BYTE_LIMIT = 32 * 1024 * 1024;
+const LAUNCH_STEP_TYPE = 132;
+const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1,300}? with id ")([a-f0-9-]{36})["\]]/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
 
@@ -85,6 +87,7 @@ function decodeNativeStep(row) {
   if (!rawMetadata || !Buffer.from(row.metadata ?? []).equals(rawMetadata)) throw transcriptFailure();
   const metadata = protobufFields(rawMetadata);
   const step = { index: row.idx, type: row.step_type, status: row.status, executionId: protobufText(metadata, 12), createdAt: protobufTime(metadata, 1), completedAt: protobufTime(metadata, 8) };
+  if (step.type === LAUNCH_STEP_TYPE || step.type === 15) step.payload = row.step_payload;
   if (step.type === 14) {
     const container = protobufField(fields, 19, 2);
     if (container) {
@@ -129,22 +132,28 @@ function comparableModelName(value) {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").replace(/^gemini-4-/, "gemini-").replace("-tiered-", "-");
 }
 
-function readExecutionModels(db, executionId) {
+function readExecutionModels(db) {
   try {
     const rows = db.prepare("SELECT idx, length(data) AS bytes FROM gen_metadata ORDER BY idx LIMIT ?").all(TRANSCRIPT_ROW_LIMIT + 1);
     if (rows.length > TRANSCRIPT_ROW_LIMIT || rows.reduce((sum, row) => sum + row.bytes, 0) > TRANSCRIPT_BYTE_LIMIT) return [];
-    const models = [];
-    for (const { data } of db.prepare("SELECT data FROM gen_metadata ORDER BY idx").iterate()) {
+    return db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all().map(({ data }) => {
       const fields = protobufFields(data);
-      if (protobufText(fields, 4) !== executionId) continue;
-      const configuration = protobufField(fields, 3, 2);
-      const slug = configuration ? protobufText(protobufFields(configuration), 28) : "";
-      const name = slug || protobufText(protobufFields(protobufField(fields, 1, 2)), 21);
-      if (!name) return [];
-      models.push(name);
-    }
-    return models;
+      return { executionId: protobufText(fields, 4), name: generationModelName(fields) };
+    });
   } catch { return []; }
+}
+
+function generationModelName(fields) {
+  try {
+    const configuration = protobufField(fields, 3, 2);
+    const slug = configuration ? protobufText(protobufFields(configuration), 28) : "";
+    return slug || protobufText(protobufFields(protobufField(fields, 1, 2)), 21);
+  } catch { return ""; }
+}
+
+function executionModels(models, executions) {
+  const names = (models ?? []).filter(({ executionId }) => executions.has(executionId)).map(({ name }) => name);
+  return names.every(Boolean) ? names : [];
 }
 
 function observedModel(requested, models) {
@@ -216,7 +225,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
         roots = readSteps(-1, true).filter(findRoot);
         if (roots.length === 1) {
           steps = readSteps(roots[0].index - 1);
-          if (withModels) models = readExecutionModels(db, roots[0].executionId);
+          if (withModels) models = readExecutionModels(db);
         }
       } else steps = readSteps(afterStepIndex);
     }
@@ -315,6 +324,48 @@ function matchesRecordDigest(record, prompt) {
   return candidates.includes(record.digest);
 }
 
+function backgroundNotice(step, earlier, conversationId) {
+  if (step.type !== 101) return null;
+  if (!step.message) return { startsTurn: false };
+  const { sender, hidden, content } = step.message;
+  if (hidden && sender === "system" && content === RESTART_NOTICE) return { startsTurn: false };
+  const task = sender.match(/^([a-f0-9-]{36})\/task-(0|[1-9]\d{0,8})$/i);
+  if (task) {
+    return task[1] === conversationId && earlier.some(({ type, index }) => type === LAUNCH_STEP_TYPE && index === Number(task[2])) ? { startsTurn: !hidden } : null;
+  }
+  const subagent = UUID.test(sender) ? sender : sender === "system" ? content.match(SUBAGENT_NOTICE)?.[1] : undefined;
+  return subagent && earlier.some(({ payload }) => payload && Buffer.from(payload).includes(subagent)) ? { startsTurn: true } : null;
+}
+
+function followDelivery(root, steps, conversationId) {
+  const executions = new Set([root.executionId]);
+  const earlier = [];
+  let reply = null;
+  let ended = false;
+  for (const step of steps) {
+    const notice = backgroundNotice(step, earlier, conversationId);
+    if (ended) {
+      if (notice?.startsTurn) return { interleaved: true };
+      continue;
+    }
+    if (notice) {
+      if (step.executionId) executions.add(step.executionId);
+      if (notice.startsTurn) reply = null;
+      continue;
+    }
+    if (step.type === 101 && !reply && executions.has(step.executionId)) return { interleaved: true };
+    if (step.type === 14 || step.type === 101 || !executions.has(step.executionId)) {
+      ended = true;
+      continue;
+    }
+    earlier.push(step);
+    const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
+      && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt;
+    reply = finished ? step : null;
+  }
+  return { reply, executions };
+}
+
 export async function observeAntigravityDelivery(record, { home = os.homedir(), list = listAntigravityConversations, now = Date.now() } = {}) {
   if (record?.surface !== "desktop" || !["accepted", "unknown", "sent_unconfirmed"].includes(record.status)) return record;
   const observation = (status, code) => ({ ...record, replyObservation: { status, code, source: "native-transcript", retrySafe: false } });
@@ -368,17 +419,8 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (!roots.length) return observation("pending", "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
     if (roots.length !== 1) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     const root = roots[0];
-    let reply;
-    for (const step of snapshot.steps.filter((step) => step.index > root.index)) {
-      if (step.type === 14 || step.executionId !== root.executionId) break;
-      if (step.type === 101) {
-        if (step.message?.hidden && step.message.sender === "system" && step.message.content === RESTART_NOTICE) continue;
-        if (!reply) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
-        break;
-      }
-      reply = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
-        && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt ? step : null;
-    }
+    const { reply, executions, interleaved } = followDelivery(root, snapshot.steps.filter((step) => step.index > root.index), record.conversationId);
+    if (interleaved) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
     if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
     const current = await lookup();
     if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
@@ -387,7 +429,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     const evidence = { source: "native-transcript", nativeMessageId: root.message?.id ?? root.executionId, rootStepIndex: root.index, replyStepIndex: reply.index,
       executionId: root.executionId, trajectoryId: snapshot.trajectoryId, replySha256: crypto.createHash("sha256").update(reply.response).digest("hex") };
     return { ...record, status: "reply_received", replyObservation: { status: "reply_received", retrySafe: false, ...evidence },
-      result: { ...record.result, status: "reply_received", completed: true, ...observedModel(record.result?.modelRequested, snapshot.models), response: reply.response, reply: reply.response, ...evidence } };
+      result: { ...record.result, status: "reply_received", completed: true, ...observedModel(record.result?.modelRequested, executionModels(snapshot.models, executions)), response: reply.response, reply: reply.response, ...evidence } };
   } catch (error) {
     return observation("unavailable", /^ANTIGRAVITY_(?:TRANSCRIPT|REPLY)_[A-Z_]+$/.test(error.code ?? "") ? error.code : "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE");
   }

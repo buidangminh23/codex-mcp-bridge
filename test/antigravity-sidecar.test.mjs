@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { antigravityDesktopDeliveryDigest, captureAntigravityObservation, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, runAgentApi } from "../src/antigravity-desktop.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "../src/antigravity-ipc.mjs";
 import { createAntigravityParentGuard, startAntigravitySidecar } from "../src/antigravity-sidecar.mjs";
+import { captureCheckoutScope } from "../src/project-scope.mjs";
 import { planWork } from "../src/work-router.mjs";
 import { readWorkers } from "../src/work-router-sources.mjs";
 
@@ -1011,4 +1012,66 @@ test("a created conversation's receipt reports the model Antigravity recorded fo
   assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini 3.8 Flash (High)" }, { name: "Gemini Neon (Low)" }]), [false, "Gemini 3.8 Flash (High)"]);
   for (const unreadable of [undefined, [], [{}], [Buffer.from([255])], [{ name: "Gemini Neon (Low)", later: true }]]) assert.deepEqual(await receipt("gemini-4-neon-low", unreadable), [false, undefined]);
   assert.deepEqual(await receipt(undefined, [{ name: "Gemini Neon (Low)" }]), [undefined, undefined]);
+});
+
+test("sidecar refuses create and send before dispatch when projectScope changes", async (t) => {
+  const { state, options } = fixture(t);
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sidecar-scope-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const git = (cwd, ...args) => {
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+    const env = { ...inherited, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" };
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", ...args], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
+  };
+  const main = path.join(root, "repo");
+  fs.mkdirSync(main, { recursive: true });
+  git(main, "init", "--quiet", "--initial-branch=main");
+  fs.writeFileSync(path.join(main, "README.md"), "scope\n");
+  git(main, "add", "--", "README.md");
+  git(main, "commit", "--quiet", "-m", "init");
+  const wtPath = path.join(root, "wt");
+  git(main, "worktree", "add", "--quiet", "--detach", wtPath, "HEAD");
+  const wt = fs.realpathSync.native(wtPath);
+  const scope = captureCheckoutScope(wt, main);
+  const wtGit = path.join(wt, ".git");
+  const originalGit = fs.readFileSync(wtGit, "utf8");
+  let dispatched = 0;
+  const sidecar = await startAntigravitySidecar({
+    ...options,
+    observeDelivery: (record) => record,
+    createNative: async ({ beforeDispatch }) => {
+      fs.rmSync(wtGit, { force: true });
+      fs.writeFileSync(wtGit, "gitdir: /nonexistent/changed\n");
+      await beforeDispatch({ version: 1, status: "unavailable", promptSha256: "a".repeat(64), projectId: "p1" });
+      dispatched++;
+      return { conversationId: crypto.randomUUID(), status: "accepted" };
+    },
+    runNative: async ({ beforeDispatch }) => {
+      fs.rmSync(wtGit, { force: true });
+      fs.writeFileSync(wtGit, "gitdir: /nonexistent/changed\n");
+      await beforeDispatch({ version: 1, status: "unavailable", promptSha256: "a".repeat(64), projectId: "p1" });
+      dispatched++;
+      return { conversationId: crypto.randomUUID(), status: "accepted" };
+    },
+  });
+  t.after(() => sidecar.close());
+  const sender = { provider: "codex", id: crypto.randomUUID(), cwd: wt, accountFingerprint: "a".repeat(64) };
+  for (const request of [
+    { operation: "create", requestId: crypto.randomUUID(), surface: "desktop", cwd: main, projectScope: scope, prompt: "Must not create", sender },
+    { operation: "send", requestId: crypto.randomUUID(), surface: "desktop", conversationId: crypto.randomUUID(), cwd: main, projectScope: scope, prompt: "Must not send", sender },
+  ]) {
+    fs.rmSync(wtGit, { force: true });
+    fs.writeFileSync(wtGit, originalGit);
+    await state.handler(request);
+    let receipt;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      receipt = await state.handler({ operation: "receipt", requestId: request.requestId });
+      if (receipt.status !== "pending") break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(receipt.status, "failed");
+    assert.equal(receipt.diagnostic.code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+    assert.equal(receipt.diagnostic.deliveryState, "not_sent");
+  }
+  assert.equal(dispatched, 0);
 });

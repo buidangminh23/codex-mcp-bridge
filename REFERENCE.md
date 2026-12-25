@@ -24,7 +24,7 @@ Task fields are `id`, `title`, `kind`, `difficulty`, `files`, `dependsOn`, `revi
   - `partial: ...`: Quota Control is running, but the named accounts have no current reading.
   - `unavailable: ...`: Quota Control is not running, or it is running without a current reading for any account here. The text says which.
 - **Backend work** stays on Codex while any Codex account this conversation can use has quota, then moves to Claude on the same condition, and goes to Antigravity only when both are out. A backend task with `reviewOf` follows the review rule first.
-- **Reviews:** a task with `reviewOf` goes to an agent other than the author whenever one has usable quota, even if that agent is busy or low. Unknown quota counts as usable. The author reviews its own work only when no other agent is left, and the reason says so.
+- **Reviews:** a task with `reviewOf` goes to an agent other than the author whenever one has usable quota, even if that agent is busy or low. Unknown quota counts as usable. The author reviews its own work only when no other agent is left, and the reason says so. The `notes` then name any other signed-in account that could review it independently.
 - **Accounts:** a plan uses only accounts that this conversation can send new work to.
   - From Claude: the Claude account of this session, and each Codex account with a registered bridge.
   - From Codex: the main Claude account and the Codex account of this task.
@@ -33,6 +33,7 @@ Task fields are `id`, `title`, `kind`, `difficulty`, `files`, `dependsOn`, `revi
 - **Antigravity** is offered to Claude and Codex only when its bridge is registered and `agy models` lists a Gemini model. Otherwise the reason says it is not available here.
 - **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
   - List files and folders relative to the project. A glob covers everything under the folder before its first wildcard. An absolute path matches a relative one when they share the same trailing folders and file name.
+  - The tool does not know where the project is, so an absolute folder or glob, such as `C:/repo` or `C:/repo/**`, may contain it. A task that lists one never shares a wave with a task that lists relative paths. An absolute path counts as a folder when it ends with a slash or its last name has no extension.
   - A `backend`, `frontend`, `debugging`, `tests`, `docs` or `visual` task without `files` runs apart from every other writing task, and its `notes` say so. Use `files: []` for a task that changes nothing. `review`, `research` and `architecture` tasks without `files` can run in parallel.
 - **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account this conversation can use is out of quota; `resetsAt` is the earliest known reset. Irreversible tasks carry `needsApproval: true`, also while they wait.
 - **Reasons and notes:** `reason` explains the chosen agent and why each better-placed agent was skipped. `notes` appears only when there is something to tell the user.

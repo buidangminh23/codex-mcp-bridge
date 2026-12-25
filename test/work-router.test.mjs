@@ -151,6 +151,19 @@ describe("planning", () => {
     assert.equal(plain.notes, undefined);
   });
 
+  it("names an account that could review independently when the author reviews its own work", () => {
+    const tasks = [task("ui", "frontend", { files: ["ui"] }), task("rv", "review", { reviewOf: "ui" })];
+    const workers = [worker("claude", "claude", quota(80)), worker("codex", "codex", quota(0))];
+    const other = (value) => [{ id: "codex-acc2", agent: "codex", quota: value, why: "plan from that account" }];
+    const [ui, review] = planWork({ tasks, workers, others: other(quota(60)) });
+    assert.equal(review.agent, "claude");
+    assert.match(review.reason, /author reviews its own work/);
+    assert.deepEqual(review.notes, ["codex-acc2 has 60% quota left, but plan from that account"]);
+    assert.equal(ui.notes, undefined);
+    assert.match(planWork({ tasks, workers, others: other(null) })[1].notes.join(), /codex-acc2 has an unknown amount/);
+    assert.equal(planWork({ tasks, workers, others: other(quota(0)) })[1].notes, undefined);
+  });
+
   it("runs a writing task without files apart from every other writer", () => {
     const ids = (tasks) => scheduleWaves(tasks).map((wave) => wave.map(({ id }) => id));
     const api = { files: ["src/a.js"] };
@@ -167,17 +180,18 @@ describe("planning", () => {
     const apart = (left, right) => scheduleWaves([task("a", "docs", { files: [left] }), task("b", "docs", { files: [right] })]).length === 2;
     for (const [left, right] of [["src/**", "src/a.js"], ["src/*.js", "src/a.js"], ["**", "x.js"], ["src/{a,b}/x.js", "src/b"], ["C:\\repo\\src\\a.js", "src/a.js"], ["/repo/src/a.js", "src/a.js"],
       ["/src/a.js", "src/a.js"], ["/repo/src", "src/a.js"], ["/repo/src/**", "src/a.js"], ["C:/repo/src/a.js", "src"], ["/c/repo/a.js", "C:/repo/a.js"], ["file:///C:/repo/a.js", "C:/repo/a.js"],
-      [" src/a.js", "src/a.js"], ["docs/\u00e9.md", "docs/e\u0301.md"], ["..", "src/a.js"], ["/repo/lib/a.js", "../lib/a.js"]]) {
+      [" src/a.js", "src/a.js"], ["docs/\u00e9.md", "docs/e\u0301.md"], ["..", "src/a.js"], ["/repo/lib/a.js", "../lib/a.js"],
+      ["C:/repo/**", "src/a.js"], ["C:/repo", "src/a.js"], ["C:/repo/*.js", "a.js"], ["/src/repo/**", "src/a.js"], ["C:/work/next.js/", "src/a.js"], ["~/repo", "src"], ["C:/", "src/a.js"], ["C:/work/.app", "src/a.js"]]) {
       assert.equal(apart(left, right), true, `${left} and ${right}`);
       assert.equal(apart(right, left), true, `${right} and ${left}`);
     }
-    for (const [left, right] of [["src/**", "src-old/a.js"], ["/repo/my-src/a.js", "src/a.js"], ["/repo/src/ab.js", "src/a.js"], ["/one/a.js", "/two/a.js"]]) assert.equal(apart(left, right), false, `${left} and ${right}`);
+    for (const [left, right] of [["src/**", "src-old/a.js"], ["/repo/my-src/a.js", "src/a.js"], ["/repo/src/ab.js", "src/a.js"], ["/one/a.js", "/two/a.js"], ["C:/repo/api/**", "C:/repo/ui/**"], ["C:/repo/api", "C:/repo/ui/a.js"]]) assert.equal(apart(left, right), false, `${left} and ${right}`);
     const mixed = scheduleWaves([task("a", "docs", { files: ["/one/a.js"] }), task("b", "docs", { files: ["/two/a.js"] }), task("c", "docs", { files: ["a.js"] })]);
     assert.deepEqual(mixed.map((wave) => wave.map(({ id }) => id)), [["a", "b"], ["c"]]);
   });
 
   it("plans the largest allowed input quickly", () => {
-    const pad = (text) => text + "x/y".repeat(200).slice(0, 497 - text.length) + ".js";
+    const pad = (text) => text + "x/y".repeat(200).slice(0, 496 - text.length) + "z.js";
     const tasks = Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => pad(`${index % 2 ? "C:/repo/" : ""}src/t${index}/f${file}/`)) }));
     assert.equal(tasks[1].files[0].length, 500);
     const started = performance.now();
@@ -367,9 +381,9 @@ it("returns a readable error for an invalid plan", async () => {
 });
 
 describe("plan_work tool", () => {
-  const plan = async (workers, quotaAvailable = true) => {
+  const plan = async (workers, quotaAvailable = true, others = []) => {
     let handler;
-    registerWorkRouterTools((name, config, run) => { handler = run; }, { caller: "claude", load: async () => ({ workers, quotaAvailable }) });
+    registerWorkRouterTools((name, config, run) => { handler = run; }, { caller: "claude", load: async () => ({ workers, others, quotaAvailable }) });
     return (await handler({ tasks: [task("a")] })).structuredContent;
   };
 
@@ -380,6 +394,12 @@ describe("plan_work tool", () => {
     assert.match((await plan([codex, unread])).quota, /^partial: .*claude/);
     assert.match((await plan([unread])).quota, /^unavailable: Quota Control is running/);
     assert.match((await plan([unread], false)).quota, /^unavailable: Quota Control is not running/);
+  });
+
+  it("passes the accounts this conversation cannot use on to the plan", async () => {
+    const others = [{ id: "codex-acc2", agent: "codex", quota: quota(90), why: "plan from that account" }];
+    const { assignments } = await plan([worker("codex", "codex", quota(30))], true, others);
+    assert.ok(assignments[0].notes.includes("codex-acc2 has 90% quota left, but plan from that account"));
   });
 
   it("rejects unknown task fields by name", async (t) => {

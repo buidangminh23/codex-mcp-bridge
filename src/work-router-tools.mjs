@@ -11,7 +11,7 @@ const taskFields = {
   title: z.string().min(1).max(200),
   kind: z.enum(WORK_KINDS).describe("The main kind of work"),
   difficulty: z.enum(DIFFICULTIES).describe("critical: hardest or hard to undo; complex: needs reasoning; routine: the approach is known; mechanical: errors are obvious at once"),
-  files: z.array(z.string().min(1).max(500)).max(200).optional().describe("Files or folders this task changes, relative to the project. Use [] when it changes nothing. A writing task without this list runs apart from every other writing task."),
+  files: z.array(z.string().min(1).max(500)).max(200).optional().describe("Files or folders this task changes, relative to the project. An absolute folder or glob runs apart from every task with relative paths. Use [] when it changes nothing. A writing task without this list runs apart from every other writing task."),
   dependsOn: z.array(id).max(30).optional(),
   reviewOf: id.optional().describe("The task whose result this one reviews. The author's agent is chosen only when no other agent has usable quota."),
   irreversible: z.boolean().optional().describe("True for releases, deletions, messages to people and anything hard to undo"),

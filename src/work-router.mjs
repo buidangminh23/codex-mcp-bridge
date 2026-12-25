@@ -68,6 +68,7 @@ function pathTails(file, heads) {
   return tails;
 }
 
+const mayHoldProject = (raw, file) => ABSOLUTE.test(`${file}/`) && (/[*?[{]|[\\/]\s*$/.test(raw) || !/[^/]\.[a-z][a-z0-9]*$/.test(file));
 const unknownScope = (task) => task.files === undefined && WRITING_KINDS.has(task.kind);
 
 function fileConflicts(tasks) {
@@ -77,8 +78,11 @@ function fileConflicts(tasks) {
   const relative = [];
   const inside = [];
   const writers = [];
+  const wide = new Set();
   for (const task of tasks) {
-    const files = [...new Set((task.files ?? []).map(normalizeFile))].map((file) => file && `${file}/`);
+    const normal = (task.files ?? []).map(normalizeFile);
+    if (normal.some((file, index) => mayHoldProject(task.files[index], file))) wide.add(task.id);
+    const files = [...new Set(normal)].map((file) => file && `${file}/`);
     const add = (list, own) => list.push(...outermost(own).map((file) => ({ id: task.id, file })));
     add(absolute, files.filter((file) => ABSOLUTE.test(file)));
     add(relative, files.filter((file) => !ABSOLUTE.test(file)));
@@ -92,6 +96,7 @@ function fileConflicts(tasks) {
     const tails = tasks.flatMap((task) => outermost(absolute.filter(({ id }) => id === task.id).flatMap(({ file }) => pathTails(file, heads))).map((file) => ({ id: task.id, file, tail: true })));
     markNested([...inside, ...tails], mark, (left, right) => left.tail !== right.tail);
   }
+  for (const left of wide) for (const right of new Set(relative.map(({ id }) => id))) mark(left, right);
   for (const task of writers.filter(unknownScope)) for (const other of writers) mark(task.id, other.id);
   return conflicts;
 }
@@ -206,7 +211,8 @@ function skipReason(agent, { ranked, others, author, load }) {
 
 function accountNotes(chosen, { ranked, others, author, order }) {
   return others.filter(({ agent, room }) => {
-    if (isOut(room) || author === agent && chosen?.agent !== agent || chosen && order.indexOf(agent) > order.indexOf(chosen.agent)) return false;
+    if (isOut(room) || author === agent && chosen?.agent !== agent) return false;
+    if (chosen && (author !== chosen.agent || agent === author) && order.indexOf(agent) > order.indexOf(chosen.agent)) return false;
     const rooms = ranked.filter(({ worker }) => worker.agent === agent).map((entry) => known(entry.room));
     const best = rooms.includes(null) ? null : Math.max(-1, ...rooms);
     return known(room) === null ? best !== null && best <= 0 : best === null || known(room) > best;

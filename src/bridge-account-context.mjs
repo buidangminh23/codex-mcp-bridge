@@ -1,3 +1,4 @@
+import path from "node:path";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
@@ -19,6 +20,23 @@ export function selectClaudeAccount(accounts, fingerprint) {
   if (!fingerprint || accounts?.claude?.fingerprint === fingerprint) return accounts;
   const claude = claudeAccounts(accounts).find((account) => account.fingerprint === fingerprint);
   return claude ? { ...accounts, claude } : accounts;
+}
+
+export function namedClaudeAccounts(accounts) {
+  return claudeAccounts(accounts).map((account) => ({ name: account.root ? path.basename(account.root) : "Claude", fingerprint: account.fingerprint, main: account === accounts.claude }));
+}
+
+export function selectNamedClaudeAccount(accounts, wanted, { platform = process.platform } = {}) {
+  const available = namedClaudeAccounts(accounts);
+  const needle = wanted.trim().toLowerCase();
+  const matches = available.filter(({ name, fingerprint }) => name.toLowerCase() === needle || fingerprint === needle);
+  if (matches.length !== 1) {
+    throw preflightFailure("CLAUDE_ACCOUNT_NOT_FOUND", `No single signed-in Claude Desktop account matches ${JSON.stringify(wanted.slice(0, 80))}. Available: ${available.map(({ name }) => name).join(", ") || "none"}.`);
+  }
+  if (!matches[0].main && platform !== "darwin") {
+    throw preflightFailure("CLAUDE_ACCOUNT_SELECTION_UNAVAILABLE", "Choosing another Claude Desktop window is supported on macOS only. Send to an existing session of that account instead.");
+  }
+  return selectClaudeAccount(accounts, matches[0].fingerprint);
 }
 
 export function matchClaudeAccount(accounts, session, readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {

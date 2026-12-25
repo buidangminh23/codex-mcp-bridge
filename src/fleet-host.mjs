@@ -132,7 +132,7 @@ function mcpLabel(cmd) {
   return /@[\w.-]+\/[\w.-]*mcp|\bmcp-server-|\b[\w-]+-mcp\b|\/sidecars\/[\w-]+\//i.test(normalized) ? "MCP Server" : null;
 }
 
-const claudeDesktopPattern = /[\\/]AnthropicClaude[\\/]app-|[\\/]WindowsApps[\\/]Claude_[^\\/]+[\\/]app[\\/]Claude\.exe|^"?\/Applications\/Claude\.app\/Contents\/MacOS\/Claude(?:["\s]|$)/;
+const claudeDesktopPattern = /[\\/]AnthropicClaude[\\/]app-|[\\/]WindowsApps[\\/]Claude_[^\\/]+[\\/]app[\\/]Claude\.exe|^"?\/(?:(?!\/Contents\/).)+\.app\/Contents\/MacOS\/Claude(?:["\s]|$)/;
 
 export function describeCodeProcess(rawName, rawCmd = "") {
   const name = cleanText(String(rawName || "").replace(/\.exe$/i, ""), 128);

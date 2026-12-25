@@ -29,10 +29,10 @@ function executablePath(executable, env, platform = process.platform) {
     ...(env.PATH ?? env.Path ?? "").split(path.delimiter).filter((entry) => path.isAbsolute(entry)).map((entry) => path.join(entry, name)),
   ] : [selected];
   for (const candidate of candidates) {
-    if (typeof candidate !== "string" || !path.isAbsolute(candidate) || /(?:^|[\\/])(?:AnthropicClaude|Claude\.app|Claude_[^\\/]*)(?:[\\/]|$)/i.test(candidate)) continue;
+    if (typeof candidate !== "string" || !path.isAbsolute(candidate) || /(?:^|[\\/])(?:AnthropicClaude|Claude[^\\/]*\.app|Claude_[^\\/]*)(?:[\\/]|$)/i.test(candidate)) continue;
     try {
       const resolved = fs.realpathSync.native(candidate);
-      if (/(?:^|[\\/])(?:AnthropicClaude|Claude\.app|Claude_[^\\/]*)(?:[\\/]|$)/i.test(resolved)
+      if (/(?:^|[\\/])(?:AnthropicClaude|Claude[^\\/]*\.app|Claude_[^\\/]*)(?:[\\/]|$)/i.test(resolved)
         || windows && !/\.exe$/i.test(resolved) || !fs.statSync(resolved).isFile()) continue;
       fs.accessSync(resolved, windows ? fs.constants.R_OK : fs.constants.X_OK);
       return resolved;

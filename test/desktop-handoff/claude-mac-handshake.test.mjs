@@ -10,7 +10,10 @@ const nonce = "52bb6b69-23a9-4e4a-89a6-ef8ebcb0fbb0";
 const handshake = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
 const bundle = "com.anthropic.claudefordesktop";
 
-function simulate(modify = () => {}, argv = [cwd, nonce]) {
+const mainApp = "/Applications/Claude.app";
+
+function simulate(modify = () => {}, input = [cwd, nonce], instance = ["457", mainApp]) {
+  const argv = [input[0], input[1], input[2] ?? "send", ...input.slice(3), ...instance];
   const code = { AXRole: "AXRadioButton", AXTitle: "Code", AXValue: 1 };
   const folder = { AXRole: "AXPopUpButton", AXDescription: "Folder: Project One" };
   const local = { AXRole: "AXButton", AXTitle: "Runs on: Local" };
@@ -33,7 +36,7 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
     Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
     $: Object.assign(value => value, {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
-      NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: pid => ({ ...process, isNil: () => pid !== process.processIdentifier }) },
       NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
       NSArray: { arrayWithObject: row => [row] },
@@ -481,14 +484,14 @@ it("binds a Mac Code mode with empty radio values to its exact mode-switch short
 it("preflights before opening a new draft without changing any user input or modal", () => {
   const argv = [cwd, nonce, "preflight"];
   const ready = { status: "ready", reason: "no_unsent_draft", actions: 0 };
-  assert.deepEqual(simulate(s => { s.appCount = "0"; }, argv), { ...ready, reason: "desktop_not_running" });
+  assert.deepEqual(simulate(undefined, argv, ["0", mainApp]), { ...ready, reason: "desktop_not_running" });
   assert.deepEqual(simulate(s => { s.prompt.AXValue = ""; }, argv), ready);
   assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv), ready);
   assert.deepEqual(simulate(s => { s.web.AXChildren = [s.code]; }, argv), ready);
   for (const change of [
     workspaceDialog,
     s => { s.trusted = false; },
-    s => { s.appCount = "2"; },
+    s => { s.process.processIdentifier = 458; },
     s => { s.window.AXMinimized = true; },
     s => { s.prompt.AXValue = "private"; },
     s => { s.prompt.AXValue = " "; },

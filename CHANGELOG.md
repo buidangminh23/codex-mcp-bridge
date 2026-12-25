@@ -2,6 +2,17 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.14.0] - 2026-12-25
+
+### Added
+
+- **`send_to_claude_session` can start work in a second Claude Desktop window on macOS:** `claudeAccount` takes a name or fingerprint from the new `claudeAccounts` list in `list_claude_sessions`. The window must be a separate copy of the app that is already open with its own `--user-data-dir`. Without the field, the main window is used as before.
+
+### Fixed
+
+- **Starting a Claude Desktop session on macOS no longer fails with `app_unverified` when two Claude windows are open.** The bridge finds the window by its account data folder and addresses every step to that process. It refuses an account window that is closed, two windows it cannot tell apart, and a copy that Anthropic did not sign.
+- **A copy of Claude Desktop is no longer listed as a Claude Code process** or accepted as the Claude Code CLI for background workers.
+
 ## [2.13.1] - 2026-12-25
 
 ### Changed

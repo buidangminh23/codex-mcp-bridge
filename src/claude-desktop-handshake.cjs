@@ -477,8 +477,9 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
 
   const result = (status, reason) => JSON.stringify({ status, reason });
   const blocked = reason => result("blocked", reason);
-  const cwd = composed(argv[0]), nonce = argv[1], mode = argv[2];
-  if (!(argv.length === 2 || argv.length === 3 && ["trust", "preflight", "resume", "select"].includes(mode))
+  const cwd = composed(argv[0]), nonce = argv[1], mode = argv[2], pid = Number(argv[3]), appPath = argv[4];
+  if (argv.length !== 5 || !["send", "trust", "preflight", "resume", "select"].includes(mode)
+      || !/^\d{1,10}$/.test(argv[3]) || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+\.app$/.test(appPath)
       || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
   const expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
@@ -497,12 +498,10 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     ObjC.bindFunction("AXUIElementPerformAction", ["int", ["id", "id"]]);
     if (!$.AXIsProcessTrusted()) return blocked("accessibility_required");
     const bundle = "com.anthropic.claudefordesktop";
-    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundle);
     const preflight = mode === "preflight" || mode === "resume";
-    if (preflight && Number(apps.count) === 0) return result("ready", "desktop_not_running");
-    if (Number(apps.count) !== 1 || apps.firstObject.bundleIdentifier.js !== bundle
-        || apps.firstObject.bundleURL.path.js !== "/Applications/Claude.app") return blocked("app_unverified");
-    const pid = apps.firstObject.processIdentifier;
+    if (pid === 0) return preflight ? result("ready", "desktop_not_running") : blocked("app_unverified");
+    const running = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    if (running.isNil() || running.bundleIdentifier.js !== bundle || composed(running.bundleURL.path.js) !== composed(appPath)) return blocked("app_unverified");
     const app = $.AXUIElementCreateApplication(pid);
     const choosing = mode === "select";
     const deadline = Date.now() + (preflight ? 10000 : choosing ? 45000 : 20000);

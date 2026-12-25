@@ -2,6 +2,34 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.13.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` can plan again after a wave or a failure:** send the same tasks with `status`, `doneBy` and `failure`. Finished tasks are not assigned again, an account that ran out is skipped for that task (`spentAccounts`), and a failed route goes last. The tool still stores nothing.
+- **A poor result is retried on a stronger model,** one tier up on the same agent, then on the next agent. When no stronger option is left, the row asks the user.
+- **Capacity:** tasks accept `size`, parallel tasks are divided over the accounts of an agent by remaining quota, and `summary.warnings` names an account planned beyond its quota. The costs are estimates and never block a task.
+- **Every row names a `fallback`** with its agent, account, model and route, or says why there is none, and `checkBeforeNext` says what to verify before the next wave.
+- **`area: "backend"` keeps backend debugging and tests on Codex** under the same rule as backend work; `area: "frontend"` uses the frontend order.
+- **The plan has a `summary`** with waves, tasks per account, estimated share and warnings.
+
+### Changed
+
+- **Some existing plans get different assignments without using any new field:** load counts per wave instead of over the whole plan, accounts of one agent share tasks by remaining quota, and critical tasks avoid an account below 20% when another is usable.
+- **`plan_work` rejects unknown task fields** and names them, so a misspelled `dependsOn` or `irreversible` no longer disappears.
+- **Tasks that change files but do not list them run apart from other writing tasks.**
+- **The id of a Claude account other than the main one now names its folder,** for example `claude-acc2`, and the text copy of the result is no longer indented.
+
+### Fixed
+
+- **An author no longer reviews its own work while another agent has quota,** whatever the load, and also for backend reviews.
+- **An account last read at 0% stays out until its reset time** even when the reading is out of date.
+- **Accounts that the conversation cannot use are named with their remaining quota** instead of being ignored, and Codex is no longer offered a Claude account that the send would refuse.
+- **Globs and absolute paths are matched to the files they cover,** so two writers of one file no longer share a wave.
+- **Antigravity is offered only when its bridge is registered and a Gemini model is available.**
+- **Review, architecture and debugging tasks never get a light model,** and a row without a model tells the agent to omit it.
+- **The `quota` field says whether readings are live, partial or unavailable,** and the largest plans no longer block the bridge for seconds.
+
 ## [2.12.4] - 2026-12-25
 
 ### Fixed

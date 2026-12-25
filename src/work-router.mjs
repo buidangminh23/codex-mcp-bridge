@@ -237,7 +237,7 @@ function rowReason(entry, model, context) {
   const work = `${byArea ? `${task.area} ` : ""}${task.kind} work`;
   return [rank === 0 ? `${agent} is the first choice for ${work}` : `${agent} is choice ${rank + 1} for ${work}`,
     byArea ? `the ${task.area} area decided the order` : null,
-    ...order.slice(0, rank).map((other) => skipReason(other, agent, context)),
+    ...new Set(order.slice(0, rank).map((other) => skipReason(other, agent, context))),
     author === agent ? "no other agent has usable quota here, so the author reviews its own work" : null,
     model.raisedFrom ? `raised from ${model.raisedFrom} to ${model.chosen.model ?? `the default ${agent} model`} because the previous result was poor` : null,
     model.kept ? `the last attempt already used ${task.doneBy.model}, so the model tier is not lowered` : null,

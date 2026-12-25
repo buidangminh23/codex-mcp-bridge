@@ -720,7 +720,7 @@ describe("escalation", () => {
   it("keeps the retry with the previous agent before the better-placed ones", () => {
     const row = retry("research/routine", "codex", "gpt-7-day");
     assert.deepEqual([row.agent, row.model], ["codex", "gpt-7-top"]);
-    assert.match(row.reason, /codex is choice 3 for research work; the retry stays with codex; the retry stays with codex/);
+    assert.match(row.reason, /codex is choice 3 for research work; the retry stays with codex; (?!the retry stays)/);
     const low = retry("frontend/critical", "claude", "opus", { claude: 5, codex: 90, antigravity: 90 });
     assert.deepEqual([low.agent, low.model], ["claude", "fable"]);
   });

@@ -1,6 +1,6 @@
 # Public repository analytics
 
-[Live dashboard · refreshes every 30 seconds](https://buidangminh23.github.io/codex-mcp-bridge/)
+[Live dashboard · values update about every 5 minutes](https://buidangminh23.github.io/codex-mcp-bridge/)
 
 ![Repository dashboard](dashboard.svg)
 

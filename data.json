@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-25T09:07:10.321Z",
+  "updatedAt": "2026-12-25T09:56:31.973Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -39546,9 +39546,6 @@
         "version": "2.7.5",
         "license": "MIT"
       },
-      "librariesio": {
-        "dependentRepos": 0
-      },
       "releases": [
         {
           "tag": "v2.7.5",
@@ -40081,7 +40078,6 @@
       "sourceCollectedAt": {
         "npm": "2026-11-27T19:58:21.306Z",
         "npmMetadata": "2026-11-27T19:58:21.306Z",
-        "librariesio": "2026-11-27T02:12:06.320Z",
         "repository": "2026-11-27T19:58:21.306Z",
         "releases": "2026-11-27T19:58:21.306Z"
       }
@@ -40222,9 +40218,6 @@
       "npmMetadata": {
         "version": "2.7.5",
         "license": "MIT"
-      },
-      "librariesio": {
-        "dependentRepos": 0
       },
       "releases": [
         {
@@ -40758,7 +40751,6 @@
       "sourceCollectedAt": {
         "npm": "2026-11-28T20:06:49.786Z",
         "npmMetadata": "2026-11-28T20:06:49.786Z",
-        "librariesio": "2026-11-28T11:49:16.659Z",
         "repository": "2026-11-28T20:06:49.786Z",
         "releases": "2026-11-28T20:06:49.786Z"
       }
@@ -40899,9 +40891,6 @@
       "npmMetadata": {
         "version": "2.7.5",
         "license": "MIT"
-      },
-      "librariesio": {
-        "dependentRepos": 0
       },
       "releases": [
         {
@@ -41435,7 +41424,6 @@
       "sourceCollectedAt": {
         "npm": "2026-11-29T19:15:05.132Z",
         "npmMetadata": "2026-11-29T19:15:05.132Z",
-        "librariesio": "2026-11-29T10:26:50.150Z",
         "repository": "2026-11-29T19:15:05.132Z",
         "releases": "2026-11-29T19:15:05.132Z"
       }
@@ -41576,9 +41564,6 @@
       "npmMetadata": {
         "version": "2.7.5",
         "license": "MIT"
-      },
-      "librariesio": {
-        "dependentRepos": 0
       },
       "releases": [
         {
@@ -42116,7 +42101,6 @@
       "sourceCollectedAt": {
         "npm": "2026-11-30T14:56:57.019Z",
         "npmMetadata": "2026-11-30T14:56:57.019Z",
-        "librariesio": "2026-11-30T01:25:15.583Z",
         "repository": "2026-11-30T14:56:57.019Z",
         "releases": "2026-11-30T14:56:57.019Z"
       }
@@ -42257,9 +42241,6 @@
       "npmMetadata": {
         "version": "2.7.6",
         "license": "MIT"
-      },
-      "librariesio": {
-        "dependentRepos": 0
       },
       "releases": [
         {
@@ -42797,7 +42778,6 @@
       "sourceCollectedAt": {
         "npm": "2026-12-01T19:20:51.841Z",
         "npmMetadata": "2026-12-01T19:20:51.841Z",
-        "librariesio": "2026-12-01T19:20:51.841Z",
         "repository": "2026-12-01T19:20:51.841Z",
         "releases": "2026-12-01T19:20:51.841Z"
       }
@@ -42938,9 +42918,6 @@
       "npmMetadata": {
         "version": "2.7.6",
         "license": "MIT"
-      },
-      "librariesio": {
-        "dependentRepos": 0
       },
       "releases": [
         {
@@ -43478,7 +43455,6 @@
       "sourceCollectedAt": {
         "npm": "2026-12-02T16:08:35.922Z",
         "npmMetadata": "2026-12-02T16:08:35.922Z",
-        "librariesio": "2026-12-02T16:08:35.922Z",
         "repository": "2026-12-02T16:08:35.922Z",
         "releases": "2026-12-02T16:08:35.922Z"
       }
@@ -55771,7 +55747,7 @@
       }
     },
     {
-      "collectedAt": "2026-12-25T09:07:10.321Z",
+      "collectedAt": "2026-12-25T09:56:31.973Z",
       "repository": {
         "stars": 48,
         "forks": 13,
@@ -55904,10 +55880,17 @@
         ]
       },
       "npmMetadata": {
-        "version": "2.12.4",
+        "version": "2.13.0",
         "license": "MIT"
       },
+      "dependents": {
+        "dependentRepos": 0
+      },
       "releases": [
+        {
+          "tag": "v2.13.1",
+          "assets": []
+        },
         {
           "tag": "v2.13.0",
           "assets": []
@@ -56581,10 +56564,11 @@
         }
       ],
       "sourceCollectedAt": {
-        "npm": "2026-12-25T09:07:10.321Z",
-        "npmMetadata": "2026-12-25T09:07:10.321Z",
-        "repository": "2026-12-25T09:07:10.321Z",
-        "releases": "2026-12-25T09:07:10.321Z"
+        "npm": "2026-12-25T09:56:31.973Z",
+        "npmMetadata": "2026-12-25T09:56:31.973Z",
+        "dependents": "2026-12-25T09:56:31.973Z",
+        "repository": "2026-12-25T09:56:31.973Z",
+        "releases": "2026-12-25T09:56:31.973Z"
       }
     }
   ],
@@ -57862,7 +57846,7 @@
     }
   },
   "usage": {
-    "collectedAt": "2026-11-10T17:52:05Z",
+    "collectedAt": "2026-12-25T09:56:33Z",
     "active": {
       "day": 0,
       "week": 0,

@@ -176,8 +176,8 @@ function field(number, value) {
 function nativeStep({ index, type = 15, status = 3, executionId = OTHER_ID, time = 1793706600000, prompt = "fixture handoff", response = "native reply", tools = false, hidden = false, sender = "system", recipient = ID, messageId = crypto.randomUUID(), stopReason = 2 }) {
   const timestamp = Buffer.concat([field(1, Math.floor(time / 1000)), field(2, time % 1000 * 1000000)]);
   const metadata = Buffer.concat([field(1, timestamp), field(7, timestamp), field(8, timestamp), field(12, executionId)]);
-  const payload = type === 101 ? field(114, field(4, Buffer.concat([field(1, messageId), field(2, recipient), field(3, sender), field(4, prompt), field(11, hidden ? 1 : 0)])))
-    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, "another user message")) : Buffer.alloc(0);
+  const payload = type === 101 && sender === null ? field(114, field(1, prompt)) : type === 101 ? field(114, field(4, Buffer.concat([field(1, messageId), field(2, recipient), field(3, sender), field(4, prompt), field(11, hidden ? 1 : 0)])))
+    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, "another user message")) : type === 132 && response !== "native reply" ? field(140, response) : Buffer.alloc(0);
   return { idx: index, step_type: type, status, step_format: 0, metadata, step_payload: Buffer.concat([field(1, type), field(4, status), field(5, metadata), payload]) };
 }
 
@@ -282,6 +282,79 @@ test("duplicate roots and interleaved prompts cannot claim a later native reply"
   for (const change of [{ type: 14 }, { type: 101, prompt: "other handoff" }, { type: 101, hidden: true, prompt: "[Agent handoff from another sender]" }, { type: 101, hidden: true, prompt: "[Notice] A different native command" }]) {
     f.insert(nativeStep({ index: 2, ...change }));
     assert.equal((await f.observe()).status, "accepted");
+  }
+});
+
+test("a reply given while background work was still running is replaced by the final one", async (t) => {
+  const nextId = "33333333-3333-4333-8333-333333333333";
+  const subagent = "44444444-4444-4444-8444-444444444444";
+  const wakeUps = {
+    command: { launch: {}, notice: { sender: `${ID}/task-2`, prompt: "finished with result" } },
+    subagent: { launch: { response: `started ${subagent}` }, notice: { sender: subagent, prompt: "COMPLETED" } },
+    subagentFailure: { launch: { response: `started ${subagent}` }, notice: { prompt: `The subagent Reviewer (research) with id "${subagent}" encountered an error` } },
+    browserFacts: { launch: { response: `started ${subagent}` }, notice: { hidden: true, prompt: `[BROWSER_HOST_FACTS subagent=${subagent}] Host-observed facts.` } },
+  };
+  for (const [name, { launch, notice }] of Object.entries(wakeUps)) for (const executionId of [OTHER_ID, nextId]) {
+    const f = transcriptFixture(t);
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, type: 132, ...launch }));
+    f.insert(nativeStep({ index: 3, response: "waiting for the command" }));
+    f.insert(nativeStep({ index: 4, type: 101, executionId, ...notice }));
+    const waiting = await f.observe();
+    assert.equal(waiting.status, "accepted", name);
+    assert.equal(waiting.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED", name);
+    f.insert(nativeStep({ index: 5, tools: true, executionId, response: "still working" }));
+    f.insert(nativeStep({ index: 6, executionId, response: "final report" }));
+    const final = await f.observe();
+    assert.equal(final.status, "reply_received", name);
+    assert.equal(final.result.response, "final report", name);
+    assert.equal(final.result.replyStepIndex, 6, name);
+    assert.equal(final.result.executionId, OTHER_ID, name);
+  }
+});
+
+test("background results that arrive in the middle of a turn do not hide its reply", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 1, type: 101 }));
+  f.insert(nativeStep({ index: 2, type: 132 }));
+  f.insert(nativeStep({ index: 3, type: 101, sender: `${ID}/task-2`, prompt: "finished with result" }));
+  f.insert(nativeStep({ index: 4, type: 101, sender: null, prompt: "Reminder: work efficiently." }));
+  f.insert(nativeStep({ index: 5, type: 101, sender: `${ID}/task-2`, hidden: true, prompt: "was canceled with result" }));
+  f.insert(nativeStep({ index: 6, response: "final report" }));
+  assert.equal((await f.observe()).result.response, "final report");
+  f.insert(nativeStep({ index: 7, type: 101, sender: `${ID}/task-2`, hidden: true, prompt: "was canceled with result" }));
+  assert.equal((await f.observe()).result.response, "final report");
+});
+
+test("only background work started by the handoff can continue its reply", async (t) => {
+  const unknown = "44444444-4444-4444-8444-444444444444";
+  const senders = [`${ID}/task-0`, `${ID}/task-1`, `${ID}/task-9`, `${ID}/task-02`, `${unknown}/task-2`, unknown];
+  for (const sender of senders) {
+    const f = transcriptFixture(t);
+    f.insert(nativeStep({ index: 0, type: 132 }));
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, type: 132 }));
+    f.insert(nativeStep({ index: 3, response: "own reply" }));
+    f.insert(nativeStep({ index: 4, type: 101, sender, prompt: "finished with result" }));
+    f.insert(nativeStep({ index: 5, response: "reply to other work" }));
+    assert.equal((await f.observe()).result.response, "own reply", sender);
+  }
+});
+
+test("another message sent while background work was running leaves the reply unconfirmed", async (t) => {
+  for (const other of [{ type: 101, prompt: "other handoff" }, { type: 14 }]) {
+    const f = transcriptFixture(t);
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, type: 132 }));
+    f.insert(nativeStep({ index: 3, response: "waiting for the command" }));
+    f.insert(nativeStep({ index: 4, ...other }));
+    f.insert(nativeStep({ index: 5, response: "reply to the other message" }));
+    f.insert(nativeStep({ index: 6, type: 101, sender: `${ID}/task-2`, prompt: "finished with result" }));
+    f.insert(nativeStep({ index: 7, response: "mixed report" }));
+    const result = await f.observe();
+    assert.equal(result.status, "accepted");
+    assert.equal(result.replyObservation.code, "ANTIGRAVITY_REPLY_INTERLEAVED");
+    assert.equal(result.result.response, undefined);
   }
 });
 

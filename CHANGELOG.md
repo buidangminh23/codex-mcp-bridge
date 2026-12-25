@@ -8,6 +8,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 - **Antigravity handoffs now match registered Git worktrees of the same repository** in both directions (`antigravity-bridge` and `agent-bridge`), while unrelated repositories, nested separate repositories, non-root subdirectories, unregistered or tampered worktrees, and mid-flight scope changes are refused before dispatch (`not_sent`). Automatic selection without a `conversationId` stays in the exact `args.cwd` on inbound sends and the sender's exact directory on outbound sends, `create_agent_task` stays in the sender's directory, and delivery receipts stay bound to the exact sender.
 - **Antigravity prompt schema limits match Desktop behavior:** `create_antigravity_conversation` advertises a 30,000-character maximum, and `send_to_antigravity_conversation` states the 30,000-character Desktop limit (including the handoff header) while keeping the 65,536-character CLI limit.
+- **An Antigravity receipt no longer takes a progress note for the final reply.** When Antigravity ended a turn to wait for a background command or a subagent, the receipt reported `reply_received` with that note. It now follows the background work that the handoff started and returns the reply given after it. A background result that arrives in the middle of a turn no longer makes the reply ambiguous. If another message arrived while the work was still running, the reply stays unconfirmed.
 
 ## [2.15.1] - 2026-12-25
 

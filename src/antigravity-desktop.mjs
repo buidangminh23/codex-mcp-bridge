@@ -540,6 +540,8 @@ export async function resolveAntigravityProjectForCwd({ home = os.homedir(), cwd
   return pool[0];
 }
 
+const LOOPBACK_ORIGINS = ["127.0.0.1", "localhost", "[::1]"];
+
 function loopbackLanguageServerUrl(address) {
   if (typeof address !== "string") throw failure("ANTIGRAVITY_SIDECAR_REQUIRED", "Antigravity must launch the bridge sidecar before native requests are available");
   const match = address.trim().match(LOOPBACK_HOST);
@@ -547,7 +549,8 @@ function loopbackLanguageServerUrl(address) {
   if (!match || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw failure("ANTIGRAVITY_ENDPOINT_INVALID", "Antigravity language server address must be a local loopback host:port");
   }
-  return `http://${address.trim()}`;
+  const host = LOOPBACK_ORIGINS.find((origin) => address.trim().toLowerCase().startsWith(`${origin}:`));
+  return `http://${host}:${port}`;
 }
 
 export async function createAntigravityDesktopConversation(options) {

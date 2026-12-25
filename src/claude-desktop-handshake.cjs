@@ -267,9 +267,9 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (checkDraftText(controls, expected).reason) return { reason: "existing_unsent_draft" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
     const claudeRadios = controls.filter(node => node.role === "AXRadioButton" && node.label === "Claude");
-    if (claudeRadios.length > 1 || code.length > 1 || claudeRadios.some(node => checked(node.element) === true)) return { reason: "code_not_selected", loading: false };
-    const unreadableHidden = [...code, ...claudeRadios].every(node => checked(node.element) === null && !visibleSize(node.element));
-    if (!(code.length && codeSelected(code[0], controls)) && !(unreadableHidden && modeSwitchHidden(controls))) return { reason: "code_not_selected", loading: true };
+    if (claudeRadios.length > 1 || code.length > 1) return { reason: "code_not_selected" };
+    const unreadableHidden = [...code, ...claudeRadios].every(node => checked(node.element) === null && !readAttribute(node.element, "AXKeyShortcutsValue") && !visibleSize(node.element));
+    if (claudeRadios.some(node => checked(node.element) === true) || !(code.length && codeSelected(code[0], controls)) && !(unreadableHidden && modeSwitchHidden(controls))) return { reason: "code_not_selected", loading: true };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
     const locations = buttons.filter(node => /^(?:Runs on|Environment): /.test(node.label));

@@ -239,7 +239,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")
       || typeof request.cwd !== "string" || !path.isAbsolute(request.cwd) || !request.sender || !["codex", "claude", "antigravity"].includes(request.sender.provider)
       || typeof request.sender.id !== "string" || !request.sender.id) throw new Error("Invalid Antigravity delivery request");
-    const model = validateAntigravityModel(request.model);
+    if (request.model !== undefined) throw Object.assign(new Error("Antigravity accepts a model on an existing conversation only for messages sent as the user; nothing was sent"), { code: "ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED", deliveryState: "not_sent" });
     const title = validateAntigravityTitle(request.title);
     return deliveries.dispatch({
       requestId: request.requestId,
@@ -249,14 +249,13 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         cwd: request.cwd,
         sender: request.sender,
         prompt: request.prompt,
-        model,
         title,
       }),
     }, async () => {
       await checkParent();
       if (sending.has(request.conversationId)) throw Object.assign(new Error("Another delivery is pending for this conversation"), { deliveryState: "not_sent" });
       sending.add(request.conversationId);
-      try { return await runNative({ command: "send", conversationId: request.conversationId, expectedCwd: request.cwd, prompt: request.prompt, ...(model !== undefined ? { model } : {}), ...(title !== undefined ? { title } : {}), env,
+      try { return await runNative({ command: "send", conversationId: request.conversationId, expectedCwd: request.cwd, prompt: request.prompt, ...(title !== undefined ? { title } : {}), env,
         beforeDispatch: (observation) => {
           if (request.expectedProjectId !== undefined && observation?.projectId !== request.expectedProjectId) throw Object.assign(new Error("The selected Antigravity project changed"), { deliveryState: "not_sent" });
           if (request.projectScope) {

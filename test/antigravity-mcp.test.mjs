@@ -969,19 +969,26 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   assert.equal(hijackExited.structuredContent.diagnostic.deliveryState, "not_sent");
   assert.equal(spawnCount(), 1);
 
-  const legitResume = payload(await f.call("start_antigravity_cli_session", {
+  const resumes = await Promise.all(["a", "b", "c"].map((name) => f.call("start_antigravity_cli_session", {
     requestId: crypto.randomUUID(),
     conversationId: convId,
     cwd: f.cwd,
-    prompt: "legit owner resume",
+    prompt: "legit owner resume " + name,
     waitSec: 8,
-  }, f.metadata));
+  }, f.metadata)));
+  const refused = resumes.filter((response) => response.isError);
+  assert.equal(refused.length, 2);
+  for (const response of refused) {
+    assert.equal(response.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_ALREADY_OPEN");
+    assert.equal(response.structuredContent.diagnostic.deliveryState, "not_sent");
+  }
+  const legitResume = payload(resumes.find((response) => !response.isError));
   assert.equal(legitResume.status, "completed");
   assert.equal(legitResume.conversationId, convId);
   assert.equal(spawnCount(), 2);
 });
 
-test("refuses create and Desktop send with model or title against a legacy v2.12.4 sidecar with restart Antigravity guidance and matches legacy disk digest without model and title", { timeout: 20000 }, async (t) => {
+test("refuses create and titled Desktop sends against a legacy v2.12.4 sidecar and matches the legacy disk digest without title", { timeout: 20000 }, async (t) => {
   const legacyF = await fixture(t, {
     caller: "codex",
     verified: true,
@@ -1000,22 +1007,32 @@ test("refuses create and Desktop send with model or title against a legacy v2.12
   assert.equal(legacyCreate.structuredContent.diagnostic.deliveryState, "not_sent");
   assert.match(payload(legacyCreate).error, /restart Antigravity/i);
 
-  const legacyModelSend = await legacyF.call("send_to_antigravity_conversation", {
+  const legacyTitleSend = await legacyF.call("send_to_antigravity_conversation", {
     requestId: crypto.randomUUID(),
     surface: "desktop",
     conversationId: crypto.randomUUID(),
     cwd: legacyF.cwd,
-    model: "pro",
-    prompt: "Must refuse before calling legacy sidecar send with model",
+    title: "Titled",
+    prompt: "Must refuse before calling legacy sidecar send with a title",
   }, legacyF.metadata);
-  assert.equal(legacyModelSend.isError, true);
-  assert.equal(legacyModelSend.structuredContent.diagnostic.deliveryState, "not_sent");
-  assert.match(payload(legacyModelSend).error, /restart Antigravity/i);
+  assert.equal(legacyTitleSend.isError, true);
+  assert.equal(legacyTitleSend.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.match(payload(legacyTitleSend).error, /restart Antigravity/i);
+
+  const modelSend = await legacyF.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(), surface: "desktop", conversationId: crypto.randomUUID(), cwd: legacyF.cwd, model: "pro", prompt: "Must not be sent as the user",
+  }, legacyF.metadata);
+  assert.equal(modelSend.structuredContent.diagnostic.code, "ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED");
+  assert.equal(modelSend.structuredContent.diagnostic.deliveryState, "not_sent");
   assert.equal(legacyF.sidecarRequests.every((r) => r.operation === "status"), true);
 
-  const deadF = await fixture(t, { caller: "codex", verified: true, sidecarAvailable: false });
   const requestId = crypto.randomUUID();
   const conversationId = crypto.randomUUID();
+  for (const live of [false, true]) {
+  const deadF = await fixture(t, { caller: "codex", verified: true, sidecarAvailable: live, sidecarResponse: (req) => {
+    assert.equal(req.operation, "status");
+    return { result: { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1 } };
+  } });
   const sender = { provider: "codex", id: deadF.threadId, cwd: deadF.cwd, accountFingerprint: deadF.accountFingerprint };
   const promptText = "Legacy delivered send before sidecar died";
   const handoffPrompt = `[Agent handoff from codex conversation ${deadF.threadId}. Native Antigravity permissions remain in effect.]\n\n${promptText}`;
@@ -1047,13 +1064,36 @@ test("refuses create and Desktop send with model or title against a legacy v2.12
     surface: "desktop",
     conversationId,
     cwd: deadF.cwd,
-    model: "pro",
     title: "Title dropped by legacy sidecar",
     prompt: promptText,
   }, deadF.metadata);
   assert.equal(recovered.isError, undefined, JSON.stringify(recovered));
   assert.equal(payload(recovered).status, "accepted");
   assert.equal(payload(recovered).conversationId, conversationId);
+  }
+});
+
+test("a failed capability check and a reused creation requestId both report that nothing was sent", { timeout: 20000 }, async (t) => {
+  let silent = true;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (req) => {
+    if (silent) return null;
+    if (req.operation === "receipt") return { result: { ...pendingCreate, sender: req.sender ?? pendingCreate.sender } };
+    return { error: "Unexpected " + req.operation, code: "UNEXPECTED", deliveryState: "unknown" };
+  } });
+  const pendingCreate = {
+    requestId: crypto.randomUUID(), digest: "a".repeat(64), status: "unknown", operation: "create", surface: "desktop", cwd: f.cwd, conversationId: null,
+    sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint }, createdAt: new Date().toISOString(),
+  };
+  const create = await f.call("create_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Never dispatched" }, f.metadata);
+  assert.equal(create.isError, true);
+  assert.equal(create.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.deepEqual(f.sidecarRequests.map((request) => request.operation), ["status"]);
+
+  silent = false;
+  const reused = await f.call("send_to_antigravity_conversation", { requestId: pendingCreate.requestId, surface: "desktop", cwd: f.cwd, prompt: "A different message" }, f.metadata);
+  assert.equal(reused.isError, true, JSON.stringify(reused));
+  assert.equal(reused.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(reused.structuredContent.diagnostic.deliveryState, "not_sent");
 });
 
 test("list_antigravity_deliveries with surface desktop returns partial fallback rows when the sidecar is unreachable", { timeout: 20000 }, async (t) => {

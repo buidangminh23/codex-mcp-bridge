@@ -894,6 +894,24 @@ it("reads zero-size Claude and Code mode radios before falling back to the colla
   }), { status: "submitted", reason: "handshake_invoked", actions: 1 });
 });
 
+it("blocks when zero-size mode radios show Claude mode only through their shortcuts", () => {
+  assert.deepEqual(simulate(s => {
+    collapsedSidebar(s);
+    const hidden = { AXRole: "AXRadioButton", AXValue: "", AXSelected: false, AXSize: { width: 0, height: 24 } };
+    s.web.AXChildren.push({ AXRole: "AXRadioGroup", AXTitle: "Mode", AXChildren: [
+      { ...hidden, AXTitle: "Claude" }, { ...hidden, AXTitle: "Code", AXKeyShortcutsValue: "Alt+Meta+ArrowRight" }] });
+  }), { status: "blocked", reason: "code_not_selected", actions: 0 });
+});
+
+it("keeps waiting while the app switches from Claude to Code mode", () => {
+  assert.deepEqual(simulate(s => {
+    const claude = { AXRole: "AXRadioButton", AXTitle: "Claude", AXValue: 1 };
+    s.code.AXValue = 0;
+    s.web.AXChildren.push(claude);
+    s.onDelay = () => { claude.AXValue = 0; s.code.AXValue = 1; };
+  }, [cwd, nonce, "trust"]), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+});
+
 it("opens the folder picker in split view only from the focused marked pane", () => {
   const split = focused => s => {
     folderPicker(s);

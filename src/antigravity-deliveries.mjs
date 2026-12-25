@@ -184,7 +184,6 @@ export class AntigravityDeliveries {
       ...(request.model !== undefined ? { model: request.model } : {}),
       ...(request.effort !== undefined ? { effort: request.effort } : {}),
       ...(request.title !== undefined ? { title: request.title } : {}),
-      ...(request.asUser === true ? { asUser: true } : {}),
       surface: request.surface,
       createdAt: new Date().toISOString(),
     };

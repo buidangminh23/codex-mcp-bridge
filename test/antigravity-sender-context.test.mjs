@@ -676,3 +676,74 @@ test("CLI sender permission mode reads antigravity-cli settings.json and CLI fla
     assert.equal((await makeCli(unverifiedCmd).resolve()).status, "unverified", String(unverifiedCmd));
   }
 });
+
+const windowsAgy = '"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe" --no-server --dangerously-skip-permissions';
+
+function cliFixture({ commandLine = windowsAgy, settings, shared } = {}) {
+  const f = fixture();
+  f.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+  f.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+  f.deps.readCliCommandLine = async () => commandLine;
+  f.native.surface = "cli";
+  f.native.projectId = "default-cli-project";
+  const files = { "config.json": shared, "settings.json": settings };
+  f.files = files;
+  f.deps.readJson = async (file) => {
+    const value = files[file.split("\\").at(-1)];
+    if (value === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    if (value instanceof Error) throw value;
+    return structuredClone(value);
+  };
+  return f;
+}
+
+test("CLI mode honours shared permission rules and detects changes to them", async () => {
+  assert.equal((await cliFixture().resolve()).mode, "bypass");
+  const plain = await cliFixture({ shared: { userSettings: { globalPermissionGrants: { allow: ["mcp(*)"] } } } }).resolve();
+  assert.equal(plain.mode, "bypass");
+  for (const rules of [{ deny: ["command(rm)"] }, { ask: ["command(git)"] }]) {
+    const restricted = await cliFixture({ shared: { userSettings: { globalPermissionGrants: rules } } }).resolve();
+    assert.equal(restricted.mode, "prompting");
+    assert.notEqual(restricted.permissionFingerprint, plain.permissionFingerprint);
+  }
+  assert.equal((await cliFixture({ shared: Object.assign(new Error("denied"), { code: "EACCES" }) }).resolve()).status, "unverified");
+  const late = cliFixture();
+  const read = late.deps.readCliCommandLine;
+  late.deps.readCliCommandLine = async () => { late.files["config.json"] = { userSettings: { globalPermissionGrants: { deny: ["command(rm)"] } } }; return read(); };
+  assert.equal((await late.resolve()).status, "unverified");
+});
+
+test("ordinary CLI settings keep the sender verified and only the flag grants bypass", async () => {
+  const ordinary = { model: "gemini-4-neon", modelProvider: "x", trustedWorkspaces: ["C:\\Work"], agentMode: "", toolPermission: "request-review", enableTerminalSandbox: false, colorScheme: "dark" };
+  const verified = await cliFixture({ settings: ordinary }).resolve();
+  assert.deepEqual([verified.status, verified.mode], ["verified", "bypass"]);
+  const withoutFlag = await cliFixture({ settings: { ...ordinary, dangerouslySkipPermissions: true, toolPermission: "always-proceed" }, commandLine: windowsAgy.replace(" --dangerously-skip-permissions", "") }).resolve();
+  assert.deepEqual([withoutFlag.status, withoutFlag.mode], ["verified", "prompting"]);
+  for (const settings of [{ enableTerminalSandbox: true }, { agentMode: "plan" }, { futureApprovalPolicy: "strict" }]) {
+    assert.deepEqual([(await cliFixture({ settings }).resolve()).status, (await cliFixture({ settings }).resolve()).mode], ["verified", "prompting"], JSON.stringify(settings));
+  }
+  const inline = windowsAgy + ' --settings "{\\"enableTerminalSandbox\\":true}"';
+  assert.equal((await cliFixture({ commandLine: inline }).resolve()).mode, "prompting");
+});
+
+test("macOS command lines never turn prompt text into a bypass flag", async () => {
+  const resolve = (commandLine) => {
+    const home = "/Users/minh";
+    const f = fixture();
+    return resolveAntigravitySenderContext({ ...f.meta, [prefix + "workspace_paths"]: ["/work/project"] }, {
+      home, platform: "darwin", parentPid: 200,
+      readAncestry: async () => structuredClone(f.ancestry),
+      readExecutables: async () => f.ancestry.map((row, index) => ({ pid: row.pid, executable: index ? home + "/.local/bin/agy" : "/usr/local/bin/node" })),
+      readCliCommandLine: async () => commandLine,
+      readNative: async () => ({ ...f.native, surface: "cli", projectId: "default-cli-project", cwd: "/work/project" }),
+      readJson: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+      realpath: async (value) => value, stat: async () => ({ isDirectory: () => true }),
+    });
+  };
+  const outcome = async (line) => { const value = await resolve(line); return value.mode ?? value.status; };
+  assert.equal(await outcome("agy --no-server --dangerously-skip-permissions"), "bypass");
+  assert.equal(await outcome("agy --model pro --dangerously-skip-permissions"), "bypass");
+  assert.equal(await outcome("agy --no-server"), "prompting");
+  for (const line of ["agy -i explain what --dangerously-skip-permissions does", "agy -p why is --dangerously-skip-permissions bad", "agy --dangerously-skip-permissions -i don't touch tests", "agy fix it --dangerously-skip-permissions"]) assert.equal(await outcome(line), "prompting", line);
+  for (const line of ["agy server run", "agy -i hi --server", "agy --remote-agent"]) assert.equal(await outcome(line), "unverified", line);
+});

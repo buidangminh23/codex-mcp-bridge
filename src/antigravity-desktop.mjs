@@ -245,8 +245,7 @@ export async function verifyNativeTrajectory({ home = os.homedir(), surface = "d
   }
 }
 
-export function antigravityDesktopDeliveryIdentity({ operation = "send", conversationId, cwd, sender, prompt, model, title, asUser }) {
-  const useAsUser = asUser === true || (operation !== "create" && model !== undefined);
+export function antigravityDesktopDeliveryIdentity({ operation = "send", conversationId, cwd, sender, prompt, model, title }) {
   return {
     surface: "desktop",
     ...(operation === "create" ? {} : { conversationId }),
@@ -255,7 +254,6 @@ export function antigravityDesktopDeliveryIdentity({ operation = "send", convers
     prompt,
     ...(model !== undefined ? { model } : {}),
     ...(title !== undefined ? { title } : {}),
-    ...(useAsUser ? { asUser: true } : {}),
   };
 }
 
@@ -273,7 +271,6 @@ function matchesRecordDigest(record, prompt) {
       prompt,
       model: record.model,
       title: record.title,
-      asUser: record.asUser,
     }),
     antigravityDesktopDeliveryDigest({
       operation: record.operation,
@@ -298,7 +295,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (!Number.isFinite(createdAt) || boundary?.status !== "ready" && !Number.isFinite(finishedAt)) throw transcriptFailure();
     const lookup = async (allowCreateGrace = false) => {
       const matches = (await list({ home, surface: "desktop", conversationId: record.conversationId })).filter(row => row.conversationId === record.conversationId);
-      if (allowCreateGrace && matches.length === 0 && record.operation === "create" && now >= createdAt - 2000 && now - createdAt < 15000) {
+      if (allowCreateGrace && matches.length === 0 && record.operation === "create" && now >= createdAt - 2000 && now - Math.max(createdAt, Number.isFinite(finishedAt) ? finishedAt : createdAt) < 15000) {
         return null;
       }
       const folderMismatch = matches.length === 1 && (record.operation === "create"
@@ -315,7 +312,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (boundary?.status === "ready" && (!Number.isSafeInteger(boundary.beforeStepIndex) || boundary.beforeStepIndex < -1 || !UUID.test(boundary.trajectoryId ?? ""))) throw transcriptFailure();
     const matchesRoot = (step) => {
       if (step.status !== 3 || step.createdAt === null || !step.executionId) return false;
-      const lowerTolerance = boundary?.status === "ready" ? 2000 : record.operation === "create" || record.asUser === true ? 5000 : 0;
+      const lowerTolerance = boundary?.status === "ready" ? 2000 : record.operation === "create" ? 5000 : 0;
       if (step.createdAt < createdAt - lowerTolerance) return false;
       if (boundary?.status !== "ready" && step.createdAt > Math.min(createdAt + 120000, finishedAt + 30000)) return false;
       if (step.type === 101) {
@@ -324,7 +321,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
         if (boundary?.promptSha256 && crypto.createHash("sha256").update(prompt).digest("hex") !== boundary.promptSha256) return false;
         return matchesRecordDigest(record, prompt);
       }
-      if (step.type === 14 && (record.operation === "create" || record.asUser === true)) {
+      if (step.type === 14 && record.operation === "create") {
         const prompt = step.userContent;
         if (typeof prompt !== "string" || !prompt) return false;
         if (boundary?.promptSha256 && crypto.createHash("sha256").update(prompt).digest("hex") !== boundary.promptSha256) return false;
@@ -332,7 +329,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
       }
       return false;
     };
-    const rootStepType = record.operation === "create" || record.asUser === true ? 14 : 101;
+    const rootStepType = record.operation === "create" ? 14 : 101;
     const snapshot = await readNativeSteps({ home, conversationId: record.conversationId, ...(boundary?.status === "ready" ? { afterStepIndex: boundary.beforeStepIndex } : { findRoot: matchesRoot, rootStepType }) });
     if (boundary?.status === "ready" && (boundary.trajectoryId !== snapshot.trajectoryId || snapshot.lastStepIndex < boundary.beforeStepIndex)) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
     const roots = snapshot.roots ?? snapshot.steps.filter(matchesRoot);
@@ -627,7 +624,7 @@ async function executeCreateConversation({ cwd: expectedCwd, prompt, title, mode
   const conversationId = conversation?.id ?? conversation?.conversationId;
   const returnedProjectId = conversation?.metadata?.projectId ?? projectId;
   if (!UUID.test(conversationId ?? "") || returnedProjectId !== projectId) {
-    throw Object.assign(failure("ANTIGRAVITY_METADATA_MISMATCH", "Antigravity CreateConversation returned an invalid conversation or project identity"), { deliveryState: "unknown" });
+    throw Object.assign(failure("ANTIGRAVITY_METADATA_MISMATCH", "Antigravity CreateConversation returned an invalid conversation or project identity"), { deliveryState: "unknown", ...(UUID.test(conversationId ?? "") ? { conversationId } : {}) });
   }
   const expectedWorkspace = { projectId, cwd, ...(workspacePaths ? { workspacePaths } : {}) };
   const inlineUris = conversation?.metadata?.workspaceUris ?? conversation?.metadata?.workspace_uris;
@@ -676,7 +673,7 @@ export async function runAgentApi(options) {
 async function executeAgentApi({ command, conversationId, prompt, model, title, expectedCwd, home = os.homedir(), env = process.env, executable = env.ANTIGRAVITY_AGENTAPI_EXE, run = execute, list = listAntigravityConversations, beforeDispatch }) {
   if (!UUID.test(conversationId)) throw failure("ANTIGRAVITY_ID_INVALID", "An exact conversation UUID is required");
   if (!["metadata", "send"].includes(command)) throw new Error("Unsupported Antigravity agentapi command");
-  const validatedModel = command === "send" ? validateAntigravityModel(model) : undefined;
+  if (command === "send" && model !== undefined) throw failure("ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED", "Antigravity accepts a model on an existing conversation only for messages sent as the user; nothing was sent");
   const validatedTitle = command === "send" ? validateAntigravityTitle(title) : undefined;
   if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN) throw failure("ANTIGRAVITY_SIDECAR_REQUIRED", "Antigravity must launch the bridge sidecar before native requests are available");
   if (executable && (!path.isAbsolute(executable) || /\.(bat|cmd|ps1)$/i.test(executable))) throw failure("ANTIGRAVITY_EXECUTABLE_INVALID", "Antigravity agentapi executable must be an absolute native executable path");
@@ -719,26 +716,15 @@ async function executeAgentApi({ command, conversationId, prompt, model, title, 
   const sendArgs = [
     "send-message",
     ...(validatedTitle ? [`--title=${validatedTitle}`] : []),
-    ...(validatedModel ? ["--as-user", `--model=${validatedModel}`] : []),
     conversationId,
     prompt,
   ];
-  const sendResponse = await invoke(sendArgs);
-  let readbackModel = extractNativeModel(sendResponse);
-  if (validatedModel && !readbackModel) {
-    try { readbackModel = extractNativeModel(await invoke(["get-conversation-metadata", conversationId])); }
-    catch {}
-  }
+  await invoke(sendArgs);
   return {
     conversationId,
     status: "accepted",
     completed: false,
     surface: "desktop",
-    ...(validatedModel ? {
-      modelRequested: validatedModel,
-      ...(readbackModel ? { model: readbackModel } : {}),
-      modelApplied: readbackModel === validatedModel,
-    } : {}),
     ...(validatedTitle ? { title: validatedTitle } : {}),
     nativeObservation,
   };

@@ -495,7 +495,7 @@ test("a transient failure of the startup parent check does not stop the sidecar"
   assert.equal((await state.handler({ operation: "status" })).available, true);
 });
 
-test("sidecar supports creating a new Desktop conversation and selecting a model on send", async (t) => {
+test("sidecar creates a Desktop conversation on a requested model and never sends to an existing one as the user", async (t) => {
   let db;
   t.after(() => db?.close());
   const { state, options } = fixture(t);
@@ -571,12 +571,17 @@ test("sidecar supports creating a new Desktop conversation and selecting a model
   assert.equal(createCalls[0].body.title, "New Desktop Handoff");
 
   const sendReqId = crypto.randomUUID();
+  await assert.rejects(state.handler({
+    operation: "send", requestId: crypto.randomUUID(), conversationId: existingConversationId, cwd: home, model: "pro", prompt: "Continue on pro",
+    sender: { provider: "claude", id: "session-1", accountFingerprint: "a".repeat(64) },
+  }), (error) => error.code === "ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED" && error.deliveryState === "not_sent");
+  await assert.rejects(runAgentApi({ command: "send", conversationId: existingConversationId, expectedCwd: home, prompt: "x", model: "pro", home, env: options.env, run: async () => assert.fail("nothing may be sent") }),
+    (error) => error.code === "ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED" && error.deliveryState === "not_sent");
   await state.handler({
     operation: "send",
     requestId: sendReqId,
     conversationId: existingConversationId,
     cwd: home,
-    model: "pro",
     title: "Follow-up turn",
     prompt: "Continue on pro",
     sender: { provider: "claude", id: "session-1", accountFingerprint: "a".repeat(64) },
@@ -588,9 +593,7 @@ test("sidecar supports creating a new Desktop conversation and selecting a model
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(sendReceipt.status, "accepted");
-  assert.equal(sendReceipt.result.modelRequested, "pro");
-  assert.equal(sendReceipt.result.modelApplied, false);
-  assert.deepEqual(nativeArgs, [["agentapi", "send-message", "--title=Follow-up turn", "--as-user", "--model=pro", existingConversationId, "Continue on pro"]]);
+  assert.deepEqual(nativeArgs, [["agentapi", "send-message", "--title=Follow-up turn", existingConversationId, "Continue on pro"]]);
 });
 
 test("real sidecar main process exits with code 1 after repeated parent inspection failures and code 0 on parent loss", { timeout: 20000 }, async (t) => {
@@ -699,6 +702,15 @@ test("refuses CreateConversation when cwd is only a secondary multi-root project
   );
   assert.equal(createCalls, 0);
 
+  const misplaced = crypto.randomUUID();
+  await assert.rejects(
+    createAntigravityDesktopConversation({
+      cwd: folderA, prompt: "Another project answered", home, env,
+      request: async () => new Response(JSON.stringify({ conversation: { id: misplaced, metadata: { projectId: crypto.randomUUID(), workspaceUris: [uriA] } } }), { status: 200 }),
+    }),
+    (error) => error.code === "ANTIGRAVITY_METADATA_MISMATCH" && error.deliveryState === "unknown" && error.conversationId === misplaced,
+  );
+
   const createdId = crypto.randomUUID();
   await assert.rejects(
     createAntigravityDesktopConversation({
@@ -741,7 +753,7 @@ function pbStep({ index, type, status = 3, executionId, time, userContent = "hel
   return { idx: index, step_type: type, status, step_format: 0, metadata, step_payload: Buffer.concat([pbField(1, type), pbField(4, status), pbField(5, metadata), payload]) };
 }
 
-test("sidecar Desktop send with both model and title observes native reply_received", async (t) => {
+test("sidecar Desktop send with a title observes native reply_received", async (t) => {
   let summariesDb;
   let convDb;
   t.after(() => { summariesDb?.close(); convDb?.close(); });
@@ -764,7 +776,7 @@ test("sidecar Desktop send with both model and title observes native reply_recei
   convDb.exec("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT); CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB)");
   convDb.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(trajectoryId, conversationId);
 
-  const promptText = "Run turn with both model and title";
+  const promptText = "Run turn with a title";
   options.env = { ANTIGRAVITY_AGENTAPI_EXE: path.join(home, "native.exe"), ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:59404", ANTIGRAVITY_CSRF_TOKEN: "csrf", HOME: home, USERPROFILE: home };
   options.list = (args) => listAntigravityConversations({ ...args, home });
   options.observeDelivery = (record) => observeAntigravityDelivery(record, { home, list: options.list });
@@ -776,8 +788,8 @@ test("sidecar Desktop send with both model and title observes native reply_recei
     run: async (_exe, argv) => {
       if (argv[1] === "get-conversation-metadata") return { stdout: JSON.stringify({ conversationId, metadata: { workspaceUris: [uri], projectId } }) };
       const now = Date.now();
-      const s1 = pbStep({ index: 0, type: 14, executionId, time: now, userContent: promptText });
-      const s2 = pbStep({ index: 1, type: 15, executionId, time: now + 50, response: "model+title reply" });
+      const s1 = pbStep({ index: 0, type: 101, executionId, time: now, userContent: promptText, recipient: conversationId });
+      const s2 = pbStep({ index: 1, type: 15, executionId, time: now + 50, response: "titled reply" });
       convDb.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)").run(s1.idx, s1.step_type, s1.status, s1.step_format, s1.metadata, s1.step_payload);
       convDb.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)").run(s2.idx, s2.step_type, s2.status, s2.step_format, s2.metadata, s2.step_payload);
       return { stdout: JSON.stringify({ success: true }) };
@@ -792,7 +804,6 @@ test("sidecar Desktop send with both model and title observes native reply_recei
     requestId,
     conversationId,
     cwd: home,
-    model: "pro",
     title: "Custom Turn Title",
     prompt: promptText,
     sender: { provider: "codex", id: crypto.randomUUID(), accountFingerprint: "b".repeat(64) },
@@ -804,7 +815,7 @@ test("sidecar Desktop send with both model and title observes native reply_recei
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(receipt.status, "reply_received");
-  assert.equal(receipt.result.reply, "model+title reply");
+  assert.equal(receipt.result.reply, "titled reply");
 });
 
 test("reports modelRequested and sets modelApplied only on readback while plan_work names the model and keeps modelApplied false", async (t) => {
@@ -890,6 +901,9 @@ test("observeAntigravityDelivery returns pending ANTIGRAVITY_MESSAGE_NOT_OBSERVE
   assert.equal(early.status, "accepted");
   assert.equal(early.replyObservation.status, "pending");
   assert.equal(early.replyObservation.code, "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
+
+  const slow = await observeAntigravityDelivery({ ...record, finishedAt: new Date(createdMs + 40000).toISOString() }, { home, list: async () => [], now: createdMs + 41000 });
+  assert.equal(slow.replyObservation.code, "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
 
   const expired = await observeAntigravityDelivery(record, { home, list: async () => [], now: createdMs + 30000 });
   assert.equal(expired.replyObservation.status, "unavailable");

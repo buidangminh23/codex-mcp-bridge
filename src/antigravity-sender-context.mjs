@@ -38,6 +38,13 @@ export async function readAntigravityConfigurationJson(file, { filesystem = fs }
   } finally { await handle.close(); }
 }
 
+async function readDarwinImage(pid) {
+  try {
+    const { stdout } = await runProcessInspector("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "txt", "-Fn"], { timeout: 5000, maxBuffer: 1048576 });
+    return stdout.split("\n").find((line) => line.startsWith("n/"))?.slice(1) ?? null;
+  } catch { return null; }
+}
+
 async function readExecutables(rows, { platform }) {
   if (platform === "win32") {
     const ids = rows.map((row) => row.pid);
@@ -51,7 +58,8 @@ async function readExecutables(rows, { platform }) {
   }
   if (platform === "darwin") return Promise.all(rows.map(async ({ pid }) => {
     const result = await runProcessInspector("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeout: 5000, maxBuffer: 4096 });
-    return { pid, executable: result.stdout.trim() };
+    const executable = result.stdout.trim();
+    return { pid, executable: path.posix.isAbsolute(executable) ? executable : await readDarwinImage(pid) ?? executable };
   }));
   fail("Antigravity Desktop host verification is unsupported on this platform");
 }
@@ -175,31 +183,26 @@ const CLI_VALUE_FLAGS = new Set(["--add-dir", "--agent", "--conversation", "-r",
 const CLI_BOOLEAN_FLAGS = new Set(["-c", "--continue", "--disable-slash-commands", "--hub", "--new-project", "--no-server", "--remote-control"]);
 const CLI_MODES = ["accept-edits", "auto", "plan"];
 
+const CLI_PERMISSION_KEY = /permission|sandbox|policy|approv|allowNonWorkspace/i;
+const CLI_FIXED_VALUE_FLAGS = new Set(["--conversation", "-r", "--resume", "--effort", "--hub-port", "--input-format", "--mode", "--model", "--output-format", "--print-timeout"]);
+
 function parseCliSettings(value) {
-  if (value === undefined) return { permissions: { allow: [], ask: [], deny: [] } };
+  if (value === undefined) return { permissions: grants(undefined), restricted: false, policy: {} };
   if (!object(value)) fail("Native Antigravity CLI settings must be an object");
-  for (const key of Object.keys(value)) {
-    if (key === "permissions") continue;
-    if (key === "sandbox") {
-      if (typeof value.sandbox !== "boolean") fail("Native Antigravity CLI sandbox setting is invalid");
-      continue;
-    }
-    if (key === "mode") {
-      if (!CLI_MODES.includes(value.mode)) fail("Native Antigravity CLI mode setting is unsupported");
-      continue;
-    }
-    if (key === "dangerouslySkipPermissions") {
-      if (typeof value.dangerouslySkipPermissions !== "boolean") fail("Native Antigravity CLI permission override is invalid");
-      continue;
-    }
-    if (/perm|sandbox|policy|mode|approv|trust/i.test(key)) fail("Native Antigravity CLI settings contain an unsupported permission field");
+  const permissions = grants(value.permissions);
+  const policy = Object.fromEntries(Object.keys(value).filter((key) => key !== "permissions" && (key === "agentMode" || CLI_PERMISSION_KEY.test(key))).sort().map((key) => [key, value[key]]));
+  const harmless = (key, setting) => key === "toolPermission" || key === "allowNonWorkspaceAccess" || (key === "agentMode" && setting === "") || (key === "enableTerminalSandbox" && setting === false);
+  return { permissions, policy, restricted: permissions.ask.length + permissions.deny.length > 0 || Object.entries(policy).some(([key, setting]) => !harmless(key, setting)) };
+}
+
+function readsAsOnlyFlags(args) {
+  for (let index = 1; index < args.length; index++) {
+    const [flag] = args[index].split("=", 1);
+    if (CLI_BOOLEAN_FLAGS.has(flag) || flag === "--dangerously-skip-permissions" || flag === "--sandbox") continue;
+    if (!CLI_FIXED_VALUE_FLAGS.has(flag)) return false;
+    if (!args[index].includes("=")) index++;
   }
-  return {
-    permissions: grants(value.permissions),
-    ...(value.sandbox !== undefined ? { sandbox: value.sandbox } : {}),
-    ...(value.mode !== undefined ? { mode: value.mode } : {}),
-    ...(value.dangerouslySkipPermissions !== undefined ? { dangerouslySkipPermissions: value.dangerouslySkipPermissions } : {}),
-  };
+  return true;
 }
 
 function parseBooleanFlag(raw) {
@@ -208,21 +211,23 @@ function parseBooleanFlag(raw) {
   fail("Native Antigravity CLI boolean flag value is invalid");
 }
 
-function cliPermissions(commandLine, cliSettings, project, { platform, paths }) {
-  const args = splitCliCommandLine(commandLine, platform);
+function cliPermissions(commandLine, cliSettings, shared, project, { platform, paths }) {
+  const unquoted = platform === "darwin";
+  const args = unquoted ? typeof commandLine === "string" && commandLine.trim() ? commandLine.trim().split(/\s+/) : null : splitCliCommandLine(commandLine, platform);
   const expectedName = platform === "win32" ? "agy.exe" : "agy";
   if (!args || !args.length || paths.basename(platform === "win32" ? args[0].toLowerCase() : args[0]) !== expectedName) {
     fail("Native Antigravity CLI command line could not be verified");
   }
-  let flagSkip;
-  let flagSandbox;
-  let flagMode;
-  let inlineGrants = { allow: [], ask: [], deny: [] };
-  let inlineSandbox;
-  let inlineMode;
-  let inlineSkip;
+  const ambiguous = unquoted && !readsAsOnlyFlags(args);
+  if (ambiguous && (CLI_SUBCOMMANDS.has(args[1]) || args.some((token) => /^--(?:server|remote-agent)(?:=|$)/.test(token)))) {
+    fail("Native Antigravity CLI subcommand, shared server or remote agent permissions cannot be verified");
+  }
+  let skip = false;
+  let flagSandbox = false;
+  let flagMode = null;
+  const inline = [];
   let sawPositional = false;
-  for (let index = 1; index < args.length; index++) {
+  for (let index = 1; index < args.length && !ambiguous; index++) {
     const token = args[index];
     if (token === "--") break;
     if (!token.startsWith("-")) {
@@ -243,7 +248,7 @@ function cliPermissions(commandLine, cliSettings, project, { platform, paths }) 
       continue;
     }
     if (flag === "--dangerously-skip-permissions") {
-      flagSkip = parseBooleanFlag(attached);
+      skip = parseBooleanFlag(attached);
       continue;
     }
     if (flag === "--sandbox") {
@@ -262,15 +267,7 @@ function cliPermissions(commandLine, cliSettings, project, { platform, paths }) 
       let parsedInline;
       try { parsedInline = JSON.parse(val); }
       catch { fail("Native Antigravity CLI inline settings JSON is invalid"); }
-      const validated = parseCliSettings(parsedInline);
-      inlineGrants = {
-        allow: [...inlineGrants.allow, ...validated.permissions.allow],
-        ask: [...inlineGrants.ask, ...validated.permissions.ask],
-        deny: [...inlineGrants.deny, ...validated.permissions.deny],
-      };
-      if (validated.sandbox !== undefined) inlineSandbox = validated.sandbox;
-      if (validated.mode !== undefined) inlineMode = validated.mode;
-      if (validated.dangerouslySkipPermissions !== undefined) inlineSkip = validated.dangerouslySkipPermissions;
+      inline.push(parseCliSettings(parsedInline));
       continue;
     }
     fail("Native Antigravity CLI flag is unsupported for permission verification");
@@ -283,14 +280,16 @@ function cliPermissions(commandLine, cliSettings, project, { platform, paths }) 
     fail("Native project permission grants have an unsupported schema");
   }
   const projectGrants = grants(wrapper.permissionGrants);
-  const skip = flagSkip ?? inlineSkip ?? saved.dangerouslySkipPermissions ?? false;
-  const sandbox = Boolean((flagSandbox ?? inlineSandbox ?? saved.sandbox ?? false) || local.sandboxMode === true);
-  const execMode = flagMode ?? inlineMode ?? saved.mode ?? null;
-  const restricted = saved.permissions.ask.length + saved.permissions.deny.length + inlineGrants.ask.length + inlineGrants.deny.length + projectGrants.ask.length + projectGrants.deny.length > 0;
-  const unrestricted = skip === true && !sandbox && execMode === null && !restricted;
+  if (shared !== undefined && !object(shared)) fail("Native shared permission settings are invalid");
+  const sharedSettings = shared?.userSettings ?? {};
+  if (!object(sharedSettings)) fail("Native shared permission settings are invalid");
+  const sharedGrants = grants(sharedSettings.globalPermissionGrants);
+  const layers = [saved, ...inline];
+  const restricted = layers.some((layer) => layer.restricted) || [sharedGrants, projectGrants].some((rules) => rules.ask.length + rules.deny.length > 0);
+  const unrestricted = !ambiguous && skip && !flagSandbox && flagMode === null && local.sandboxMode !== true && !restricted;
   return {
     mode: unrestricted ? "bypass" : "prompting",
-    fingerprint: hash({ surface: "cli", skip, sandbox, execMode, savedPermissions: saved.permissions, inlineGrants, projectGrants, projectSandbox: local.sandboxMode ?? null }),
+    fingerprint: hash({ surface: "cli", commandLine, layers, sharedGrants, projectGrants, projectSandbox: local.sandboxMode ?? null }),
   };
 }
 
@@ -397,6 +396,7 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     let global;
     let cliSettings;
     let hasCliSettingsFile = false;
+    let hasGlobalFile = true;
     let beforeCliCommandLine = null;
     if (hostSurface === "desktop") {
       global = await json(globalPath);
@@ -407,6 +407,11 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
       } catch (error) {
         if (error?.code !== "ENOENT") throw error;
         cliSettings = undefined;
+      }
+      try { global = await json(globalPath); }
+      catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        hasGlobalFile = false;
       }
       beforeCliCommandLine = await cliCommand({ pid: before[hostIndex].pid, platform });
     }
@@ -458,7 +463,7 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     };
     const policy = hostSurface === "desktop"
       ? permissions(global, normalizedProject)
-      : cliPermissions(beforeCliCommandLine, cliSettings, normalizedProject, { platform, paths });
+      : cliPermissions(beforeCliCommandLine, cliSettings, global, normalizedProject, { platform, paths });
     const after = await readAncestry({ parentPid, platform });
     if (!validAncestry(after, parentPid) || hash(before.slice(0, hostIndex + 1)) !== hash(after.slice(0, hostIndex + 1))) fail("Native Antigravity host changed during verification");
     const assertStillAbsent = async (targetPath) => {
@@ -470,9 +475,12 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
       }
       if (exists) fail("Native Antigravity permissions changed during verification");
     };
-    if (hostSurface === "desktop") {
+    if (hasGlobalFile) {
       if (hash(global) !== hash(await json(globalPath))) fail("Native Antigravity permissions changed during verification");
     } else {
+      await assertStillAbsent(globalPath);
+    }
+    if (hostSurface === "cli") {
       if (hasCliSettingsFile) {
         if (hash(cliSettings) !== hash(await json(cliSettingsPath))) fail("Native Antigravity permissions changed during verification");
       } else {

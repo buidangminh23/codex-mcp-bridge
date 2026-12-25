@@ -15,4 +15,4 @@
 - Codex models come from each account's own catalog, Claude models from the family aliases, Gemini models from `agy models`. No version numbers are written in the code.
 - Irreversible tasks are marked `ask_user`. Tasks that change the same files go in different waves.
 
-**Limits.** The bridge cannot change the model of a Claude Desktop session, or of an Antigravity Desktop conversation. Those rows carry a recommendation and say so (`modelApplied: false`). Account emails are never returned.
+**Limits.** The bridge cannot change the model of a Claude Desktop session, or of an existing Antigravity Desktop conversation; a new Antigravity conversation takes a requested model that is not guaranteed. Those rows carry a recommendation and say so (`modelApplied: false`). Account emails are never returned.

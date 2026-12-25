@@ -17,10 +17,10 @@ $results = foreach ($case in $cases) {
     $rect = if ($null -ne $item.width -and $null -ne $item.height) {
       [PSCustomObject]@{ Width = [double]$item.width; Height = [double]$item.height }
     } else { $null }
-    $control = [PSCustomObject]@{ Selected = $item.selected; Current = [PSCustomObject]@{
+    $control = [PSCustomObject]@{ Selected = $item.selected; Unreadable = [bool]$item.unreadable; Current = [PSCustomObject]@{
       ControlType = [System.Windows.Automation.ControlType]::($item.type); Name = $item.name
       IsOffscreen = [bool]$item.offscreen; IsEnabled = -not $item.disabled; BoundingRectangle = $rect } }
-    $control | Add-Member ScriptMethod GetCurrentPattern { [PSCustomObject]@{ Current = [PSCustomObject]@{ IsSelected = [bool]$this.Selected } } }
+    $control | Add-Member ScriptMethod GetCurrentPattern { if ($this.Unreadable) { throw 'pattern unavailable' }; [PSCustomObject]@{ Current = [PSCustomObject]@{ IsSelected = [bool]$this.Selected } } }
     $control
   }
   if ($case.localCheck) {
@@ -43,6 +43,10 @@ it("verifies Code mode and Local environment on Windows with the sidebar open or
     [[show], true],
     [[show, { ...claude, offscreen: true }, { ...code, offscreen: true }], true],
     [[show, { ...claude, width: 0, height: 0 }, { ...code, width: 0, height: 0 }], true],
+    [[show, { ...claude, width: 0, height: 20, unreadable: true }, { ...code, width: 0, height: 20, unreadable: true }], true],
+    [[show, { ...claude, width: 0, height: 20, selected: true }, { ...code, width: 0, height: 20, selected: false }], false],
+    [[show, { ...claude, width: 0, height: 20 }, { ...code, width: 0, height: 20, selected: false }], false],
+    [[show, { ...claude, width: 0, height: 20, selected: true }, { ...code, width: 0, height: 20, unreadable: true }], false],
     [[{ type: "Button", name: "Open sidebar" }], true],
     [[{ type: "Button", name: "Show sidebar (Ctrl+B)" }], true],
     [[hide, { ...claude, selected: true }, { ...code, selected: false }], false],

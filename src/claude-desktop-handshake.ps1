@@ -97,17 +97,28 @@ function Get-SidebarToggles($Controls, $Pattern) {
 function Get-ModeButtons($Controls, $Labels) {
     $Controls | Where-Object {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and
-        -not $_.Current.IsOffscreen -and (Test-ControlSized $_)
+        -not $_.Current.IsOffscreen
+    }
+}
+
+function Get-ModeSelected($Control) {
+    try { return [bool]$Control.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected }
+    catch {
+        if (Test-ControlSized $Control) { throw }
+        return $null
     }
 }
 
 function Test-CodeMode($Controls) {
     $code = @(Get-ModeButtons $Controls 'Code')
-    if ($code.Count) {
-        return $code.Count -eq 1 -and $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
-    }
-    return -not @(Get-ModeButtons $Controls 'Claude').Count -and
-        -not @(Get-SidebarToggles $Controls '^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$').Count -and
+    $claude = @(Get-ModeButtons $Controls 'Claude')
+    if ($code.Count -gt 1 -or $claude.Count -gt 1) { return $false }
+    $codeSelected = if ($code.Count) { Get-ModeSelected $code[0] } else { $null }
+    $claudeSelected = if ($claude.Count) { Get-ModeSelected $claude[0] } else { $null }
+    if ($claudeSelected -eq $true) { return $false }
+    if ($null -ne $codeSelected) { return $codeSelected }
+    if ($null -ne $claudeSelected) { return $false }
+    return -not @(Get-SidebarToggles $Controls '^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$').Count -and
         @(Get-SidebarToggles $Controls '^(?:Show|Open|Expand) sidebar(?:\s*\([^)]*\))?$').Count -eq 1
 }
 

@@ -2,6 +2,22 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.15.0] - 2026-12-25
+
+### Added
+
+- **Codex and Claude can create an Antigravity Desktop conversation** with `create_antigravity_conversation`, with an optional title and model. The receipt says which model was requested and reports `modelApplied: true` only when the bridge read that model back. `plan_work` now sends Antigravity tasks this way. Restart Antigravity once after updating so that its sidecar supports this.
+- **Antigravity CLI can send work to Codex and Claude** through `agent-bridge`. The bridge verifies the installed `agy` program, its conversation and its permission mode. It reports `bypass` only when the session was started with `--dangerously-skip-permissions` and no sandbox, mode, ask rule or deny rule applies.
+- **An exited Antigravity CLI session can be resumed** by the sender that started it, in the same project, by passing its `conversationId` to `start_antigravity_cli_session`.
+- **Messages to an existing Antigravity Desktop conversation can carry a title.** They stay marked as agent messages. A model cannot be chosen there, because Antigravity allows that only for messages sent as the user.
+
+### Fixed
+
+- **Sending to Claude from Antigravity no longer needs a signed-in Codex account.**
+- **Delivery receipts stay readable when the Antigravity sidecar stops,** and `list_antigravity_deliveries` returns the stored ones as a partial result.
+- **The Claude Desktop handshake accepts a collapsed sidebar in more layouts** and still refuses to send while the window shows Claude mode, a cloud session or a ticked worktree.
+- **A pending message from a Claude-only setup no longer blocks bridge updates** until its reply arrives.
+
 ## [2.14.0] - 2026-12-25
 
 ### Added

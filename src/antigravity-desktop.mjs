@@ -125,7 +125,35 @@ function decodeUserMessage(row) {
   } catch { return null; }
 }
 
-async function readNativeSteps({ home, surface = "desktop", conversationId, boundaryOnly = false, afterStepIndex = -1, findRoot, rootStepType = 101, transcriptLimit }) {
+function comparableModelName(value) {
+  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").replace(/^gemini-4-/, "gemini-").replace("-tiered-", "-");
+}
+
+function readExecutionModels(db, executionId) {
+  try {
+    const rows = db.prepare("SELECT idx, length(data) AS bytes FROM gen_metadata ORDER BY idx LIMIT ?").all(TRANSCRIPT_ROW_LIMIT + 1);
+    if (rows.length > TRANSCRIPT_ROW_LIMIT || rows.reduce((sum, row) => sum + row.bytes, 0) > TRANSCRIPT_BYTE_LIMIT) return [];
+    const models = [];
+    for (const { data } of db.prepare("SELECT data FROM gen_metadata ORDER BY idx").iterate()) {
+      const fields = protobufFields(data);
+      if (protobufText(fields, 4) !== executionId) continue;
+      const configuration = protobufField(fields, 3, 2);
+      const slug = configuration ? protobufText(protobufFields(configuration), 28) : "";
+      const name = slug || protobufText(protobufFields(protobufField(fields, 1, 2)), 21);
+      if (!name) return [];
+      models.push(name);
+    }
+    return models;
+  } catch { return []; }
+}
+
+function observedModel(requested, models) {
+  if (!requested || !models?.length) return {};
+  const other = models.findLast((name) => comparableModelName(name) !== comparableModelName(requested));
+  return { model: other ?? requested, modelApplied: other === undefined };
+}
+
+async function readNativeSteps({ home, surface = "desktop", conversationId, boundaryOnly = false, afterStepIndex = -1, findRoot, rootStepType = 101, transcriptLimit, withModels = false }) {
   if (!UUID.test(conversationId ?? "") || !Object.hasOwn(SURFACES, surface)) throw transcriptFailure();
   let directory = fs.realpathSync.native(home);
   for (const segment of [".gemini", SURFACES[surface], "conversations"]) {
@@ -161,6 +189,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
     let steps = [];
     let roots;
     let messages;
+    let models;
     if (!boundaryOnly) {
       if (transcriptLimit) {
         const metaRows = db.prepare("SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE step_type IN (14, 15, 101) ORDER BY idx DESC LIMIT ?").all(Math.min(512, Math.max(transcriptLimit * 16, 64)));
@@ -185,12 +214,15 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
         messages = messages.slice(-transcriptLimit);
       } else if (findRoot) {
         roots = readSteps(-1, true).filter(findRoot);
-        if (roots.length === 1) steps = readSteps(roots[0].index - 1);
+        if (roots.length === 1) {
+          steps = readSteps(roots[0].index - 1);
+          if (withModels) models = readExecutionModels(db, roots[0].executionId);
+        }
       } else steps = readSteps(afterStepIndex);
     }
     const after = fs.lstatSync(filename, { bigint: true });
     if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino || before.birthtimeNs !== after.birthtimeNs) throw transcriptFailure();
-    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}), ...(messages ? { messages } : {}) };
+    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}), ...(messages ? { messages } : {}), ...(models ? { models } : {}) };
   } finally { db.close(); }
 }
 
@@ -330,7 +362,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
       return false;
     };
     const rootStepType = record.operation === "create" ? 14 : 101;
-    const snapshot = await readNativeSteps({ home, conversationId: record.conversationId, ...(boundary?.status === "ready" ? { afterStepIndex: boundary.beforeStepIndex } : { findRoot: matchesRoot, rootStepType }) });
+    const snapshot = await readNativeSteps({ home, conversationId: record.conversationId, ...(boundary?.status === "ready" ? { afterStepIndex: boundary.beforeStepIndex } : { findRoot: matchesRoot, rootStepType, withModels: typeof record.result?.modelRequested === "string" }) });
     if (boundary?.status === "ready" && (boundary.trajectoryId !== snapshot.trajectoryId || snapshot.lastStepIndex < boundary.beforeStepIndex)) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
     const roots = snapshot.roots ?? snapshot.steps.filter(matchesRoot);
     if (!roots.length) return observation("pending", "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
@@ -355,7 +387,7 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     const evidence = { source: "native-transcript", nativeMessageId: root.message?.id ?? root.executionId, rootStepIndex: root.index, replyStepIndex: reply.index,
       executionId: root.executionId, trajectoryId: snapshot.trajectoryId, replySha256: crypto.createHash("sha256").update(reply.response).digest("hex") };
     return { ...record, status: "reply_received", replyObservation: { status: "reply_received", retrySafe: false, ...evidence },
-      result: { ...record.result, status: "reply_received", completed: true, response: reply.response, reply: reply.response, ...evidence } };
+      result: { ...record.result, status: "reply_received", completed: true, ...observedModel(record.result?.modelRequested, snapshot.models), response: reply.response, reply: reply.response, ...evidence } };
   } catch (error) {
     return observation("unavailable", /^ANTIGRAVITY_(?:TRANSCRIPT|REPLY)_[A-Z_]+$/.test(error.code ?? "") ? error.code : "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE");
   }

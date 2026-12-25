@@ -14,6 +14,7 @@ import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravit
 import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryDigest, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
+import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { NativeDesktopRelay, desktopTaskSocketPath, accountRelaySocketPath } from "./native-relay.mjs";
 import { requireBridgeAccounts, readBridgeAccounts, assertAccountIdentity, claudeAccounts } from "./bridge-account-context.mjs";
@@ -193,11 +194,9 @@ async function verifyDesktopSidecarCapability({ operation, title, requestId, ide
   try {
     status = await callAntigravityDesktop({ operation: "status" }, { timeoutMs: 5000 });
   } catch (cause) {
-    if (!cause?.fromSidecar) {
-      const recovered = await readDiskDesktopReceipt(requestId, identity, expectedDigests);
-      if (recovered) return recovered;
-    }
-    throw Object.assign(desktopSidecarError(cause), { deliveryState: "not_sent" });
+    const recovered = await readDiskDesktopReceipt(requestId, identity, expectedDigests);
+    if (recovered) return recovered;
+    throw Object.assign(desktopSidecarError(cause), { deliveryState: "not_sent", diagnostic: undefined });
   }
   const outdated = operation === "create" ? status?.createsConversations !== true : status?.modelSelectionSupported !== true;
   if (!outdated) return null;
@@ -671,11 +670,15 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
     let reserved = true;
     let session;
     let sending = false;
+    let releaseLease;
     try {
+      const leaseDirectory = path.join(directory, "cli-sessions");
+      if (args.conversationId !== undefined) releaseLease = acquireCliSessionLease(leaseDirectory, args.conversationId);
       const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(?:CODEX_|CLAUDE|ANTHROPIC_|MCP_)/i.test(name)));
       session = new AntigravityCliSession({ cwd, env, conversationId: args.conversationId, model, effort: args.effort });
       const started = await session.start();
       deliveries.identify(args.requestId, started.conversationId);
+      releaseLease ??= acquireCliSessionLease(leaseDirectory, started.conversationId);
       const previous = sessions.get(started.conversationId);
       if (previous && !previous.session.exited) throw preflightFailure("ANTIGRAVITY_SESSION_ALREADY_OPEN", "CLI session is already open; use send_to_antigravity_conversation to continue it");
       sessions.delete(started.conversationId);
@@ -702,6 +705,10 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
     } finally {
       if (reserved) startingSessions--;
       resumingSessions.delete(args.conversationId);
+      if (releaseLease) {
+        if (!session?.child || session.exited) releaseLease();
+        else session.child.once("close", releaseLease);
+      }
     }
   }, { component: "antigravity-bridge", operation: "start_antigravity_cli_session" });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });

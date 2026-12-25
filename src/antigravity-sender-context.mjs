@@ -86,9 +86,11 @@ function splitCliCommandLine(commandLine, platform) {
   const args = [];
   let value = "";
   let quote = null;
+  let started = false;
   for (let index = 0; index < commandLine.length; index++) {
     const char = commandLine[index];
     if (platform === "win32" && char === "\\") {
+      started = true;
       let end = index;
       while (commandLine[end] === "\\") end++;
       const count = end - index;
@@ -104,23 +106,27 @@ function splitCliCommandLine(commandLine, platform) {
       continue;
     }
     if (platform !== "win32" && char === "\\" && quote !== "'") {
+      started = true;
       if (index + 1 >= commandLine.length) return null;
       value += commandLine[++index];
       continue;
     }
     if (char === "\"" || (platform !== "win32" && char === "'")) {
+      started = true;
       if (!quote) quote = char;
       else if (quote === char) quote = null;
       else value += char;
     } else if (!quote && /\s/.test(char)) {
-      if (value) args.push(value);
+      if (started) args.push(value);
       value = "";
+      started = false;
     } else {
       value += char;
+      started = true;
     }
   }
   if (quote) return null;
-  if (value) args.push(value);
+  if (started) args.push(value);
   return args;
 }
 
@@ -227,6 +233,7 @@ function cliPermissions(commandLine, cliSettings, shared, project, { platform, p
   let flagMode = null;
   const inline = [];
   let sawPositional = false;
+  let customAgent = false;
   for (let index = 1; index < args.length && !ambiguous; index++) {
     const token = args[index];
     if (token === "--") break;
@@ -244,11 +251,12 @@ function cliPermissions(commandLine, cliSettings, shared, project, { platform, p
       continue;
     }
     if (CLI_VALUE_FLAGS.has(flag)) {
+      if (flag === "--agent") customAgent = true;
       if (attached === undefined && ++index >= args.length) fail("Native Antigravity CLI flag is missing its argument");
       continue;
     }
     if (flag === "--dangerously-skip-permissions") {
-      skip = parseBooleanFlag(attached);
+      skip = parseBooleanFlag(attached) && !sawPositional;
       continue;
     }
     if (flag === "--sandbox") {
@@ -284,12 +292,13 @@ function cliPermissions(commandLine, cliSettings, shared, project, { platform, p
   const sharedSettings = shared?.userSettings ?? {};
   if (!object(sharedSettings)) fail("Native shared permission settings are invalid");
   const sharedGrants = grants(sharedSettings.globalPermissionGrants);
+  const sharedSandbox = sharedSettings.enableTerminalSandbox;
   const layers = [saved, ...inline];
   const restricted = layers.some((layer) => layer.restricted) || [sharedGrants, projectGrants].some((rules) => rules.ask.length + rules.deny.length > 0);
-  const unrestricted = !ambiguous && skip && !flagSandbox && flagMode === null && local.sandboxMode !== true && !restricted;
+  const unrestricted = !ambiguous && skip && !customAgent && !flagSandbox && flagMode === null && local.sandboxMode !== true && sharedSandbox !== true && !restricted;
   return {
     mode: unrestricted ? "bypass" : "prompting",
-    fingerprint: hash({ surface: "cli", commandLine, layers, sharedGrants, projectGrants, projectSandbox: local.sandboxMode ?? null }),
+    fingerprint: hash({ surface: "cli", commandLine, layers, sharedGrants, projectGrants, projectSandbox: local.sandboxMode ?? null, sharedSandbox: sharedSandbox ?? null }),
   };
 }
 

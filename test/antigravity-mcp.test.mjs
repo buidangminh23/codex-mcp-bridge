@@ -89,19 +89,24 @@ syncBuiltinESMExports();
     env.ANTIGRAVITY_CLI_BIN = process.execPath;
     nodeArgs.push("--import", pathToFileURL(preload).href);
   }
-  const transport = new StdioClientTransport({ command: process.execPath, args: [...nodeArgs, entry], cwd, env, stderr: "pipe" });
-  const client = new Client({ name: "antigravity-fixture", version: "1.0.0" });
-  transport.stderr.resume();
+  const clients = [];
+  const connect = async () => {
+    const transport = new StdioClientTransport({ command: process.execPath, args: [...nodeArgs, entry], cwd, env, stderr: "pipe" });
+    const client = new Client({ name: "antigravity-fixture", version: "1.0.0" });
+    transport.stderr.resume();
+    clients.push(client);
+    await client.connect(transport);
+    return { client, call: (name, args, meta) => client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }, undefined, { timeout: 10000 }) };
+  };
   t.after(async () => {
-    await client.close();
+    await Promise.all(clients.map((client) => client.close()));
     for (const socket of sockets) socket.destroy();
     if (sidecar.listening) await new Promise((resolve) => sidecar.close(resolve));
     fs.rmSync(home, { recursive: true, force: true });
   });
-  await client.connect(transport);
-  const call = (name, args, meta) => client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }, undefined, { timeout: 10000 });
+  const { client, call } = await connect();
   const receipts = () => fs.readdirSync(path.join(bridgeDirectory, "cli-deliveries"));
-  return { client, call, home, cwd, otherCwd, metadata, threadId, records, writeRollout, sidecarRequests, receipts, bridgeDirectory, accountFingerprint, writeAccount, signOut };
+  return { client, call, connect, home, cwd, otherCwd, metadata, threadId, records, writeRollout, sidecarRequests, receipts, bridgeDirectory, accountFingerprint, writeAccount, signOut };
 }
 
 test("real stdio bridge advertises all tools and reads status without starting a CLI", { timeout: 20000 }, async (t) => {
@@ -986,6 +991,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   assert.equal(legitResume.status, "completed");
   assert.equal(legitResume.conversationId, convId);
   assert.equal(spawnCount(), 2);
+
+  const peer = await f.connect();
+  const resumeFromPeer = () => peer.call("start_antigravity_cli_session", { requestId: crypto.randomUUID(), conversationId: convId, cwd: f.cwd, prompt: "resume from another bridge process", waitSec: 8 }, f.metadata);
+  const elsewhere = await resumeFromPeer();
+  assert.equal(elsewhere.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_ALREADY_OPEN");
+  assert.equal(elsewhere.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(spawnCount(), 2);
+  assert.equal(payload(await f.call("close_antigravity_cli_session", { conversationId: convId }, f.metadata)).closed, true);
+  assert.equal(payload(await resumeFromPeer()).status, "completed");
+  assert.equal(spawnCount(), 3);
 });
 
 test("refuses create and titled Desktop sends against a legacy v2.12.4 sidecar and matches the legacy disk digest without title", { timeout: 20000 }, async (t) => {
@@ -1028,10 +1043,10 @@ test("refuses create and titled Desktop sends against a legacy v2.12.4 sidecar a
 
   const requestId = crypto.randomUUID();
   const conversationId = crypto.randomUUID();
-  for (const live of [false, true]) {
-  const deadF = await fixture(t, { caller: "codex", verified: true, sidecarAvailable: live, sidecarResponse: (req) => {
+  for (const live of [false, true, "unverified"]) {
+  const deadF = await fixture(t, { caller: "codex", verified: true, sidecarAvailable: live !== false, sidecarResponse: (req) => {
     assert.equal(req.operation, "status");
-    return { result: { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1 } };
+    return live === "unverified" ? { error: "Parent changed", code: "ANTIGRAVITY_PARENT_UNVERIFIED", deliveryState: "not_sent" } : { result: { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1 } };
   } });
   const sender = { provider: "codex", id: deadF.threadId, cwd: deadF.cwd, accountFingerprint: deadF.accountFingerprint };
   const promptText = "Legacy delivered send before sidecar died";

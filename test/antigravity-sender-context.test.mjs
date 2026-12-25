@@ -722,13 +722,19 @@ test("ordinary CLI settings keep the sender verified and only the flag grants by
   for (const settings of [{ enableTerminalSandbox: true }, { agentMode: "plan" }, { futureApprovalPolicy: "strict" }]) {
     assert.deepEqual([(await cliFixture({ settings }).resolve()).status, (await cliFixture({ settings }).resolve()).mode], ["verified", "prompting"], JSON.stringify(settings));
   }
+  for (const extra of [' --model "" --log-file --dangerously-skip-permissions', " fix --dangerously-skip-permissions", " --agent reviewer --dangerously-skip-permissions"]) {
+    const value = await cliFixture({ commandLine: windowsAgy.replace(" --dangerously-skip-permissions", extra) }).resolve();
+    assert.notEqual(value.mode, "bypass", extra);
+  }
+  assert.equal((await cliFixture({ shared: { userSettings: { enableTerminalSandbox: true } } }).resolve()).mode, "prompting");
+  assert.equal((await cliFixture({ shared: { userSettings: { enableTerminalSandbox: false } } }).resolve()).mode, "bypass");
   const inline = windowsAgy + ' --settings "{\\"enableTerminalSandbox\\":true}"';
   assert.equal((await cliFixture({ commandLine: inline }).resolve()).mode, "prompting");
 });
 
 test("macOS command lines never turn prompt text into a bypass flag", async () => {
   const resolve = (commandLine) => {
-    const home = "/Users/minh";
+    const home = "/Users/<user>";
     const f = fixture();
     return resolveAntigravitySenderContext({ ...f.meta, [prefix + "workspace_paths"]: ["/work/project"] }, {
       home, platform: "darwin", parentPid: 200,

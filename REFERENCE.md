@@ -787,7 +787,7 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 | `antigravity-bridge` | `read_antigravity_delivery` | Reads an owned delivery receipt and observes correlated native Desktop replies (`waitSec` optional). | read-only |
 | `antigravity-bridge` | `list_antigravity_deliveries` | Lists recent owned inbound delivery receipts across Desktop and CLI (`surface`, `status`, `limit`). | read-only |
 | `antigravity-bridge` | `close_antigravity_cli_session` | Closes an idle CLI session owned by the caller. | destructive |
-| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
+| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation or CLI session and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
 | `agent-bridge` | `list_agent_tasks` | Lists Codex Desktop tasks and Claude Desktop sessions in the caller's project (`target`, `searchTerm`, `status`, `limit`). | read-only |
 | `agent-bridge` | `create_agent_task` | Creates a new Codex Desktop or Claude Desktop task in the caller's project and sends the initial prompt (`waitSec` optional). | destructive |
 | `agent-bridge` | `send_to_agent_task` | Sends an authorized handoff to an existing Codex task or connected Claude Desktop session (`conversationId` may be omitted only when a single `ready: true` task matches; supports `waitSec`). | destructive |

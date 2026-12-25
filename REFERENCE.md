@@ -17,7 +17,7 @@ Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `rev
 
 Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped.
 
-- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Without Quota Control, tasks are assigned by fit alone.
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Backend work is the exception: it stays on Codex while any Codex account has quota, then moves to Claude. Without Quota Control, tasks are assigned by fit alone.
 - **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
 - **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account is out of quota until `resetsAt`.
 - **`modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation.

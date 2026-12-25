@@ -11,6 +11,12 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - **Busy, waiting, or unknown-activity Claude sessions are no longer reported as `idle` or `ready`:** `list_agent_tasks` filters, `agent_bridge_status` readiness counts, and automatic destination selection now require a confirmed `idle` state and compatible permissions (`ready: true`).
 - **Durable Codex reply-observation failures and missing observation files are surfaced honestly:** `send_to_agent_task` writes the durable Codex observation binding before dispatch and stops with `not_sent` if storage fails, `create_agent_task` reports non-durable tracking when post-creation persistence fails, and `read_agent_delivery` preserves the stored delivery receipt with `ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE` recovery guidance instead of failing without the record.
 
+## [2.12.1] - 2026-12-25
+
+### Changed
+
+- **`plan_work` keeps backend work on Codex while any Codex account has quota left**, and moves it to Claude when they are all out. Before, it went to Antigravity, and could leave Codex early when quota was low or several tasks were planned at once.
+
 ## [2.12.0] - 2026-12-25
 
 ### Added

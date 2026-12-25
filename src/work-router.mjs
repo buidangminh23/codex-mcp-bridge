@@ -6,7 +6,7 @@ export const DIFFICULTIES = Object.freeze(["critical", "complex", "routine", "me
 
 const PREFERENCES = Object.freeze({
   architecture: ["claude", "codex", "antigravity"],
-  backend: ["codex", "antigravity", "claude"],
+  backend: ["codex", "claude", "antigravity"],
   frontend: ["claude", "antigravity", "codex"],
   debugging: ["codex", "claude", "antigravity"],
   review: ["claude", "codex", "antigravity"],
@@ -16,6 +16,7 @@ const PREFERENCES = Object.freeze({
   visual: ["antigravity", "claude", "codex"],
 });
 const ACCOUNT_WINDOW = /^(?:session|weekly|gemini\w*)$/i;
+const FIRST_CHOICE_ONLY = new Set(["backend"]);
 const FIT = [100, 70, 50];
 const LOW_REMAINING = 20;
 const LOW_PENALTY = 40;
@@ -123,7 +124,9 @@ export function planWork({ tasks, workers }) {
         - (room.remaining !== null && room.remaining < LOW_REMAINING ? LOW_PENALTY : 0) - (author === worker.agent ? 100 : 0);
       return { worker, room, score };
     }).sort((a, b) => b.score - a.score || (b.room.remaining ?? -1) - (a.room.remaining ?? -1));
-    const open = ranked.filter(({ room }) => room.remaining === null || room.remaining > 0);
+    const available = ranked.filter(({ room }) => room.remaining === null || room.remaining > 0);
+    const preferred = FIRST_CHOICE_ONLY.has(task.kind) ? available.filter(({ worker }) => worker.agent === order[0]) : [];
+    const open = preferred.length ? preferred : available;
     const base = { taskId: task.id, title: task.title, kind: task.kind, difficulty: task.difficulty, wave: index + 1 };
     if (!open.length) {
       const resetsAt = ranked.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0] ?? null;

@@ -74,26 +74,52 @@ function Get-MatchingDraft($Controls) {
     }
 }
 
+function Test-ControlSized($Control) {
+    $rect = $Control.Current.BoundingRectangle
+    if ($null -eq $rect) { return $true }
+    return $rect.Width -gt 0 -and $rect.Height -gt 0
+}
+
 function Get-VisibleButtons($Controls, $Label) {
     $Controls | Where-Object {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -ceq $Label -and
-        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled
+        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and (Test-ControlSized $_)
+    }
+}
+
+function Get-SidebarToggles($Controls, $Pattern) {
+    $Controls | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -cmatch $Pattern -and
+        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and (Test-ControlSized $_)
     }
 }
 
 function Get-ModeButtons($Controls, $Labels) {
     $Controls | Where-Object {
-        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and -not $_.Current.IsOffscreen
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and
+        -not $_.Current.IsOffscreen
+    }
+}
+
+function Get-ModeSelected($Control) {
+    try { return [bool]$Control.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected }
+    catch {
+        if (Test-ControlSized $Control) { throw }
+        return $null
     }
 }
 
 function Test-CodeMode($Controls) {
     $code = @(Get-ModeButtons $Controls 'Code')
-    if ($code.Count) {
-        return $code.Count -eq 1 -and $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
-    }
-    return -not @(Get-ModeButtons $Controls 'Claude').Count -and -not @(Get-VisibleButtons $Controls 'Hide sidebar').Count -and
-        @(Get-VisibleButtons $Controls 'Show sidebar').Count -eq 1
+    $claude = @(Get-ModeButtons $Controls 'Claude')
+    if ($code.Count -gt 1 -or $claude.Count -gt 1) { return $false }
+    $codeSelected = if ($code.Count) { Get-ModeSelected $code[0] } else { $null }
+    $claudeSelected = if ($claude.Count) { Get-ModeSelected $claude[0] } else { $null }
+    if ($claudeSelected -eq $true) { return $false }
+    if ($null -ne $codeSelected) { return $codeSelected }
+    if ($null -ne $claudeSelected) { return $false }
+    return -not @(Get-SidebarToggles $Controls '^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$').Count -and
+        @(Get-SidebarToggles $Controls '^(?:Show|Open|Expand) sidebar(?:\s*\([^)]*\))?$').Count -eq 1
 }
 
 function Get-BlockingDialogs($Controls) {
@@ -104,7 +130,8 @@ function Get-BlockingDialogs($Controls) {
 }
 
 function Test-LocalDraft($Controls) {
-    $current = @(Get-VisibleButtons $Controls 'Runs on: Local').Count -eq 1 -and @(Get-VisibleButtons $Controls ('Folder: ' + $leaf)).Count -eq 1
+    $localButtons = @(@(Get-VisibleButtons $Controls 'Runs on: Local') + @(Get-VisibleButtons $Controls 'Environment: Local'))
+    $current = $localButtons.Count -eq 1 -and @(Get-VisibleButtons $Controls ('Folder: ' + $leaf)).Count -eq 1
     $classic = @(Get-VisibleButtons $Controls 'Local').Count -eq 1 -and @(Get-VisibleButtons $Controls $leaf).Count -eq 1
     if (-not ($current -or $classic)) { return $false }
     $worktrees = @($Controls | Where-Object { $_.Current.Name -eq 'Worktree' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::CheckBox })
@@ -141,6 +168,10 @@ try {
     $handshake = "[Codex Bridge $Nonce] Reply only READY. Do not use tools or change files."
     $apps = @(Get-DesktopWindows)
     if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId) { $apps = @(Start-InstalledDesktop) }
+    if ($WindowId -ne 0 -and $apps.Count -gt 1) {
+        $matchedWindow = @($apps | Where-Object { $_.MainWindowHandle.ToInt64() -eq $WindowId })
+        if ($matchedWindow.Count -eq 1) { $apps = $matchedWindow }
+    }
     if ($apps.Count -ne 1) { Complete-Handshake 'blocked' 'desktop_window_unavailable' }
     $app = $apps[0]
     $handle = $app.MainWindowHandle.ToInt64()

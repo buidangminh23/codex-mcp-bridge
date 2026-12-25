@@ -453,7 +453,8 @@ function resumableTranscriptDelivery(id, sent, receipt) {
     && session.desktop?.status === "matched" && typeof session.desktop.taskId === "string"
     && session.desktop.taskId.startsWith("local_") && uuid(session.desktop.taskId.slice(6))
     && session.desktop.cwd === session.cwd
-    && /^[a-f0-9]{64}$/i.test(sent.accountContext?.claude ?? "") && /^[a-f0-9]{64}$/i.test(sent.accountContext?.codex ?? "")
+    && /^[a-f0-9]{64}$/i.test(sent.accountContext?.claude ?? "")
+    && (sent.accountContext?.codex === undefined || /^[a-f0-9]{64}$/i.test(sent.accountContext.codex))
     && session.desktop.accountFingerprint === sent.accountContext.claude
     && hasTranscriptDeliveryRoot(session.sessionId, session.cwd, id);
 }

@@ -193,7 +193,7 @@ function antigravityWorkers({ caller, reaches, catalog, quota }) {
   if (caller !== "antigravity" && (!reaches || chooseAntigravityModel(catalog, "routine").model === null)) return [];
   return [{ id: "antigravity", agent: "antigravity", ...antigravityQuota(quota), catalog,
     route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
-      : { tool: "send_to_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Antigravity Desktop runs the model selected in that conversation. List conversations first; if none fits this project, move the task to another agent." } }];
+      : { tool: "create_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Pass this model with a fresh requestId. An existing idle conversation takes send_to_antigravity_conversation without a model. Check modelApplied on the receipt; the requested model is not guaranteed." } }];
 }
 
 export async function readWorkers({ caller, claudeFingerprint = null, env = process.env, accounts = readBridgeAccounts({ env }), quota: readQuotas = readQuota, antigravityModels = readAntigravityCatalog } = {}) {

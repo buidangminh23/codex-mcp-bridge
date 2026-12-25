@@ -144,6 +144,26 @@ export class AntigravityDeliveries {
     return records.slice(0, max);
   }
 
+  some(predicate) {
+    let dirStat;
+    try { dirStat = fs.lstatSync(this.directory); }
+    catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
+    for (const name of fs.readdirSync(this.directory)) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!UUID.test(id)) continue;
+      let record;
+      try { record = this.read(id); }
+      catch { continue; }
+      if (record && predicate(record)) return true;
+    }
+    return false;
+  }
+
   async dispatch(request, operation, diagnosticOptions = {}) {
     const { requestId, ...identity } = request;
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -152,7 +172,21 @@ export class AntigravityDeliveries {
       if (existing.digest !== digest) throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
       return existing;
     }
-    const record = { requestId, digest, status: "pending", operation: diagnosticOptions.operation ?? "send", cwd: request.cwd, sender: request.sender, conversationId: request.conversationId ?? null, ...(request.taskId !== undefined ? { taskId: request.taskId } : {}), surface: request.surface, createdAt: new Date().toISOString() };
+    const record = {
+      requestId,
+      digest,
+      status: "pending",
+      operation: diagnosticOptions.operation ?? "send",
+      cwd: request.cwd,
+      sender: request.sender,
+      conversationId: request.conversationId ?? null,
+      ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+      ...(request.model !== undefined ? { model: request.model } : {}),
+      ...(request.effort !== undefined ? { effort: request.effort } : {}),
+      ...(request.title !== undefined ? { title: request.title } : {}),
+      surface: request.surface,
+      createdAt: new Date().toISOString(),
+    };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
     try { fs.writeFileSync(this.file(requestId), JSON.stringify(record), { flag: "wx", mode: 0o600 }); }
     catch (error) {

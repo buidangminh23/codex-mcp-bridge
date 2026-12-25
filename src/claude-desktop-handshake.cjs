@@ -132,10 +132,17 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       && readAttribute(claude.element, "AXKeyShortcutsValue") === "Alt+Meta+ArrowLeft";
   }
 
+  function visibleSize(element) {
+    const size = geometry(element, "AXSize", 2);
+    return !size || (Number.isFinite(size.width) && Number.isFinite(size.height) && size.width > 0 && size.height > 0);
+  }
+
   function modeSwitchHidden(controls) {
-    const toggles = controls.filter(node => node.role === "AXButton" && /^(?:Show|Hide) sidebar$/.test(node.label));
-    return toggles.length === 1 && toggles[0].label === "Show sidebar" && readAttribute(toggles[0].element, "AXEnabled") === true
-      && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label));
+    const showPattern = /^(?:Show|Open|Expand) sidebar(?:\s*\([^)]*\))?$/;
+    const hidePattern = /^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$/;
+    const toggles = controls.filter(node => node.role === "AXButton" && (showPattern.test(node.label) || hidePattern.test(node.label)) && visibleSize(node.element));
+    return toggles.length === 1 && showPattern.test(toggles[0].label) && readAttribute(toggles[0].element, "AXEnabled") === true
+      && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label) && visibleSize(node.element));
   }
 
   function withoutDetachedSessions(windows) {
@@ -254,17 +261,20 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         && view.controls.some(node => node.label === "Prompt" && draftText(node.element) === expected)) return { reason: "existing_unsent_draft" };
     const controls = withoutOtherPanes(view.controls, expected);
     const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
-    if (prompts.length !== 1) return { reason: "prompt_unavailable" };
+    if (prompts.length !== 1 || choosing && controls !== view.controls && readAttribute(prompts[0].element, "AXFocused") !== true) return { reason: "prompt_unavailable" };
     const prompt = prompts[0].element;
     if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
     if (checkDraftText(controls, expected).reason) return { reason: "existing_unsent_draft" };
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length ? code.length !== 1 || !codeSelected(code[0], controls) : !modeSwitchHidden(controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
+    const claudeRadios = controls.filter(node => node.role === "AXRadioButton" && node.label === "Claude");
+    if (claudeRadios.length > 1 || code.length > 1) return { reason: "code_not_selected" };
+    const unreadableHidden = [...code, ...claudeRadios].every(node => checked(node.element) === null && !readAttribute(node.element, "AXKeyShortcutsValue") && !visibleSize(node.element));
+    if (claudeRadios.some(node => checked(node.element) === true) || !(code.length && codeSelected(code[0], controls)) && !(unreadableHidden && modeSwitchHidden(controls))) return { reason: "code_not_selected", loading: true };
     const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
-    const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
+    const locations = buttons.filter(node => /^(?:Runs on|Environment): /.test(node.label));
     const sends = buttons.filter(node => node.role === "AXButton" && node.label === "Send");
-    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified", loading: locations.length === 0 };
+    if (locations.length !== 1 || !["Runs on: Local", "Environment: Local"].includes(locations[0].label)) return { reason: "local_mode_unverified", loading: locations.length === 0 };
     if (folders.length > 1) return { reason: "folder_mismatch" };
     if (!choosing) {
       if (folders.length !== 1 || composed(folders[0].label) !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
@@ -281,7 +291,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
         return { prompt, send: sends[0].element, window: view.window };
       }
     }
-    return { reason: "draft_scope_unverified" };
+    return { reason: "draft_scope_unverified", loading: true };
   }
 
   function openFolderItem(app) {

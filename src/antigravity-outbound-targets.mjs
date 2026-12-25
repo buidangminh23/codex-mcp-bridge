@@ -215,7 +215,7 @@ export function createAntigravityOutboundTargets(options = {}) {
   let paused = false;
   let closed = false;
 
-  function operation(sender, beforeSend, required = false, target, providers = target === "codex" ? ["codex"] : ["claude", "codex"]) {
+  function operation(sender, beforeSend, required = false, target, providers) {
     if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
     if (required && typeof beforeSend !== "function") throw blocked("A live Antigravity sender revalidation callback is required");
     const identity = senderIdentity(sender);
@@ -224,7 +224,8 @@ export function createAntigravityOutboundTargets(options = {}) {
     const rawAccounts = readAccounts();
     const fallbackClaude = target === "codex" || rawAccounts?.claude?.status === "verified" ? null : claudeAccounts(rawAccounts)[0] ?? null;
     const accounts = fallbackClaude ? { ...rawAccounts, claude: fallbackClaude } : rawAccounts;
-    const accountContext = requireBridgeAccounts(accounts, { providers });
+    const resolvedProviders = providers ?? (target === "codex" ? ["codex"] : target === "claude" ? (accounts?.codex?.status === "verified" ? ["claude", "codex"] : ["claude"]) : ["claude", "codex"]);
+    const accountContext = requireBridgeAccounts(accounts, { providers: resolvedProviders });
     const checkFor = (selected) => async () => {
       if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
       assertAccounts(selected);
@@ -830,7 +831,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       const record = pair[1];
       const identity = senderIdentity(record?.sender);
       if (typeof record.cwd !== "string" || !path.isAbsolute(record.cwd) || typeof identity.cwd !== "string" || !sameDirectory(record.cwd, identity.cwd)
-        || !record.accountContext || typeof record.accountContext.codex !== "string" || !record.accountContext.codex
+        || !record.accountContext || (record.accountContext.codex !== undefined && (typeof record.accountContext.codex !== "string" || !record.accountContext.codex))
         || typeof record.accountContext.claude !== "string" || !record.accountContext.claude) throw new Error("Invalid Antigravity receipt ownership reload record");
       restored.set(pair[0], { ...record, sender: identity });
     }
@@ -872,11 +873,6 @@ export function createAntigravityOutboundTargets(options = {}) {
       list({ target: "codex", sender, beforeSend }),
       list({ target: "claude", sender, beforeSend }),
     ]);
-    let sendBlocked;
-    if (claudeRes.status === "fulfilled") {
-      try { operation(sender, beforeSend, false, "claude"); }
-      catch (error) { sendBlocked = sourceFailure("claude", error, "agent_bridge_status"); }
-    }
     const codex = codexRes.status === "fulfilled"
       ? (() => {
           const codexRows = Array.isArray(codexRes.value) ? codexRes.value : codexRes.value.items;
@@ -905,7 +901,6 @@ export function createAntigravityOutboundTargets(options = {}) {
             compatible: claudeRows.filter((row) => row.compatible === true).length,
             dormant: claudeRows.filter((row) => row.state === "dormant").length,
             ...(claudeRes.value?.partial ? { partial: true, unavailable: claudeRes.value.unavailable } : {}),
-            ...(sendBlocked ? { sendBlocked: { code: sendBlocked.code, reason: sendBlocked.reason } } : {}),
           };
         })()
       : (() => {

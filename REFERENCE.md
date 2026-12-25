@@ -46,7 +46,7 @@ Every task needs `id`, `title`, `kind` and `difficulty`. `files`, `dependsOn`, `
 - **Fallback:** each `dispatch` and `ask_user` row carries `fallback`, the next best usable `agent`, `account`, `model`, `effort` and `route`, or `null` with `fallbackReason`. It follows the backend and review rules. So a backend task on the only Codex account with quota has no fallback: Claude takes it only when Codex is out, which you report by planning again with `failure: "quota"`. After using a fallback, plan again before the next wave with `doneBy` set to the agent, account and model that really did the work. Later reviews were planned against the first choice, so without this an agent could review its own work.
 - **Rows** also repeat `dependsOn` and `reviewOf`, and `checkBeforeNext` says what to verify before the next wave starts. When a reviewed task has a fallback, it also reminds you to plan again if the fallback did the work. `spentAccounts` appears on a task that has accounts excluded for lack of quota.
 - **`summary`** holds `waves`, `toDo`, `done`, `perAccount` (`account`, `agent`, `tasks`, `estimatedShare`, `remainingPercent`) and `warnings`. Besides capacity, the warnings cover a `review` task that has `dependsOn` without `reviewOf`, because the plan cannot keep it away from the author, finished tasks whose dependency runs again, and failed accounts that the plan could not avoid or whose reading still shows quota.
-- **`route.modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation. When the model list is unavailable, `model` is `null` and `route.how` tells the agent to omit the model and effort.
+- **`route.modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions keep the model selected in the app, so the row is a recommendation. For Antigravity, pass `model` to `create_antigravity_conversation`; Antigravity may still run another model, such as its flash tier, so the receipt reports `modelRequested`, and `modelApplied: true` only after the bridge read the requested model back. An existing conversation keeps its own model: Antigravity accepts a model there only for messages sent as the user, which the bridge never does. When the model list is unavailable, `model` is `null` and `route.how` tells the agent to omit the model and effort.
 
 **Planning again.** The tool stores nothing. After a wave or a failure, call it with all the same tasks, including the finished ones, and add what happened. The plan then lists only the tasks still to do. Wait until every task of the wave has finished, because a task that is still running would be assigned again.
 
@@ -774,19 +774,20 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 
 ## Tools — `antigravity-bridge` and `agent-bridge`
 
-`antigravity-bridge` runs inside Codex and Claude to inspect and send authorized handoffs to Antigravity Desktop (through its app-launched native sidecar) or to bridge-owned headless Antigravity CLI streaming sessions in the same project. `agent-bridge` runs inside Antigravity Desktop to discover, create, message, and read Codex Desktop tasks and connected Claude Desktop Code sessions in the same project.
+`antigravity-bridge` runs inside Codex and Claude to inspect, create, and send authorized handoffs to Antigravity Desktop (through its app-launched native sidecar) or to bridge-owned headless Antigravity CLI streaming sessions in the same project. `agent-bridge` runs inside Antigravity Desktop and Antigravity CLI to discover, create, message, and read Codex Desktop tasks and connected Claude Desktop Code sessions in the same project.
 
 | Server | Tool | What it does | Hints |
 |---|---|---|---|
 | `antigravity-bridge` | `antigravity_bridge_status` | Checks sidecar connectivity and supported routes (`includeSummary: true` adds project conversation counts or a structured summary diagnostic). | read-only |
+| `antigravity-bridge` | `create_antigravity_conversation` | Creates a new Antigravity Desktop conversation in the sender's project and sends the initial prompt (`model`, `title`, and `waitSec` optional). | destructive |
 | `antigravity-bridge` | `list_antigravity_conversations` | Lists Desktop conversations and owned CLI sessions in the sender's project (`surface`, `searchTerm`, `idleOnly`, `limit`). | read-only |
 | `antigravity-bridge` | `read_antigravity_conversation` | Reads status and bounded recent public messages of an exact Desktop conversation or owned CLI session. | read-only |
-| `antigravity-bridge` | `send_to_antigravity_conversation` | Sends one authorized handoff to an existing Desktop conversation or owned CLI session (`conversationId` may be omitted only when one idle target matches; supports `waitSec`). | destructive |
-| `antigravity-bridge` | `start_antigravity_cli_session` | Starts a bridge-owned headless CLI streaming session and sends the initial prompt (`waitSec` optional). | destructive |
+| `antigravity-bridge` | `send_to_antigravity_conversation` | Sends one authorized handoff to an existing Desktop conversation or owned CLI session (`conversationId` may be omitted only when one idle target matches; supports `title` on Desktop and `waitSec`). | destructive |
+| `antigravity-bridge` | `start_antigravity_cli_session` | Starts a bridge-owned headless CLI streaming session, or resumes an exited CLI session previously started by the same sender in the same project (`conversationId`, `model`, `effort`, and `waitSec` optional). | destructive |
 | `antigravity-bridge` | `read_antigravity_delivery` | Reads an owned delivery receipt and observes correlated native Desktop replies (`waitSec` optional). | read-only |
 | `antigravity-bridge` | `list_antigravity_deliveries` | Lists recent owned inbound delivery receipts across Desktop and CLI (`surface`, `status`, `limit`). | read-only |
 | `antigravity-bridge` | `close_antigravity_cli_session` | Closes an idle CLI session owned by the caller. | destructive |
-| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
+| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation or CLI session and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
 | `agent-bridge` | `list_agent_tasks` | Lists Codex Desktop tasks and Claude Desktop sessions in the caller's project (`target`, `searchTerm`, `status`, `limit`). | read-only |
 | `agent-bridge` | `create_agent_task` | Creates a new Codex Desktop or Claude Desktop task in the caller's project and sends the initial prompt (`waitSec` optional). | destructive |
 | `agent-bridge` | `send_to_agent_task` | Sends an authorized handoff to an existing Codex task or connected Claude Desktop session (`conversationId` may be omitted only when a single `ready: true` task matches; supports `waitSec`). | destructive |
@@ -801,9 +802,9 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 
 - **All requested sources succeeded:** returns a JSON array of matching rows (`[]` means every requested source was checked and had no matching entries).
 - **Some sources succeeded and at least one failed** (for example `surface: "all"` when the Desktop sidecar is unreachable, or `target: "all"` when one provider is signed out or has no matching saved local Codex project): returns `{ "partial": true, "items": [...], "unavailable": [{ "source": "desktop" | "cli" | "codex" | "claude", "code": "...", "reason": "..." }] }`.
-- **Every requested source failed:** returns a tool error (`isError: true`) with structured bridge diagnostics naming every failed source.
+- **Every requested source failed:** returns a tool error (`isError: true`) with structured bridge diagnostics naming every failed source. One exception: `list_antigravity_deliveries` with `surface: "desktop"` returns the receipts stored on disk as a partial result when the sidecar is unreachable. Their status may be out of date.
 
-When the listing for the target is partial, `send_to_agent_task` without `conversationId` refuses with `ANTIGRAVITY_RECIPIENT_UNVERIFIED` (`not_sent`) and asks for an exact `conversationId`. Sending to a Claude task still requires a verified Codex account; `agent_bridge_status` reports this as `readiness.claude.sendBlocked` with a `code` and `reason`.
+When the listing for the target is partial, `send_to_agent_task` without `conversationId` refuses with `ANTIGRAVITY_RECIPIENT_UNVERIFIED` (`not_sent`) and asks for an exact `conversationId`. Sending to a Claude task only requires a verified Claude account (even when Codex is signed out); if no Claude account is verified, `agent_bridge_status` reports `readiness.claude` with `available: false`, `code`, and `reason`.
 
 ### Readiness, activity state, and sidecar parent checks
 

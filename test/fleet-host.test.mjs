@@ -126,6 +126,20 @@ test("AI session inventory excludes dormant, foreign and duplicate sessions and 
   assert.match(inventory.note, /Antigravity/);
   assert.match(inventory.note, /Recent snapshot/);
   assert.doesNotMatch(inventory.note, /Private diagnostic/);
+
+  const olderProjectConvId = randomUUID();
+  let antigravityArgs = "not-called";
+  const manyOtherRows = Array.from({ length: 120 }, () => ({ conversationId: randomUUID(), cwd: os.tmpdir(), title: "Other", status: "CASCADE_RUN_STATUS_RUNNING" }));
+  const deepInventory = await listFleetSessions(project, {
+    codex: () => ({ rows: [] }),
+    claude: () => ({ rows: [] }),
+    antigravity: (args) => {
+      antigravityArgs = args;
+      return [...manyOtherRows, { conversationId: olderProjectConvId, cwd: project, title: "Older project task", status: "CASCADE_RUN_STATUS_RUNNING" }];
+    },
+  });
+  assert.equal(antigravityArgs, undefined);
+  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running" }]);
 });
 
 test("AI session inventory uses the mapped project on each host and rechecks permission before returning", async () => {

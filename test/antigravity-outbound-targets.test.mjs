@@ -901,7 +901,7 @@ test("multi-account Claude listing and readiness apply activity states across al
   assert.equal(secondaryProbe.claude.ready, 1);
 });
 
-test("signing out of Codex leaves Claude tasks listed and names Codex as the only unavailable source", async (t) => {
+test("signing out of Codex leaves Claude tasks listed, ready and sendable without Codex account", async (t) => {
   const f = fixture(t);
   f.session.activity = "idle";
   f.accounts.codex = { status: "unavailable", reason: "signed out" };
@@ -917,8 +917,30 @@ test("signing out of Codex leaves Claude tasks listed and names Codex as the onl
   assert.equal(probe.codex.available, false);
   assert.equal(probe.claude.available, true);
   assert.equal(probe.claude.ready, 1);
-  assert.equal(probe.claude.sendBlocked.code, "BRIDGE_ACCOUNT_UNVERIFIED");
-  assert.match(probe.claude.sendBlocked.reason, /Codex account/);
-  await assert.rejects(f.claudeSend(), { code: "BRIDGE_ACCOUNT_UNVERIFIED", deliveryState: "not_sent" });
-  assert.equal(f.state.peerCalls.length, 0);
+  assert.equal(probe.claude.sendBlocked, undefined);
+  const delivered = await f.claudeSend();
+  assert.equal(delivered.target, "claude");
+  assert.deepEqual(delivered.accountContext, { claude: f.accounts.claude.fingerprint });
+  assert.equal(f.state.peerCalls.length, 1);
+});
+
+test("unverified Claude readiness reports available false with code and reason without sendBlocked and REFERENCE.md matches items 19-21", async (t) => {
+  const f = fixture(t);
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Claude signed out" };
+  f.accounts.claudeProfiles = [];
+  const probe = await f.backend.readiness({ sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(probe.claude.available, false);
+  assert.equal(probe.claude.code, "BRIDGE_ACCOUNT_UNVERIFIED");
+  assert.match(probe.claude.reason, /Claude account is unavailable/i);
+  assert.equal(Object.hasOwn(probe.claude, "sendBlocked"), false);
+
+  const targetsSrc = fs.readFileSync(new URL("../src/antigravity-outbound-targets.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(targetsSrc, /sendBlocked/);
+
+  const refDoc = fs.readFileSync(new URL("../REFERENCE.md", import.meta.url), "utf8");
+  assert.doesNotMatch(refDoc, /readiness\.claude\.sendBlocked/);
+  assert.match(refDoc, /available:\s*false.*code.*reason/i);
+  assert.match(refDoc, /modelRequested/);
+  assert.match(refDoc, /flash/i);
+  assert.match(refDoc, /exited CLI session previously started by the same sender/i);
 });

@@ -14,18 +14,26 @@ $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAs
 $cases = $env:BRIDGE_TEST_CASES | ConvertFrom-Json
 $results = foreach ($case in $cases) {
   $controls = foreach ($item in $case.controls) {
-    $control = [PSCustomObject]@{ Selected = $item.selected; Current = [PSCustomObject]@{
+    $rect = if ($null -ne $item.width -and $null -ne $item.height) {
+      [PSCustomObject]@{ Width = [double]$item.width; Height = [double]$item.height }
+    } else { $null }
+    $control = [PSCustomObject]@{ Selected = $item.selected; Unreadable = [bool]$item.unreadable; Current = [PSCustomObject]@{
       ControlType = [System.Windows.Automation.ControlType]::($item.type); Name = $item.name
-      IsOffscreen = [bool]$item.offscreen; IsEnabled = -not $item.disabled } }
-    $control | Add-Member ScriptMethod GetCurrentPattern { [PSCustomObject]@{ Current = [PSCustomObject]@{ IsSelected = [bool]$this.Selected } } }
+      IsOffscreen = [bool]$item.offscreen; IsEnabled = -not $item.disabled; BoundingRectangle = $rect } }
+    $control | Add-Member ScriptMethod GetCurrentPattern { if ($this.Unreadable) { throw 'pattern unavailable' }; [PSCustomObject]@{ Current = [PSCustomObject]@{ IsSelected = [bool]$this.Selected } } }
     $control
   }
-  [bool](Test-CodeMode @($controls))
+  if ($case.localCheck) {
+    $leaf = 'codex-mcp-bridge'
+    [bool](Test-LocalDraft @($controls))
+  } else {
+    [bool](Test-CodeMode @($controls))
+  }
 }
 ConvertTo-Json -Compress @($results)
 `;
 
-it("verifies Code mode on Windows with the sidebar open or collapsed", { skip: process.platform !== "win32" }, () => {
+it("verifies Code mode and Local environment on Windows with the sidebar open or collapsed", { skip: process.platform !== "win32" }, () => {
   const code = { type: "RadioButton", name: "Code", selected: true };
   const claude = { type: "RadioButton", name: "Claude" };
   const show = { type: "Button", name: "Show sidebar" };
@@ -34,6 +42,13 @@ it("verifies Code mode on Windows with the sidebar open or collapsed", { skip: p
     [[hide, claude, code], true],
     [[show], true],
     [[show, { ...claude, offscreen: true }, { ...code, offscreen: true }], true],
+    [[show, { ...claude, width: 0, height: 0 }, { ...code, width: 0, height: 0 }], true],
+    [[show, { ...claude, width: 0, height: 20, unreadable: true }, { ...code, width: 0, height: 20, unreadable: true }], true],
+    [[show, { ...claude, width: 0, height: 20, selected: true }, { ...code, width: 0, height: 20, selected: false }], false],
+    [[show, { ...claude, width: 0, height: 20 }, { ...code, width: 0, height: 20, selected: false }], false],
+    [[show, { ...claude, width: 0, height: 20, selected: true }, { ...code, width: 0, height: 20, unreadable: true }], false],
+    [[{ type: "Button", name: "Open sidebar" }], true],
+    [[{ type: "Button", name: "Show sidebar (Ctrl+B)" }], true],
     [[hide, { ...claude, selected: true }, { ...code, selected: false }], false],
     [[hide, claude, code, code], false],
     [[show, claude], false],
@@ -48,6 +63,18 @@ it("verifies Code mode on Windows with the sidebar open or collapsed", { skip: p
     env: { ...process.env, BRIDGE_TEST_SCRIPT: script, BRIDGE_TEST_CASES: JSON.stringify(cases.map(([controls]) => ({ controls }))) },
   });
   assert.deepEqual(JSON.parse(output), cases.map(([, expected]) => expected));
+
+  const localCases = [
+    [[{ type: "Button", name: "Environment: Local" }, { type: "Button", name: "Folder: codex-mcp-bridge" }], true],
+    [[{ type: "Button", name: "Runs on: Local" }, { type: "Button", name: "Folder: codex-mcp-bridge" }], true],
+    [[{ type: "Button", name: "Environment: Cloud" }, { type: "Button", name: "Folder: codex-mcp-bridge" }], false],
+    [[{ type: "Button", name: "Environment: Local" }, { type: "Button", name: "Runs on: Local" }, { type: "Button", name: "Folder: codex-mcp-bridge" }], false],
+  ];
+  const localOutput = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", probe], {
+    encoding: "utf8", windowsHide: true, timeout: 60000,
+    env: { ...process.env, BRIDGE_TEST_SCRIPT: script, BRIDGE_TEST_CASES: JSON.stringify(localCases.map(([controls]) => ({ controls, localCheck: true }))) },
+  });
+  assert.deepEqual(JSON.parse(localOutput), localCases.map(([, expected]) => expected));
 });
 
 const goneProbe = `

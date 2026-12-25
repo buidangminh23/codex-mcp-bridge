@@ -63,7 +63,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     },
     activate: () => targets.activate(),
   });
-  const server = new McpServer({ name: "agent-bridge", version }, { instructions: WORK_ROUTER_GUIDANCE + "Send user-authorized work FROM the current Antigravity Desktop conversation to an existing or newly created Codex Desktop task or a live Claude Desktop Code session in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop work. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
+  const server = new McpServer({ name: "agent-bridge", version }, { instructions: WORK_ROUTER_GUIDANCE + "Send user-authorized work FROM the current Antigravity Desktop or Antigravity CLI conversation to an existing or newly created Codex Desktop task or Claude Desktop Code session in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop or Claude Desktop work. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
 
   registerBackgroundTools((name, config, handler) => server.registerTool(name, config, async (args, extra) => {
     try { return await reload.run(() => handler(args, extra)); }
@@ -346,7 +346,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const cwd = scope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
     const target = args.target ?? "codex";
-    const prompt = `[From Antigravity Desktop · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
+    const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
+    const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
       requestId: args.requestId,
       target,
@@ -384,7 +385,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         resolved = await resolveAutoDestination(args.target, cwd, identity, extra);
       }
     }
-    const prompt = `[From Antigravity Desktop · ${path.basename(cwd)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
+    const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
+    const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
       requestId: args.requestId,
       target: args.target,

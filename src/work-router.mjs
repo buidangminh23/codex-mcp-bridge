@@ -1,8 +1,13 @@
-import path from "node:path";
+import { DIFFICULTIES, REASONING_TIER, chooseAntigravityModel, chooseClaudeModel, chooseCodexModel, chooseModel, strongerModel, strongestModel } from "./work-router-models.mjs";
+import { invalid, scheduleWaves, unknownScope } from "./work-router-waves.mjs";
 
+export { DIFFICULTIES, chooseAntigravityModel, chooseClaudeModel, chooseCodexModel, scheduleWaves };
 export const AGENTS = Object.freeze(["claude", "codex", "antigravity"]);
 export const WORK_KINDS = Object.freeze(["architecture", "backend", "frontend", "debugging", "review", "tests", "docs", "research", "visual"]);
-export const DIFFICULTIES = Object.freeze(["critical", "complex", "routine", "mechanical"]);
+export const SIZES = Object.freeze(["small", "medium", "large"]);
+export const AREAS = Object.freeze(["backend", "frontend"]);
+export const STATUSES = Object.freeze(["done", "failed"]);
+export const FAILURES = Object.freeze(["quota", "poor_result", "error"]);
 
 const PREFERENCES = Object.freeze({
   architecture: ["claude", "codex", "antigravity"],
@@ -17,161 +22,20 @@ const PREFERENCES = Object.freeze({
 });
 const ACCOUNT_WINDOW = /^(?:session|weekly|gemini\w*)$/i;
 const STRICT_ORDER = new Set(["backend"]);
-const WRITING_KINDS = new Set(["backend", "frontend", "debugging", "tests", "docs", "visual"]);
-const REASONING_KINDS = new Set(["review", "architecture", "debugging"]);
-const ABSOLUTE = /^(?:\/|~\/|[a-z]:)/;
-const REASONING_TIER = "complex";
+const AREA_KINDS = new Set(["debugging", "tests"]);
 const OMIT_MODEL = "No model could be chosen because the model list is unavailable. Omit the model and effort so the agent uses its default.";
 const FIT = [100, 70, 50];
 const LOW_REMAINING = 20;
 const LOW_PENALTY = 40;
 const LOAD_PENALTY = 12;
-const EFFORT = Object.freeze({ critical: "xhigh", complex: "high", routine: "medium", mechanical: "low" });
-const EFFORT_ORDER = ["low", "medium", "high", "xhigh"];
-const CLAUDE_MODEL = Object.freeze({ critical: "fable", complex: "opus", routine: "sonnet", mechanical: "haiku" });
+const DIFFICULTY_COST = Object.freeze({ critical: 10, complex: 5, routine: 2, mechanical: 1 });
+const SIZE_FACTOR = Object.freeze({ small: 0.5, medium: 1, large: 2 });
+const NAMED_FILES = 3;
+const NO_LOAD = Object.freeze({ tasks: 0, cost: 0 });
 
-function invalid(message) {
-  return Object.assign(new Error(message), { code: "WORK_PLAN_INVALID", deliveryState: "not_sent" });
-}
-
-function normalizeFile(file) {
-  const plain = file.trim().normalize("NFC").replaceAll("\\", "/").replace(/^file:\/\/(?=\/)/i, "");
-  const glob = plain.search(/[*?[{]/);
-  const fixed = glob < 0 ? plain : plain.slice(0, Math.max(0, plain.lastIndexOf("/", glob)));
-  const normal = path.posix.normalize(fixed).replace(/\/+$/, "").toLowerCase().replace(/^\/([a-z]):?(?=\/|$)/, "$1:");
-  return /^\.{1,2}(?:\/\.\.)*$/.test(normal) ? "" : normal;
-}
-
-function outermost(files) {
-  const kept = [];
-  for (const file of files.sort()) if (!kept.length || !file.startsWith(kept.at(-1))) kept.push(file);
-  return kept;
-}
-
-function markNested(entries, mark, mayMeet = () => true) {
-  entries.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
-  const outer = [];
-  for (const entry of entries) {
-    while (outer.length && !entry.file.startsWith(outer.at(-1).file)) outer.pop();
-    for (const other of outer) if (mayMeet(entry, other)) mark(entry.id, other.id);
-    outer.push(entry);
-  }
-}
-
-const head = (file) => file.slice(0, file.indexOf("/") + 1);
-
-function pathTails(file, heads) {
-  const tails = [file];
-  for (let index = file.indexOf("/") + 1; index > 0 && index < file.length; index = file.indexOf("/", index) + 1) {
-    if (heads.has(file.slice(index, file.indexOf("/", index) + 1))) tails.push(file.slice(index));
-  }
-  return tails;
-}
-
-const mayHoldProject = (raw, file) => ABSOLUTE.test(`${file}/`) && (/[*?[{]|[\\/]\s*$/.test(raw) || !/[^/]\.[a-z][a-z0-9]*$/.test(file));
-const unknownScope = (task) => task.files === undefined && WRITING_KINDS.has(task.kind);
-
-function fileConflicts(tasks) {
-  const conflicts = new Map(tasks.map(({ id }) => [id, new Set()]));
-  const mark = (left, right) => { conflicts.get(left).add(right); conflicts.get(right).add(left); };
-  const absolute = [];
-  const relative = [];
-  const inside = [];
-  const writers = [];
-  const wide = new Set();
-  for (const task of tasks) {
-    const normal = (task.files ?? []).map(normalizeFile);
-    if (normal.some((file, index) => mayHoldProject(task.files[index], file))) wide.add(task.id);
-    const files = [...new Set(normal)].map((file) => file && `${file}/`);
-    const add = (list, own) => list.push(...outermost(own).map((file) => ({ id: task.id, file })));
-    add(absolute, files.filter((file) => ABSOLUTE.test(file)));
-    add(relative, files.filter((file) => !ABSOLUTE.test(file)));
-    add(inside, files.filter((file) => !ABSOLUTE.test(file)).map((file) => file.replace(/^(?:\.\.\/)+/, "")));
-    if (files.length || unknownScope(task)) writers.push(task);
-  }
-  markNested([...absolute], mark);
-  markNested(relative, mark);
-  if (absolute.length && inside.length) {
-    const heads = new Set(inside.map(({ file }) => head(file)));
-    const tails = tasks.flatMap((task) => outermost(absolute.filter(({ id }) => id === task.id).flatMap(({ file }) => pathTails(file, heads))).map((file) => ({ id: task.id, file, tail: true })));
-    markNested([...inside, ...tails], mark, (left, right) => left.tail !== right.tail);
-  }
-  for (const left of wide) for (const right of new Set(relative.map(({ id }) => id))) mark(left, right);
-  for (const task of writers.filter(unknownScope)) for (const other of writers) mark(task.id, other.id);
-  return conflicts;
-}
-
-export function scheduleWaves(tasks) {
-  const byId = new Map(tasks.map((task) => [task.id, task]));
-  if (byId.size !== tasks.length) throw invalid("Every task needs a unique id");
-  const needs = new Map();
-  for (const task of tasks) {
-    const required = new Set([...(task.dependsOn ?? []), ...(task.reviewOf ? [task.reviewOf] : [])]);
-    for (const id of required) {
-      if (!byId.has(id)) throw invalid(`Task ${task.id} depends on ${id}, which is not in this plan`);
-      if (id === task.id) throw invalid(`Task ${task.id} depends on itself`);
-    }
-    needs.set(task.id, required);
-  }
-  const conflicts = fileConflicts(tasks);
-  const done = new Set();
-  const waves = [];
-  while (done.size < tasks.length) {
-    const wave = [];
-    for (const task of tasks) {
-      if (done.has(task.id) || [...needs.get(task.id)].some((id) => !done.has(id))) continue;
-      if (!wave.some((other) => conflicts.get(task.id).has(other.id))) wave.push(task);
-    }
-    if (!wave.length) throw invalid("The task dependencies form a cycle");
-    for (const task of wave) done.add(task.id);
-    waves.push(wave);
-  }
-  return waves;
-}
-
-export function chooseCodexModel(catalog, difficulty, stated = difficulty) {
-  const visible = (catalog ?? []).filter((model) => model.visibility === "list").sort((a, b) => a.priority - b.priority);
-  if (!visible.length) return { model: null, effort: EFFORT[stated] };
-  const current = visible.filter((model) => !/\b(?:previous|legacy)\b/i.test(model.description));
-  const strongest = current[0] ?? visible[0];
-  const everyday = current.find((model) => /\b(?:everyday|go-to)\b/i.test(model.description)) ?? strongest;
-  const light = current.find((model) => /\b(?:affordable|easier|simpler)\b/i.test(model.description)) ?? everyday;
-  const selected = { critical: strongest, complex: strongest, routine: everyday, mechanical: light }[difficulty];
-  let index = EFFORT_ORDER.indexOf(EFFORT[stated]);
-  while (index > 0 && !selected.efforts.includes(EFFORT_ORDER[index])) index -= 1;
-  const effort = selected.efforts.includes(EFFORT_ORDER[index]) ? EFFORT_ORDER[index] : selected.efforts[0] ?? null;
-  return { model: selected.slug, effort };
-}
-
-export function chooseClaudeModel(quota, difficulty, stated = difficulty) {
-  let model = CLAUDE_MODEL[difficulty];
-  const windows = quota?.windows;
-  if (model === "fable" && windows && !(windows.fable?.remaining > 0)) model = "opus";
-  if (model !== "opus" && windows?.[model]?.remaining === 0) model = "opus";
-  return { model, effort: EFFORT[stated] };
-}
-
-export function chooseAntigravityModel(catalog, difficulty) {
-  const gemini = (catalog ?? []).filter((slug) => /^gemini-.+-(?:low|medium|high|xhigh)$/.test(slug));
-  const family = gemini[0]?.replace(/-(?:low|medium|high|xhigh)$/, "");
-  if (!family) return { model: null, effort: EFFORT[difficulty] };
-  for (let index = EFFORT_ORDER.indexOf(EFFORT[difficulty]); index >= 0; index -= 1) {
-    if (gemini.includes(`${family}-${EFFORT_ORDER[index]}`)) return { model: `${family}-${EFFORT_ORDER[index]}`, effort: EFFORT_ORDER[index] };
-  }
-  return { model: gemini[0], effort: null };
-}
-
-const CHOOSE = {
-  claude: ({ quota }, tier, stated) => chooseClaudeModel(quota, tier, stated),
-  codex: ({ catalog }, tier, stated) => chooseCodexModel(catalog, tier, stated),
-  antigravity: ({ catalog }, tier, stated) => chooseAntigravityModel(catalog, stated),
-};
-
-function chooseModel(worker, { kind, difficulty }) {
-  const tier = REASONING_KINDS.has(kind) && DIFFICULTIES.indexOf(difficulty) > DIFFICULTIES.indexOf(REASONING_TIER) ? REASONING_TIER : difficulty;
-  const chosen = CHOOSE[worker.agent](worker, tier, difficulty);
-  return { chosen, raised: chosen.model !== CHOOSE[worker.agent](worker, difficulty, difficulty).model };
-}
+const isReview = (task) => task.kind === "review" || Boolean(task.reviewOf);
+const taskCost = ({ size = "medium", difficulty }) => DIFFICULTY_COST[difficulty] * SIZE_FACTOR[size];
+const percent = (value) => Math.round(value * 10) / 10;
 
 export function headroom(quota, now = Date.now()) {
   const windows = Object.entries(quota?.windows ?? {}).filter(([name]) => ACCOUNT_WINDOW.test(name)).map(([, window]) => window);
@@ -184,93 +48,328 @@ export function headroom(quota, now = Date.now()) {
 
 export function quotaStatus(workers, quotaAvailable) {
   if (!quotaAvailable) return "unavailable: Quota Control is not running here, so accounts were ranked by fit only";
-  const unread = workers.filter((worker) => headroom(worker.quota).remaining === null).map(({ id }) => id);
+  const names = (list) => list.map(({ id }) => id).join(", ");
+  const unread = workers.filter((worker) => headroom(worker.quota).remaining === null);
+  const shared = unread.filter(({ sharedQuota }) => sharedQuota);
+  const missing = unread.filter(({ sharedQuota }) => !sharedQuota);
   if (!unread.length) return "live";
-  return unread.length < workers.length ? `partial: Quota Control is running but has no current reading for ${unread.join(", ")}`
-    : "unavailable: Quota Control is running but has no current reading for any account here";
+  if (missing.length === workers.length) return "unavailable: Quota Control is running but has no current reading for any account here";
+  return `partial: Quota Control is running but ${[missing.length ? `has no current reading for ${names(missing)}` : null,
+    shared.length ? `reads several accounts for ${names(shared)} and cannot tell which one the app uses` : null].filter(Boolean).join(", and ")}`;
 }
 
 const known = (room) => room.remaining ?? room.lastKnown ?? null;
 const isOut = (room) => room.remaining !== null && room.remaining <= 0;
+const isLow = (room) => known(room) !== null && known(room) < LOW_REMAINING;
 const percentLeft = (room) => `${known(room)}% quota left${room.lastKnown === undefined ? "" : " (last known)"}`;
+const earliestReset = (entries) => entries.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0] ?? null;
 
-function skipReason(agent, { ranked, others, author, load }) {
-  const entries = ranked.filter(({ worker }) => worker.agent === agent);
-  if (!entries.length) return `${agent} is not available here`;
-  if (entries.every(({ room }) => isOut(room))) {
-    const until = entries.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0];
-    const subject = others.some((other) => other.agent === agent && !isOut(other.room)) ? `the ${agent} account this conversation can use` : agent;
-    return `${subject} is out of quota${until ? ` until ${until}` : ""}`;
+function checkHistory(tasks, accounts) {
+  for (const { id, status, doneBy, failure } of tasks) {
+    if (!status && (doneBy || failure)) throw invalid(`Task ${id} has ${doneBy ? "doneBy" : "failure"} but no status`);
+    if (status && !AGENTS.includes(doneBy?.agent)) throw invalid(`Task ${id} is ${status}, so it needs doneBy.agent`);
+    if (status === "failed" && !failure) throw invalid(`Task ${id} is failed, so it needs failure: ${FAILURES.join(", ")}`);
+    if (status === "done" && failure) throw invalid(`Task ${id} is done, so it cannot have a failure`);
+    const account = accounts.find((entry) => entry.id === doneBy?.account);
+    if (account && account.agent !== doneBy.agent) throw invalid(`Task ${id} names account ${account.id}, which belongs to ${account.agent}, not ${doneBy.agent}`);
   }
-  if (author === agent) return `${agent} wrote the work under review`;
-  const { worker, room } = entries.find((entry) => !isOut(entry.room));
-  const count = load.get(worker.id);
-  return [known(room) !== null && known(room) < LOW_REMAINING ? `${agent} has only ${percentLeft(room)}` : null,
-    count ? `${agent} already has ${count} task${count === 1 ? "" : "s"} in this plan` : null].filter(Boolean).join(" and ");
 }
 
-function accountNotes(chosen, { ranked, others, author, order }) {
-  return others.filter(({ agent, room }) => {
-    if (isOut(room) || author === agent && chosen?.agent !== agent) return false;
-    if (chosen && (author !== chosen.agent || agent === author) && order.indexOf(agent) > order.indexOf(chosen.agent)) return false;
-    const rooms = ranked.filter(({ worker }) => worker.agent === agent).map((entry) => known(entry.room));
-    const best = rooms.includes(null) ? null : Math.max(-1, ...rooms);
-    return known(room) === null ? best !== null && best <= 0 : best === null || known(room) > best;
-  }).map(({ id, room, why }) => `${id} has ${known(room) === null ? "an unknown amount of quota left" : percentLeft(room)}, but ${why}`);
+function routing({ kind, area }) {
+  const byArea = area !== undefined && AREA_KINDS.has(kind);
+  return { order: PREFERENCES[byArea ? area : kind], strict: STRICT_ORDER.has(byArea ? area : kind), byArea };
 }
 
-function preferLive(ranked) {
-  const live = new Set(ranked.filter(({ room }) => room.remaining > 0).map(({ worker }) => worker.agent));
-  return ranked.filter(({ worker, room }) => room.lastKnown === undefined || !live.has(worker.agent));
+function failedAccount({ status, doneBy }, workers) {
+  if (status !== "failed") return null;
+  if (doneBy.account) return doneBy.account;
+  const own = workers.filter(({ agent }) => agent === doneBy.agent);
+  return own.length === 1 ? own[0].id : null;
 }
 
-function candidates(ranked, author, order, strict) {
-  const available = ranked.filter(({ room }) => !isOut(room));
+function preferLive(entries) {
+  const live = new Set(entries.filter(({ room }) => room.remaining > 0).map(({ worker }) => worker.agent));
+  return entries.filter(({ worker, room }) => room.lastKnown === undefined || !live.has(worker.agent));
+}
+
+function usableEntries({ entries, author, order, strict }) {
+  const available = entries.filter(({ room }) => !isOut(room));
   const independent = available.filter(({ worker }) => worker.agent !== author);
   const usable = independent.length ? independent : available;
   const leader = order.find((agent) => usable.some(({ worker }) => worker.agent === agent));
   return strict ? usable.filter(({ worker }) => worker.agent === leader) : usable;
 }
 
-export function planWork({ tasks, workers, others: unreachable = [] }) {
-  const waves = scheduleWaves(tasks);
-  if (!workers.length) throw Object.assign(new Error("No signed-in agent is available here"), { code: "WORK_PLAN_NO_AGENT", deliveryState: "not_sent" });
-  const others = unreachable.map((other) => ({ ...other, room: headroom(other.quota) }));
-  const load = new Map(workers.map((worker) => [worker.id, 0]));
-  const assigned = new Map();
-  const assignments = [];
-  for (const [index, wave] of waves.entries()) for (const task of wave) {
-    const author = task.reviewOf ? assigned.get(task.reviewOf)?.agent ?? null : null;
-    const order = PREFERENCES[task.kind];
-    const ranked = preferLive(workers.map((worker) => {
-      const room = headroom(worker.quota);
-      const score = FIT[order.indexOf(worker.agent)] - load.get(worker.id) * LOAD_PENALTY - (known(room) !== null && known(room) < LOW_REMAINING ? LOW_PENALTY : 0);
-      return { worker, room, score };
-    }).sort((a, b) => b.score - a.score || (known(b.room) ?? -1) - (known(a.room) ?? -1)));
-    const context = { ranked, others, author, load, order };
-    const base = { taskId: task.id, title: task.title, kind: task.kind, difficulty: task.difficulty, wave: index + 1, ...(task.irreversible ? { needsApproval: true } : {}) };
-    const fileNotes = unknownScope(task) ? ["No files were listed, so this task runs apart from every other writing task. List its files to let it run in parallel."] : [];
-    const withNotes = (row, notes) => assignments.push(notes.length ? { ...row, notes } : row);
-    const [first] = candidates(ranked, author, order, STRICT_ORDER.has(task.kind));
-    if (!first) {
-      const resetsAt = ranked.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0] ?? null;
-      const reason = others.some(({ room }) => !isOut(room)) ? "Every account this conversation can use is out of quota" : "Every available account is out of quota";
-      withNotes({ ...base, action: "wait", agent: null, reason: `${reason}${task.irreversible ? "; this task still needs the user's approval before it runs" : ""}`, resetsAt }, [...accountNotes(null, context), ...fileNotes]);
-      continue;
-    }
-    const { worker, room } = first;
-    const rank = order.indexOf(worker.agent);
-    const reasons = [rank === 0 ? `${worker.agent} is the first choice for ${task.kind} work` : `${worker.agent} is choice ${rank + 1} for ${task.kind} work`,
-      ...order.slice(0, rank).map((agent) => skipReason(agent, context))];
-    if (author === worker.agent) reasons.push("no other agent has usable quota here, so the author reviews its own work");
-    reasons.push(room.lastKnown !== undefined ? `the quota reading is out of date (last known ${room.lastKnown}%)` : room.remaining === null ? "quota is unknown" : `${room.remaining}% quota left`);
-    const { chosen, raised } = chooseModel(worker, task);
-    const notes = [...accountNotes(worker, context), ...fileNotes,
-      ...(raised ? [`${task.kind} work uses at least the ${REASONING_TIER} model tier, so the model was raised to ${chosen.model}; effort still follows ${task.difficulty}.`] : [])];
-    load.set(worker.id, load.get(worker.id) + 1);
-    assigned.set(task.id, worker);
-    withNotes({ ...base, action: task.irreversible ? "ask_user" : "dispatch", agent: worker.agent, account: worker.id, ...chosen,
-      route: chosen.model === null ? { ...worker.route, modelApplied: false, how: OMIT_MODEL } : worker.route, remainingPercent: room.remaining, reason: reasons.join("; ") }, notes);
-  }
-  return assignments;
+function createLedger() {
+  let wave = new Map();
+  const plan = new Map();
+  const add = (loads, id, cost) => {
+    const load = loads.get(id) ?? NO_LOAD;
+    loads.set(id, { tasks: load.tasks + 1, cost: load.cost + cost });
+  };
+  return {
+    nextWave: () => { wave = new Map(); },
+    record: (id, cost) => { add(wave, id, cost); add(plan, id, cost); },
+    inWave: (id) => wave.get(id) ?? NO_LOAD,
+    planned: (id) => plan.get(id) ?? NO_LOAD,
+  };
 }
+
+function bestAgent(entries, { order, ledger }) {
+  const ranked = order.map((agent, rank) => {
+    const own = entries.filter(({ worker }) => worker.agent === agent);
+    if (!own.length) return null;
+    const healthy = own.filter(({ room }) => !isLow(room));
+    const busy = own.reduce((sum, { worker }) => sum + ledger.inWave(worker.id).tasks, 0);
+    const load = Math.floor(busy / (healthy.length || own.length));
+    return { agent, score: FIT[rank] - load * LOAD_PENALTY - (healthy.length ? 0 : LOW_PENALTY), room: Math.max(...own.map(({ room }) => known(room) ?? -1)) };
+  }).filter(Boolean);
+  return ranked.sort((a, b) => b.score - a.score || b.room - a.room)[0].agent;
+}
+
+function bestAccount(entries, cost, ledger) {
+  const readings = entries.map(({ room }) => known(room)).filter((value) => value !== null);
+  const assumed = readings.length ? Math.min(...readings) : 100;
+  return entries.map((entry) => {
+    const { id } = entry.worker;
+    const { cost: running } = ledger.inWave(id);
+    const left = (known(entry.room) ?? assumed) - ledger.planned(id).cost;
+    return { entry, share: Math.max(0, left + running) / (running + cost / 2), left, read: known(entry.room) === null ? 0 : 1 };
+  }).sort((a, b) => b.share - a.share || b.left - a.left || b.read - a.read)[0].entry;
+}
+
+function pick(entries, context) {
+  if (!entries.length) return null;
+  const healthy = context.task.difficulty === "critical" ? entries.filter(({ room }) => !isLow(room)) : [];
+  const pool = healthy.length ? healthy : entries;
+  const agent = bestAgent(pool, context);
+  return bestAccount(pool.filter(({ worker }) => worker.agent === agent), taskCost(context.task), context.ledger);
+}
+
+function escalationStages(context) {
+  const { task, entries, usable, order, strict, author } = context;
+  const { agent: previous, model } = task.doneBy;
+  const canRaise = ({ worker }) => strongerModel(worker, task, model).chosen !== null;
+  const own = entries.filter(({ worker }) => worker.agent === previous);
+  const exhausted = own.length > 0 && !own.some(canRaise);
+  const allowed = (entry) => entry.worker.agent === previous ? canRaise(entry)
+    : strict || !exhausted || order.indexOf(entry.worker.agent) > order.indexOf(previous);
+  const options = usable.filter(allowed);
+  const stages = [previous, ...order.filter((agent) => agent !== previous)].map((agent) => options.filter(({ worker }) => worker.agent === agent));
+  const leader = strict ? usable[0].worker.agent : null;
+  const waitingFor = entries.filter((entry) => isOut(entry.room) && entry.worker.agent !== author && (!leader || entry.worker.agent === leader) && allowed(entry));
+  return { stages, waitingFor, exhausted };
+}
+
+function choiceStages(context) {
+  const { task, usable, failedId } = context;
+  if (task.failure === "poor_result") return escalationStages(context);
+  if (task.failure !== "error") return { stages: [usable], waitingFor: [] };
+  const [others, failed] = [false, true].map((same) => usable.filter(({ worker }) => (worker.id === failedId) === same));
+  return { stages: [others, failed], waitingFor: [] };
+}
+
+function firstPick(stages, context, without = []) {
+  for (const stage of stages) {
+    const entry = pick(stage.filter(({ worker }) => !without.includes(worker.id)), context);
+    if (entry) return entry;
+  }
+  return null;
+}
+
+function modelFor({ worker }, task) {
+  if (task.failure !== "poor_result") return chooseModel(worker, task);
+  const { from, chosen } = worker.agent === task.doneBy.agent ? strongerModel(worker, task, task.doneBy.model)
+    : { from: task.doneBy.model ?? `the previous ${task.doneBy.agent} model`, chosen: strongestModel(worker) };
+  return { chosen, raisedFrom: from };
+}
+
+function routeFor({ worker }, chosen) {
+  return chosen.model === null ? { ...worker.route, modelApplied: false, how: OMIT_MODEL } : worker.route;
+}
+
+function skipReason(agent, chosen, { task, entries, others, author, ledger, order, failedId, exhausted }) {
+  const own = entries.filter(({ worker }) => worker.agent === agent);
+  if (!own.length) return `${agent} is not available here`;
+  if (own.every(({ room }) => isOut(room))) {
+    if (own.every(({ room }) => room.spent)) return `${agent} ran out of quota on the last attempt`;
+    const until = earliestReset(own);
+    const subject = others.some((other) => other.agent === agent && !isOut(other.room)) ? `the ${agent} account this conversation can use` : agent;
+    return `${subject} is out of quota${until ? ` until ${until}` : ""}`;
+  }
+  if (author === agent) return `${agent} wrote the work under review`;
+  if (task.failure === "poor_result") {
+    if (agent === task.doneBy.agent) return `${agent} has no stronger model left here`;
+    if (chosen === task.doneBy.agent) return `the retry stays with ${chosen}`;
+    if (exhausted && order.indexOf(agent) < order.indexOf(task.doneBy.agent)) return `${agent} comes before ${task.doneBy.agent} in the order, so it counts as used`;
+  }
+  const open = own.filter(({ room }) => !isOut(room));
+  if (task.failure === "error" && open.every(({ worker }) => worker.id === failedId)) return `the ${agent} route failed on the last attempt`;
+  const { room } = open.find((entry) => !isLow(entry.room)) ?? open[0];
+  const count = own.reduce((sum, { worker }) => sum + ledger.inWave(worker.id).tasks, 0);
+  return [isLow(room) ? `${agent} has only ${percentLeft(room)}` : null,
+    count ? `${agent} already has ${count} task${count === 1 ? "" : "s"} in this wave` : null].filter(Boolean).join(" and ");
+}
+
+function quotaReason({ worker, room }) {
+  if (room.lastKnown !== undefined) return `the quota reading is out of date (last known ${room.lastKnown}%)`;
+  if (room.remaining !== null) return `${room.remaining}% quota left`;
+  return worker.sharedQuota ? `several ${worker.agent} accounts are signed in, so the quota of the one in use is unknown` : "quota is unknown";
+}
+
+function rowReason(entry, model, context) {
+  const { task, author, order, byArea, failedId } = context;
+  const { agent } = entry.worker;
+  const rank = order.indexOf(agent);
+  const work = `${byArea ? `${task.area} ` : ""}${task.kind} work`;
+  return [rank === 0 ? `${agent} is the first choice for ${work}` : `${agent} is choice ${rank + 1} for ${work}`,
+    byArea ? `the ${task.area} area decided the order` : null,
+    ...order.slice(0, rank).map((other) => skipReason(other, agent, context)),
+    author === agent ? "no other agent has usable quota here, so the author reviews its own work" : null,
+    model.raisedFrom ? `raised from ${model.raisedFrom} to ${model.chosen.model ?? `the default ${agent} model`} because the previous result was poor` : null,
+    task.failure === "error" && entry.worker.id === failedId ? "this route failed on the last attempt, but the rules leave no other usable route" : null,
+    quotaReason(entry)].filter(Boolean).join("; ");
+}
+
+function accountNotes(chosen, { entries, others, author, order }) {
+  return others.filter(({ agent, room }) => {
+    if (isOut(room) || author === agent && chosen?.agent !== agent) return false;
+    if (chosen && (author !== chosen.agent || agent === author) && order.indexOf(agent) > order.indexOf(chosen.agent)) return false;
+    const rooms = entries.filter(({ worker }) => worker.agent === agent).map((entry) => known(entry.room));
+    const best = rooms.includes(null) ? null : Math.max(-1, ...rooms);
+    return known(room) === null ? best !== null && best <= 0 : best === null || known(room) > best;
+  }).map(({ id, room, why }) => `${id} has ${known(room) === null ? "an unknown amount of quota left" : percentLeft(room)}, but ${why}`);
+}
+
+function noFallbackReason({ worker }, { task, entries, usable, author, strict, failedId }) {
+  const open = entries.filter((entry) => !isOut(entry.room) && entry.worker.id !== worker.id);
+  if (task.failure === "poor_result") return "No other stronger option is usable";
+  if (open.some((entry) => entry.worker.id === failedId) && usable.some((entry) => entry.worker.id === failedId)) return "The only other usable route failed on the last attempt";
+  if (author && author !== worker.agent && open.length && open.every((entry) => entry.worker.agent === author)) return `Only ${author}, the author of the work under review, is left`;
+  if (strict && open.some((entry) => entry.worker.agent !== author)) return `Backend work stays on ${worker.agent} while it has quota, and no other ${worker.agent} account is usable. If this account runs out, plan again with failure "quota"`;
+  return "No other account here has usable quota";
+}
+
+function fallbackFor(entry, stages, context) {
+  const next = firstPick(stages, context, [entry.worker.id, ...(context.task.failure === "error" ? [context.failedId] : [])]);
+  if (!next) return { fallback: null, fallbackReason: noFallbackReason(entry, context) };
+  const { chosen } = modelFor(next, context.task);
+  return { fallback: { agent: next.worker.agent, account: next.worker.id, ...chosen, route: routeFor(next, chosen) } };
+}
+
+function checkBeforeNext(task) {
+  if (isReview(task)) return `Check that every finding of this review was fixed or answered${task.reviewOf ? ` in ${task.reviewOf}` : ""}.`;
+  if (unknownScope(task)) return "Check that its tests pass and which files it changed, because none were listed.";
+  if (!task.files?.length) return "Check that its result answers the task and that it changed no files.";
+  const rest = task.files.length - NAMED_FILES;
+  return `Check that its tests pass and that only the listed files changed: ${task.files.slice(0, NAMED_FILES).join(", ")}${rest > 0 ? ` and ${rest} more` : ""}.`;
+}
+
+function baseRow(task, wave) {
+  return { taskId: task.id, title: task.title, kind: task.kind, difficulty: task.difficulty, wave, dependsOn: [...(task.dependsOn ?? [])],
+    ...(task.reviewOf ? { reviewOf: task.reviewOf } : {}), checkBeforeNext: checkBeforeNext(task), ...(task.irreversible ? { needsApproval: true } : {}) };
+}
+
+function waitRow(blocked, context) {
+  const { task, others, usable } = context;
+  const reason = usable.length ? "Every stronger option than the previous result is out of quota"
+    : others.some(({ room }) => !isOut(room)) ? "Every account this conversation can use is out of quota" : "Every available account is out of quota";
+  const spent = blocked.some(({ room }) => room.spent) ? `; ${context.failedId} ran out on the last attempt, so send this task without status once that account has quota again` : "";
+  return { action: "wait", agent: null, reason: `${reason}${spent}${task.irreversible ? "; this task still needs the user's approval before it runs" : ""}`, resetsAt: earliestReset(blocked) };
+}
+
+function exhaustedRow({ task, usable, author, strict, order }) {
+  const { agent, model } = task.doneBy;
+  const leader = usable[0].worker.agent;
+  const earlier = order.slice(0, order.indexOf(agent)).filter((other) => other !== author && usable.some(({ worker }) => worker.agent === other));
+  return { action: "ask_user", agent: null, account: null, model: null, effort: null, fallback: null, fallbackReason: "No stronger option is left",
+    reason: [`the previous result from ${agent}${model ? ` on ${model}` : ""} was poor and every stronger option was used`,
+      strict ? `backend work stays on ${leader} while it has quota, so only the user can move it to another agent` : null,
+      !strict && earlier.length ? `${earlier.join(" and ")} ${earlier.length === 1 ? "comes" : "come"} before ${agent} in the order and ${earlier.length === 1 ? "counts" : "count"} as used` : null,
+      "ask the user whether to split the task, change the brief or pick the agent"].filter(Boolean).join("; ") };
+}
+
+function assign(context) {
+  const { task, usable, entries } = context;
+  const { stages, waitingFor, exhausted } = usable.length ? choiceStages(context) : { stages: [], waitingFor: [] };
+  const entry = firstPick(stages, context);
+  const fileNotes = unknownScope(task) ? ["No files were listed, so this task runs apart from every other writing task. List its files to let it run in parallel."] : [];
+  if (!entry && usable.length && !waitingFor.length) return { row: exhaustedRow(context), notes: fileNotes };
+  if (!entry) return { row: waitRow(usable.length ? waitingFor : entries, context), notes: [...accountNotes(null, context), ...fileNotes] };
+  const { worker, room } = entry;
+  const model = modelFor(entry, task);
+  const notes = [...accountNotes(worker, context), ...fileNotes,
+    ...(model.floored ? [`${task.kind} work uses at least the ${REASONING_TIER} model tier, so the model was raised to ${model.chosen.model}; effort still follows ${task.difficulty}.`] : [])];
+  return { worker, notes, row: { action: task.irreversible ? "ask_user" : "dispatch", agent: worker.agent, account: worker.id, ...model.chosen,
+    route: routeFor(entry, model.chosen), remainingPercent: room.remaining, reason: rowReason(entry, model, { ...context, exhausted }), ...fallbackFor(entry, stages, context) } };
+}
+
+function roomAfter(rooms, ledger, { worker }) {
+  const more = rooms.filter(({ worker: other, room }) => other.id !== worker.id && room.remaining !== null)
+    .map(({ worker: other, room }) => ({ id: other.id, same: other.agent === worker.agent, left: room.remaining - ledger.planned(other.id).cost })).filter(({ left }) => left > 0);
+  const [best] = more.sort((a, b) => b.same - a.same || b.left - a.left);
+  return best ? `${best.id} has more room, about ${percent(best.left)}% after this plan` : "no other account here has more room";
+}
+
+function historyWarnings(tasks, workers, rooms, accounts) {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  return tasks.flatMap((task) => {
+    const warnings = [];
+    if (task.status !== "done" && task.kind === "review" && !task.reviewOf && task.dependsOn?.length) warnings.push(`${task.id} is a review without reviewOf, so the plan cannot keep it away from the author of ${task.dependsOn.join(", ")}. Set reviewOf.`);
+    if (task.status === "done") {
+      const redone = [...new Set([...(task.dependsOn ?? []), ...(task.reviewOf ? [task.reviewOf] : [])])].filter((id) => byId.get(id).status !== "done");
+      if (redone.length) warnings.push(`${task.id} is done, but ${redone.join(", ")} still has to run. Send ${task.id} without status if it must be repeated afterwards.`);
+    }
+    if (task.status === "failed" && task.failure !== "poor_result") {
+      const failedId = failedAccount(task, workers);
+      const reading = rooms.find(({ worker }) => worker.id === failedId);
+      if (!failedId && workers.some(({ agent }) => agent === task.doneBy.agent)) warnings.push(`${task.id} failed on ${task.doneBy.agent}, but doneBy.account is missing, so the plan cannot avoid that account.`);
+      else if (failedId && !accounts.some(({ id }) => id === failedId)) warnings.push(`${task.id} names account ${failedId}, which is not signed in here, so no account was avoided.`);
+      else if (task.failure === "quota" && reading?.room.remaining > 0) warnings.push(`${failedId} ran out of quota on ${task.id}, but its reading still shows ${reading.room.remaining}% left. Other tasks may fail there too.`);
+    }
+    return warnings;
+  });
+}
+
+function summarize({ tasks, waves, workers, rooms, ledger, accounts }) {
+  const over = rooms.filter(({ worker, room }) => room.remaining !== null && ledger.planned(worker.id).tasks && ledger.planned(worker.id).cost > room.remaining);
+  return {
+    waves: waves.length,
+    toDo: tasks.filter(({ status }) => status !== "done").length,
+    done: tasks.filter(({ status }) => status === "done").length,
+    perAccount: rooms.map(({ worker, room }) => ({ account: worker.id, agent: worker.agent, tasks: ledger.planned(worker.id).tasks,
+      estimatedShare: room.remaining === null ? null : percent(ledger.planned(worker.id).cost), remainingPercent: room.remaining })),
+    warnings: [...over.map((entry) => `${entry.worker.id} is planned for about ${percent(ledger.planned(entry.worker.id).cost)}% of its quota but has ${entry.room.remaining}% left; ${roomAfter(rooms, ledger, entry)}.`),
+      ...historyWarnings(tasks, workers, rooms, accounts)],
+  };
+}
+
+export function buildPlan({ tasks, workers, others: unreachable = [] }) {
+  const accounts = [...workers, ...unreachable];
+  checkHistory(tasks, accounts);
+  const waves = scheduleWaves(tasks);
+  if (waves.length && !workers.length) throw Object.assign(new Error("No signed-in agent is available here"), { code: "WORK_PLAN_NO_AGENT", deliveryState: "not_sent" });
+  const now = Date.now();
+  const others = unreachable.map((other) => ({ ...other, room: headroom(other.quota, now) }));
+  const rooms = workers.map((worker) => ({ worker, room: headroom(worker.quota, now) }));
+  const ledger = createLedger();
+  const authors = new Map(tasks.filter(({ doneBy }) => doneBy).map(({ id, doneBy }) => [id, doneBy.agent]));
+  const assignments = [];
+  for (const [index, wave] of waves.entries()) {
+    ledger.nextWave();
+    for (const task of wave) {
+      const failedId = failedAccount(task, workers);
+      const entries = preferLive(rooms.map((entry) => task.failure === "quota" && entry.worker.id === failedId ? { ...entry, room: { remaining: 0, resetsAt: entry.room.resetsAt, spent: true } } : entry));
+      const context = { task, entries, others, ledger, failedId, author: authors.get(task.reviewOf) ?? null, ...routing(task) };
+      const { worker, row, notes } = assign({ ...context, usable: usableEntries(context) });
+      if (worker) {
+        ledger.record(worker.id, taskCost(task));
+        authors.set(task.id, worker.agent);
+      }
+      assignments.push({ ...baseRow(task, index + 1), ...row, ...(notes.length ? { notes } : {}) });
+    }
+  }
+  return { assignments, summary: summarize({ tasks, waves, workers, rooms, ledger, accounts }) };
+}
+
+export const planWork = (input) => buildPlan(input).assignments;

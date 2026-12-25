@@ -17,14 +17,20 @@ Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `rev
 
 Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped. `review`, `architecture` and `debugging` tasks use at least the `complex` model on Claude and Codex, while effort still follows the stated difficulty. The row's `notes` say when this raised the model. Gemini uses one model family at every difficulty, so only its effort changes.
 
-Task fields are `id`, `title`, `kind`, `difficulty`, `files`, `dependsOn`, `reviewOf` and `irreversible`. An unknown field is rejected with its name and the task id.
+Every task needs `id`, `title`, `kind` and `difficulty`. `files`, `dependsOn`, `reviewOf`, `irreversible`, `size`, `area`, `status`, `doneBy` and `failure` are optional. An unknown field is rejected with its name and the task id.
 
-- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. An out-of-date reading ranks below a current reading of the same agent, and an empty window counts as empty until its reset time. The plan's `quota` field is one of:
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and an agent whose accounts here are all below 20% ranks lower. An out-of-date reading ranks below a current reading of the same agent, and an empty window counts as empty until its reset time. The plan's `quota` field is one of:
   - `live`: every account in the plan has a current reading.
-  - `partial: ...`: Quota Control is running, but the named accounts have no current reading.
+  - `partial: ...`: Quota Control is running, but the named accounts have no current reading, or several Antigravity accounts are signed in, not all of them are empty, and the bridge cannot tell which one the app uses.
   - `unavailable: ...`: Quota Control is not running, or it is running without a current reading for any account here. The text says which.
-- **Backend work** stays on Codex while any Codex account this conversation can use has quota, then moves to Claude on the same condition, and goes to Antigravity only when both are out. A backend task with `reviewOf` follows the review rule first.
+- **Backend work** stays on Codex while any Codex account this conversation can use has quota, then moves to Claude on the same condition, and goes to Antigravity only when both are out. `debugging` and `tests` tasks follow the same rule with `area: "backend"`, and use the `frontend` order with `area: "frontend"`; the reason says that the area decided. Other kinds ignore `area`. A backend task with `reviewOf` follows the review rule first.
 - **Reviews:** a task with `reviewOf` goes to an agent other than the author whenever one has usable quota, even if that agent is busy or low. Unknown quota counts as usable. The author reviews its own work only when no other agent is left, and the reason says so. The `notes` then name any other signed-in account that could review it independently.
+- **Capacity:** the tool estimates how much of an account's quota each task uses. These numbers are estimates, not measurements, and they never block a task.
+  - Cost in percent of the account's quota: `critical` 10, `complex` 5, `routine` 2, `mechanical` 1. `size` multiplies it: `small` 0.5, `medium` 1 (the default), `large` 2.
+  - Load counts only tasks of the same wave, so a chain on one file stays with its best agent. Within a wave, each task an agent already has lowers its rank for the next one.
+  - Tasks of one wave are divided over the accounts of an agent in proportion to their remaining quota, less the estimated cost of earlier waves. Ten equal tasks on 100% and 21% split 8 and 2. Accounts without any reading share evenly.
+  - A `critical` task avoids an account below 20% when the rules allow another usable account.
+  - `summary.warnings` names an account planned beyond its remaining quota, the estimated share and an account with more room. An account without a current reading gets no estimate and no such warning.
 - **Accounts:** a plan uses only accounts that this conversation can send new work to.
   - From Claude: the Claude account of this session, and each Codex account with a registered bridge.
   - From Codex: the main Claude account and the Codex account of this task.
@@ -35,9 +41,25 @@ Task fields are `id`, `title`, `kind`, `difficulty`, `files`, `dependsOn`, `revi
   - List files and folders relative to the project. A glob covers everything under the folder before its first wildcard. An absolute path matches a relative one when they share the same trailing folders and file name.
   - The tool does not know where the project is, so an absolute folder or glob, such as `C:/repo` or `C:/repo/**`, may contain it. A task that lists one never shares a wave with a task that lists relative paths. An absolute path counts as a folder when it ends with a slash or its last name has no extension.
   - A `backend`, `frontend`, `debugging`, `tests`, `docs` or `visual` task without `files` runs apart from every other writing task, and its `notes` say so. Use `files: []` for a task that changes nothing. `review`, `research` and `architecture` tasks without `files` can run in parallel.
-- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account this conversation can use is out of quota; `resetsAt` is the earliest known reset. Irreversible tasks carry `needsApproval: true`, also while they wait.
+- **Actions:** `dispatch` can be sent. `ask_user` needs the user's approval first, or, with `agent: null`, a decision because no stronger option is left. `wait` means every account that could take the task is out of quota; `resetsAt` is the earliest known reset. Irreversible tasks carry `needsApproval: true`, also while they wait.
 - **Reasons and notes:** `reason` explains the chosen agent and why each better-placed agent was skipped. `notes` appears only when there is something to tell the user.
+- **Fallback:** each `dispatch` and `ask_user` row carries `fallback`, the next best usable `agent`, `account`, `model`, `effort` and `route`, or `null` with `fallbackReason`. It follows the backend and review rules. So a backend task on the only Codex account with quota has no fallback: Claude takes it only when Codex is out, which you report by planning again with `failure: "quota"`.
+- **Rows** also repeat `dependsOn` and `reviewOf`, and `checkBeforeNext` says what to verify before the next wave starts.
+- **`summary`** holds `waves`, `toDo`, `done`, `perAccount` (`account`, `agent`, `tasks`, `estimatedShare`, `remainingPercent`) and `warnings`. Besides capacity, the warnings cover a `review` task that has `dependsOn` without `reviewOf`, because the plan cannot keep it away from the author, finished tasks whose dependency runs again, and failed accounts that the plan could not avoid or whose reading still shows quota.
 - **`route.modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation. When the model list is unavailable, `model` is `null` and `route.how` tells the agent to omit the model and effort.
+
+**Planning again.** The tool stores nothing. After a wave or a failure, call it with the same tasks and add what happened. The plan then lists only the tasks still to do.
+
+| Field | Meaning |
+|---|---|
+| `status: "done"` | Not assigned again. It satisfies `dependsOn` and `reviewOf`, and `doneBy.agent` counts as the author for the review rule. |
+| `status: "failed"` | Assigned again. Tasks that depend on it wait for the new attempt. `failure` is required. |
+| `doneBy` | `agent` is required with `status`. `account` is needed to avoid the failed account when the agent has several; `model` is the starting point for a stronger retry. |
+| `failure: "quota"` | The account is excluded for this task, so backend work can move on to the next agent. Send the task without `status` to allow the account again after its reset. |
+| `failure: "error"` | Another account goes first when the rules allow one. A backend task on the only Codex account with quota, or a review whose only other agent is the author, is tried on the same route again. |
+| `failure: "poor_result"` | The retry uses a stronger model, as described below. |
+
+After a poor result the same agent retries one model tier above `doneBy.model`: `haiku`, `sonnet`, `opus`, `fable` on Claude, and light, everyday, strongest on Codex. Antigravity goes to the next higher effort of its model family. The retry never uses a lower tier than the difficulty and kind ask for, and when `doneBy.model` is missing or unknown it starts one tier above the one the task would normally get. From the top tier the task moves to the next agent in the order of its kind, on that agent's strongest model; agents earlier in the order count as used. When the previous agent still had a stronger model but is out of quota, the first other usable agent in the order takes the retry. The backend and review rules still apply. The reason says `raised from X to Y because the previous result was poor`. When no stronger option is left the row is `ask_user` with `agent: null`; when the remaining ones are only out of quota it is `wait`.
 
 ### Cross-machine AI sessions
 

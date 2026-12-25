@@ -121,10 +121,11 @@ export function claudeQuotaId(account, quota) {
 function antigravityQuota(quota) {
   const accounts = [...(quota ?? new Map())].filter(([id]) => id.startsWith("antigravity@"))
     .map(([, value]) => ({ ...value, windows: Object.fromEntries(Object.entries(value.windows).filter(([name]) => /^gemini/i.test(name))) }));
-  if (accounts.length === 1) return Object.keys(accounts[0].windows).length ? accounts[0] : null;
+  if (accounts.length === 1) return { quota: Object.keys(accounts[0].windows).length ? accounts[0] : null };
   const rooms = accounts.map((account) => ({ account, room: headroom(account) }));
-  if (!rooms.length || rooms.some(({ room }) => room.remaining !== 0)) return null;
-  return rooms.sort((a, b) => (a.room.resetsAt ?? "~").localeCompare(b.room.resetsAt ?? "~"))[0].account;
+  if (!rooms.some(({ room }) => room.remaining !== null)) return { quota: null };
+  if (rooms.some(({ room }) => room.remaining !== 0)) return { quota: null, sharedQuota: true };
+  return { quota: rooms.sort((a, b) => (a.room.resetsAt ?? "~").localeCompare(b.room.resetsAt ?? "~"))[0].account };
 }
 
 function accountName(agent, folder) {
@@ -190,7 +191,7 @@ function codexWorkers({ caller, env, home, own, registered, quota }) {
 
 function antigravityWorkers({ caller, reaches, catalog, quota }) {
   if (caller !== "antigravity" && (!reaches || chooseAntigravityModel(catalog, "routine").model === null)) return [];
-  return [{ id: "antigravity", agent: "antigravity", quota: antigravityQuota(quota), catalog,
+  return [{ id: "antigravity", agent: "antigravity", ...antigravityQuota(quota), catalog,
     route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
       : { tool: "send_to_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Antigravity Desktop runs the model selected in that conversation. List conversations first; if none fits this project, move the task to another agent." } }];
 }

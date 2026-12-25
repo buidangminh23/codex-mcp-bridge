@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { chooseAntigravityModel, chooseClaudeModel, chooseCodexModel, headroom, planWork, scheduleWaves } from "../src/work-router.mjs";
+import { chooseAntigravityModel, chooseClaudeModel, chooseCodexModel, buildPlan, headroom, planWork, quotaStatus, scheduleWaves } from "../src/work-router.mjs";
 import { claudeQuotaId, readQuota, readWorkers, registeredServers } from "../src/work-router-sources.mjs";
 import { registerWorkRouterTools } from "../src/work-router-tools.mjs";
 
@@ -116,8 +116,8 @@ describe("planning", () => {
     assert.match(last.reason, /codex is out of quota; claude is out of quota/);
     const [low] = planWork({ tasks: [task("a", "debugging")], workers: [worker("claude", "claude", quota(5)), worker("codex", "codex", quota(0)), all[2]] });
     assert.match(low.reason, /codex is out of quota; claude has only 5% quota left/);
-    const busy = planWork({ tasks: Array.from({ length: 4 }, (_, index) => task(`t${index}`, "debugging")), workers: all }).find(({ agent }) => agent === "claude");
-    assert.match(busy.reason, /codex already has 3 tasks in this plan/);
+    const busy = planWork({ tasks: Array.from({ length: 4 }, (_, index) => task(`t${index}`, "debugging", { files: [`src/${index}`] })), workers: all }).find(({ agent }) => agent === "claude");
+    assert.match(busy.reason, /codex already has 3 tasks in this wave/);
     assert.doesNotMatch(busy.reason, /low on quota| or /);
   });
 
@@ -171,6 +171,7 @@ describe("planning", () => {
     assert.deepEqual(ids([task("a", "review"), task("b"), task("c", "research"), task("d", "architecture")]), [["a", "b", "c", "d"]]);
     assert.deepEqual(ids([task("a", "debugging", { files: [] }), task("b")]), [["a", "b"]]);
     assert.deepEqual(ids([task("a", "architecture", api), task("b")]), [["a"], ["b"]]);
+    for (const kind of ["tests", "visual"]) assert.deepEqual(ids([task("a", kind), task("b", "docs", api)]), [["a"], ["b"]], kind);
     const rows = planWork({ tasks: [task("a"), task("b", "docs", api)], workers: all });
     assert.match(rows[0].notes.join(), /No files were listed/);
     assert.equal(rows[1].notes, undefined);
@@ -194,9 +195,23 @@ describe("planning", () => {
     const pad = (text) => text + "x/y".repeat(200).slice(0, 496 - text.length) + "z.js";
     const tasks = Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => pad(`${index % 2 ? "C:/repo/" : ""}src/t${index}/f${file}/`)) }));
     assert.equal(tasks[1].files[0].length, 500);
-    const started = performance.now();
-    assert.equal(scheduleWaves(tasks).length, 1);
-    assert.ok(performance.now() - started < 500);
+    const fastest = (input, waves) => Math.min(...Array.from({ length: 3 }, () => {
+      const started = performance.now();
+      assert.equal(new Set(planWork({ tasks: input, workers: all }).map(({ wave }) => wave)).size, waves);
+      return performance.now() - started;
+    }));
+    assert.ok(fastest(tasks, 1) < 300);
+    const repeated = (name) => Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => name(index, `${index}x${file}`).slice(0, 495) + "z.js") }));
+    for (const [name, waves] of [
+      [(index, own) => index % 2 ? `/t/${own}/${"a/".repeat(250)}` : `a/b${own}/${"a/".repeat(250)}`, 1],
+      [(index, own) => index ? `/t/${own}/${"a/".repeat(250)}` : `a/b${own}/${"a/".repeat(250)}`, 1],
+      [(index, own) => index ? `a/b${own}/${"a/".repeat(250)}` : `/t/${own}/${"a/".repeat(250)}`, 1],
+      [(index, own) => `${index % 2 ? "/x/" : ""}${"a/".repeat(240)}b${own}`, 1],
+    ]) {
+      const input = repeated(name);
+      const took = fastest(input, waves);
+      assert.ok(took < 300, `${input[1].files[0].slice(0, 20)} took ${took} ms`);
+    }
   });
 
   it("keeps reasoning-heavy work off light models and says when it raised one", () => {
@@ -208,6 +223,9 @@ describe("planning", () => {
     const [design] = planWork({ tasks: [task("a", "architecture")], workers: all });
     assert.deepEqual([design.model, design.notes], ["opus", undefined]);
     assert.equal(planWork({ tasks: [task("a", "docs", { difficulty: "mechanical", files: ["a"] })], workers: all })[0].model, "haiku");
+    const [plan] = planWork({ tasks: [task("a", "architecture", { difficulty: "routine" })], workers: all });
+    assert.deepEqual([plan.model, plan.effort], ["opus", "medium"]);
+    assert.match(plan.notes.join(), /architecture work uses at least the complex model tier/);
   });
 
   it("tells the agent to omit the model when none could be chosen", () => {
@@ -231,7 +249,7 @@ describe("planning", () => {
   });
 
   it("spreads many tasks and still plans when quota is unknown", () => {
-    const rows = planWork({ tasks: Array.from({ length: 6 }, (_, index) => task(`t${index}`, "debugging")), workers: all.map((item) => ({ ...item, quota: null })) });
+    const rows = planWork({ tasks: Array.from({ length: 6 }, (_, index) => task(`t${index}`, "debugging", { files: [`src/${index}`] })), workers: all.map((item) => ({ ...item, quota: null })) });
     assert.ok(new Set(agents(rows)).size > 1);
     assert.match(rows[0].reason, /quota is unknown/);
   });
@@ -320,7 +338,14 @@ describe("sources", () => {
     }
     const geminis = (...values) => async () => new Map(values.map((value, index) => [`antigravity@${index}`, { windows: { geminiPro: { remaining: value, resetsAt: null } }, stale: false }]));
     assert.equal(headroom((await readWorkers({ caller: "claude", ...options, quota: geminis(0, 0) })).workers.at(-1).quota).remaining, 0);
-    assert.equal((await readWorkers({ caller: "claude", ...options, quota: geminis(0, 50) })).workers.at(-1).quota, null);
+    const { workers: shared } = await readWorkers({ caller: "claude", ...options, quota: geminis(0, 50) });
+    assert.equal(shared.at(-1).quota, null);
+    const status = quotaStatus(shared, true);
+    assert.match(status, /^partial: .*no current reading for claude, codex, codex-acc2, and reads several accounts for antigravity and cannot tell which one the app uses$/);
+    assert.match(planWork({ tasks: [task("a", "research")], workers: shared })[0].reason, /several antigravity accounts are signed in, so the quota of the one in use is unknown/);
+    assert.match(quotaStatus([shared.at(-1)], true), /^partial: Quota Control is running but reads several accounts for antigravity/);
+    const staleGeminis = async () => new Map([...await geminis(20, 50)()].map(([key, value]) => [key, { ...value, stale: true }]));
+    assert.match(quotaStatus((await readWorkers({ caller: "claude", ...options, quota: staleGeminis })).workers, true), /^unavailable: .*no current reading for any account/);
     assert.equal(workers[1].quota.windows.weekly.remaining, 33);
     assert.equal(workers[2].route.server, "codex-bridge-acc2");
     assert.deepEqual(workers.length + (await readWorkers({ caller: "claude", ...options })).others.length, 4);
@@ -394,6 +419,9 @@ describe("plan_work tool", () => {
     assert.match((await plan([codex, unread])).quota, /^partial: .*claude/);
     assert.match((await plan([unread])).quota, /^unavailable: Quota Control is running/);
     assert.match((await plan([unread], false)).quota, /^unavailable: Quota Control is not running/);
+    const stale = worker("codex", "codex", { ...quota(70), stale: true });
+    assert.match((await plan([stale])).quota, /^unavailable: .*no current reading for any account/);
+    assert.match((await plan([stale, worker("claude", "claude", quota(50))])).quota, /^partial: .*for codex$/);
   });
 
   it("passes the accounts this conversation cannot use on to the plan", async () => {
@@ -414,5 +442,377 @@ describe("plan_work tool", () => {
     assert.equal(failed.isError, true);
     assert.match(failed.content[0].text, /Task ui has unknown fields: depends_on, isIrreversible/);
     assert.equal((await call({ dependsOn: ["api"] })).isError, undefined);
+    const again = await call({ size: "large", area: "backend", status: "failed", failure: "poor_result", doneBy: { agent: "codex", account: "codex", model: "gpt-7-day" } });
+    assert.deepEqual([again.structuredContent.assignments[1].model, again.structuredContent.summary.toDo], ["gpt-7-top", 2]);
+    assert.equal((await call({ status: "done", doneBy: { agent: "codex", acount: "codex" } })).isError, true);
+    const incomplete = await call({ status: "failed", doneBy: { agent: "codex" } });
+    assert.match(incomplete.content[0].text, /Task ui is failed, so it needs failure/);
+  });
+});
+
+const agentOf = (account) => account.split("-")[0];
+const reading = (account, remaining) => remaining === null ? null : { windows: { weekly: { remaining, resetsAt: null }, ...(agentOf(account) === "claude" ? { fable: { remaining, resetsAt: null } } : {}) } };
+const team = (levels) => Object.entries(levels).map(([account, remaining]) => worker(account, agentOf(account), reading(account, remaining)));
+const FULL = { claude: 80, codex: 80, antigravity: 80 };
+const job = (id, work, extra = {}) => {
+  const [kind, difficulty = "complex"] = work.split("/");
+  return { id, title: id, kind, difficulty, ...(["review", "research", "architecture"].includes(kind) ? {} : { files: [`src/${id}`] }), ...extra };
+};
+const failed = (failure, account, model, extra = {}) => ({ status: "failed", failure, doneBy: { agent: agentOf(account), account, ...(model ? { model } : {}) }, ...extra });
+const done = (account, model, extra = {}) => ({ status: "done", doneBy: { agent: agentOf(account), account, ...(model ? { model } : {}) }, ...extra });
+const many = (count, work, extra = () => ({})) => Array.from({ length: count }, (_, index) => job(`t${index}`, work, extra(index)));
+const oneFile = () => ({ files: ["src/core.js"] });
+const show = ({ taskId, wave, action, account, model: name }) => `${taskId} ${wave} ${action} ${account ?? "-"} ${name ?? "-"}`;
+const usage = ({ summary }) => Object.fromEntries(summary.perAccount.map(({ account, tasks }) => [account, tasks]));
+
+describe("planning again", () => {
+  const workers = team(FULL);
+
+  it("leaves finished tasks out and uses them as dependencies and authors", () => {
+    const { assignments, summary } = buildPlan({ workers, tasks: [job("api", "backend", done("claude")), job("ui", "frontend", { dependsOn: ["api"] }), job("rv", "review", { reviewOf: "api" })] });
+    assert.deepEqual(assignments.map(show), ["ui 1 dispatch claude opus", "rv 1 dispatch codex gpt-7-top"]);
+    assert.deepEqual([summary.waves, summary.toDo, summary.done], [1, 2, 1]);
+    const finished = buildPlan({ workers: [], tasks: [job("api", "backend", done("codex"))] });
+    assert.deepEqual([finished.assignments, finished.summary.waves, finished.summary.toDo, finished.summary.done], [[], 0, 0, 1]);
+  });
+
+  it("frees the files of a finished task and waits for the new attempt of a failed one", () => {
+    const rows = planWork({ workers, tasks: [job("a", "backend", { files: ["x"], ...done("codex") }), job("b", "backend", { files: ["x"], ...failed("error", "codex") }), job("c", "docs", { dependsOn: ["b"] })] });
+    assert.deepEqual(rows.map(({ taskId, wave }) => [taskId, wave]), [["b", 1], ["c", 2]]);
+  });
+
+  it("excludes the account that ran out for that task only", () => {
+    const two = team({ ...FULL, "codex-acc2": 30 });
+    const { assignments, summary } = buildPlan({ workers: two, tasks: [job("a", "backend", failed("quota", "codex")), job("b", "backend")] });
+    assert.deepEqual(assignments.map(({ account }) => account), ["codex-acc2", "codex"]);
+    assert.match(summary.warnings.join(), /codex ran out of quota on a, but its reading still shows 80% left/);
+    const [moved] = planWork({ workers, tasks: [job("a", "backend", failed("quota", "codex"))] });
+    assert.equal(moved.agent, "claude");
+    assert.match(moved.reason, /codex ran out of quota on the last attempt/);
+    const [wait] = planWork({ workers: team({ codex: 50 }), tasks: [job("a", "backend", failed("quota", "codex"))] });
+    assert.equal(wait.action, "wait");
+    assert.match(wait.reason, /send this task without status once that account has quota again/);
+  });
+
+  it("puts another allowed route before one that failed", () => {
+    const [docs] = planWork({ workers, tasks: [job("a", "docs", failed("error", "claude"))] });
+    assert.equal(docs.agent, "antigravity");
+    assert.match(docs.reason, /the claude route failed on the last attempt/);
+    assert.equal(docs.fallback.agent, "codex");
+    const [api] = planWork({ workers, tasks: [job("a", "backend", failed("error", "codex"))] });
+    assert.equal(api.account, "codex");
+    assert.match(api.reason, /this route failed on the last attempt, but the rules leave no other usable route/);
+    const rows = planWork({ workers: team({ claude: 80, codex: 80 }), tasks: [job("a", "backend", done("codex")), job("rv", "review", { reviewOf: "a", ...failed("error", "claude") })] });
+    assert.deepEqual([rows[0].agent, rows[0].fallback], ["claude", null]);
+    assert.match(rows[0].fallbackReason, /Only codex, the author/);
+  });
+
+  it("warns when the failed account is not named or not known", () => {
+    const warnings = (doneBy) => buildPlan({ workers: team({ ...FULL, "codex-acc2": 80 }), tasks: [job("a", "backend", { status: "failed", failure: "error", doneBy })] }).summary.warnings.join();
+    assert.match(warnings({ agent: "codex" }), /a failed on codex, but doneBy.account is missing/);
+    assert.match(warnings({ agent: "codex", account: "codex-old" }), /codex-old, which is not signed in here/);
+    assert.equal(warnings({ agent: "codex", account: "codex" }), "");
+  });
+
+  it("warns about a finished review of work that runs again", () => {
+    const { summary } = buildPlan({ workers, tasks: [job("a", "backend", failed("poor_result", "codex", "gpt-7-day")), job("rv", "review", { reviewOf: "a", ...done("claude") })] });
+    assert.match(summary.warnings.join(), /rv is done, but a still has to run/);
+  });
+
+  it("rejects incomplete history by task id", () => {
+    const plan = (...tasks) => () => planWork({ workers, tasks });
+    assert.throws(plan(job("a", "docs", { status: "failed", doneBy: { agent: "codex" } })), /Task a is failed, so it needs failure/);
+    assert.throws(plan(job("a", "docs", { status: "done" })), /Task a is done, so it needs doneBy.agent/);
+    assert.throws(plan(job("a", "docs", { status: "failed", failure: "error", doneBy: {} })), /Task a is failed, so it needs doneBy.agent/);
+    assert.throws(plan(job("a", "docs", { ...done("codex"), failure: "error" })), /Task a is done, so it cannot have a failure/);
+    assert.throws(plan(job("a", "docs", { doneBy: { agent: "codex" } })), /Task a has doneBy but no status/);
+    assert.throws(plan(job("a", "docs", { status: "done", doneBy: { agent: "claude", account: "codex" } })), /account codex, which belongs to codex/);
+    assert.throws(plan(job("a", "docs", { ...done("codex"), dependsOn: ["gone"] })), /Task a depends on gone/);
+  });
+});
+
+describe("escalation", () => {
+  const retry = (work, account, name, levels = FULL, extra = {}) => planWork({ workers: team(levels), tasks: [job("a", work, { ...failed("poor_result", account, name), ...extra })] })[0];
+
+  it("goes up one model tier at a time", () => {
+    for (const [work, account, from, to] of [["docs/mechanical", "claude", "haiku", "sonnet"], ["docs/routine", "claude", "sonnet", "opus"], ["docs/complex", "claude", "claude-opus-5-6", "fable"],
+      ["backend/mechanical", "codex", "gpt-5-light", "gpt-7-day"], ["backend/routine", "codex", "gpt-7-day", "gpt-7-top"], ["research/routine", "antigravity", "gemini-9-x-low", "gemini-9-x-high"]]) {
+      const row = retry(work, account, from);
+      assert.deepEqual([row.action, row.agent, row.model], ["dispatch", agentOf(account), to]);
+      assert.ok(row.reason.includes(`raised from ${from} to ${to} because the previous result was poor`), row.reason);
+    }
+  });
+
+  it("starts from the difficulty when the previous model is unknown and never goes below it", () => {
+    assert.equal(retry("docs/routine", "claude").model, "opus");
+    assert.equal(retry("backend/mechanical", "codex", "gpt-forgotten").model, "gpt-7-day");
+    assert.equal(retry("review/mechanical", "claude").model, "fable");
+    assert.equal(retry("docs/critical", "claude", "haiku").model, "fable");
+  });
+
+  it("moves to the next agent at its strongest model from the top tier", () => {
+    const next = retry("frontend", "claude", "fable");
+    assert.deepEqual([next.agent, next.model], ["antigravity", "gemini-9-x-high"]);
+    assert.match(next.reason, /claude has no stronger model left here/);
+    const last = retry("frontend", "antigravity", "gemini-9-x-high");
+    assert.deepEqual([last.agent, last.model, last.effort], ["codex", "gpt-7-top", "xhigh"]);
+    const noFable = planWork({ workers: [worker("claude", "claude", quota(80)), ...team({ codex: 80 })], tasks: [job("a", "docs", failed("poor_result", "claude", "claude-opus-5-6"))] });
+    assert.equal(noFable[0].agent, "codex");
+  });
+
+  it("asks the user when no stronger option is left, also when backend rules forbid the next agent", () => {
+    for (const row of [retry("frontend", "codex", "gpt-7-top"), retry("backend", "codex", "gpt-7-top"), retry("docs", "claude", "fable", { claude: 80 })]) {
+      assert.deepEqual([row.action, row.agent, row.fallback], ["ask_user", null, null]);
+      assert.match(row.reason, /every stronger option was used/);
+    }
+    assert.match(retry("frontend", "codex", "gpt-7-top").reason, /claude and antigravity come before codex in the order and count as used/);
+    assert.match(retry("backend", "codex", "gpt-7-top").reason, /only the user can move it to another agent/);
+    assert.deepEqual([retry("backend", "codex", "gpt-7-top", { ...FULL, codex: 0 })].map(({ agent, model: name }) => [agent, name]), [["claude", "fable"]]);
+  });
+
+  it("waits for a stronger option that is only out of quota", () => {
+    const row = retry("frontend", "claude", "fable", { claude: 80, codex: 0 });
+    assert.equal(row.action, "wait");
+    assert.match(row.reason, /Every stronger option than the previous result is out of quota/);
+  });
+
+  it("never escalates a review to the author while another agent is usable", () => {
+    const rows = planWork({ workers: team({ claude: 80, codex: 80 }), tasks: [job("w", "backend", done("codex")), job("rv", "review", { reviewOf: "w", ...failed("poor_result", "claude", "fable") })] });
+    assert.deepEqual(rows.map(show), ["rv 1 ask_user - -"]);
+  });
+});
+
+describe("capacity", () => {
+  it("splits parallel work in proportion to the remaining quota", () => {
+    for (const [levels, count, expected] of [[{ codex: 100, "codex-acc2": 21 }, 10, [8, 2]], [{ codex: 40, "codex-acc2": 10 }, 5, [4, 1]], [{ codex: 50, "codex-acc2": 50 }, 6, [3, 3]], [{ codex: null, "codex-acc2": null }, 4, [2, 2]]]) {
+      const plan = buildPlan({ workers: team(levels), tasks: many(count, "backend") });
+      assert.deepEqual(Object.values(usage(plan)), expected);
+    }
+  });
+
+  it("keeps a serial chain with its best agent and account", () => {
+    for (const [work, account] of [["debugging", "codex"], ["frontend", "claude"]]) {
+      const rows = planWork({ workers: team({ ...FULL, "codex-acc2": 21 }), tasks: many(6, work, oneFile) });
+      assert.deepEqual([...new Set(rows.map((row) => row.account))], [account]);
+      assert.equal(rows.at(-1).wave, 6);
+    }
+  });
+
+  it("keeps critical work off a low account when an allowed one is left", () => {
+    const rows = planWork({ workers: team({ codex: 1, "codex-acc2": 25, claude: 80 }), tasks: many(4, "backend/critical") });
+    assert.deepEqual([...new Set(rows.map(({ account }) => account))], ["codex-acc2"]);
+    assert.equal(planWork({ workers: team({ codex: 10, claude: 80 }), tasks: [job("a", "backend/critical")] })[0].account, "codex");
+    assert.deepEqual([...new Set(agents(planWork({ workers: team({ codex: 10, claude: 80 }), tasks: many(8, "tests/critical") })))], ["claude"]);
+  });
+
+  it("warns about an account planned beyond its quota without blocking it", () => {
+    const { assignments, summary } = buildPlan({ workers: team({ codex: 12, claude: 80 }), tasks: many(3, "backend", () => ({ size: "large" })) });
+    assert.ok(assignments.every(({ action, account }) => action === "dispatch" && account === "codex"));
+    assert.deepEqual(summary.perAccount, [{ account: "codex", agent: "codex", tasks: 3, estimatedShare: 30, remainingPercent: 12 }, { account: "claude", agent: "claude", tasks: 0, estimatedShare: 0, remainingPercent: 80 }]);
+    assert.deepEqual(summary.warnings, ["codex is planned for about 30% of its quota but has 12% left; claude has more room, about 80% after this plan."]);
+    assert.match(buildPlan({ workers: team({ codex: 1 }), tasks: [job("a", "backend")] }).summary.warnings[0], /no other account here has more room/);
+  });
+
+  it("counts size and difficulty and makes no claim about unknown quota", () => {
+    const share = (extra) => buildPlan({ workers: team({ codex: 80 }), tasks: [job("a", "backend/routine", extra)] }).summary.perAccount[0].estimatedShare;
+    assert.deepEqual([share({ size: "small" }), share({}), share({ size: "medium" }), share({ size: "large" })], [1, 2, 2, 4]);
+    const unknown = buildPlan({ workers: team({ codex: null }), tasks: many(30, "backend/critical", () => ({ size: "large" })) }).summary;
+    assert.deepEqual([unknown.perAccount[0].estimatedShare, unknown.perAccount[0].remainingPercent, unknown.warnings], [null, null, []]);
+  });
+});
+
+describe("fallback, area and summary", () => {
+  it("names the next usable route for each row", () => {
+    const [ui] = planWork({ workers: team(FULL), tasks: [job("a", "frontend")] });
+    assert.deepEqual(ui.fallback, { agent: "antigravity", account: "antigravity", model: "gemini-9-x-high", effort: "high", route: { tool: "antigravity" } });
+    const [api] = planWork({ workers: team({ ...FULL, "codex-acc2": 30 }), tasks: [job("a", "backend")] });
+    assert.equal(api.fallback.account, "codex-acc2");
+    const [strict] = planWork({ workers: team(FULL), tasks: [job("a", "backend")] });
+    assert.equal(strict.fallback, null);
+    assert.match(strict.fallbackReason, /Backend work stays on codex while it has quota.*failure "quota"/);
+    const [alone] = planWork({ workers: team({ claude: 80 }), tasks: [job("a", "docs")] });
+    assert.match(alone.fallbackReason, /No other account here has usable quota/);
+    const [ask] = planWork({ workers: team(FULL), tasks: [job("a", "docs", { irreversible: true })] });
+    assert.deepEqual([ask.action, ask.fallback.agent], ["ask_user", "antigravity"]);
+  });
+
+  it("lets the area decide the order for debugging and tests only", () => {
+    const busy = team({ ...FULL, codex: 5 });
+    for (const kind of ["debugging", "tests"]) {
+      const [api, ui, plain] = ["backend", "frontend", undefined].map((area) => planWork({ workers: busy, tasks: [job("a", kind, area ? { area } : {})] })[0]);
+      assert.deepEqual([api.agent, ui.agent, plain.agent], ["codex", "claude", "claude"]);
+      assert.match(api.reason, /the backend area decided the order/);
+      assert.match(ui.reason, /the frontend area decided the order/);
+      assert.doesNotMatch(plain.reason, /area/);
+    }
+    for (const [kind, area, agent] of [["backend", "frontend", "codex"], ["frontend", "backend", "claude"], ["docs", "backend", "claude"]]) assert.equal(planWork({ workers: team(FULL), tasks: [job("a", kind, { area })] })[0].agent, agent);
+  });
+
+  it("echoes dependencies and says what to check before the next wave", () => {
+    const { assignments, summary } = buildPlan({ workers: team(FULL), tasks: [job("a", "backend", { files: ["a", "b", "c", "d", "e"] }), job("rv", "review", { reviewOf: "a", dependsOn: ["a"] }), job("q", "research"), task("z", "docs"), job("n", "tests", { files: [] })] });
+    const row = Object.fromEntries(assignments.map((item) => [item.taskId, item]));
+    assert.deepEqual([row.a.dependsOn, row.rv.dependsOn, row.rv.reviewOf], [[], ["a"], "a"]);
+    assert.equal(row.a.checkBeforeNext, "Check that its tests pass and that only the listed files changed: a, b, c and 2 more.");
+    assert.equal(row.rv.checkBeforeNext, "Check that every finding of this review was fixed or answered in a.");
+    assert.match(row.q.checkBeforeNext, /answers the task and that it changed no files/);
+    assert.match(row.z.checkBeforeNext, /which files it changed, because none were listed/);
+    assert.match(row.n.checkBeforeNext, /changed no files/);
+    assert.deepEqual([summary.waves, summary.toDo, summary.done, summary.warnings], [2, 5, 0, []]);
+  });
+
+  it("warns that a review without reviewOf cannot be kept from its author", () => {
+    const { summary } = buildPlan({ workers: team(FULL), tasks: [job("ui", "frontend"), job("rv", "review", { dependsOn: ["ui"] })] });
+    assert.match(summary.warnings.join(), /rv is a review without reviewOf, so the plan cannot keep it away from the author of ui/);
+  });
+});
+
+const outage = { claude: 0, codex: 0, antigravity: 0 };
+const pair = { claude: 80, codex: 100, "codex-acc2": 21 };
+const T = "gpt-7-top", D = "gpt-7-day", L = "gpt-5-light", G = "gemini-9-x-high", g = "gemini-9-x-low";
+const scenarios = [
+  ["full-stack feature", FULL, [job("contract", "architecture"), job("api", "backend", { dependsOn: ["contract"] }), job("ui", "frontend", { dependsOn: ["contract"] }), job("e2e", "tests/routine", { dependsOn: ["api", "ui"] }), job("guide", "docs/routine", { dependsOn: ["api"] }), job("rvApi", "review", { reviewOf: "api" }), job("rvUi", "review", { reviewOf: "ui" })],
+    ["contract 1 dispatch claude opus", `api 2 dispatch codex ${T}`, "ui 2 dispatch claude opus", `e2e 3 dispatch codex ${D}`, "guide 3 dispatch claude sonnet", "rvApi 3 dispatch claude opus", `rvUi 3 dispatch codex ${T}`]],
+  ["bug hunt then regression test", FULL, [job("find", "debugging", { files: [] }), job("fix", "backend", { dependsOn: ["find"] }), job("test", "tests/routine", { dependsOn: ["fix"] }), job("rv", "review/critical", { reviewOf: "fix" })],
+    [`find 1 dispatch codex ${T}`, `fix 2 dispatch codex ${T}`, `test 3 dispatch codex ${D}`, "rv 3 dispatch claude fable"]],
+  ["serial refactor of one file", FULL, many(5, "debugging", oneFile), Array.from({ length: 5 }, (_, index) => `t${index} ${index + 1} dispatch codex ${T}`)],
+  ["serial frontend chain", FULL, many(4, "frontend", oneFile), Array.from({ length: 4 }, (_, index) => `t${index} ${index + 1} dispatch claude opus`)],
+  ["research then build", FULL, [job("read", "research/routine"), job("api", "backend", { dependsOn: ["read"] }), job("ui", "frontend", { dependsOn: ["read"] })], [`read 1 dispatch antigravity ${g}`, `api 2 dispatch codex ${T}`, "ui 2 dispatch claude opus"]],
+  ["visual exploration", FULL, [job("mock", "visual/routine"), job("ui", "frontend", { dependsOn: ["mock"] })], [`mock 1 dispatch antigravity ${g}`, "ui 2 dispatch claude opus"]],
+  ["only claude", { claude: 80 }, [job("api", "backend"), job("ui", "frontend/routine"), job("rv", "review", { reviewOf: "api" })], ["api 1 dispatch claude opus", "ui 1 dispatch claude sonnet", "rv 2 dispatch claude opus"]],
+  ["only codex", { codex: 80 }, [job("ui", "frontend/mechanical"), job("plan", "architecture/routine")], [`ui 1 dispatch codex ${L}`, `plan 1 dispatch codex ${T}`]],
+  ["only antigravity", { antigravity: 80 }, [job("api", "backend/critical"), job("ui", "docs/routine")], [`api 1 dispatch antigravity ${G}`, `ui 1 dispatch antigravity ${g}`]],
+  ["two codex accounts at 100 and 21", pair, many(6, "backend"), [`t0 1 dispatch codex ${T}`, `t1 1 dispatch codex ${T}`, `t2 1 dispatch codex-acc2 ${T}`, `t3 1 dispatch codex ${T}`, `t4 1 dispatch codex ${T}`, `t5 1 dispatch codex ${T}`]],
+  ["two claude accounts at 40 and 10", { claude: 40, "claude-acc2": 10 }, many(5, "frontend"), ["t0 1 dispatch claude opus", "t1 1 dispatch claude opus", "t2 1 dispatch claude-acc2 opus", "t3 1 dispatch claude opus", "t4 1 dispatch claude opus"]],
+  ["two accounts of both agents", { claude: 100, "claude-acc2": 21, codex: 21, "codex-acc2": 100 }, [job("api", "backend"), job("ui", "frontend"), job("fix", "debugging"), job("rv", "review", { reviewOf: "api" })],
+    [`api 1 dispatch codex-acc2 ${T}`, "ui 1 dispatch claude opus", `fix 1 dispatch codex-acc2 ${T}`, "rv 2 dispatch claude opus"]],
+  ["a serial chain on 100 and 21", pair, many(3, "backend", oneFile), [`t0 1 dispatch codex ${T}`, `t1 2 dispatch codex ${T}`, `t2 3 dispatch codex ${T}`]],
+  ["critical backend avoids the low account", { codex: 1, "codex-acc2": 40, claude: 80 }, many(2, "backend/critical"), [`t0 1 dispatch codex-acc2 ${T}`, `t1 1 dispatch codex-acc2 ${T}`]],
+  ["critical backend stays on a low codex", { codex: 5, claude: 80 }, [job("a", "backend/critical")], [`a 1 dispatch codex ${T}`]],
+  ["codex out", { ...FULL, codex: 0 }, [job("api", "backend"), job("rv", "review", { reviewOf: "api" }), job("test", "tests/routine", { dependsOn: ["api"] })], ["api 1 dispatch claude opus", `rv 2 dispatch antigravity ${G}`, "test 2 dispatch claude sonnet"]],
+  ["claude out", { ...FULL, claude: 0 }, [job("ui", "frontend"), job("plan", "architecture"), job("rv", "review", { reviewOf: "ui" })], [`ui 1 dispatch antigravity ${G}`, `plan 1 dispatch codex ${T}`, `rv 2 dispatch codex ${T}`]],
+  ["codex and claude out", { ...outage, antigravity: 80 }, [job("api", "backend"), job("ui", "frontend/routine")], [`api 1 dispatch antigravity ${G}`, `ui 1 dispatch antigravity ${g}`]],
+  ["everyone out", outage, [job("api", "backend"), job("ship", "docs", { irreversible: true, dependsOn: ["api"] })], ["api 1 wait - -", "ship 2 wait - -"]],
+  ["review of a review", FULL, [job("ui", "frontend"), job("rv", "review", { reviewOf: "ui" }), job("rv2", "review", { reviewOf: "rv" })], ["ui 1 dispatch claude opus", `rv 2 dispatch codex ${T}`, "rv2 3 dispatch claude opus"]],
+  ["a backend review", FULL, [job("api", "backend"), job("rv", "backend", { reviewOf: "api" })], [`api 1 dispatch codex ${T}`, "rv 2 dispatch claude opus"]],
+  ["a review under heavy load", { claude: 80, codex: 15 }, [...many(4, "backend"), job("ui", "frontend"), job("rv", "review/critical", { reviewOf: "ui" })], [...many(4, "backend").map(({ id }) => `${id} 1 dispatch codex ${T}`), "ui 1 dispatch claude opus", `rv 2 dispatch codex ${T}`]],
+  ["dependency diamond", FULL, [job("a", "architecture"), job("b", "backend/routine", { dependsOn: ["a"] }), job("c", "frontend/routine", { dependsOn: ["a"] }), job("d", "tests/routine", { dependsOn: ["b", "c"] })], ["a 1 dispatch claude opus", `b 2 dispatch codex ${D}`, "c 2 dispatch claude sonnet", `d 3 dispatch codex ${D}`]],
+  ["release needs approval", FULL, [job("test", "tests/mechanical"), job("ship", "docs/critical", { irreversible: true, dependsOn: ["test"] })], [`test 1 dispatch codex ${L}`, "ship 2 ask_user claude fable"]],
+  ["four parallel bug hunts", FULL, many(4, "debugging"), [`t0 1 dispatch codex ${T}`, `t1 1 dispatch codex ${T}`, `t2 1 dispatch codex ${T}`, "t3 1 dispatch claude opus"]],
+  ["unknown quota everywhere", { claude: null, codex: null }, many(2, "backend"), [`t0 1 dispatch codex ${T}`, `t1 1 dispatch codex ${T}`]],
+  ["unknown quota on two codex accounts", { codex: null, "codex-acc2": null }, many(2, "backend"), [`t0 1 dispatch codex ${T}`, `t1 1 dispatch codex-acc2 ${T}`]],
+  ["shared files split into waves", FULL, [job("a", "backend", { files: ["src/pay"] }), job("b", "frontend", { files: ["src/pay/ui.js"] }), job("c", "docs/mechanical", { files: ["docs"] })], [`a 1 dispatch codex ${T}`, "c 1 dispatch claude haiku", "b 2 dispatch claude opus"]],
+  ["writers without files", FULL, [task("a"), task("b", "frontend")], [`a 1 dispatch codex ${T}`, "b 2 dispatch claude opus"]],
+  ["backend tests on a low codex", { claude: 80, codex: 4 }, [job("a", "tests/routine", { area: "backend" }), job("b", "tests/routine")], [`a 1 dispatch codex ${D}`, "b 1 dispatch claude sonnet"]],
+  ["frontend debugging", FULL, [job("a", "debugging", { area: "frontend" }), job("b", "debugging", { area: "backend" })], ["a 1 dispatch claude opus", `b 1 dispatch codex ${T}`]],
+  ["backend debugging with codex out", { ...FULL, codex: 0 }, [job("a", "debugging", { area: "backend" })], ["a 1 dispatch claude opus"]],
+  ["plan again after the first wave", FULL, [job("api", "backend", done("codex", T)), job("ui", "frontend", { dependsOn: ["api"] }), job("rv", "review", { reviewOf: "api" })], ["ui 1 dispatch claude opus", "rv 1 dispatch claude opus"]],
+  ["quota failure with a second account", { ...FULL, "codex-acc2": 30 }, [job("api", "backend", failed("quota", "codex", T)), job("rv", "review", { reviewOf: "api" })], [`api 1 dispatch codex-acc2 ${T}`, "rv 2 dispatch claude opus"]],
+  ["quota failure of the only codex account", FULL, [job("api", "backend", failed("quota", "codex", T)), job("rv", "review", { reviewOf: "api" })], ["api 1 dispatch claude opus", `rv 2 dispatch codex ${T}`]],
+  ["quota failure of the last account", { claude: 30 }, [job("ui", "frontend", failed("quota", "claude", "opus"))], ["ui 1 wait - -"]],
+  ["error with a second account", { ...FULL, "codex-acc2": 30 }, [job("api", "backend", failed("error", "codex", T))], [`api 1 dispatch codex-acc2 ${T}`]],
+  ["error on a frontend route", FULL, [job("ui", "frontend/routine", failed("error", "claude", "sonnet"))], [`ui 1 dispatch antigravity ${g}`]],
+  ["error on the only route", { claude: 80 }, [job("ui", "frontend/routine", failed("error", "claude", "sonnet"))], ["ui 1 dispatch claude sonnet"]],
+  ["poor frontend result", FULL, [job("ui", "frontend/routine", failed("poor_result", "claude", "sonnet")), job("rv", "review", { reviewOf: "ui" })], ["ui 1 dispatch claude opus", `rv 2 dispatch codex ${T}`]],
+  ["poor result at the top of claude", FULL, [job("ui", "frontend/critical", failed("poor_result", "claude", "fable")), job("rv", "review", { reviewOf: "ui" })], [`ui 1 dispatch antigravity ${G}`, "rv 2 dispatch claude opus"]],
+  ["poor result at the top of the last agent", FULL, [job("ui", "frontend/critical", failed("poor_result", "codex", T))], ["ui 1 ask_user - -"]],
+  ["poor backend result on the everyday model", FULL, [job("api", "backend/routine", failed("poor_result", "codex", D))], [`api 1 dispatch codex ${T}`]],
+  ["poor backend result at the top of codex", FULL, [job("api", "backend", failed("poor_result", "codex", T)), job("ui", "frontend")], ["api 1 ask_user - -", "ui 1 dispatch claude opus"]],
+  ["poor backend result with codex out", { ...FULL, codex: 0 }, [job("api", "backend", failed("poor_result", "codex", T))], ["api 1 dispatch claude fable"]],
+  ["poor irreversible result", FULL, [job("ship", "docs/routine", failed("poor_result", "claude", "sonnet", { irreversible: true }))], ["ship 1 ask_user claude opus"]],
+  ["poor review", FULL, [job("api", "backend", done("codex")), job("rv", "review", failed("poor_result", "claude", "opus", { reviewOf: "api" }))], ["rv 1 dispatch claude fable"]],
+  ["poor review at the top of claude", FULL, [job("api", "backend", done("codex")), job("rv", "review", failed("poor_result", "claude", "fable", { reviewOf: "api" }))], [`rv 1 dispatch antigravity ${G}`]],
+];
+
+describe("scenarios", () => {
+  it("covers at least forty plans", () => assert.ok(new Set(scenarios.map(([name]) => name)).size >= 40));
+  for (const [name, levels, tasks, expected] of scenarios) it(name, () => assert.deepEqual(planWork({ tasks, workers: team(levels) }).map(show), expected));
+});
+
+describe("random plans", () => {
+  const generator = (seed) => {
+    let state = seed;
+    return (limit) => {
+      state = Math.imul(state ^ state >>> 15, state | 1);
+      state ^= state + Math.imul(state ^ state >>> 7, state | 61);
+      state = state + 0x6d2b79f5 | 0;
+      return ((state ^ state >>> 14) >>> 0) % limit;
+    };
+  };
+  const kinds = ["architecture", "backend", "frontend", "debugging", "review", "tests", "docs", "research", "visual"];
+  const names = ["claude", "claude-acc2", "codex", "codex-acc2", "antigravity"];
+  const models = { claude: ["haiku", "sonnet", "opus", "fable"], codex: [L, D, T], antigravity: [g, G] };
+  const paths = ["src", "src/a.js", "src/b.js", "src/lib", "src/lib/x.js", "docs/a.md", "ui", "ui/x.css"];
+
+  const randomPlan = (random) => {
+    const one = (list) => list[random(list.length)];
+    const accounts = names.filter(() => random(4));
+    const workers = team(Object.fromEntries((accounts.length ? accounts : ["codex"]).map((account) => [account, one([null, 0, 0, 1, 10, 19, 20, 35, 60, 80, 100])])));
+    const tasks = Array.from({ length: 1 + random(8) }, (_, index) => {
+      const earlier = () => `t${random(index)}`;
+      const account = one(names);
+      const status = one([undefined, undefined, undefined, "done", "failed"]);
+      return { id: `t${index}`, title: "x", kind: one(kinds), difficulty: one(["critical", "complex", "routine", "mechanical"]),
+        ...(random(5) ? { files: Array.from({ length: random(3) }, () => one(paths)) } : {}),
+        ...(index && !random(3) ? { dependsOn: [earlier()] } : {}), ...(index && !random(3) ? { reviewOf: earlier() } : {}),
+        ...(random(6) ? {} : { irreversible: true }), ...(random(2) ? { size: one(["small", "medium", "large"]) } : {}), ...(random(2) ? { area: one(["backend", "frontend"]) } : {}),
+        ...(status ? { status, doneBy: { agent: agentOf(account), ...(random(4) ? { account } : {}), ...(random(4) ? { model: one(models[agentOf(account)]) } : {}) } } : {}),
+        ...(status === "failed" ? { failure: one(["quota", "poor_result", "error"]) } : {}) };
+    });
+    return { workers, tasks };
+  };
+
+  const covers = (left, right) => left === right || right.startsWith(`${left}/`);
+  const writes = ({ kind, files }) => files ? files.length > 0 : !["review", "research", "architecture"].includes(kind);
+  const overlap = (left, right) => writes(left) && writes(right) && (!left.files || !right.files || left.files.some((a) => right.files.some((b) => covers(a, b) || covers(b, a))));
+
+  const checkRow = (row, input, plan) => {
+    const item = input.tasks.find(({ id }) => id === row.taskId);
+    const own = input.workers.filter(({ agent }) => agent === item.doneBy?.agent);
+    const ranOut = item.failure === "quota" ? item.doneBy.account ?? (own.length === 1 ? own[0].id : null) : null;
+    const usable = input.workers.filter(({ id, quota: value }) => id !== ranOut && headroom(value).remaining !== 0);
+    const reviewed = input.tasks.find(({ id }) => id === item.reviewOf);
+    const author = reviewed ? plan.assignments.find(({ taskId }) => taskId === reviewed.id)?.agent ?? reviewed.doneBy?.agent ?? null : null;
+    const strict = item.kind === "backend" || ["debugging", "tests"].includes(item.kind) && item.area === "backend";
+    const independent = usable.filter(({ agent }) => agent !== author);
+    const allowed = independent.length ? independent : usable;
+    const leader = ["codex", "claude", "antigravity"].find((agent) => allowed.some((entry) => entry.agent === agent));
+    for (const choice of [row, row.fallback].filter((entry) => entry?.account)) {
+      assert.ok(usable.some(({ id }) => id === choice.account), "an empty account was used");
+      assert.ok(allowed.some(({ id }) => id === choice.account), "R3");
+      if (strict) assert.equal(choice.agent, leader, "R1");
+      assert.ok(choice.model, "a model");
+    }
+    if (row.agent && ["review", "architecture", "debugging"].includes(item.kind)) assert.ok(!["haiku", "sonnet", D, L].includes(row.model), "R2");
+    if (item.irreversible) assert.ok(row.action !== "dispatch" && row.needsApproval, "R5");
+    if (row.action === "wait") return assert.ok(item.failure === "poor_result" || !usable.length);
+    assert.ok(row.fallback ? row.fallback.account !== row.account && !row.fallbackReason : row.fallbackReason, "fallback");
+    if (!row.agent) assert.ok(row.action === "ask_user" && item.failure === "poor_result");
+    if (item.failure === "error" && row.account === item.doneBy.account) assert.equal(new Set((strict ? allowed.filter(({ agent }) => agent === leader) : allowed).map(({ id }) => id)).size, 1, "a failed route came first");
+    if (item.failure === "poor_result" && row.agent === item.doneBy.agent && item.doneBy.model) assert.ok(models[row.agent].indexOf(row.model) > models[row.agent].indexOf(item.doneBy.model), "a stronger model");
+  };
+
+  it("keep every rule and repeat exactly", () => {
+    const random = generator(20261225);
+    let rows = 0;
+    for (let round = 0; round < 4000; round += 1) {
+      const input = randomPlan(random);
+      const plan = buildPlan(input);
+      try {
+        assert.equal(JSON.stringify(buildPlan(structuredClone(input))), JSON.stringify(plan));
+        const open = input.tasks.filter(({ status }) => status !== "done");
+        assert.deepEqual(plan.assignments.map(({ taskId }) => taskId).sort(), open.map(({ id }) => id).sort());
+        const waveOf = new Map(plan.assignments.map(({ taskId, wave }) => [taskId, wave]));
+        for (const [index, left] of open.entries()) {
+          for (const right of open.slice(index + 1)) if (waveOf.get(left.id) === waveOf.get(right.id)) assert.ok(!overlap(left, right), "R4");
+          for (const id of [...(left.dependsOn ?? []), left.reviewOf].filter((name) => waveOf.has(name))) assert.ok(waveOf.get(id) < waveOf.get(left.id), "dependencies");
+        }
+        for (const row of plan.assignments) checkRow(row, input, plan);
+        rows += plan.assignments.length;
+      } catch (error) {
+        error.message = `round ${round}: ${error.message}\n${JSON.stringify({ tasks: input.tasks, workers: input.workers.map(({ id, quota: value }) => [id, value?.windows.weekly.remaining ?? null]), rows: plan.assignments })}`;
+        throw error;
+      }
+    }
+    assert.ok(rows > 8000);
   });
 });

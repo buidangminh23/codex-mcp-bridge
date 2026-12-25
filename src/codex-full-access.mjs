@@ -152,11 +152,11 @@ function overwriteInPlace(filePath, contents) {
   return true;
 }
 
-function writeIfChanged(filePath, contents, transform, { keepAccess = false, backup = null } = {}) {
+function writeIfChanged(filePath, contents, transform, { keepAccess = false, backup = false } = {}) {
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (backup) fs.writeFileSync(`${filePath}.backup-${randomUUID()}`, backup, { flag: "wx", mode: 0o600 });
+  if (backup) writeAtomically(`${filePath}.backup-${randomUUID()}`, contents);
   if (!keepAccess || process.platform !== "win32" || !overwriteInPlace(filePath, next)) writeAtomically(filePath, next);
   return true;
 }
@@ -246,8 +246,8 @@ export function fullAccessEnabled(paths = codexAccessPaths()) {
 }
 
 export function enableCodexFullAccess({ paths = codexAccessPaths(), allowElevation = true } = {}) {
-  const original = fs.existsSync(paths.config) ? fs.readFileSync(paths.config) : null;
-  writeIfChanged(paths.config, original?.toString("utf8") ?? "", fullAccessConfigContents, { backup: original });
+  const config = fs.existsSync(paths.config) ? fs.readFileSync(paths.config, "utf8") : "";
+  writeIfChanged(paths.config, config, fullAccessConfigContents, { backup: config !== "" });
   try {
     applyFullAccessPolicy(paths.policy);
   } catch (error) {

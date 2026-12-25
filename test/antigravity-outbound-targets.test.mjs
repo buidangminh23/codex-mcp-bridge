@@ -45,14 +45,15 @@ function fixture(t) {
     env: {},
     readAccounts: () => accounts,
     assertAccounts(identity) {
+      if (state.assertAccounts) return state.assertAccounts(identity);
       assert.equal(identity.codex, accounts.codex.fingerprint);
       if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
     listSessions: () => { state.onListSessions?.(); return state.sessions; },
-    listTasks: () => state.tasks ?? [],
+    listTasks: (account) => state.listTasks?.(account) ?? state.tasks ?? [],
     openTask: async () => assert.fail("must not open an app or chat to load a relay"),
-    readContext: () => desktop,
+    readContext: (session, account) => state.readContext ? state.readContext(session, account) : desktop,
     readInbound: () => inbound,
     assertProcess(candidate) { assert.equal(candidate.processStart, "fixture-start"); },
     peerFactory(settings) { state.peerSettings = settings; return peer; },
@@ -792,4 +793,110 @@ test("S1: failed observation persistence on Codex send fails closed before dispa
   const created = await backend.create({ target: "codex", requestId: createReqId, cwd: f.cwd, prompt: "Created thread with blocked observation write", sender: f.sender, beforeSend: f.beforeSend });
   assert.equal(created.codexObservationDurable, false);
   assert.equal(created.replyObservation.code, "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED");
+});
+
+test("Claude sessions of a second signed-in account are listed, read and sent to with their own account", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const other = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 902, socket: "second-socket" };
+  const contexts = new Map([
+    [f.state.sessions[0].sessionId, { account: f.accounts.claude, value: f.desktop }],
+    [other.sessionId, { account: second, value: { ...f.desktop, taskId: crypto.randomUUID(), title: "Second account", accountFingerprint: second.fingerprint } }],
+  ]);
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.sessions.push(other);
+  f.state.readContext = (session, account) => {
+    const entry = contexts.get(session.sessionId);
+    return entry.account.fingerprint === account.fingerprint ? entry.value : { status: "missing" };
+  };
+  f.state.assertAccounts = (identity) => assert.ok([f.accounts.claude.fingerprint, second.fingerprint].includes(identity.claude));
+  const rows = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.deepEqual(rows.map((row) => row.title).sort(), ["Fixture Claude", "Second account"]);
+  const { taskId } = contexts.get(other.sessionId).value;
+  const sent = await f.backend.send({ target: "claude", sessionId: other.sessionId, taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender });
+  assert.deepEqual(sent.accountContext, { claude: second.fingerprint, codex: f.accounts.codex.fingerprint });
+  assert.equal(f.state.peerCalls[0].socket, "second-socket");
+  assert.equal((await f.backend.read({ target: "claude", sessionId: other.sessionId, taskId, sender: f.sender })).title, "Second account");
+  await assert.rejects(f.backend.send({ target: "claude", sessionId: other.sessionId, taskId: f.desktop.taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender }), /identity or current account does not match/);
+  assert.equal(f.state.peerCalls.length, 1);
+});
+
+test("a dormant task is attributed to the account that saved it", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const taskId = `local_${crypto.randomUUID()}`;
+  const task = { taskId, fileTaskId: taskId, isArchived: false, cliSessionId: crypto.randomUUID(), cwd: f.cwd, title: "Saved elsewhere" };
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.assertAccounts = () => {};
+  f.state.listTasks = (account) => account.fingerprint === second.fingerprint ? [task] : [];
+  assert.equal((await f.backend.read({ target: "claude", sessionId: task.cliSessionId, taskId, sender: f.sender })).title, "Saved elsewhere");
+  assert.equal((await f.backend.list({ target: "claude", sender: f.sender, status: "dormant" })).length, 1);
+});
+
+test("multi-account Claude listing and readiness apply activity states across all profiles and isolate a failing account without hiding others", async (t) => {
+  const f = fixture(t);
+  const primary = f.accounts.claude;
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const idleSession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 902, socket: "second-idle", activity: "idle" };
+  const busySession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 903, socket: "second-busy", activity: "busy" };
+  const unknownSession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 904, socket: "second-unknown" };
+  const contexts = new Map([
+    [idleSession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second idle", accountFingerprint: second.fingerprint }],
+    [busySession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second busy", accountFingerprint: second.fingerprint }],
+    [unknownSession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second unknown", accountFingerprint: second.fingerprint }],
+  ]);
+  f.accounts.claudeProfiles = [primary, second];
+  f.state.sessions = [idleSession, busySession, unknownSession];
+  f.state.readContext = (session, account) => {
+    if (account.fingerprint !== second.fingerprint) return { status: "missing" };
+    return contexts.get(session.sessionId) ?? { status: "missing" };
+  };
+  f.state.assertAccounts = (identity) => {
+    assert.equal(identity.codex, f.accounts.codex.fingerprint);
+    if (Object.hasOwn(identity, "claude")) assert.ok([primary.fingerprint, second.fingerprint].includes(identity.claude));
+  };
+  f.state.listTasks = (account) => {
+    if (account.fingerprint === primary.fingerprint) throw new Error("Primary task store unreadable");
+    return [];
+  };
+
+  const claudeOnly = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.equal(claudeOnly.partial, true);
+  assert.equal(claudeOnly.unavailable.length, 1);
+  assert.equal(claudeOnly.unavailable[0].source, "claude");
+  assert.match(claudeOnly.unavailable[0].reason, /unreadable/i);
+  const byTitle = new Map(claudeOnly.items.map((row) => [row.title, row]));
+  assert.equal(byTitle.get("Second idle").state, "idle");
+  assert.equal(byTitle.get("Second idle").ready, true);
+  assert.equal(byTitle.get("Second busy").state, "running");
+  assert.equal(byTitle.get("Second busy").ready, false);
+  assert.equal(byTitle.get("Second unknown").state, "unknown");
+  assert.equal(byTitle.get("Second unknown").ready, false);
+
+  const allTargets = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(allTargets.partial, true);
+  assert.equal(allTargets.unavailable.length, 1);
+  assert.equal(allTargets.unavailable[0].source, "claude");
+  assert.equal(allTargets.items.some((row) => row.target === "codex"), true);
+  assert.equal(allTargets.items.filter((row) => row.target === "claude").length, 3);
+
+  const probe = await f.backend.readiness({ sender: f.sender });
+  assert.equal(probe.accounts.claude, "verified");
+  assert.equal(probe.claude.available, true);
+  assert.equal(probe.claude.partial, true);
+  assert.equal(probe.claude.total, 3);
+  assert.equal(probe.claude.idle, 1);
+  assert.equal(probe.claude.busy, 1);
+  assert.equal(probe.claude.ready, 1);
+  assert.equal(probe.claude.compatible, 3);
+  assert.equal(probe.claude.unavailable.length, 1);
+
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Primary signed out" };
+  f.state.listTasks = () => [];
+  const secondaryOnly = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.equal(Array.isArray(secondaryOnly), true);
+  assert.equal(secondaryOnly.length, 3);
+  const secondaryProbe = await f.backend.readiness({ sender: f.sender });
+  assert.equal(secondaryProbe.accounts.claude, "verified");
+  assert.equal(secondaryProbe.claude.ready, 1);
 });

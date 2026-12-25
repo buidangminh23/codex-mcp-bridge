@@ -7,7 +7,6 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { resolveCodexSenderContext } from "./codex-sender-context.mjs";
 import { readClaudeSenderContext, requireClaudeSenderContext, stopProcessInspectors } from "./claude-sender-context.mjs";
-import { readClaudeAccountContext } from "./desktop-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
@@ -16,7 +15,7 @@ import { observeAntigravityDelivery } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { NativeDesktopRelay, desktopTaskSocketPath, accountRelaySocketPath } from "./native-relay.mjs";
-import { requireBridgeAccounts, readBridgeAccounts, assertAccountIdentity } from "./bridge-account-context.mjs";
+import { requireBridgeAccounts, readBridgeAccounts, assertAccountIdentity, claudeAccounts } from "./bridge-account-context.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
 import { createReloadControl, exitWhenClientCloses } from "./reload-control.mjs";
 
@@ -65,9 +64,9 @@ async function identifySender(extra) {
     return { provider: "codex", id: context.threadId, cwd: context.cwd, accountFingerprint: account.fingerprint };
   }
   if (caller === "claude") {
-    const context = requireClaudeSenderContext(await readClaudeSenderContext({ account: readClaudeAccountContext() }));
-    const current = readClaudeAccountContext();
-    if (current.status !== "verified" || !/^[a-f0-9]{64}$/.test(context.accountFingerprint ?? "") || current.fingerprint !== context.accountFingerprint) throw new Error("The calling Claude account changed during sender verification");
+    const accounts = readBridgeAccounts();
+    const context = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude, profiles: accounts.claudeProfiles }));
+    if (!/^[a-f0-9]{64}$/.test(context.accountFingerprint ?? "") || !claudeAccounts(readBridgeAccounts()).some((account) => account.fingerprint === context.accountFingerprint)) throw new Error("The calling Claude account changed during sender verification");
     return { provider: "claude", id: context.sessionId, cwd: context.cwd, accountFingerprint: context.accountFingerprint };
   }
   throw new Error("Install this bridge for Codex or Claude; unknown callers cannot read conversations or send work");

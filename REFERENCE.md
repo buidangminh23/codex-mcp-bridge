@@ -2,6 +2,26 @@
 
 [Quick start](README.md)
 
+### Split work across agents
+
+`plan_work` is available in Claude, Codex and Antigravity. The calling agent splits the job into tasks and the tool decides who does each one. It is read-only: the agent then sends the work with the usual tools, so every send keeps its own project, account and permission checks.
+
+Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `review`, `tests`, `docs`, `research`, `visual`) and a `difficulty`:
+
+| Difficulty | Claude | Codex | Antigravity (Gemini) |
+|---|---|---|---|
+| `critical` | `fable`, or `opus` when the account has no Fable quota | strongest current model, `xhigh` | first family the app lists, highest effort |
+| `complex` | `opus` | strongest current model, `high` | first family, `high` |
+| `routine` | `sonnet` | everyday model, `medium` | first family, `medium` |
+| `mechanical` | `haiku` | light model, `low` | first family, `low` |
+
+Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped.
+
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Without Quota Control, tasks are assigned by fit alone.
+- **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
+- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account is out of quota until `resetsAt`.
+- **`modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation.
+
 ### Cross-machine AI sessions
 
 From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session.
@@ -213,6 +233,30 @@ On Windows the ancestry comes from a native process snapshot taken by a short-li
 Claude detection reads its Desktop sign-in snapshot, including Windows Store installations. Codex detection currently supports file-backed ChatGPT login identity in `auth.json`; keyring, automatic/ephemeral credential storage, API keys, and external tokens return an unavailable state. These local records establish routing identity, not a fresh server authentication check. During logout or an incomplete sign-in, dispatch stops; the next call inspects the records again. The bridge returns fingerprints and status, never tokens or email addresses.
 
 After installing this update, reconnect both MCP clients once. Codex may defer its MCP reload until the next active turn; verify the loaded version and `runtime state: current` from that task. Subsequent account changes are detected without a source reload. Account-bound requests use protocol v2 through a separate `-accounts-v2` companion endpoint, so a previous companion holding the legacy socket does not need to be killed and cannot silently ignore the identity checks. Automatically discovered native relay endpoints are discarded after disconnect so the next request discovers the new endpoint; explicit endpoint overrides remain fixed.
+
+### Using several accounts at the same time
+
+Several Claude Desktop accounts and several Codex Desktop accounts can stay signed in on one computer. The bridge identifies each session by the account that owns it and never moves a message to another account.
+
+**Claude.** Nothing to set up. Besides the main data folder, the bridge reads sibling folders named `Claude-<name>`, for example a window started with `--user-data-dir` pointing to `Claude-Work`. A session is accepted only when exactly one signed-in account owns it. `new` and automatic selection use the main account; name the task or session to reach another one.
+
+**Codex.** Start the second Codex window with `CODEX_HOME` set to `~/.codex-<name>` and its own app data folder, sign in to the other account there, then run:
+
+```
+codex-bridge-add-account <name>
+```
+
+The name takes lowercase letters and digits. The command adds these entries and leaves the first account unchanged:
+
+| Where | Entry |
+|---|---|
+| Claude Code | `codex-bridge-<name>` |
+| Antigravity | `agent-bridge-<name>` |
+| The second Codex | `claude-bridge`, `codex-native-relay`, `antigravity-bridge` |
+
+Reopen the second Codex window once, and start a new Claude Code session. Automatic setup updates only the first account, so run the command again if the bridge moves to another folder.
+
+**Antigravity.** The app stores one sign-in per operating system user and allows one running copy, so only one Antigravity account can be active at a time. The bridge follows whichever account is signed in.
 
 ## Architecture
 
@@ -703,6 +747,7 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 | `agent-bridge` | `read_agent_delivery` | Reads an owned outbound delivery receipt and correlated Codex rollout or Claude transcript reply (`waitSec` optional). | read-only |
 | `agent-bridge` | `list_agent_deliveries` | Lists recent owned outbound delivery receipts in the caller's project (`target`, `status`, `limit`). | read-only |
 | `agent-bridge` | `read_agent_task` | Reads an exact Codex task or Claude session state and bounded recent messages or turn output. | read-only |
+| `agent-bridge` | `plan_work` | Splits a job across signed-in Claude, Codex, and Antigravity accounts by task kind, difficulty, quota, and file overlap without dispatching work. | read-only |
 
 ### Listing result shape and partial availability
 

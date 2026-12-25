@@ -14,6 +14,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { stopProcessInspectors } from "./claude-sender-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { BACKGROUND_WORKER_GUIDANCE, registerBackgroundTools } from "./background-relay-mcp.mjs";
+import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { fleetSender, registerFleetSessionTools } from "./fleet-session-tools.mjs";
 import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
@@ -57,7 +58,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     },
     activate: () => targets.activate(),
   });
-  const server = new McpServer({ name: "agent-bridge", version }, { instructions: "Send user-authorized work FROM the current Antigravity Desktop conversation to an existing or newly created Codex Desktop task or a live Claude Desktop Code session in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop work. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
+  const server = new McpServer({ name: "agent-bridge", version }, { instructions: WORK_ROUTER_GUIDANCE + "Send user-authorized work FROM the current Antigravity Desktop conversation to an existing or newly created Codex Desktop task or a live Claude Desktop Code session in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop work. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
 
   registerBackgroundTools((name, config, handler) => server.registerTool(name, config, async (args, extra) => {
     try { return await reload.run(() => handler(args, extra)); }
@@ -105,6 +106,9 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
 
   registerFleetSessionTools((name, config, handler) => server.registerTool(name, config, (args, extra) =>
     reload.run(() => handler(args, extra))), { identify: async extra => fleetSender("antigravity", await sender(extra)) });
+
+  registerWorkRouterTools((name, config, handler) => server.registerTool(name, config, (args, extra) =>
+    reload.run(() => handler(args, extra))), { caller: "antigravity" });
 
   function register(name, description, inputSchema, readOnly, handler) {
     server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: !readOnly } }, async (args, extra) => {

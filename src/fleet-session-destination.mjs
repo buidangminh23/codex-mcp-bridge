@@ -4,12 +4,12 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { callAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { captureCodexRolloutWatermark, readCodexNativeCreationResponse, replyHash, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
-import { readClaudeAccountContext } from "./desktop-account-context.mjs";
+import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
@@ -220,11 +220,15 @@ function codexAdapter(cwd, deps, check) {
 }
 
 function claudeAdapter(cwd, deps, check) {
-  const account = deps.claudeAccount();
-  if (account.status !== "verified" || !fingerprint.test(account.fingerprint)) throw unavailable("The Claude Desktop account is unavailable");
+  const profiles = () => {
+    const claude = deps.claudeAccount();
+    return { claude, claudeProfiles: deps.claudeProfiles?.() ?? [] };
+  };
+  if (!claudeAccounts(profiles()).some((account) => fingerprint.test(account.fingerprint))) throw unavailable("The Claude Desktop account is unavailable");
   async function candidates() {
     await check();
     const list = [];
+    const accounts = profiles();
     const current = deps.claudeSessions({ includeActivity: true });
     for (const session of current) {
       if (!session.alive || session.entrypoint !== "claude-desktop" || !uuid.test(session.sessionId) || !session.socket) continue;
@@ -232,16 +236,18 @@ function claudeAdapter(cwd, deps, check) {
       if (!scope) continue;
       try {
         deps.assertProcess(session);
-        const desktop = deps.claudeContext(session, { account });
-        if (desktop.status !== "matched" || desktop.accountFingerprint !== account.fingerprint || !desktop.taskId || !sameProject(desktop.cwd, scope.recipient.path)) continue;
+        const match = matchClaudeAccount(accounts, session, (entry, account) => deps.claudeContext(entry, { account }));
+        if (!match) continue;
+        const { account, context: desktop } = match;
+        if (desktop.accountFingerprint !== account.fingerprint || !desktop.taskId || !sameProject(desktop.cwd, scope.recipient.path)) continue;
         const activity = String(session.activity || "").toLowerCase();
         const status = activity === "idle" ? "idle" : ["running", "busy", "working", "active"].includes(activity) ? "running" : "connected";
         list.push({ row: sessionRow("claude", session.sessionId, desktop.title, status, account.fingerprint, desktop.taskId, scope),
           session: { ...session, desktop, inbound: deps.inbound(scope.recipient.path) } });
       } catch {}
     }
-    const confirmed = deps.claudeAccount();
-    if (confirmed.status !== "verified" || confirmed.fingerprint !== account.fingerprint) throw unavailable("Claude Desktop account changed");
+    const confirmed = new Set(claudeAccounts(profiles()).map((account) => account.fingerprint));
+    if (!confirmed.has(accounts.claude.fingerprint ?? claudeAccounts(accounts)[0]?.fingerprint) || list.some((item) => !confirmed.has(item.session.desktop.accountFingerprint))) throw unavailable("Claude Desktop account changed");
     await check();
     return list;
   }
@@ -368,7 +374,7 @@ function ended(reason, fallback) {
 const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: antigravityAdapter };
 export function createSessionDestinations(overrides = {}) {
   const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
-    claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
+    claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeProfiles: readClaudeAccountProfiles, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
     inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
     observeCreation: readCodexNativeCreationResponse, openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
     now: Date.now, pause: delay, ...overrides };

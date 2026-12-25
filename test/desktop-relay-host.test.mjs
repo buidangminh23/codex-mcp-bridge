@@ -6,7 +6,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 
-import { desktopAppServerCandidates, relayHostEnabled, startDesktopRelayHost } from "../src/desktop-relay-host.mjs";
+import { desktopAppServerCandidates, desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost } from "../src/desktop-relay-host.mjs";
 import { accountRelaySocketPath, relaySocketPath } from "../src/native-relay.mjs";
 import { createRelayServers } from "../src/native-relay-companion.mjs";
 
@@ -194,4 +194,20 @@ it("recognizes only a Desktop app-server when listing processes", () => {
     { pid: 13, args: String.raw`C:\Windows\notepad.exe app-server` },
     { pid: 14, args: null },
   ]), [10]);
+});
+
+it("serves only the Codex window that uses its own home", (t) => {
+  const user = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "relay-homes-")));
+  t.after(() => fs.rmSync(user, { recursive: true, force: true }));
+  const env = { HOME: user, USERPROFILE: user };
+  const home = (name) => path.join(user, name);
+  const server = (pid, directory) => ({ pid, args: `"C:\\app\\resources\\codex.exe" app-server --plugin-mcp-launch-cwd tools repl "${directory}"` });
+  const windows = [server(20, home(".codex-acc2")), server(10, home(".codex")), server(30, home(".codex-acc3"))];
+  assert.deepEqual(desktopAppServerCandidates(windows, { ...env, CODEX_HOME: home(".codex") }), [10]);
+  assert.deepEqual(desktopAppServerCandidates(windows, { ...env, CODEX_HOME: home(".codex-acc2") }), [20]);
+  assert.deepEqual(desktopAppServerCandidates([{ pid: 5, args: "C:\\app\\codex.exe app-server" }], env), [5]);
+  assert.deepEqual(desktopAppServerCandidates([{ pid: 5, args: "C:\\app\\codex.exe app-server" }], { ...env, CODEX_HOME: home(".codex-acc2") }), []);
+  for (const name of [".codex-acc2", ".codex-off", ".codex-a_b"]) fs.mkdirSync(home(name));
+  for (const [name, desktopTasks] of [[".codex-acc2", true], [".codex-off", false], [".codex-a_b", true]]) fs.writeFileSync(path.join(home(name), "native-relay.json"), JSON.stringify({ relayThreadId: "executor", desktopTasks }));
+  assert.deepEqual(desktopRelayEnvironments(env).map((item) => item.CODEX_HOME), process.platform === "win32" ? [undefined, home(".codex-acc2")] : [undefined]);
 });

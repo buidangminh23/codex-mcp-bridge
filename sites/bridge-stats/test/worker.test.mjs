@@ -99,7 +99,7 @@ function upstream(overrides = {}, respond = () => undefined) {
     agents[url] = new Headers(init.headers).get("user-agent");
     assert.ok(init.signal instanceof AbortSignal);
     if (bodies.broken) throw new Error("secret upstream error");
-    return respond(url) ?? Response.json(url.includes("api.github.com") ? bodies.repository : url.includes("npmjs.org") ? bodies.npm : bodies.archive);
+    return respond(url) ?? Response.json({ "api.github.com": bodies.repository, "api.npmjs.org": bodies.npm }[new URL(url).hostname] ?? bodies.archive);
   } };
 }
 
@@ -153,7 +153,7 @@ test("usage rejects methods, keys, media types and invalid reports before reachi
   const malformed = (body) => new Request(TELEMETRY_ENDPOINT, { method: "POST", headers: { "content-type": "application/json", apikey: PUBLIC_KEY }, body });
   assert.deepEqual(await outcome(malformed("{")), [400, { status: "invalid_payload" }]);
   assert.deepEqual(await outcome(malformed(new Uint8Array([0xff, 0xfe]))), [400, { status: "invalid_payload" }]);
-  const invalidText = Buffer.from(JSON.stringify(report()).replace("{", '{"platform":"?",'));
+  const invalidText = Buffer.from(`{"platform":"?",${JSON.stringify(report()).slice(1)}`);
   invalidText[invalidText.indexOf("?")] = 0xff;
   assert.deepEqual(await outcome(malformed(invalidText)), [400, { status: "invalid_payload" }]);
   assert.deepEqual(await outcome(malformed(undefined)), [400, { status: "invalid_payload" }]);
@@ -406,7 +406,7 @@ test("a usage read that never answers is given up after five seconds", async (t)
 test("unsuccessful and oversized upstream responses are not used", async (t) => {
   const limit = 8 * 1024 * 1024;
   const npm = JSON.stringify({ start: "2026-08-15", end: "2026-09-14", downloads: 7 });
-  const read = async (respond) => (await service(t, { sources: upstream({}, (url) => url.includes("npmjs.org") ? respond() : undefined) }).outcome(stats()))[1];
+  const read = async (respond) => (await service(t, { sources: upstream({}, (url) => new URL(url).hostname === "api.npmjs.org" ? respond() : undefined) }).outcome(stats()))[1];
   assert.equal((await read(() => new Response(npm.padEnd(limit)))).npm.downloads, 7);
   for (const respond of [() => new Response(npm, { status: 500 }), () => new Response(npm.padEnd(limit + 1))]) {
     const body = await read(respond);

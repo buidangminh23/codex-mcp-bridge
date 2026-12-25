@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-25T10:00:55.427Z",
+  "updatedAt": "2026-12-25T10:37:52.965Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -55747,7 +55747,7 @@
       }
     },
     {
-      "collectedAt": "2026-12-25T10:00:55.427Z",
+      "collectedAt": "2026-12-25T10:37:52.965Z",
       "views": {
         "count": 395,
         "uniques": 157,
@@ -55906,13 +55906,9 @@
         "subscribers": 0
       },
       "npm": {
-        "start": "2026-11-24",
-        "end": "2026-12-23",
+        "start": "2026-11-25",
+        "end": "2026-12-24",
         "downloads": [
-          {
-            "day": "2026-11-24",
-            "downloads": 588
-          },
           {
             "day": "2026-11-25",
             "downloads": 415
@@ -56028,11 +56024,15 @@
           {
             "day": "2026-12-23",
             "downloads": 2835
+          },
+          {
+            "day": "2026-12-24",
+            "downloads": 861
           }
         ]
       },
       "npmMetadata": {
-        "version": "2.13.0",
+        "version": "2.13.1",
         "license": "MIT"
       },
       "dependents": {
@@ -56716,13 +56716,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2026-12-25T10:00:55.427Z",
-        "clones": "2026-12-25T10:00:55.427Z",
-        "npm": "2026-12-25T10:00:55.427Z",
-        "npmMetadata": "2026-12-25T10:00:55.427Z",
-        "dependents": "2026-12-25T10:00:55.427Z",
-        "repository": "2026-12-25T10:00:55.427Z",
-        "releases": "2026-12-25T10:00:55.427Z"
+        "views": "2026-12-25T10:37:52.965Z",
+        "clones": "2026-12-25T10:37:52.965Z",
+        "npm": "2026-12-25T10:37:52.965Z",
+        "npmMetadata": "2026-12-25T10:37:52.965Z",
+        "dependents": "2026-12-25T10:37:52.965Z",
+        "repository": "2026-12-25T10:37:52.965Z",
+        "releases": "2026-12-25T10:37:52.965Z"
       }
     }
   ],
@@ -58084,11 +58084,14 @@
       },
       "2026-12-23": {
         "downloads": 2835
+      },
+      "2026-12-24": {
+        "downloads": 861
       }
     }
   },
   "usage": {
-    "collectedAt": "2026-12-25T09:56:33Z",
+    "collectedAt": "2026-12-25T10:37:53Z",
     "active": {
       "day": 0,
       "week": 0,

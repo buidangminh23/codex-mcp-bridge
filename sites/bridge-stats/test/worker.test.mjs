@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import worker, { createWorker } from "../worker/index.mjs";
 import { PUBLIC_KEY } from "../worker/shared.mjs";
 import { enableTelemetry, reportUsage } from "../../../src/telemetry.mjs";
@@ -61,6 +62,19 @@ function seed(DB, rows) {
   DB.sqlite.exec("COMMIT");
 }
 
+async function pendingUntil(t, work, milliseconds) {
+  let settled = false;
+  const outcome = work.finally(() => { settled = true; });
+  await nextTurn();
+  t.mock.timers.tick(milliseconds - 1);
+  await nextTurn();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(settled, true);
+  return outcome;
+}
+
 const total = (DB) => DB.sqlite.prepare("SELECT count(*) AS count FROM bridge_usage_daily").get().count;
 const report = (overrides = {}) => ({ install_id: "12345678-1234-4234-8234-123456789abc", day: TODAY, version: "1.16.0", platform: "windows", ...overrides });
 const post = (value, headers = {}) => new Request(TELEMETRY_ENDPOINT, {
@@ -71,28 +85,31 @@ const snapshot = (overrides = {}) => ({
   collectedAt: SOURCE_TIME, views: { count: 8, uniques: 2 }, clones: { count: 9, uniques: 3 }, releases: [], ...overrides,
 });
 
-function upstream(overrides = {}) {
+function upstream(overrides = {}, respond = () => undefined) {
   const calls = [];
+  const agents = {};
   const bodies = {
     repository: { stargazers_count: 4, forks_count: 5, subscribers_count: 6, owner: "secret" },
     npm: { start: "2026-08-15", end: "2026-09-14", downloads: 7, token: "secret" },
     archive: { snapshots: [snapshot()] },
     ...overrides,
   };
-  return { calls, bodies, fetcher: async (url, init) => {
+  return { calls, agents, bodies, fetcher: async (url, init) => {
     calls.push(url);
+    agents[url] = new Headers(init.headers).get("user-agent");
     assert.ok(init.signal instanceof AbortSignal);
     if (bodies.broken) throw new Error("secret upstream error");
-    return Response.json(url.includes("api.github.com") ? bodies.repository : url.includes("npmjs.org") ? bodies.npm : bodies.archive);
+    return respond(url) ?? Response.json(url.includes("api.github.com") ? bodies.repository : url.includes("npmjs.org") ? bodies.npm : bodies.archive);
   } };
 }
 
 function service(t, { DB = localD1(), sources = upstream(), sharedCache = () => undefined, clock = { now: START } } = {}) {
   const logs = [];
+  const background = [];
   for (const method of ["error", "log"]) if (!console[method].mock) t.mock.method(console, method, (line) => logs.push(String(line)));
   const isolate = createWorker({ now: () => clock.now, fetcher: sources.fetcher, sharedCache });
-  const send = (request) => isolate.fetch(request, { DB }, { waitUntil() {} });
-  return { DB, sources, clock, logs, isolate, send, async outcome(request) {
+  const send = (request) => isolate.fetch(request, { DB }, { waitUntil: (work) => { background.push(work); } });
+  return { DB, sources, clock, logs, background, isolate, send, async outcome(request) {
     const response = await send(request);
     return [response.status, await response.json()];
   } };
@@ -128,6 +145,7 @@ test("usage rejects methods, keys, media types and invalid reports before reachi
   assert.deepEqual(await outcome(post(report(), { "content-length": "abc" })), [413, { status: "body_too_large" }]);
   const { platform, ...incomplete } = report();
   for (const value of [null, [], {}, "text", incomplete, report({ chat: "excluded" }), report({ install_id: "invalid" }), report({ install_id: 1 }),
+    report({ install_id: "12345678-1234-0234-8234-123456789abc" }), report({ install_id: "12345678-1234-4234-c234-123456789abc" }),
     report({ day: "2026-09-14" }), report({ day: "2026-09-16" }), report({ version: "01.2.3" }), report({ version: `1.2.3-${"a".repeat(60)}` }),
     report({ platform: "other" }), report({ platform: ["windows"] })]) {
     assert.deepEqual(await outcome(post(value)), [400, { status: "invalid_payload" }]);
@@ -135,12 +153,21 @@ test("usage rejects methods, keys, media types and invalid reports before reachi
   const malformed = (body) => new Request(TELEMETRY_ENDPOINT, { method: "POST", headers: { "content-type": "application/json", apikey: PUBLIC_KEY }, body });
   assert.deepEqual(await outcome(malformed("{")), [400, { status: "invalid_payload" }]);
   assert.deepEqual(await outcome(malformed(new Uint8Array([0xff, 0xfe]))), [400, { status: "invalid_payload" }]);
+  const invalidText = Buffer.from(JSON.stringify(report()).replace("{", '{"platform":"?",'));
+  invalidText[invalidText.indexOf("?")] = 0xff;
+  assert.deepEqual(await outcome(malformed(invalidText)), [400, { status: "invalid_payload" }]);
   assert.deepEqual(await outcome(malformed(undefined)), [400, { status: "invalid_payload" }]);
   assert.equal(DB.queries.length, 0);
 });
 
 test("usage limits streamed bodies without trusting content-length and cancels slow ones", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { outcome } = service(t);
+  const padded = (length) => new Request(TELEMETRY_ENDPOINT, {
+    method: "POST", headers: { "content-type": "application/json", apikey: PUBLIC_KEY }, body: JSON.stringify(report()).padEnd(length),
+  });
+  assert.deepEqual(await outcome(padded(1024)), [200, { status: "recorded" }]);
+  assert.deepEqual(await outcome(padded(1025)), [413, { status: "invalid_payload" }]);
   const streamed = (start) => {
     const state = { cancelled: false };
     const body = new ReadableStream({ start, cancel() { state.cancelled = true; } });
@@ -151,7 +178,7 @@ test("usage limits streamed bodies without trusting content-length and cancels s
   assert.deepEqual(await outcome(large.request), [413, { status: "invalid_payload" }]);
   assert.equal(large.cancelled, true);
   const slow = streamed(() => {});
-  assert.deepEqual(await outcome(slow.request), [408, { status: "body_timeout" }]);
+  assert.deepEqual(await pendingUntil(t, outcome(slow.request), 3000), [408, { status: "body_timeout" }]);
   assert.equal(slow.cancelled, true);
 });
 
@@ -179,10 +206,11 @@ test("the daily cap admits exactly 10000 installations, keeps duplicates and res
   assert.deepEqual(await outcome(post(report({ install_id: installId(20001), day: "2026-09-16" }))), [200, { status: "recorded" }]);
 });
 
-test("recording uses one insert statement whose cap check reads a single index entry", async (t) => {
+test("recording uses one insert statement whose cap check takes the highest slot from the index", async (t) => {
   const { DB, outcome } = service(t);
   await outcome(post(report()));
   assert.equal(DB.queries.length, 1);
+  assert.match(DB.queries[0], /max\(slot\)/);
   const plan = DB.sqlite.prepare(`EXPLAIN QUERY PLAN ${DB.queries[0]}`).all(TODAY, installId(1), "1.0.0", "linux", TODAY).map((row) => row.detail).join("\n");
   assert.match(plan, /SEARCH bridge_usage_daily USING COVERING INDEX \S+ \(day=\?\)/);
   assert.doesNotMatch(plan, /SCAN bridge_usage_daily/);
@@ -197,6 +225,13 @@ test("storage failures answer 503 without details or identifiers", async (t) => 
   assert.ok(!logs.join().includes(report().install_id));
 });
 
+test("a database that never answers gives 503 after five seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { DB, outcome } = service(t);
+  DB.prepare = () => ({ bind: () => ({ run: () => new Promise(() => {}) }) });
+  assert.deepEqual(await pendingUntil(t, outcome(post(report())), 5000), [503, { status: "unavailable" }]);
+});
+
 test("the daily cleanup removes only rows older than 90 days, in batches", async (t) => {
   const { DB, isolate, logs } = service(t);
   seed(DB, [...Array.from({ length: 2500 }, (_, index) => ["2026-06-17", index]), ["2026-06-18", 1], [TODAY, 1]]);
@@ -208,10 +243,19 @@ test("the daily cleanup removes only rows older than 90 days, in batches", async
   await assert.rejects(isolate.scheduled({}, { DB }));
 });
 
+test("one cleanup run stops after 40 full batches", async (t) => {
+  const { isolate, logs } = service(t);
+  let statements = 0;
+  const run = async () => ({ meta: { changes: ++statements > 100 ? 0 : 1000 } });
+  await isolate.scheduled({}, { DB: { prepare: () => ({ bind: () => ({ run }) }) } });
+  assert.equal(statements, 40);
+  assert.deepEqual(JSON.parse(logs[0]), { event: "usage_cleanup", deleted: 40000 });
+});
+
 test("stats counts distinct installations per window and never exposes identifiers", async (t) => {
   const { DB, send } = service(t);
   seed(DB, [
-    [TODAY, 1, "2.13.0"], ["2026-09-14", 1, "2.12.0"], ["2026-09-09", 2, "2.13.0", "macos"], ["2026-09-08", 3, "2.13.0", "linux"],
+    [TODAY, 1, "2.13.0"], ["2026-09-14", 1, "2.12.0"], ["2026-09-13", 1, "2.13.0"], ["2026-09-09", 2, "2.13.0", "macos"], ["2026-09-08", 3, "2.13.0", "linux"],
     ["2026-08-17", 4, "2.13.0", "linux"], ["2026-08-16", 5, "1.0.0", "linux"], ["2026-06-18", 6], ["2026-06-17", 7],
   ]);
   const response = await send(stats());
@@ -224,7 +268,7 @@ test("stats counts distinct installations per window and never exposes identifie
   assert.deepEqual(body.usage, {
     collectedAt: "2026-09-15T02:00:00Z",
     active: { day: 1, week: 2, month: 4 },
-    daily: ["2026-06-18", "2026-08-16", "2026-08-17", "2026-09-08", "2026-09-09", "2026-09-14", TODAY].map((day) => ({ day, installations: 1 })),
+    daily: ["2026-06-18", "2026-08-16", "2026-08-17", "2026-09-08", "2026-09-09", "2026-09-13", "2026-09-14", TODAY].map((day) => ({ day, installations: 1 })),
     platforms: [{ platform: "linux", installations: 2 }, { platform: "macos", installations: 1 }, { platform: "windows", installations: 1 }],
     versions: [{ version: "2.12.0", installations: 1 }, { version: "2.13.0", installations: 4 }],
   });
@@ -239,6 +283,14 @@ test("stats counts distinct installations per window and never exposes identifie
   });
 });
 
+test("version statistics keep the 1000 most used versions", async (t) => {
+  const { DB, outcome } = service(t);
+  seed(DB, [...Array.from({ length: 1001 }, (_, index) => [TODAY, index, `1.0.${index}`]), [TODAY, 2000, "1.0.1000"]]);
+  const [, { usage }] = await outcome(stats());
+  assert.equal(usage.versions.length, 1000);
+  assert.deepEqual(usage.versions.find((row) => row.version === "1.0.1000"), { version: "1.0.1000", installations: 2 });
+});
+
 test("an empty database reports real zeros", async (t) => {
   const { outcome } = service(t);
   const [status, body] = await outcome(stats());
@@ -249,6 +301,7 @@ test("an empty database reports real zeros", async (t) => {
 test("stats authenticates before any source and answers CORS preflight", async (t) => {
   const { DB, sources, outcome, send } = service(t);
   assert.deepEqual(await outcome(stats({ headers: {} })), [401, { error: "unauthorized" }]);
+  assert.equal((await send(stats({ headers: {} }))).headers.get("access-control-allow-origin"), "*");
   assert.deepEqual(await outcome(stats({ method: "POST" })), [405, { error: "method_not_allowed" }]);
   const preflight = await send(stats({ method: "OPTIONS", headers: {} }));
   assert.equal(preflight.status, 204);
@@ -266,9 +319,18 @@ test("a flood across isolates shares one D1 read and one call per upstream", asy
     assert.ok(responses.every((response) => response.status === 200));
   }
   assert.equal(shared.DB.queries.length, 4);
-  assert.equal(shared.sources.calls.length, 3);
+  assert.deepEqual([...shared.sources.calls].sort(), [
+    "https://api.github.com/repos/buidangminh23/codex-mcp-bridge",
+    "https://api.npmjs.org/downloads/point/last-month/@minhspark%2Fcodex-mcp-bridge",
+    "https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/data.json",
+  ]);
+  assert.equal(shared.sources.agents["https://api.github.com/repos/buidangminh23/codex-mcp-bridge"], "codex-mcp-bridge-stats");
   for (const response of cache.entries.values()) assert.equal(response.headers.get("cache-control"), "public, max-age=86400");
-  shared.clock.now += 300000;
+  shared.clock.now += 299999;
+  for (const { send } of isolates) await send(stats());
+  assert.equal(shared.DB.queries.length, 4);
+  assert.equal(shared.sources.calls.length, 3);
+  shared.clock.now += 1;
   for (const { send } of isolates) await send(stats());
   assert.equal(shared.DB.queries.length, 8);
   assert.equal(shared.sources.calls.length, 6);
@@ -293,14 +355,114 @@ test("failures are shared too, keep the last good values and recover", async (t)
   assert.ok(body.errors.every((row) => row.error === "source_unavailable" && row.stale));
   assert.ok(!text.includes("secret"));
   const calls = shared.sources.calls.length;
+  shared.clock.now += 59999;
   await service(t, options).send(stats());
   assert.equal(shared.sources.calls.length, calls);
   shared.DB.batch = read;
   shared.sources.bodies.broken = false;
-  shared.clock.now += 60000;
+  shared.clock.now += 1;
   const [, recovered] = await service(t, options).outcome(stats());
   assert.equal(recovered.errors, undefined);
   assert.equal(recovered.usage.collectedAt, "2026-09-15T02:06:00Z");
+});
+
+test("refreshes outlive the request that started them", async (t) => {
+  const { background, send } = service(t);
+  await send(stats());
+  assert.equal(background.length, 6);
+  assert.ok(background.every((work) => work instanceof Promise));
+  await send(stats());
+  assert.equal(background.length, 6);
+});
+
+test("a refresh that outlasts the request is reported as unavailable with the previous value", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cache = memoryCache();
+  const { clock, outcome } = service(t, { sharedCache: () => cache });
+  await outcome(stats());
+  const { match } = cache;
+  cache.match = (key) => key.endsWith("/usage") ? new Promise(() => {}) : match(key);
+  clock.now += 300000;
+  const [status, body] = await pendingUntil(t, outcome(stats()), 6000);
+  assert.equal(status, 200);
+  assert.equal(body.usage.collectedAt, "2026-09-15T02:00:00Z");
+  assert.deepEqual(body.errors, [{ source: "usage", error: "source_unavailable", stale: true }]);
+  cache.match = match;
+  const [, recovered] = await outcome(stats());
+  assert.equal(recovered.errors, undefined);
+  assert.equal(recovered.usage.collectedAt, "2026-09-15T02:05:00Z");
+});
+
+test("a usage read that never answers is given up after five seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { DB, outcome } = service(t);
+  DB.batch = () => new Promise(() => {});
+  const [status, body] = await pendingUntil(t, outcome(stats()), 5000);
+  assert.equal(status, 200);
+  assert.equal(body.usage, undefined);
+  assert.deepEqual(body.errors, [{ source: "usage", error: "source_unavailable", stale: false }]);
+});
+
+test("unsuccessful and oversized upstream responses are not used", async (t) => {
+  const limit = 8 * 1024 * 1024;
+  const npm = JSON.stringify({ start: "2026-08-15", end: "2026-09-14", downloads: 7 });
+  const read = async (respond) => (await service(t, { sources: upstream({}, (url) => url.includes("npmjs.org") ? respond() : undefined) }).outcome(stats()))[1];
+  assert.equal((await read(() => new Response(npm.padEnd(limit)))).npm.downloads, 7);
+  for (const respond of [() => new Response(npm, { status: 500 }), () => new Response(npm.padEnd(limit + 1))]) {
+    const body = await read(respond);
+    assert.equal(body.npm, undefined);
+    assert.deepEqual(body.errors, [{ source: "npm", error: "source_unavailable", stale: false }]);
+  }
+});
+
+test("public sources answer while usage is unavailable", async (t) => {
+  const { DB, outcome } = service(t);
+  DB.sqlite.exec("DROP TABLE bridge_usage_daily");
+  const [status, body] = await outcome(stats());
+  assert.equal(status, 200);
+  assert.equal(body.usage, undefined);
+  assert.equal(body.repository.stars, 4);
+  assert.equal(body.traffic.views.count, 8);
+  assert.deepEqual(body.errors, [{ source: "usage", error: "source_unavailable", stale: false }]);
+});
+
+test("views and clones keep different source times and windows", async (t) => {
+  const early = "2026-09-15T00:00:00Z";
+  for (const [views, clones] of [[early, SOURCE_TIME], [SOURCE_TIME, early]]) {
+    const archive = { snapshots: [snapshot({
+      sourceCollectedAt: { views, clones },
+      views: { count: 8, uniques: 2, views: [{ timestamp: "2026-09-13T00:00:00Z" }, { timestamp: "2026-09-14T00:00:00Z" }] },
+      clones: { count: 9, uniques: 3, clones: [{ timestamp: "2026-09-14T00:00:00Z" }] },
+    })] };
+    const [, body] = await service(t, { sources: upstream({ archive }) }).outcome(stats());
+    assert.deepEqual(body.traffic, {
+      views: { count: 8, uniques: 2, start: "2026-09-13", end: "2026-09-14" }, viewsCollectedAt: views,
+      clones: { count: 9, uniques: 3, start: "2026-09-14", end: "2026-09-14" }, clonesCollectedAt: clones, collectedAt: early,
+    });
+    assert.deepEqual(body.sourceCollectedAt, { views, clones, releases: SOURCE_TIME });
+  }
+});
+
+test("an invalid archived metric keeps its last good value while other sources update", async (t) => {
+  const { sources, clock, outcome } = service(t);
+  const archive = (views, clones) => ({ snapshots: [snapshot({ collectedAt: new Date(clock.now).toISOString(), views: { count: views, uniques: 2 }, clones: { count: clones, uniques: 3 } })] });
+  sources.bodies.archive = archive(8, 9);
+  await outcome(stats());
+  clock.now += 300000;
+  sources.bodies.archive = archive(-1, 20);
+  sources.bodies.repository.stargazers_count = 10;
+  const [, partial] = await outcome(stats());
+  assert.equal(partial.traffic.views.count, 8);
+  assert.equal(partial.traffic.viewsCollectedAt, "2026-09-15T02:00:00.000Z");
+  assert.equal(partial.traffic.clones.count, 20);
+  assert.equal(partial.repository.stars, 10);
+  assert.deepEqual(partial.errors, [{ source: "views", error: "source_unavailable", stale: true }]);
+  clock.now += 60000;
+  sources.bodies.archive = archive(11, 21);
+  const [, recovered] = await outcome(stats());
+  assert.equal(recovered.traffic.views.count, 11);
+  assert.equal(recovered.traffic.viewsCollectedAt, "2026-09-15T02:06:00.000Z");
+  assert.equal(recovered.errors, undefined);
 });
 
 test("an unusable shared cache does not break stats", async (t) => {

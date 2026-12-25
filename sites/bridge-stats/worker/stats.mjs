@@ -121,13 +121,14 @@ function archivedReleases(snapshots) {
   return { releases, collectedAt: timestamp(snapshot.sourceCollectedAt?.releases ?? snapshot.collectedAt) };
 }
 
-function buildStats(states, time) {
+function buildStats(states, time, timedOut) {
   const output = { collectedAt: new Date(time).toISOString() };
   const errors = [];
   const traffic = {};
   const sourceCollectedAt = {};
   for (const source of SOURCES) {
-    const { value, failed } = states[source];
+    const { value } = states[source];
+    const failed = states[source].failed || timedOut.has(source);
     const archived = ["views", "clones", "releases"].includes(source);
     if (value && source === "releases") {
       output.releases = value.releases;
@@ -213,15 +214,18 @@ export function createStatsHandler({ fetcher = fetch, now = Date.now, sharedCach
     }
     const { pending } = state;
     try { await withDeadline(pending, WAIT_DEADLINE_MS); }
-    catch { if (state.pending === pending) state.pending = undefined; }
+    catch {
+      if (state.pending === pending) state.pending = undefined;
+      context.timedOut.add(source);
+    }
   };
   return async (request, env, ctx) => {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     if (request.headers.get("apikey") !== PUBLIC_KEY) return reply({ error: "unauthorized" }, 401);
     let archive;
-    const context = { env, waitUntil: (work) => ctx?.waitUntil(work), archive: () => archive ??= readArchive() };
+    const context = { env, timedOut: new Set(), waitUntil: (work) => ctx?.waitUntil(work), archive: () => archive ??= readArchive() };
     await Promise.all(SOURCES.map((source) => refresh(source, context)));
-    return reply(buildStats(states, now()), SOURCES.some((source) => states[source].value) ? 200 : 503);
+    return reply(buildStats(states, now(), context.timedOut), SOURCES.some((source) => states[source].value) ? 200 : 503);
   };
 }

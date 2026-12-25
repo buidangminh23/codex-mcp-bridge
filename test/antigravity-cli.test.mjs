@@ -111,6 +111,21 @@ test("rejects concurrent sends without adding a second native message", async (t
   await result;
 });
 
+test("a prompt refused by a busy or exited session is reported as not sent", async (t) => {
+  const { session, child } = fixture(t);
+  await session.start();
+  const first = session.send("first");
+  await new Promise(setImmediate);
+  await assert.rejects(session.send("second"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(session.read().deliveryState, "unknown");
+  child.result();
+  await first;
+  child.emit("close", 0, null);
+  await assert.rejects(session.send("third"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(session.read().deliveryState, "completed");
+  assert.equal(child.writes.length, 1);
+});
+
 test("handles split UTF-8 frames without losing characters", async (t) => {
   const { session, child } = fixture(t);
   await session.start();
@@ -234,6 +249,18 @@ test("close ends stdin first and kills only when graceful close expires", async 
   const stubborn = fixture(t, { exitOnEnd: false, exitOnKill: false });
   await stubborn.session.start();
   assert.equal((await stubborn.session.close()).status, "closing");
+});
+
+test("a close that timed out can be retried until the process exits", async (t) => {
+  const { session, child } = fixture(t, { exitOnEnd: false, exitOnKill: false });
+  await session.start();
+  const pending = session.close();
+  assert.equal(session.close(), pending);
+  assert.equal((await pending).status, "closing");
+  assert.equal((await session.close()).status, "closing");
+  child.emit("close", null, "SIGTERM");
+  assert.equal(session.read().status, "closed");
+  assert.equal((await session.close()).status, "closed");
 });
 
 test("rejects relative binaries, relative workspaces, invalid resume IDs and empty prompts", async (t) => {

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { OwnedStdioTransport } from "./helpers/owned-stdio-transport.mjs";
-import { startFakeAppServer } from "./helpers/fake-app-server.mjs";
+import { encodeFrame, startFakeAppServer } from "./helpers/fake-app-server.mjs";
 import { RelaySocketServer } from "../src/native-relay-companion.mjs";
 import { NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 import { randomUUID } from "node:crypto";
@@ -189,6 +189,19 @@ async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({})) {
 function creationReceipts(home) {
   const directory = path.join(home, ".codex", "bridge-task-receipts");
   return fs.readdirSync(directory).filter((file) => file.endsWith(".json")).map((file) => JSON.parse(fs.readFileSync(path.join(directory, file), "utf8")));
+}
+
+function switchCallerSession({ registryFile, taskFile }) {
+  const registry = fs.readFileSync(registryFile, "utf8");
+  const task = fs.readFileSync(taskFile, "utf8");
+  const sessionId = "local_55555555-5555-4555-8555-555555555555";
+  const otherTaskFile = path.join(path.dirname(taskFile), `${sessionId}.json`);
+  fs.writeFileSync(registryFile, JSON.stringify({ ...JSON.parse(registry), sessionId: "other-caller" }));
+  fs.writeFileSync(otherTaskFile, JSON.stringify({ ...JSON.parse(task), sessionId, cliSessionId: "other-caller" }));
+  return () => {
+    fs.writeFileSync(registryFile, registry);
+    fs.rmSync(otherTaskFile);
+  };
 }
 
 describe("Desktop task MCP integration", () => {
@@ -686,6 +699,105 @@ describe("Desktop task MCP integration", () => {
     });
   });
 
+  it("reuses a verified task when its reply receipt belongs to another Claude session or was pruned", async () => {
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation }, home) => {
+      calls.push(operation);
+      if (operation === "list_projects") return { projects: [{ projectId: "receipt-project", projectKind: "local", hostId: "local", path: home, label: "Receipt test" }] };
+      if (operation === "create_thread") return { threadId: "shared-receipt-task", hostId: "local", firstTurn: { status: "accepted" } };
+      if (operation === "read_thread") return { thread: { id: "shared-receipt-task", hostId: "local", cwd: home, title: "Shared title", status: "idle" }, turns: [] };
+      if (operation === "list_threads") return { pinnedThreads: [{ id: "shared-receipt-task", kind: "codex", hostId: "local", cwd: home, projectId: "receipt-project" }], threads: [] };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client, home, desktopFixture }) => {
+      const args = { cwd: home, name: "Shared title", prompt: "Original private brief", openInApp: false };
+      const accepted = await client.callTool({ name: "start_codex_thread", arguments: args });
+      assert.match(accepted.content[0].text, /^deliveryId: /m, JSON.stringify(accepted.content));
+      const assertReused = async (reason) => {
+        for (const name of ["start_codex_thread", "delegate_to_codex"]) {
+          const reused = await client.callTool({ name, arguments: args });
+          assert.equal(reused.isError, undefined, JSON.stringify(reused.content));
+          const { text } = reused.content[0];
+          assert.match(text, /^Reused the existing Codex Desktop task; the prompt was not resent$/m);
+          assert.match(text, /^threadId: shared-receipt-task$/m);
+          assert.match(text, reason);
+          assert.doesNotMatch(text, /deliveryId|ENOENT|bridge-reply-receipts/);
+        }
+      };
+      const restoreCaller = switchCallerSession(desktopFixture);
+      await assertReused(/original reply receipt cannot be read here: Reply receipt belongs to another sender or account/);
+      restoreCaller();
+      const receipts = path.join(home, ".codex", "bridge-reply-receipts");
+      for (const name of fs.readdirSync(receipts)) fs.rmSync(path.join(receipts, name));
+      await assertReused(/original reply receipt cannot be read here: it is no longer stored/);
+      assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
+    });
+  });
+
+  it("reports an unconfirmed creation from another Claude session without calling it unsent", async () => {
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation }, home) => {
+      calls.push(operation);
+      if (operation === "list_projects") return { projects: [{ projectId: "receipt-project", projectKind: "local", hostId: "local", path: home }] };
+      if (operation === "create_thread") throw Object.assign(new Error("Native reply was lost"), { code: "NATIVE_DELIVERY_UNCONFIRMED" });
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client, home, desktopFixture }) => {
+      const args = { cwd: home, prompt: "Original brief", requestId: randomUUID(), openInApp: false };
+      await client.callTool({ name: "start_codex_thread", arguments: args });
+      assert.deepEqual(creationReceipts(home).map((receipt) => receipt.state), ["unknown"]);
+      switchCallerSession(desktopFixture);
+      const retry = await client.callTool({ name: "start_codex_thread", arguments: args });
+      assert.equal(retry.isError, true);
+      assert.match(retry.content[0].text, /original Desktop creation is still unconfirmed.*belongs to another sender.*Do not resend or create again/s);
+      assert.equal(retry.structuredContent.diagnostic.deliveryState, "unknown");
+      assert.equal(retry.structuredContent.diagnostic.retrySafe, false);
+      assert.equal(retry.structuredContent.diagnostic.ids.requestId, args.requestId);
+      assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
+    });
+  });
+
+  it("returns the prepared deliveryId when a send fails after the prompt was written", async () => {
+    let answer;
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      calls.push(operation);
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: "old-turn", status: "completed" }] };
+      if (operation === "send_message_to_thread") return answer(args);
+      if (operation === "wait_threads") return { polls: [{ thread: { id: "task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "old-turn", status: "completed" } }] };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client }) => {
+      const send = () => client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "Original work", openInApp: false } });
+      for (const [respond, reason] of [
+        [() => { throw Object.assign(new Error("Malformed relay answer"), { code: "RELAY_BAD_RESPONSE" }); }, /Malformed relay answer/],
+        [({ threadId }) => ({ threadId, status: "queued" }), /Desktop send is not confirmed/],
+      ]) {
+        answer = respond;
+        const result = await send();
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, reason);
+        const { deliveryId, diagnostic, ...fields } = result.structuredContent;
+        assert.match(deliveryId ?? "", /^[0-9a-f-]{36}$/, JSON.stringify(result));
+        assert.match(result.content[0].text, new RegExp(`deliveryId: ${deliveryId}`));
+        assert.match(result.content[0].text, /Do not resend.*wait_codex_reply/s);
+        assert.equal(fields.threadId, "task");
+        assert.equal(fields.deliveryStatus, "unconfirmed");
+        assert.equal(fields.nextAction, "wait_codex_reply");
+        assert.equal(diagnostic.deliveryState, "unknown");
+        assert.equal(diagnostic.retrySafe, false);
+        assert.equal(diagnostic.ids.deliveryId, deliveryId);
+        const waited = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 1 } });
+        assert.equal(waited.structuredContent.deliveryId, deliveryId, JSON.stringify(waited));
+        assert.equal(waited.structuredContent.deliveryStatus, "unconfirmed");
+      }
+      answer = () => { throw Object.assign(new Error("Refused before dispatch"), { code: "NATIVE_PIPE_UNAVAILABLE", sent: false }); };
+      const unsent = await send();
+      assert.equal(unsent.isError, true);
+      assert.match(unsent.content[0].text, /Refused before dispatch/);
+      assert.equal(unsent.structuredContent.deliveryId, undefined);
+      assert.doesNotMatch(unsent.content[0].text, /wait_codex_reply/);
+      assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, 3);
+    });
+  });
+
   it("retains an omitted task across MCP restart without claiming verified project assignment or resending the edited brief", async () => {
     const calls = [];
     await withDesktopReceiptBridge(async ({ operation }, home) => {
@@ -1116,6 +1228,31 @@ describe("bridge workspace and listing integration", () => {
       assert.equal(result.isError, true);
       assert.equal(calls.includes("turn/start"), false);
       assert.equal(calls.includes("thread/name/set"), false);
+    });
+  });
+
+  it("keeps and reports a new legacy thread when naming it fails", async () => {
+    const calls = [];
+    await withBridge((msg, { respond, notify, socket }, home) => {
+      calls.push(msg.method);
+      if (msg.method === "thread/start") respond({ thread: { id: "unnamed-thread", cwd: home } });
+      if (msg.method === "thread/name/set") socket.write(encodeFrame(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Rename refused" } })));
+      if (msg.method === "turn/start") {
+        respond({ turn: { id: "turn" } });
+        notify("turn/completed", { threadId: "unnamed-thread", turn: { id: "turn", status: "completed" } });
+      }
+    }, async ({ client, home }) => {
+      for (const [name, args] of [["start_codex_thread", {}], ["delegate_to_codex", { prompt: "Return a short reply.", openInApp: false, releaseAfterTurn: false }]]) {
+        const result = await client.callTool({ name, arguments: { cwd: home, name: "Requested title", ...args } });
+        assert.equal(result.isError, undefined, JSON.stringify(result.content));
+        const { text } = result.content[0];
+        assert.match(text, /threadId: unnamed-thread/);
+        assert.match(text, /could not name the thread: .*Rename refused/);
+        assert.doesNotMatch(text, /name: +Requested title/);
+      }
+      assert.equal(calls.filter((method) => method === "thread/start").length, 2);
+      assert.equal(calls.filter((method) => method === "turn/start").length, 1);
+      assert.equal(calls.includes("thread/resume"), false);
     });
   });
 

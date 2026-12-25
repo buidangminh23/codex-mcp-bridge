@@ -46,7 +46,7 @@ function fixture(t) {
     readAccounts: () => accounts,
     assertAccounts(identity) {
       if (state.assertAccounts) return state.assertAccounts(identity);
-      assert.equal(identity.codex, accounts.codex.fingerprint);
+      if (Object.hasOwn(identity, "codex")) assert.equal(identity.codex, accounts.codex.fingerprint);
       if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
@@ -852,7 +852,7 @@ test("multi-account Claude listing and readiness apply activity states across al
     return contexts.get(session.sessionId) ?? { status: "missing" };
   };
   f.state.assertAccounts = (identity) => {
-    assert.equal(identity.codex, f.accounts.codex.fingerprint);
+    if (Object.hasOwn(identity, "codex")) assert.equal(identity.codex, f.accounts.codex.fingerprint);
     if (Object.hasOwn(identity, "claude")) assert.ok([primary.fingerprint, second.fingerprint].includes(identity.claude));
   };
   f.state.listTasks = (account) => {
@@ -899,4 +899,26 @@ test("multi-account Claude listing and readiness apply activity states across al
   const secondaryProbe = await f.backend.readiness({ sender: f.sender });
   assert.equal(secondaryProbe.accounts.claude, "verified");
   assert.equal(secondaryProbe.claude.ready, 1);
+});
+
+test("signing out of Codex leaves Claude tasks listed and names Codex as the only unavailable source", async (t) => {
+  const f = fixture(t);
+  f.session.activity = "idle";
+  f.accounts.codex = { status: "unavailable", reason: "signed out" };
+  f.state.assertAccounts = (identity) => assert.deepEqual(identity, { claude: f.accounts.claude.fingerprint });
+  const all = await f.backend.list({ sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(all.partial, true);
+  assert.deepEqual(all.items.map((row) => row.sessionId), [f.session.sessionId]);
+  assert.deepEqual(all.unavailable.map((row) => row.source), ["codex"]);
+  assert.equal(all.unavailable[0].code, "BRIDGE_ACCOUNT_UNVERIFIED");
+  const claude = await f.backend.list({ target: "claude", sender: f.sender, beforeSend: f.beforeSend });
+  assert.deepEqual(claude.map((row) => row.sessionId), [f.session.sessionId]);
+  const probe = await f.backend.readiness({ sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(probe.codex.available, false);
+  assert.equal(probe.claude.available, true);
+  assert.equal(probe.claude.ready, 1);
+  assert.equal(probe.claude.sendBlocked.code, "BRIDGE_ACCOUNT_UNVERIFIED");
+  assert.match(probe.claude.sendBlocked.reason, /Codex account/);
+  await assert.rejects(f.claudeSend(), { code: "BRIDGE_ACCOUNT_UNVERIFIED", deliveryState: "not_sent" });
+  assert.equal(f.state.peerCalls.length, 0);
 });

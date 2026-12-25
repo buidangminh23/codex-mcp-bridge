@@ -62,7 +62,7 @@ export function createHardenedRootPolicy(env = process.env) {
     return Object.freeze({ input: item, ...root });
   });
   if (!configured.length) throw new Error("CODEX_BRIDGE_HARDENED=1 requires at least one allowed root");
-  if (new Set(configured.map((root) => root.path.toLowerCase())).size !== configured.length) throw new Error("Allowed roots must resolve to distinct directories");
+  if (new Set(configured.map((root) => `${root.identity}:${root.path.toLowerCase()}`)).size !== configured.length) throw new Error("Allowed roots must resolve to distinct directories");
 
   const assertRootsCurrent = () => {
     for (const root of configured) {

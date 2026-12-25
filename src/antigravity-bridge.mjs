@@ -34,9 +34,10 @@ const waitSecSchema = z.number().int().min(0).max(60).optional();
 const schema = { requestId: z.string().uuid(), cwd: z.string().min(1), prompt: z.string().min(1).max(65536) };
 const TERMINAL_DELIVERY_STATUSES = new Set(["reply_received", "completed", "failed", "refused", "held"]);
 const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
+const openSessionCount = () => [...sessions.values()].filter(({ session }) => !session.exited).length;
 const reloadReason = () => startingSessions ? "Antigravity CLI sessions are still starting"
   : deliveries.active.size ? "Antigravity deliveries are still active"
-    : sessions.size ? "Open Antigravity CLI sessions retain process pipes and cannot migrate" : null;
+    : openSessionCount() ? "Open Antigravity CLI sessions retain process pipes and cannot migrate" : null;
 const reload = createReloadControl({
   entry: "antigravity-bridge.mjs",
   inspect: reloadReason,
@@ -124,7 +125,7 @@ function handoff(prompt, identity) {
 }
 
 function desktopSidecarError(cause) {
-  if (typeof cause?.code === "string" && cause.code.startsWith("ANTIGRAVITY_") && !["ANTIGRAVITY_IPC_TIMEOUT", "ANTIGRAVITY_IPC_DISCONNECTED"].includes(cause.code)) {
+  if (cause?.fromSidecar || typeof cause?.code === "string" && cause.code.startsWith("ANTIGRAVITY_") && !["ANTIGRAVITY_IPC_TIMEOUT", "ANTIGRAVITY_IPC_DISCONNECTED"].includes(cause.code)) {
     return cause;
   }
   return Object.assign(new Error("The native Antigravity sidecar could not be reached. This does not prove that the App is closed. Inspect its codex-bridge sidecar configuration and include the diagnostic in the report; do not open a chat to load the relay."), {
@@ -133,6 +134,10 @@ function desktopSidecarError(cause) {
     deliveryState: cause?.deliveryState ?? "not_sent",
     cause,
   });
+}
+
+function unsettledDeliveryError(cause) {
+  return Object.assign(new Error(cause?.preflight?.reason ?? cause?.message ?? String(cause)), { code: cause?.code, phase: "receipt", deliveryState: "unknown", cause });
 }
 
 function listingUnavailableEntry(source, error, operation) {
@@ -182,9 +187,13 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
       if (extra?.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") break;
       throw error;
     }
-    const latestIdentity = await sender(extra);
-    if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
-    current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+    try {
+      const latestIdentity = await sender(extra);
+      if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
+      current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+    } catch (error) {
+      if (error?.code !== "ANTIGRAVITY_PARENT_UNVERIFIED") throw unsettledDeliveryError(error);
+    }
   }
   return current;
 }
@@ -272,7 +281,7 @@ register("antigravity_bridge_status", "Inspect native sidecar connectivity and s
     version,
     caller: caller ?? "unconfigured",
     desktop,
-    cli: { transport: "stream-json", activeSessions: sessions.size, permissionPolicy: "native-unchanged", interactiveTerminalAttachment: false },
+    cli: { transport: "stream-json", activeSessions: openSessionCount(), permissionPolicy: "native-unchanged", interactiveTerminalAttachment: false },
     ...(projectSummary ? { projectSummary } : {}),
     outbound: {
       supported: true,
@@ -407,7 +416,8 @@ async function existingInboundReceipt(surface, requestId, identity) {
     try { existing = await callAntigravityDesktop({ operation: "receipt", requestId }); }
     catch (cause) {
       const error = desktopSidecarError(cause);
-      error.deliveryState = "not_sent";
+      if (cause.fromSidecar || cause.deliveryState !== "not_sent") throw unsettledDeliveryError(error);
+      error.message += " Nothing was sent by this attempt, but an earlier attempt with this requestId could not be checked; retry only with the same requestId.";
       throw error;
     }
   }
@@ -457,9 +467,9 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
 register("start_antigravity_cli_session", "Create a new bridge-owned Antigravity CLI streaming session for explicitly authorized new work; sends the initial prompt and returns a durable delivery receipt. Pass waitSec to wait for the first turn result.", { ...schema, waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const cwd = sameCwd(identity.cwd, args.cwd);
-  if (sessions.size + startingSessions >= 4 && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
+  if (openSessionCount() + startingSessions >= 4 && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
   const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, sender: identity, surface: "cli" }, async () => {
-    if (sessions.size + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "CLI session capacity reached");
+    if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "CLI session capacity reached");
     startingSessions++;
     let reserved = true;
     let session;
@@ -469,6 +479,7 @@ register("start_antigravity_cli_session", "Create a new bridge-owned Antigravity
       session = new AntigravityCliSession({ cwd, env });
       const started = await session.start();
       deliveries.identify(args.requestId, started.conversationId);
+      for (const [id, entry] of sessions) if (sessions.size >= 4 && entry.session.exited) sessions.delete(id);
       sessions.set(started.conversationId, { session, sender: identity });
       startingSessions--;
       reserved = false;

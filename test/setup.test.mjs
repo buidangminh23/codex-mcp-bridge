@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { resolveCodexBin } from "../src/platform.mjs";
 import { automaticSetupEnabled, checkSetup, printSetup, runSetup, setupArguments, setupEnvironment, setupFailureResult, setupFailureSummary, setupPaths, setupProcessFailure } from "../src/setup.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -555,4 +557,67 @@ test("setup repeats an installer that lost a race with another writer and names 
   assert.equal(calls, 4);
   assert.equal(failed.code, "SETUP_CONFIGURATION_BUSY");
   assert.match(setupFailureSummary({ configured: false, components: [failed] }), /Another program kept changing/);
+});
+
+test("setup repeats the Claude Code installer when a running session rewrites its configuration", (t) => {
+  const setup = fixture(t);
+  const run = setup.run;
+  const hook = path.join(setup.home, "rewrite.mjs");
+  const marker = path.join(setup.home, "rewritten");
+  fs.writeFileSync(setup.paths.code, "{}");
+  fs.writeFileSync(hook, `import fs from "node:fs";
+const mkdirSync = fs.mkdirSync;
+fs.mkdirSync = (...args) => {
+  if (!fs.existsSync(${JSON.stringify(marker)})) {
+    fs.writeFileSync(${JSON.stringify(marker)}, "");
+    fs.writeFileSync(${JSON.stringify(setup.paths.code)}, JSON.stringify({ sessions: 1 }));
+  }
+  return mkdirSync(...args);
+};
+`);
+  const failures = [];
+  let calls = 0;
+  setup.run = (command, args, env) => {
+    if (path.basename(args[0]) !== "install-claude-code.mjs") return run(command, args, env);
+    calls += 1;
+    const child = spawnSync(command, ["--import", pathToFileURL(hook).href, ...args], {
+      env: { ...env, SystemRoot: process.env.SystemRoot }, encoding: "utf8", windowsHide: true });
+    if (child.status !== 0) { failures.push(child.stderr); throw setupProcessFailure(command, args, child); }
+    return child.stdout;
+  };
+  const result = runSetup({ ...setup, args: ["--no-download"], platform: "win32", root });
+  assert.equal(failures.length, 1, failures.join("\n"));
+  assert.match(failures[0], /changed concurrently/);
+  assert.equal(calls, 2);
+  for (const name of ["Claude Code / codex-bridge", "Claude Desktop / codex-bridge-desktop", "Antigravity / all components"]) {
+    assert.equal(result.components.find((item) => item.name === name)?.status, "configured", name);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(setup.paths.code, "utf8")).sessions, 1);
+});
+
+test("a failed Codex CLI download is reported as an incomplete component", (t) => {
+  const setup = fixture(t);
+  const npm = path.join(setup.home, "npm-cli.js");
+  fs.writeFileSync(npm, "");
+  const attempts = [];
+  const result = runSetup({ args: ["--postinstall"], env: { ...setup.env, npm_execpath: npm }, platform: "win32", root, resolve: () => null,
+    run: (command, args) => { attempts.push(args); throw setupProcessFailure(command, args, { status: 1, stderr: "npm error code ENOTFOUND\n" }); } });
+  assert.equal(attempts.length, 1);
+  assert.equal(result.configured, false);
+  assert.deepEqual(result.components.map(({ name, status, code }) => ({ name, status, code })),
+    [{ name: "Codex CLI", status: "incomplete", code: "SETUP_COMPONENT_INCOMPLETE" }]);
+  assert.match(setupFailureSummary(result), /Codex CLI: /);
+});
+
+test("npm keeps the package when the Codex CLI download fails during a global install", (t) => {
+  const setup = fixture(t);
+  const npm = path.join(setup.home, "npm-cli.js");
+  fs.writeFileSync(npm, "process.exit(1);\n");
+  const env = { ...setup.env, SystemRoot: process.env.SystemRoot, PATH: "", npm_execpath: npm, CLAUDE_DESKTOP_CONFIG: setup.paths.desktop };
+  if (path.isAbsolute(resolveCodexBin(undefined, { env }))) return t.skip("Codex CLI is installed outside the temporary home");
+  const start = (...args) => spawnSync(process.execPath, [path.join(root, "scripts", "setup.mjs"), ...args], { env, encoding: "utf8", windowsHide: true });
+  const installed = start("--postinstall");
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(installed.stdout, /Bridge setup is incomplete[\s\S]*\[incomplete\] Codex CLI: /);
+  assert.equal(start().status, 1);
 });

@@ -33,7 +33,7 @@ const SETUP_FAILURES = Object.freeze({
   SETUP_COMPONENT_INCOMPLETE: "Configuration could not be completed or verified.",
 });
 
-const CONCURRENT_CHANGE = /\bchanged (?:during|while)\b/;
+const CONCURRENT_CHANGE = /\bchanged (?:during|while|concurrently)\b/;
 
 function retryConcurrentChange(action, delayMs = 500) {
   for (let attempt = 1; ; attempt += 1) {
@@ -282,7 +282,9 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   const planned = ["Claude Code / codex-bridge", "Claude Desktop / codex-bridge-desktop", ...(native ? ["Codex / codex-native-relay and executor"] : []), "Codex / claude-bridge", "Antigravity / all components", "Independent background relay"];
   if (options.dryRun) return { dryRun: true, configured: false, liveVerified: false, components: planned.map((name) => ({ name, status: "planned" })), files: [paths.code, paths.desktop, path.join(paths.codex, "config.toml"), paths.gemini] };
   if (env.SUDO_USER && env.SUDO_USER !== "root" && typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Run the global install without sudo in the account that runs the apps; setup will not write another account's configuration.");
-  const runtime = ensureSetupCodex({ env, paths, platform, download: !options.noDownload, run, resolve });
+  let runtime;
+  try { runtime = ensureSetupCodex({ env, paths, platform, download: !options.noDownload, run, resolve }); }
+  catch (error) { return { configured: false, liveVerified: false, components: [failedComponent("Codex CLI", error)], nextActions: [SETUP_INSPECTION] }; }
   fs.mkdirSync(paths.codex, { recursive: true, mode: 0o700 });
   writeCurrentInstall({ env: { ...env, CODEX_HOME: paths.codex }, root, claudeDataRoot: activeClaudeDataRoot(env, platform) });
   const base = setupEnvironment(env, paths, runtime.binary);

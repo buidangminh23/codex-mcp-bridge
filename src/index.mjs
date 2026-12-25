@@ -53,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.12.3";
+const VERSION = "2.12.4";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -303,6 +303,16 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
   };
 }
 
+function sendVerificationFailure({ threadId, deliveryId, err }) {
+  const failed = failure(err, { deliveryState: "unknown", readOnly: false, deliveryId, threadId });
+  const [message, ...rest] = failed.content;
+  return {
+    ...failed,
+    content: [{ ...message, text: [message.text, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, "deliveryStatus: unconfirmed", "The prompt may have been delivered. Do not resend. Continue observing with wait_codex_reply and this deliveryId."].join("\n") }, ...rest],
+    structuredContent: { ...failed.structuredContent, threadId, deliveryId, deliveryStatus: "unconfirmed", nextAction: "wait_codex_reply" },
+  };
+}
+
 async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
   const context = desktopOperation.getStore();
   if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
@@ -332,8 +342,19 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     dedupeName: name ?? "", requestId, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, deadline,
     onPrepared: (delivered) => replyReceipts.create(delivered, desktopOperation.getStore()),
   });
-  const deliveryId = created.deliveryId;
-  let delivered = deliveryId ? replyReceipts.read(deliveryId, desktopOperation.getStore()) : null;
+  let deliveryId = created.deliveryId;
+  let delivered = null;
+  let unreadableReceipt = null;
+  try {
+    if (deliveryId) delivered = replyReceipts.read(deliveryId, desktopOperation.getStore());
+  } catch (err) {
+    if (!created.reused) throw err;
+    unreadableReceipt = `The original reply receipt cannot be read here: ${err.code === "ENOENT" ? "it is no longer stored" : err.message}.`;
+    if (!created.threadId) {
+      return failure(new Error(`The original Desktop creation is still unconfirmed. ${unreadableReceipt} Do not resend or create again. Inspect the task list in Codex Desktop, or observe the creation from the Claude session that started it.`), { deliveryState: "unknown", readOnly: false, requestId });
+    }
+    deliveryId = undefined;
+  }
   if (delivered?.creationObservation) {
     let resolved;
     try {
@@ -350,6 +371,7 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     created.threadId = resolved.threadId;
   }
   const notes = [];
+  if (unreadableReceipt) notes.push(unreadableReceipt);
   if (workspace.note) notes.push(workspace.note);
   if (context.workspace?.created) notes.push("Created the project directory.");
   if (context.trustedProject) notes.push("Configured Codex trust for this project directory.");
@@ -408,14 +430,21 @@ async function createCodexThread({ cwd, model, name, prompt }) {
     await client.releaseThread(thread.id).catch(() => {});
     throw err;
   }
-  const threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
-  if (threadName) {
-    await client.call("thread/name/set", { threadId: thread.id, name: threadName });
-  }
   client.markAttached(thread.id, thread);
   security.registerThread(thread.id);
+  let threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
+  let nameNote = null;
+  if (threadName) {
+    try {
+      await client.call("thread/name/set", { threadId: thread.id, name: threadName });
+    } catch (err) {
+      nameNote = `could not name the thread: ${err.message}`;
+      threadName = null;
+    }
+  }
   return {
     threadId: thread.id,
+    nameNote,
     name: threadName ?? thread.name ?? "(unnamed)",
     cwd: thread.cwd ?? workspace.path,
     rollout: thread.path ?? "(not written yet)",
@@ -672,6 +701,7 @@ registerTool(
       if (requestId !== undefined) throw new Error("Creation requestId requires Desktop native delivery; legacy app-server mode cannot safely deduplicate this request. No task was created.");
       const created = await createCodexThread({ cwd, prompt, name, model });
       if (created.workspace.note) notes.push(created.workspace.note);
+      if (created.nameNote) notes.push(created.nameNote);
       if (shouldOpen && !shouldRelease) {
         try {
           notes.push(`opened in Codex app: ${await openThreadInCodexApp(created.threadId)}`);
@@ -854,6 +884,7 @@ registerTool(
         return textResult(`${notes.length ? `${notes.join("\n")}\n` : ""}${body}${held}`, failed);
       } catch (err) {
         if (acceptedDelivery?.deliveryStatus === "accepted") return textResult(`threadId: ${threadId}\ndeliveryId: ${deliveryId}\nTask was accepted, but its reply receipt could not be updated: ${err.message}. Inspect the existing task; do not resend.`, true);
+        if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
         return failure(err);
       }
     }, {
@@ -995,6 +1026,7 @@ registerTool(
           `  cwd: ${created.cwd}`,
           `  rollout: ${created.rollout}`,
           ...(created.workspace.note ? [`  note: ${created.workspace.note}`] : []),
+          ...(created.nameNote ? [`  note: ${created.nameNote}`] : []),
         ].join("\n"),
       );
     } catch (err) {

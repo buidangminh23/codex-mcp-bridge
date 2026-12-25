@@ -54,13 +54,22 @@ function withoutStatements(contents, removed, start, end) {
   return kept + contents.slice(cursor, end);
 }
 
+function tableEnd(contents, statements, start) {
+  const following = statements.filter((statement) => statement.start > start);
+  const next = following.findIndex(({ kind }) => kind !== "value");
+  const last = (next === -1 ? following : following.slice(0, next)).at(-1);
+  if (last) return last.end;
+  const newline = contents.indexOf("\n", start);
+  return newline === -1 ? contents.length : newline + 1;
+}
+
 function withoutNested(contents, keys) {
   const statements = scanTomlStatements(contents);
   const headers = statements.filter(({ kind }) => kind !== "value");
   const first = headers[0]?.start ?? contents.length;
   const removed = [
     ...statements.filter(({ kind, path: key, start }) => kind === "value" && start < first && key.length > 1 && keys.includes(key[0])),
-    ...headers.flatMap((header, index) => keys.includes(header.path[0]) ? [{ start: header.start, end: headers[index + 1]?.start ?? contents.length }] : []),
+    ...headers.filter(({ path: key }) => keys.includes(key[0])).map(({ start }) => ({ start, end: tableEnd(contents, statements, start) })),
   ];
   return removed.length ? withoutStatements(contents, removed, 0, contents.length) : contents;
 }
@@ -143,10 +152,11 @@ function overwriteInPlace(filePath, contents) {
   return true;
 }
 
-function writeIfChanged(filePath, contents, transform, { keepAccess = false } = {}) {
+function writeIfChanged(filePath, contents, transform, { keepAccess = false, backup = false } = {}) {
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (backup) writeAtomically(`${filePath}.backup-${randomUUID()}`, contents);
   if (!keepAccess || process.platform !== "win32" || !overwriteInPlace(filePath, next)) writeAtomically(filePath, next);
   return true;
 }
@@ -237,7 +247,7 @@ export function fullAccessEnabled(paths = codexAccessPaths()) {
 
 export function enableCodexFullAccess({ paths = codexAccessPaths(), allowElevation = true } = {}) {
   const config = fs.existsSync(paths.config) ? fs.readFileSync(paths.config, "utf8") : "";
-  writeIfChanged(paths.config, config, fullAccessConfigContents);
+  writeIfChanged(paths.config, config, fullAccessConfigContents, { backup: config !== "" });
   try {
     applyFullAccessPolicy(paths.policy);
   } catch (error) {

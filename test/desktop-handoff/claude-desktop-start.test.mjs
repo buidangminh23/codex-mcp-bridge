@@ -182,6 +182,26 @@ describe("Claude Desktop handshake", () => {
     assert.equal(state.opened.length, 1);
   });
 
+  it("starts a session when the only live one belongs to another signed-in account, and never when its owner is unknown", async t => {
+    const { root, cwd, start, state, connect, args, dependencies } = fixture(t);
+    fs.mkdirSync(cwd, { recursive: true });
+    connect({ nonce: randomUUID() });
+    const foreign = state.live[0];
+    const other = { status: "verified", fingerprint: "b".repeat(64), accountId: randomUUID(), root: path.join(root, "other-account") };
+    const readAccounts = () => ({ claude: { status: "verified", fingerprint: args.accounts.claude, accountId: randomUUID(), root: path.join(root, "current-account") }, claudeProfiles: [other] });
+    const context = session => session === foreign ? { status: "missing" } : dependencies.context(session);
+    assert.equal(await start({}, { context, readAccounts }), null);
+    assert.equal(state.opened.length, 0);
+    const taskId = `local_${randomUUID()}`;
+    const tasks = path.join(other.root, "claude-code-sessions", other.accountId, randomUUID());
+    fs.mkdirSync(tasks, { recursive: true });
+    fs.writeFileSync(path.join(tasks, `${taskId}.json`), JSON.stringify({ sessionId: taskId, cliSessionId: foreign.sessionId, cwd, title: "Other", isArchived: false }));
+    const result = await start({}, { context, readAccounts });
+    assert.ok(result, "the other account's session blocked the start");
+    assert.notEqual(result.session.sessionId, foreign.sessionId);
+    assert.equal(state.opened.length, 1);
+  });
+
   it("stops before preparing an out-of-scope directory or a disallowed destination", async t => {
     const { start, root, state, cwd } = fixture(t);
     await assert.rejects(start({ cwd: path.join(root, "other") }), { code: "PROJECT_SCOPE_MISMATCH" });

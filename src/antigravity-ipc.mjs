@@ -78,22 +78,23 @@ export function callAntigravityDesktop(request, { directory = antigravityBridgeD
       if (end < 0) return;
       try {
         const response = JSON.parse(buffer.subarray(0, end).toString("utf8"));
-        if (response.error) return done(Object.assign(new Error(response.error), { code: response.code, phase: response.phase, deliveryState: response.deliveryState, diagnostic: response.diagnostic }));
+        if (response.error) return done(Object.assign(new Error(response.error), { code: response.code, phase: response.phase, deliveryState: response.deliveryState, diagnostic: response.diagnostic, fromSidecar: true }));
         done(null, response.result);
       } catch (error) { done(Object.assign(new Error("Antigravity sidecar returned an invalid response"), { code: "ANTIGRAVITY_RESPONSE_INVALID", phase: "response", cause: error })); }
     });
   });
 }
 
-export async function serveAntigravityDesktop(handler, { directory = antigravityBridgeDirectory(), listenRetryMs = 2500, listenRetryStepMs = 75 } = {}) {
+export async function serveAntigravityDesktop(handler, { directory = antigravityBridgeDirectory(), listenRetryMs = 2500, listenRetryStepMs = 75, closeDrainMs = 1000 } = {}) {
   ensureBridgeDirectory(directory);
   const socketPath = antigravitySocket(directory);
   let ready = false;
   const connections = new Set();
+  const answering = new Set();
   const server = net.createServer((socket) => {
     if (!ready || connections.size >= 32) return socket.destroy();
     connections.add(socket);
-    socket.on("close", () => connections.delete(socket));
+    socket.on("close", () => { connections.delete(socket); answering.delete(socket); });
     socket.on("error", () => {});
     socket.setTimeout(35000, () => socket.destroy());
     let buffer = Buffer.alloc(0);
@@ -105,6 +106,7 @@ export async function serveAntigravityDesktop(handler, { directory = antigravity
       const end = buffer.indexOf(10);
       if (end < 0) return;
       received = true;
+      answering.add(socket);
       let request;
       try {
         try { request = JSON.parse(buffer.subarray(0, end).toString("utf8")); }
@@ -162,8 +164,9 @@ export async function serveAntigravityDesktop(handler, { directory = antigravity
   } catch (error) { server.close(); throw error; }
   return { server, close: () => new Promise((resolve) => {
     ready = false;
-    for (const socket of connections) socket.destroy();
+    for (const socket of connections) if (!answering.has(socket)) socket.destroy();
+    const drain = setTimeout(() => { for (const socket of connections) socket.destroy(); }, closeDrainMs);
     if (identity) removeRelayFile(socketPath, { expected: identity });
-    server.close(resolve);
+    server.close(() => { clearTimeout(drain); resolve(); });
   }) };
 }

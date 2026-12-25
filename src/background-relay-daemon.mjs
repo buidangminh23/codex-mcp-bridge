@@ -7,25 +7,30 @@ import { BackgroundRelay, backgroundAdapters, serveBackgroundRelay } from "./bac
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import path from "node:path";
 
-async function startDesktopRelay({ env, statusFile }) {
+async function startDesktopRelay({ env, statusFile, relayHosts }) {
   try {
-    const { desktopRelayEnvironments, startDesktopRelayHost } = await import("./desktop-relay-host.mjs");
+    const { desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost } = relayHosts ?? await import("./desktop-relay-host.mjs");
     const { codexAccountName } = await import("./native-relay.mjs");
-    const hosts = desktopRelayEnvironments(env).map((hostEnv, index) => {
-      const account = index ? codexAccountName(hostEnv) : null;
-      const file = account ? statusFile.replace(/\.json$/, `-${account}.json`) : statusFile;
-      return startDesktopRelayHost({ env: hostEnv,
-        log: message => process.stderr.write(`[desktop-relay-host${account ? ` ${account}` : ""}] ${message}\n`),
-        onState: status => { try { writeRelayJson(file, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } });
-    });
-    return { async stop() { await Promise.all(hosts.map(host => host.stop())); } };
+    const hosts = new Map();
+    const refresh = () => {
+      for (const [index, hostEnv] of desktopRelayEnvironments(env).entries()) {
+        const account = index ? codexAccountName(hostEnv) : null;
+        if (hosts.has(account) || !relayHostEnabled(hostEnv)) continue;
+        const file = account ? statusFile.replace(/\.json$/, `-${account}.json`) : statusFile;
+        hosts.set(account, startDesktopRelayHost({ env: hostEnv,
+          log: message => process.stderr.write(`[desktop-relay-host${account ? ` ${account}` : ""}] ${message}\n`),
+          onState: status => { try { writeRelayJson(file, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } }));
+      }
+    };
+    refresh();
+    return { refresh, async stop() { await Promise.all([...hosts.values()].map(host => host.stop())); } };
   } catch (error) {
     process.stderr.write(`[desktop-relay-host] unavailable: ${error.message}\n`);
     return null;
   }
 }
 
-export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code) } = {}) {
+export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code), relayHosts } = {}) {
   const config = readRelayConfiguration({ env });
   if (!config.enabled) throw relayFailure("WORKER_RELAY_DISABLED", "The independent background relay is disabled");
   const configuration = JSON.stringify(config);
@@ -40,7 +45,7 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
   }
   try { await relay.initialize(); }
   catch (error) { await transport.close(); throw error; }
-  const desktopRelay = await startDesktopRelay({ env, statusFile: path.join(config.paths.root, "desktop-relay-host.json") });
+  const desktopRelay = await startDesktopRelay({ env, statusFile: path.join(config.paths.root, "desktop-relay-host.json"), relayHosts });
   let stopping = false;
   let requestedExit = null;
   const stop = async code => {
@@ -58,6 +63,7 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
     try {
       if (requestedExit === null && (sourceRevision(root) !== revision || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
       if (!relay.accepting && requestedExit === null) requestedExit = 75;
+      if (requestedExit === null) desktopRelay?.refresh();
       if (requestedExit !== null && relay.active.size === 0) void stop(requestedExit);
     } catch (error) {
       const diagnostic = bridgeDiagnostic(error, { component: "background-relay", operation: "watch_update", readOnly: true });

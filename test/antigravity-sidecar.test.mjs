@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { listAntigravityConversations, runAgentApi } from "../src/antigravity-desktop.mjs";
+import { callAntigravityDesktop } from "../src/antigravity-ipc.mjs";
 import { createAntigravityParentGuard, startAntigravitySidecar } from "../src/antigravity-sidecar.mjs";
 
 test("parent guard binds process creation identity and rejects orphan startup", async () => {
@@ -408,4 +409,85 @@ test("parent guard treats empty ancestry as transient while parent PID is alive 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(dead.state.closed, 1);
   assert.equal(dead.state.lost, 1);
+});
+
+for (const outcome of ["lost", "exhausted"]) {
+  test(`a request that finds the parent ${outcome} is answered as not sent before the socket closes`, { timeout: 20000 }, async (t) => {
+    const { state, options } = fixture(t);
+    delete options.serve;
+    let mode = "alive";
+    let stopped;
+    const closed = new Promise((resolve) => { stopped = resolve; });
+    options.parentCheckIntervalMs = 60000;
+    options.onParentLost = () => stopped("lost");
+    options.onInspectionFailure = () => stopped("exhausted");
+    options.createParentGuard = () => createAntigravityParentGuard({ parentPid: 100, maxInspectionFailures: 1, inspect: async () => {
+      if (mode === "exhausted") throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+      return mode === "lost" ? [] : [{ pid: 100, processStart: "start-1" }];
+    } });
+    const sidecar = await startAntigravitySidecar(options);
+    t.after(() => sidecar.close());
+    mode = outcome;
+    await assert.rejects(
+      callAntigravityDesktop({ operation: "send", requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), cwd: options.directory, sender: { provider: "codex", id: crypto.randomUUID() }, prompt: "Must not dispatch" }, { directory: options.directory, timeoutMs: 5000 }),
+      (error) => {
+        assert.equal(error.code, outcome === "lost" ? "ANTIGRAVITY_PARENT_LOST" : "ANTIGRAVITY_PARENT_INSPECTION_EXHAUSTED");
+        assert.equal(error.deliveryState, "not_sent");
+        assert.equal(error.diagnostic.retrySafe, true);
+        return true;
+      },
+    );
+    assert.equal(await closed, outcome);
+    assert.equal(state.closed, 0);
+  });
+}
+
+test("a transient parent refusal makes no claim about an earlier delivery", async () => {
+  let calls = 0;
+  const guard = await createAntigravityParentGuard({ parentPid: 100, inspect: async () => {
+    if (++calls > 1) throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+    return [{ pid: 100, processStart: "start-1" }];
+  } });
+  await assert.rejects(guard(), (error) => {
+    assert.equal(error.code, "ANTIGRAVITY_PARENT_UNVERIFIED");
+    assert.doesNotMatch(error.message, /no message was sent/i);
+    return true;
+  });
+});
+
+test("the idle parent watch outlives a transient failure and still notices parent death", { timeout: 5000 }, async (t) => {
+  const { state, options } = fixture(t);
+  const outcomes = ["alive", "alive", "transient", "alive"];
+  let lost;
+  const parentLost = new Promise((resolve) => { lost = resolve; });
+  options.parentCheckIntervalMs = 5;
+  options.onParentLost = lost;
+  options.onInspectionFailure = () => assert.fail("One transient failure must not exhaust the guard");
+  options.createParentGuard = () => createAntigravityParentGuard({ parentPid: 100, maxInspectionFailures: 3, inspect: async () => {
+    const outcome = outcomes.shift();
+    if (outcome === "transient") throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+    return outcome === "alive" ? [{ pid: 100, processStart: "start-1" }] : [];
+  } });
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+  await parentLost;
+  assert.deepEqual(outcomes, []);
+  assert.equal(state.closed, 1);
+});
+
+test("a transient failure of the startup parent check does not stop the sidecar", async (t) => {
+  const { state, options } = fixture(t);
+  let calls = 0;
+  options.parentCheckIntervalMs = 60000;
+  options.createParentGuard = () => createAntigravityParentGuard({ parentPid: 100, maxInspectionFailures: 3, inspect: async () => {
+    if (++calls === 2) throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+    return [{ pid: 100, processStart: "start-1" }];
+  } });
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+  assert.equal(calls, 2);
+  assert.equal(state.closed, 0);
+  assert.equal((await state.handler({ operation: "status" })).available, true);
 });

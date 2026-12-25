@@ -96,7 +96,7 @@ export async function createAntigravityParentGuard({ parentPid = process.ppid, i
     if (outcome === "alive") return;
     if (outcome === "lost") throw parentFailure("Antigravity sidecar parent exited or changed; relaunch it from the native app", "ANTIGRAVITY_PARENT_LOST", "lost");
     if (outcome === "exhausted") throw parentFailure("Antigravity sidecar parent could not be verified after repeated inspection failures", "ANTIGRAVITY_PARENT_INSPECTION_EXHAUSTED", "exhausted");
-    throw parentFailure("Antigravity sidecar parent inspection failed temporarily; no message was sent", "ANTIGRAVITY_PARENT_UNVERIFIED", "failed");
+    throw parentFailure("Antigravity sidecar parent inspection failed temporarily; this request was not processed", "ANTIGRAVITY_PARENT_UNVERIFIED", "failed");
   };
 }
 

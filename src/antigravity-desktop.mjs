@@ -325,10 +325,10 @@ function conversationWorkspace(uris, allowMultiple) {
   return workspacePaths.length === 1 ? { cwd } : { cwd, workspacePaths };
 }
 
-export async function listAntigravityConversations({ home = os.homedir(), surface = "all", limit = 100, conversationId } = {}) {
+export async function listAntigravityConversations({ home = os.homedir(), surface = "all", limit, conversationId } = {}) {
   if (surface !== "all" && !Object.hasOwn(SURFACES, surface)) throw failure("ANTIGRAVITY_SURFACE_INVALID", "Surface must be desktop, cli, or all");
   if (conversationId !== undefined && !UUID.test(conversationId)) throw failure("ANTIGRAVITY_ID_INVALID", "An exact conversation UUID is required");
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error("Conversation limit must be between 1 and 1000");
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)) throw new Error("Conversation limit must be between 1 and 1000");
   const { DatabaseSync } = await import("node:sqlite");
   const rows = [];
   const projects = new Map();
@@ -339,9 +339,11 @@ export async function listAntigravityConversations({ home = os.homedir(), surfac
     const db = new DatabaseSync(filename, { readOnly: true });
     try {
       const filter = conversationId ? " AND conversation_id = ?" : "";
-      const query = db.prepare("SELECT conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, app_data_dir, source FROM conversation_summaries WHERE app_data_dir = ?" + filter + " ORDER BY last_modified_time DESC LIMIT ?");
-      const records = conversationId ? query.all(directory, conversationId, limit) : query.all(directory, limit);
+      const query = db.prepare("SELECT conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, app_data_dir, source FROM conversation_summaries WHERE app_data_dir = ?" + filter + " ORDER BY last_modified_time DESC");
+      const records = conversationId ? query.all(directory, conversationId) : query.all(directory);
+      const listedBefore = rows.length;
       for (const row of records) {
+        if (rows.length - listedBefore >= limit) break;
         if (!UUID.test(row.conversation_id) || row.killed) continue;
         if (kind === "desktop" && ["CORTEX_TRAJECTORY_SOURCE_CLI", "CORTEX_TRAJECTORY_SOURCE_VSCODE", "CORTEX_TRAJECTORY_SOURCE_VISUAL_STUDIO", "CORTEX_TRAJECTORY_SOURCE_SDK", "CORTEX_TRAJECTORY_SOURCE_PYTHON_SDK"].includes(row.source)) continue;
         let workspace;
@@ -423,6 +425,10 @@ async function executeAgentApi({ command, conversationId, prompt, expectedCwd, h
     try {
       output = await run(executable || "agentapi", executable ? ["agentapi", ...args] : args, { env, encoding: "utf8", timeout: 30000, maxBuffer: 1048576, windowsHide: true, shell: false });
     } catch (error) {
+      if (typeof error.syscall === "string" && error.syscall.startsWith("spawn")) {
+        const advice = ["ENAMETOOLONG", "E2BIG"].includes(error.code) ? "; shorten the prompt, because the escaped command line exceeds the operating system limit" : "";
+        throw failure("ANTIGRAVITY_NATIVE_FAILED", `Native Antigravity process could not start (${nativeDiagnostic(error, env, args)}); no message was sent${advice}`);
+      }
       const nativeError = failure(error.killed || error.code === "ETIMEDOUT" ? "ANTIGRAVITY_OUTCOME_UNKNOWN" : "ANTIGRAVITY_NATIVE_FAILED", `Native Antigravity request failed (${nativeDiagnostic(error, env, args)}); inspect the original conversation before resending`);
       nativeError.deliveryState = args[0] === "send-message" ? "unknown" : "not_sent";
       throw nativeError;

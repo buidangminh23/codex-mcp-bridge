@@ -16,16 +16,17 @@ Every archived source day is listed below, newest first. Active installations co
 
 | Date (UTC) | Views | Unique visitors | Clones | Unique cloners | npm downloads | Active installations |
 |---|---:|---:|---:|---:|---:|---:|
-| 2026-12-23 | Unavailable | Unavailable | Unavailable | Unavailable | 2,835 | Unavailable |
-| 2026-12-22 | Unavailable | Unavailable | Unavailable | Unavailable | 1,179 | Unavailable |
-| 2026-12-21 | Unavailable | Unavailable | Unavailable | Unavailable | 501 | Unavailable |
-| 2026-12-20 | Unavailable | Unavailable | Unavailable | Unavailable | 1,138 | Unavailable |
-| 2026-12-19 | Unavailable | Unavailable | Unavailable | Unavailable | 620 | Unavailable |
-| 2026-12-18 | Unavailable | Unavailable | Unavailable | Unavailable | 632 | Unavailable |
-| 2026-12-17 | Unavailable | Unavailable | Unavailable | Unavailable | 169 | Unavailable |
-| 2026-12-16 | Unavailable | Unavailable | Unavailable | Unavailable | 125 | Unavailable |
-| 2026-12-15 | Unavailable | Unavailable | Unavailable | Unavailable | 1,024 | Unavailable |
-| 2026-12-14 | Unavailable | Unavailable | Unavailable | Unavailable | 98 | Unavailable |
+| 2026-12-24 | 24 | 17 | 358 | 101 | Unavailable | Unavailable |
+| 2026-12-23 | 52 | 23 | 720 | 130 | 2,835 | Unavailable |
+| 2026-12-22 | 42 | 17 | 538 | 100 | 1,179 | Unavailable |
+| 2026-12-21 | 64 | 15 | 120 | 63 | 501 | Unavailable |
+| 2026-12-20 | 22 | 5 | 263 | 80 | 1,138 | Unavailable |
+| 2026-12-19 | 27 | 10 | 323 | 45 | 620 | Unavailable |
+| 2026-12-18 | 5 | 5 | 32 | 22 | 632 | Unavailable |
+| 2026-12-17 | 12 | 9 | 66 | 34 | 169 | Unavailable |
+| 2026-12-16 | 28 | 16 | 66 | 38 | 125 | Unavailable |
+| 2026-12-15 | 17 | 8 | 185 | 47 | 1,024 | Unavailable |
+| 2026-12-14 | 27 | 10 | 25 | 18 | 98 | Unavailable |
 | 2026-12-13 | 15 | 10 | 96 | 44 | 294 | Unavailable |
 | 2026-12-12 | 35 | 18 | 657 | 29 | 446 | Unavailable |
 | 2026-12-11 | 25 | 12 | 149 | 53 | 267 | Unavailable |

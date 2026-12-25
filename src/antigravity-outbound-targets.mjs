@@ -215,7 +215,7 @@ export function createAntigravityOutboundTargets(options = {}) {
   let paused = false;
   let closed = false;
 
-  function operation(sender, beforeSend, required = false, target) {
+  function operation(sender, beforeSend, required = false, target, providers = target === "codex" ? ["codex"] : ["claude", "codex"]) {
     if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
     if (required && typeof beforeSend !== "function") throw blocked("A live Antigravity sender revalidation callback is required");
     const identity = senderIdentity(sender);
@@ -224,7 +224,7 @@ export function createAntigravityOutboundTargets(options = {}) {
     const rawAccounts = readAccounts();
     const fallbackClaude = target === "codex" || rawAccounts?.claude?.status === "verified" ? null : claudeAccounts(rawAccounts)[0] ?? null;
     const accounts = fallbackClaude ? { ...rawAccounts, claude: fallbackClaude } : rawAccounts;
-    const accountContext = requireBridgeAccounts(accounts, { providers: target === "codex" ? ["codex"] : ["claude", "codex"] });
+    const accountContext = requireBridgeAccounts(accounts, { providers });
     const checkFor = (selected) => async () => {
       if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
       assertAccounts(selected);
@@ -415,7 +415,7 @@ export function createAntigravityOutboundTargets(options = {}) {
         return listCodex(ctx);
       });
       const claudeTask = Promise.resolve().then(async () => {
-        const ctx = operation(sender, beforeSend, false, "claude");
+        const ctx = operation(sender, beforeSend, false, "claude", ["claude"]);
         await ctx.check();
         return listClaude(ctx);
       });
@@ -436,7 +436,7 @@ export function createAntigravityOutboundTargets(options = {}) {
         });
       }
     } else {
-      const context = operation(sender, beforeSend, false, target);
+      const context = operation(sender, beforeSend, false, target, [target]);
       await context.check();
       if (target === "codex") {
         records = await listCodex(context);
@@ -872,6 +872,11 @@ export function createAntigravityOutboundTargets(options = {}) {
       list({ target: "codex", sender, beforeSend }),
       list({ target: "claude", sender, beforeSend }),
     ]);
+    let sendBlocked;
+    if (claudeRes.status === "fulfilled") {
+      try { operation(sender, beforeSend, false, "claude"); }
+      catch (error) { sendBlocked = sourceFailure("claude", error, "agent_bridge_status"); }
+    }
     const codex = codexRes.status === "fulfilled"
       ? (() => {
           const codexRows = Array.isArray(codexRes.value) ? codexRes.value : codexRes.value.items;
@@ -900,6 +905,7 @@ export function createAntigravityOutboundTargets(options = {}) {
             compatible: claudeRows.filter((row) => row.compatible === true).length,
             dormant: claudeRows.filter((row) => row.state === "dormant").length,
             ...(claudeRes.value?.partial ? { partial: true, unavailable: claudeRes.value.unavailable } : {}),
+            ...(sendBlocked ? { sendBlocked: { code: sendBlocked.code, reason: sendBlocked.reason } } : {}),
           };
         })()
       : (() => {

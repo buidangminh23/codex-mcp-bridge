@@ -323,6 +323,62 @@ it("releases a cancelled tool request even when the MCP worker sends no final re
   assert.equal(ledger(), "started\ncancelled\n");
 });
 
+it("drains every accepted call when the client closes its output before the replies", { timeout: 60000 }, async t => {
+  const fixture = installation(t, "claude-bridge.mjs");
+  fs.writeFileSync(path.join(fixture.root, "src", fixture.entry), `
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { createReloadControl, exitWhenClientCloses } from './reload-control.mjs';
+const record = text => fs.appendFileSync(process.env.TEST_LEDGER, text + '\\n');
+const control = createReloadControl({entry: 'claude-bridge.mjs'});
+control.listen();
+exitWhenClientCloses({busy: () => control.working ? 'calls are still active' : null, exit: code => { record('exit ' + code); process.exit(code); }});
+readline.createInterface({input: process.stdin}).on('line', async line => {
+  const msg = JSON.parse(line);
+  if (!msg.method || !Object.hasOwn(msg, 'id')) return;
+  let result = {};
+  if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'A'}};
+  else if (msg.method === 'tools/call') result = await control.run(async () => {
+    const {delay} = msg.params.arguments;
+    record('started ' + delay);
+    await new Promise(resolve => setTimeout(resolve, delay));
+    record('done ' + delay);
+    return {content:[]};
+  });
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result}) + '\\n');
+});
+`);
+  const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), CODEX_BRIDGE_EARLY_HANDSHAKE: "0", TEST_LEDGER: fixture.ledger,
+    HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: path.join(fixture.root, "Roaming"), LOCALAPPDATA: path.join(fixture.root, "Local"),
+    CLAUDE_CONFIG_DIR: path.join(fixture.root, ".claude"), CODEX_HOME: path.join(fixture.root, ".codex") };
+  const child = spawn(process.execPath, [fixture.launcher], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const closed = new Promise(resolve => child.once("exit", resolve));
+  t.after(async () => { child.kill(); await closed; fixture.cleanup(); });
+  child.stdin.on("error", () => {});
+  let stderr = "";
+  child.stderr.on("data", data => { stderr += data; });
+  let stdout = "";
+  child.stdout.on("data", data => { stdout += data; });
+  const until = async (ready, detail) => {
+    const deadline = Date.now() + 20000;
+    while (!ready()) {
+      if (Date.now() > deadline) assert.fail(`${detail}\n${stderr}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const ledger = () => fs.existsSync(fixture.ledger) ? fs.readFileSync(fixture.ledger, "utf8").trim().split("\n") : [];
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+  await until(() => stdout.includes("serverInfo"), "the worker did not initialize");
+  for (const [id, delay] of [[2, 1000], [3, 2500]]) send({ id, method: "tools/call", params: { name: "wait", arguments: { delay } } });
+  await until(() => ledger().length === 2, "the calls did not start");
+  child.stdout.destroy();
+  child.stderr.destroy();
+  child.stdin.end();
+  assert.equal(await closed, 0);
+  assert.deepEqual(ledger(), ["started 1000", "started 2500", "done 1000", "done 2500", "exit 0"]);
+});
+
 it("retains pending deliveries and waits until their original result is confirmed", async t => {
   const fixture = installation(t);
   const api = await connect(t, fixture);

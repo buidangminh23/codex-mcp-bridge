@@ -7,6 +7,7 @@ import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { assertClaudeSessionCwd, assertClaudeSessionProcess, listClaudeSessions, readTranscript } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
+import { matchClaudeAccount, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, preflightFailure } from "./recipient-preflight.mjs";
 import { handshakeText, openClaudeDesktop } from "./claude-desktop-open.mjs";
@@ -72,7 +73,7 @@ export async function prepareClaudeDesktopStart({
 }, {
   receipts = claudeStartReceipts(), platform = process.platform, open = openClaudeDesktop, trust = trustDesktopWorkspace,
   sessions = () => listClaudeSessions({ includeActivity: true }), tasks = () => readClaudeDesktopTasks({ account }),
-  context = session => readClaudeDesktopContext(session, { account }), transcript = readTranscript,
+  context = session => readClaudeDesktopContext(session, { account }), transcript = readTranscript, readAccounts = readBridgeAccounts,
   checkProcess = assertClaudeSessionProcess, inbound = readClaudeInboundPolicy, now = Date.now,
   pause = sleep, timeoutMs = platform === "darwin" ? 120000 : 35000,
 } = {}) {
@@ -85,7 +86,12 @@ export async function prepareClaudeDesktopStart({
   const key = digest([sender.threadId, id ?? [sender.turnId, normalized, message]]);
   const binding = digest([sender.threadId, accounts.claude, accounts.codex, normalized, message]);
   const prior = await receipts.read(key);
-  if (!prior && target === "auto" && projectSessions(sessions(), cwd).length) return null;
+  const blocksAutoStart = session => {
+    if (context(session).status === "matched") return true;
+    const owner = matchClaudeAccount(readAccounts(), session)?.account.fingerprint;
+    return !owner || owner === accounts.claude;
+  };
+  if (!prior && target === "auto" && projectSessions(sessions(), cwd).some(blocksAutoStart)) return null;
   if (!["win32", "darwin"].includes(platform) || (rootPolicy.enabled && rootPolicy.mode !== "project-policy")) {
     throw preflightFailure("CLAUDE_DESKTOP_START_UNAVAILABLE", "This platform or pinned configuration does not support Desktop session creation.");
   }
@@ -118,7 +124,7 @@ export async function prepareClaudeDesktopStart({
       if (latest?.nonce !== prior?.nonce || latest?.state !== prior?.state) throw new Error("Another request already started this Claude Desktop session. Inspect the same requestId.");
       await verify();
       const live = projectSessions(sessions(), plan.cwd);
-      if (target === "auto" && live.length) return false;
+      if (target === "auto" && live.some(blocksAutoStart)) return false;
       for (const session of live) previous.add(session.sessionId);
       let saved;
       try { saved = tasks(); }

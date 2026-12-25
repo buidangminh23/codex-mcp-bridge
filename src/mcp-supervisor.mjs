@@ -204,7 +204,9 @@ export async function runSupervisor(entry, options = {}) {
     return;
   }
   const log = (message) => process.stderr.write(`[bridge-supervisor] ${message}\n`);
-  const output = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  process.stderr.on("error", () => {});
+  let outputClosed = false;
+  const output = (message) => { if (!outputClosed) process.stdout.write(`${JSON.stringify(message)}\n`); };
   const snapshot = (source, settings) => Object.assign(createReleaseSnapshot(source, settings), { sourceRoot: source });
   const workerEnv = (release) => {
     const claudeDataRoot = followed()?.claudeDataRoot;
@@ -588,6 +590,11 @@ export async function runSupervisor(entry, options = {}) {
     dispatch(message);
   }, (error) => { log(error.message); void shutdown(); });
   process.stdin.on("end", () => { void shutdown(); });
+  process.stdout.on("error", (error) => {
+    if (!outputClosed) log(`MCP client output closed: ${error.message}`);
+    outputClosed = true;
+    void shutdown();
+  });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void shutdown(); });
   const preparationStarted = performance.now();
   log(`preparing ${entry} runtime`);

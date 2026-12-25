@@ -46,6 +46,11 @@ const readDeliverySchema = { requestId: z.string().uuid(), waitSec: waitSecSchem
 const TERMINAL_OUTBOUND = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 const CLAUDE_TERMINAL_FAILURES = new Set(["refused", "denied", "expired", "dropped", "send_failed", "interrupted"]);
 
+function receiptFailure(error) {
+  const reason = error?.diagnostic?.reason ?? error?.preflight?.reason ?? error?.message ?? String(error);
+  return Object.assign(new Error(reason, { cause: error }), { code: error?.diagnostic?.code ?? error?.code, phase: "receipt", deliveryState: "unknown" });
+}
+
 export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), env = process.env, channel = process } = {}) {
   const reload = createReloadControl({
     entry: "antigravity-outbound-bridge.mjs", env, channel,
@@ -134,6 +139,9 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
 
   async function resolveAutoDestination(target, cwd, identity, extra) {
     const rows = await targets.list({ target, sender: identity, beforeSend: recheck(identity, extra) });
+    if (rows?.partial === true) {
+      throw preflightFailure("ANTIGRAVITY_RECIPIENT_UNVERIFIED", `The ${target} task list is incomplete, so a single destination cannot be proven: ${rows.unavailable.map((item) => `${item.source} (${item.code}): ${item.reason}`).join("; ")}. Pass an exact conversationId.`);
+    }
     const listRows = Array.isArray(rows) ? rows : Array.isArray(rows?.items) ? rows.items : [];
     const scoped = listRows.filter((row) => {
       if (row?.target && row.target !== target) return false;
@@ -195,13 +203,17 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         return { ...record, nativeReceipt: null, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
       }
     }
-    if (record.surface === "codex" && record.result?.codexTracked === true && ["accepted", "unknown"].includes(record.status)) {
+    if (record.surface === "codex" && (record.status === "unknown" || record.status === "accepted" && record.result?.codexTracked === true)) {
       let observed;
       try {
         observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: record.cwd, sender: identity, beforeSend: recheck(identity, extra) });
       } catch (error) {
-        if (error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
+        if (record.status !== "unknown" && error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
         const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, conversationId: record.conversationId });
+        if (record.status === "unknown") {
+          await recheck(identity, extra)();
+          return { ...record, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason } };
+        }
         return { ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
       }
       if (observed?.status === "reply_received") {
@@ -239,13 +251,18 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     if (!record) return true;
     if (TERMINAL_OUTBOUND.has(record.status)) return true;
     if (record.nativeReceipt === null) return true;
-    if (record.status === "unknown" && !record.result?.codexTracked && !record.result?.msgId) return true;
+    if (record.status === "unknown" && record.replyObservation?.status !== "pending" && !record.result?.msgId) return true;
     if (record.surface === "codex" && record.status === "accepted" && record.result?.codexTracked !== true) return true;
     if (record.replyObservation?.status === "unavailable") return true;
     return false;
   }
 
-  async function waitForOutbound(initial, requestId, identity, waitSec, extra) {
+  async function waitForOutbound(...args) {
+    try { return await observeOutbound(...args); }
+    catch (error) { throw receiptFailure(error); }
+  }
+
+  async function observeOutbound(initial, requestId, identity, waitSec, extra) {
     let current = initial;
     const timeout = (waitSec ?? 0) * 1000;
     if (!timeout) return current;

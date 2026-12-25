@@ -73,6 +73,24 @@ describe("planning", () => {
     assert.deepEqual([...new Set(rows.map(({ account }) => account))], ["codex-acc2"]);
   });
 
+  it("moves backend to Claude, not Antigravity, while Claude has any quota", () => {
+    const out = worker("codex", "codex", quota(0));
+    const several = planWork({ tasks: [task("ui", "frontend"), ...Array.from({ length: 6 }, (_, index) => task(`t${index}`))], workers: [all[0], out, all[2]] });
+    assert.deepEqual([...new Set(agents(several))], ["claude"]);
+    const [low] = planWork({ tasks: [task("a")], workers: [worker("claude", "claude", quota(1)), out, all[2]] });
+    assert.equal(low.agent, "claude");
+    const accounts = planWork({ tasks: [task("a")], workers: [worker("claude", "claude", quota(0)), worker("claude-2", "claude", quota(5)), out, all[2]] });
+    assert.equal(accounts[0].account, "claude-2");
+    const [last] = planWork({ tasks: [task("a")], workers: [worker("claude", "claude", quota(0)), out, all[2]] });
+    assert.equal(last.agent, "antigravity");
+  });
+
+  it("keeps a backend review on Claude and says why the author reviews it", () => {
+    const [, review] = planWork({ tasks: [task("a"), task("check", "backend", { reviewOf: "a" })], workers: [all[0], worker("codex", "codex", quota(0)), all[2]] });
+    assert.equal(review.agent, "claude");
+    assert.match(review.reason, /backend work stays on claude, so the author reviews its own work/);
+  });
+
   it("waits when every account is exhausted", () => {
     const [row] = planWork({ tasks: [task("a")], workers: [worker("codex", "codex", quota(0, "2030-01-02T00:00:00.000Z")), worker("claude", "claude", quota(0, "2030-01-01T00:00:00.000Z"))] });
     assert.deepEqual([row.action, row.agent, row.resetsAt], ["wait", null, "2030-01-01T00:00:00.000Z"]);

@@ -2,6 +2,23 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.12.4] - 2026-12-25
+
+### Fixed
+
+- **An Antigravity send is no longer reported as not sent after it was accepted:** with `waitSec`, a failed sender check or receipt read after dispatch now reports `deliveryState: "unknown"` and `retrySafe: false` on `send_to_antigravity_conversation`, `start_antigravity_cli_session`, `send_to_agent_task` and `create_agent_task`, and a brief sidecar parent-check failure keeps polling and returns the last known receipt. A retry without `conversationId` whose receipt lookup loses the sidecar also reports `unknown` instead of `not_sent`.
+- **Errors returned by a running Antigravity sidecar keep their real cause:** a failure such as a locked conversation database shows its own code and message instead of `ANTIGRAVITY_SIDECAR_UNAVAILABLE`, and the request that makes the sidecar shut down receives its `not_sent` refusal before the connection closes.
+- **Codex replies are found after an uncertain send from Antigravity:** `read_agent_delivery` and `waitSec` now use the observation saved before dispatch when the outcome is unknown or the bridge stopped before saving it.
+- **Antigravity no longer picks a destination from an incomplete task list:** `send_to_agent_task` without `conversationId` stops with `ANTIGRAVITY_RECIPIENT_UNVERIFIED` and names each source it could not check. With Codex signed out, `list_agent_tasks` returns the Claude tasks as a partial result and `agent_bridge_status` reports `claude.sendBlocked`.
+- **Antigravity CLI sessions release their slots and report refused prompts honestly:** exited sessions no longer count toward the limit of four or block hot reload, a close that timed out can be retried, and a follow-up refused by a busy or closed session is recorded as not sent.
+- **Antigravity Desktop listing and long prompts:** conversations are no longer hidden by more than 100 newer ones in other projects, and a prompt whose native process cannot start on Windows is reported as not sent with advice to shorten it.
+- **Reusing an existing Codex Desktop task no longer fails when its reply receipt belongs to another Claude session or was pruned:** `delegate_to_codex` and `start_codex_thread` return the verified `threadId`, `send_to_codex_thread` keeps the `deliveryId` when a send fails after the prompt was written, and a failed rename in legacy app-server mode keeps the new thread.
+- **An MCP client that disconnects while calls are running no longer crashes the supervisor:** a late reply to the closed pipe used to end it with an unhandled `EPIPE`, which on Windows also stopped the other accepted calls.
+- **Background and native relay:** on Windows a Codex account added while the background relay is running is hosted without a restart, and the native relay no longer hangs up on a caller whose request takes longer than 30 seconds.
+- **`send_to_claude_session` with target `auto` starts a session when only another signed-in Claude account has one open in the project.**
+- **`plan_work` moves backend work to Claude whenever every Codex account is out of quota,** and to Antigravity only when Claude has no quota left either.
+- **Setup and install:** setup retries when a running Claude Code session rewrites `~/.claude.json`, a failed Codex CLI download no longer fails `npm install -g`, enabling full access keeps comments in `config.toml` and saves a backup first, and hardened mode accepts allowed roots that differ only by case on case-sensitive systems.
+
 ## [2.12.3] - 2026-12-25
 
 ### Fixed

@@ -179,6 +179,49 @@ it("prepares a dormant companion and transfers idle listeners through reload con
   assert.equal(JSON.parse(response).ok, true);
 });
 
+it("keeps the caller connected while its dispatch outlasts the idle limit and still drops silent clients", async (t) => {
+  const setIdleTimeout = net.Socket.prototype.setTimeout;
+  t.mock.method(net.Socket.prototype, "setTimeout", function (ms, callback) { return setIdleTimeout.call(this, ms / 300, callback); });
+  const server = new RelaySocketServer({
+    ...relayOptions(fixture(t)),
+    dispatch: async () => { await new Promise((resolve) => globalThis.setTimeout(resolve, 500)); return { success: true }; },
+  });
+  t.after(() => server.stop());
+  await server.start();
+  const connect = async () => {
+    const client = net.connect(server.socketPath);
+    client.on("error", () => {});
+    let data = "";
+    client.on("data", (chunk) => { data += chunk; });
+    const closed = once(client, "close").then(() => data);
+    await once(client, "connect");
+    return { client, closed };
+  };
+  const caller = await connect();
+  caller.client.write(`${JSON.stringify({ targetThreadId: "destination", message: "once" })}\n`);
+  const reply = await caller.closed;
+  assert.notEqual(reply, "", "the relay closed the caller before its dispatch answered");
+  assert.equal(JSON.parse(reply).ok, true);
+  const silent = await connect();
+  assert.equal(await silent.closed, "");
+  await waitUntil(() => server.connections.size === 0);
+});
+
+it("rearms the idle limit once the dispatch has answered", async (t) => {
+  const limits = [];
+  const setIdleTimeout = net.Socket.prototype.setTimeout;
+  t.mock.method(net.Socket.prototype, "setTimeout", function (ms, callback) { limits.push(ms); return setIdleTimeout.call(this, ms, callback); });
+  const server = new RelaySocketServer(relayOptions(fixture(t)));
+  t.after(() => server.stop());
+  await server.start();
+  const client = net.connect(server.socketPath);
+  client.resume();
+  await once(client, "connect");
+  client.write(`${JSON.stringify({ targetThreadId: "destination", message: "once" })}\n`);
+  await once(client, "close");
+  assert.deepEqual(limits, [30000, 0, 30000]);
+});
+
 it("blocks reload while an accepted client has not sent its frame", async (t) => {
   const server = new RelaySocketServer(relayOptions(fixture(t)));
   const lifecycle = createNativeRelayLifecycle({ nativeTools: nativeStub(), relays: [server] });

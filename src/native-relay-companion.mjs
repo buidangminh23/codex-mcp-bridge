@@ -43,7 +43,7 @@ import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } fro
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.12.3";
+const VERSION = "2.12.4";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function errorResponse(code, message, sent, details) {
@@ -669,6 +669,7 @@ export class RelaySocketServer {
       const index = buffer.indexOf(10);
       if (index < 0) return;
       handled = true;
+      socket.setTimeout(0);
       const handler = this.#handleLine(socket, buffer.subarray(0, index).toString("utf8"));
       this.handlers.add(handler);
       void handler.catch((error) => {
@@ -717,6 +718,7 @@ export class RelaySocketServer {
       const error = responseTooLargeError("companion-to-bridge", bytes);
       line = `${JSON.stringify({ ...errorResponse(error.code, error.message, undefined, error), v: response.v })}\n`;
     }
+    socket.setTimeout(30000);
     socket.end(line);
   }
 

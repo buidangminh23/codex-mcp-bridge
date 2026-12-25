@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -24,7 +24,7 @@ function payload(response) {
   return JSON.parse(response.content[0].text);
 }
 
-async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse } = {}) {
+async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript } = {}) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "antigravity-mcp-")));
   const cwd = path.join(home, "project");
   const otherCwd = path.join(home, "other-project");
@@ -63,7 +63,9 @@ async function fixture(t, { caller, verified = false, sidecarAvailable = true, s
       if (newline < 0) return;
       const request = JSON.parse(buffer.slice(0, newline));
       sidecarRequests.push(request);
-      socket.end(`${JSON.stringify(sidecarResponse ? sidecarResponse(request) : { result: { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged" } })}\n`);
+      const response = sidecarResponse ? sidecarResponse(request) : { result: { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged" } };
+      if (response === null) return socket.end();
+      socket.end(`${JSON.stringify(response)}\n`);
     });
   });
   if (sidecarAvailable) await new Promise((resolve, reject) => { sidecar.once("error", reject); sidecar.listen(antigravitySocket(bridgeDirectory), resolve); });
@@ -73,7 +75,21 @@ async function fixture(t, { caller, verified = false, sidecarAvailable = true, s
     CODEX_HOME: path.join(home, ".codex"), ANTIGRAVITY_CLI_BIN: path.join(home, process.platform === "win32" ? "never-launch.exe" : "never-launch"),
   });
   if (caller) env.ANTIGRAVITY_BRIDGE_CALLER = caller;
-  const transport = new StdioClientTransport({ command: process.execPath, args: [entry], cwd, env, stderr: "pipe" });
+  const nodeArgs = [];
+  if (cliScript) {
+    const script = path.join(home, "fake-cli.mjs");
+    const preload = path.join(home, "fake-cli-preload.mjs");
+    fs.writeFileSync(script, cliScript);
+    fs.writeFileSync(preload, `import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+const spawn = childProcess.spawn;
+childProcess.spawn = (binary, args, options) => args?.[0] === "--input-format" ? spawn(process.execPath, [${JSON.stringify(script)}], options) : spawn(binary, args, options);
+syncBuiltinESMExports();
+`);
+    env.ANTIGRAVITY_CLI_BIN = process.execPath;
+    nodeArgs.push("--import", pathToFileURL(preload).href);
+  }
+  const transport = new StdioClientTransport({ command: process.execPath, args: [...nodeArgs, entry], cwd, env, stderr: "pipe" });
   const client = new Client({ name: "antigravity-fixture", version: "1.0.0" });
   transport.stderr.resume();
   t.after(async () => {
@@ -487,7 +503,6 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
     },
   });
   const { DatabaseSync } = await import("node:sqlite");
-  const { pathToFileURL } = await import("node:url");
   const agDir = path.join(f.home, ".gemini", "antigravity");
   fs.mkdirSync(agDir, { recursive: true });
   const db = new DatabaseSync(path.join(agDir, "conversation_summaries.db"));
@@ -598,6 +613,7 @@ test("D2: an unreachable sidecar reports partial unavailability across listing t
   assert.equal(autoDesktopSend.isError, true);
   assert.equal(autoDesktopSend.structuredContent.diagnostic.code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
   assert.equal(autoDesktopSend.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.match(payload(autoDesktopSend).error, /earlier attempt with this requestId could not be checked/);
 
   fs.rmSync(cliDir, { recursive: true, force: true });
   fs.writeFileSync(cliDir, "corrupted-cli-deliveries-file");
@@ -605,4 +621,133 @@ test("D2: an unreachable sidecar reports partial unavailability across listing t
   assert.equal(bothDown.isError, true);
   assert.match(bothDown.content[0].text, /desktop/i);
   assert.match(bothDown.content[0].text, /cli/i);
+});
+
+test("a retry whose receipt lookup loses the sidecar keeps the earlier delivery unknown", { timeout: 20000 }, async (t) => {
+  const conversationId = crypto.randomUUID();
+  let cwd;
+  let sent = false;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return sent ? null : { result: null };
+    if (request.operation === "list") return { result: [{ conversationId, cwd, status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" }] };
+    sent = true;
+    return null;
+  } });
+  cwd = f.cwd;
+  const request = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop" };
+  for (const operations of [["receipt", "list", "send"], ["receipt", "list", "send", "receipt"]]) {
+    const response = await f.call("send_to_antigravity_conversation", request, f.metadata);
+    assert.deepEqual(f.sidecarRequests.map((item) => item.operation), operations);
+    assert.equal(response.isError, true);
+    assert.equal(payload(response).deliveryState, "unknown");
+    assert.equal(response.structuredContent.diagnostic.deliveryState, "unknown");
+    assert.equal(response.structuredContent.diagnostic.sent, null);
+    assert.equal(response.structuredContent.diagnostic.retrySafe, false);
+  }
+});
+
+test("a receipt lookup refused by a reachable sidecar leaves the requestId outcome unknown", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ error: "database is locked", code: "ERR_SQLITE_ERROR", phase: "inspection", deliveryState: "not_applicable" }) });
+  const response = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop" }, f.metadata);
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.diagnostic.code, "ERR_SQLITE_ERROR");
+  assert.equal(response.structuredContent.diagnostic.phase, "receipt");
+  assert.equal(response.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(response.structuredContent.diagnostic.retrySafe, false);
+  assert.match(payload(response).error, /database is locked/);
+  assert.deepEqual(f.sidecarRequests.map((item) => item.operation), ["receipt"]);
+});
+
+test("errors answered by a reachable sidecar keep their own code and reason", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ error: "database is locked", code: "ERR_SQLITE_ERROR", phase: "inspection", deliveryState: "not_applicable" }) });
+  for (const name of ["list_antigravity_conversations", "list_antigravity_deliveries"]) {
+    const desktop = await f.call(name, { surface: "desktop" }, f.metadata);
+    assert.equal(desktop.isError, true, name);
+    assert.equal(payload(desktop).code, "ERR_SQLITE_ERROR", name);
+    assert.match(payload(desktop).error, /database is locked/, name);
+    const all = payload(await f.call(name, {}, f.metadata));
+    assert.deepEqual(all.unavailable, [{ source: "desktop", code: "ERR_SQLITE_ERROR", reason: "database is locked" }], name);
+  }
+});
+
+function acceptedRecord(request) {
+  return { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender,
+    createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
+}
+
+for (const failure of ["sender", "sidecar"]) {
+  test(`a ${failure} failure while waiting never reports an accepted Desktop send as not sent`, { timeout: 20000 }, async (t) => {
+    let record;
+    const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+      if (request.operation === "send") record = acceptedRecord(request);
+      else if (failure === "sender") f.signOut();
+      else return { error: "Antigravity sidecar parent exited or changed", code: "ANTIGRAVITY_PARENT_LOST", phase: "inspection", deliveryState: "not_sent" };
+      return { result: record };
+    } });
+    const response = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop", conversationId: crypto.randomUUID(), waitSec: 5 }, f.metadata);
+    assert.deepEqual(f.sidecarRequests.map((item) => item.operation), ["send", "receipt"]);
+    assert.equal(response.isError, true);
+    const { diagnostic } = response.structuredContent;
+    assert.equal(payload(response).code, failure === "sender" ? "ANTIGRAVITY_SENDER_UNVERIFIED" : "ANTIGRAVITY_PARENT_LOST");
+    assert.equal(payload(response).deliveryState, "unknown");
+    assert.equal(diagnostic.deliveryState, "unknown");
+    assert.equal(diagnostic.phase, "receipt");
+    assert.equal(diagnostic.sent, null);
+    assert.equal(diagnostic.retrySafe, false);
+    assert.doesNotMatch(JSON.stringify(response), /no message was sent/i);
+  });
+}
+
+test("a transient sidecar parent check does not discard an accepted Desktop send while waiting", { timeout: 20000 }, async (t) => {
+  let record;
+  let reads = 0;
+  let recovers = true;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "send") return { result: record = acceptedRecord(request) };
+    if (!recovers || ++reads === 1) return { error: "Antigravity sidecar parent inspection failed temporarily", code: "ANTIGRAVITY_PARENT_UNVERIFIED", phase: "inspection", deliveryState: "not_applicable" };
+    return { result: { ...record, status: "reply_received", result: { status: "reply_received", completed: true, response: "late answer", reply: "late answer" } } };
+  } });
+  const send = (waitSec) => f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop", conversationId: crypto.randomUUID(), waitSec }, f.metadata);
+  const recovered = await send(5);
+  assert.equal(recovered.isError, undefined, JSON.stringify(recovered));
+  assert.equal(payload(recovered).result.reply, "late answer");
+  recovers = false;
+  const persistent = await send(1);
+  assert.equal(persistent.isError, undefined, JSON.stringify(persistent));
+  assert.equal(payload(persistent).status, "accepted");
+});
+
+test("exited CLI sessions release their capacity while live sessions keep the limit", { timeout: 60000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, cliScript: `import crypto from "node:crypto";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (JSON.parse(line).message.content.endsWith("exit now")) process.exit(1);
+  emit({ event: "result", result: { conversation_id, status: "SUCCESS", response: "fixture answer" } });
+});
+` });
+  const start = (prompt) => f.call("start_antigravity_cli_session", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt, waitSec: 8 }, f.metadata);
+  const active = async () => payload(await f.call("antigravity_bridge_status", {})).cli.activeSessions;
+  const exited = [];
+  for (let index = 0; index < 4; index++) {
+    const response = await start("exit now");
+    assert.equal(payload(response).status, "unknown", JSON.stringify(response));
+    exited.push(payload(response).conversationId);
+  }
+  assert.equal(await active(), 0);
+  const read = (conversationId) => f.call("read_antigravity_conversation", { surface: "cli", conversationId }, f.metadata);
+  assert.equal(payload(await read(exited[0])).messages[0].role, "user");
+  const live = [];
+  for (let index = 0; index < 4; index++) {
+    const response = await start("answer");
+    assert.equal(payload(response).status, "completed", JSON.stringify(response));
+    live.push(payload(response).conversationId);
+  }
+  assert.equal(await active(), 4);
+  for (const conversationId of live) assert.equal(payload(await read(conversationId)).status, "idle");
+  const denied = await start("answer");
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_CAPACITY");
 });

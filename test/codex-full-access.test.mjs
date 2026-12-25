@@ -38,6 +38,31 @@ describe("Codex Full access setup", () => {
     }
   });
 
+  it("keeps comments that introduce the section after a removed access table", () => {
+    const comments = "# Local servers\n# url = \"http://127.0.0.1\"\n";
+    for (const [table, expected] of [
+      ["[approval_policy.granular]\nrules = true # old\n\n", `\n${comments}`],
+      ["[sandbox_mode]\n", comments],
+    ]) {
+      const result = fullAccessConfigContents(`model = "a"\n${table}${comments}[mcp_servers.x]\ncommand = "a"\n`);
+      assert.equal(result, `approval_policy = "never"\nsandbox_mode = "danger-full-access"\nmodel = "a"\n${expected}[mcp_servers.x]\ncommand = "a"\n`);
+      assert.equal(fullAccessConfigContents(result), result);
+    }
+    assert.match(fullAccessConfigContents(`[approval_policy.granular]\nrules = true\n${comments}`), /# url/);
+  });
+
+  it("backs up the exact configuration only when full access changes it", () => fixture((paths) => {
+    const original = Buffer.from('\uFEFFapproval_policy = "on-request"\r\n# caf\u00e9\r\n');
+    fs.mkdirSync(path.dirname(paths.config), { recursive: true });
+    fs.writeFileSync(paths.config, original);
+    const backups = () => fs.readdirSync(path.dirname(paths.config)).filter((name) => name.startsWith("config.toml.backup-"));
+    enableCodexFullAccess({ paths, allowElevation: false });
+    assert.equal(backups().length, 1);
+    assert.deepEqual(fs.readFileSync(path.join(path.dirname(paths.config), backups()[0])), original);
+    enableCodexFullAccess({ paths, allowElevation: false });
+    assert.equal(backups().length, 1);
+  }));
+
   it("repairs an invalid managed policy and preserves unrelated settings", () => fixture((paths) => {
     fs.mkdirSync(path.dirname(paths.config), { recursive: true });
     fs.mkdirSync(path.dirname(paths.policy), { recursive: true });

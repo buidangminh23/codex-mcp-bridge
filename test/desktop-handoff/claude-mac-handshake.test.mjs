@@ -111,6 +111,12 @@ function simulate(modify = () => {}, input = [cwd, nonce], instance = ["457", ma
         }
       },
       AXUIElementPerformAction(element, action) {
+        if (action === "AXRaise") {
+          assert.equal(element, window);
+          state.raises = (state.raises ?? 0) + 1;
+          state.onRaise?.();
+          return 0;
+        }
         actions.push({ element, action });
         return state.actionResult(element);
       },
@@ -519,6 +525,48 @@ it("uses the main window while sessions are open in their own windows", () => {
     [[{ ...detached, AXTitle: "Copy \u2014 Claude" }]], [[{ ...detached, AXTitle: "" }]],
     [[{ ...detached, AXSubrole: "AXDialog" }]], [[{ ...detached, AXModal: true }]],
   ]) assert.deepEqual(simulate(arrange(extra, title), [cwd, nonce, "preflight"]), { status: "blocked", reason: "window_unavailable", actions: 0 });
+});
+
+it("submits the marked draft from its own pane beside another open session", () => {
+  const split = (change = () => {}) => s => {
+    const other = { AXRole: "AXGroup", AXSubrole: "AXLandmarkRegion", AXDescription: "Secondary pane", AXChildren: [
+      { AXRole: "AXPopUpButton", AXDescription: "Folder: Other" }, { AXRole: "AXPopUpButton", AXTitle: "Environment: Local" },
+      { AXRole: "AXTextArea", AXDescription: "Prompt", AXEnabled: true, AXValue: "\n" }] };
+    Object.assign(s.pane, { AXSubrole: "AXLandmarkRegion", AXDescription: "Primary pane" });
+    s.web.AXChildren.push(other);
+    change(s, other);
+  };
+  assert.equal(simulate(split()).status, "submitted");
+  for (const change of [
+    (s, other) => { other.AXDescription = "Preview"; },
+    (s, other) => { other.AXChildren[2].AXValue = "private"; },
+    (s, other) => { other.AXChildren[2].AXValue = handshake; },
+    s => { s.folder.AXDescription = "Folder: Other"; },
+    s => { s.pane.AXChildren = s.pane.AXChildren.filter(node => node !== s.send); },
+    s => { s.pane.AXChildren.push({ ...s.prompt, AXValue: "\n" }); },
+  ]) {
+    const result = simulate(split(change));
+    assert.equal(result.status, "blocked");
+    assert.equal(result.actions, 0);
+  }
+});
+
+it("raises the main window once when a detached session covers Send", () => {
+  const frame = (number, X, Width) => ({ kCGWindowOwnerPID: 457, kCGWindowNumber: number, kCGWindowLayer: 0, kCGWindowBounds: { X, Y: 0, Width, Height: 120 } });
+  let state;
+  const covered = raise => s => {
+    state = s;
+    s.sendActions = [];
+    s.send.AXKeyShortcutsValue = "Enter";
+    Object.assign(s.window, { AXPosition: { x: 0, y: 0 }, AXSize: { width: 300, height: 120 } });
+    s.windows = [frame(672, 200, 90), frame(671, 0, 300)];
+    s.hit = {};
+    s.onRaise = () => { if (raise) { s.windows.reverse(); s.hit = null; } };
+  };
+  assert.deepEqual(simulate(covered(true)), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+  assert.equal(state.raises, 1);
+  assert.deepEqual(simulate(covered(false)), { status: "blocked", reason: "send_target_unverified", actions: 0 });
+  assert.equal(state.raises, 1);
 });
 
 it("recognizes only its own previously blocked marker when resuming a Mac composer", () => {

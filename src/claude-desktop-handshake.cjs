@@ -37,7 +37,13 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       : $.NSValue.valueWithBytesObjCType(data.bytes, "{CGSize=dd}").sizeValue;
   }
 
-  function buttonClick(button, pid) {
+  function windowBounds(window) {
+    const origin = geometry(window, "AXPosition", 1);
+    const size = geometry(window, "AXSize", 2);
+    return origin && size && [origin.x, origin.y, size.width, size.height];
+  }
+
+  function buttonClick(button, pid, owner, covered) {
     const origin = geometry(button, "AXPosition", 1);
     const size = geometry(button, "AXSize", 2);
     if (!origin || !size || ![origin.x, origin.y, size.width, size.height].every(Number.isFinite)
@@ -49,7 +55,15 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       const { X, Y, Width, Height } = w.kCGWindowBounds;
       return point.x >= X && point.x < X + Width && point.y >= Y && point.y < Y + Height;
     });
-    if (windows.length !== 1 || !Number.isSafeInteger(windows[0].kCGWindowNumber) || windows[0].kCGWindowNumber <= 0) return null;
+    if (windows.length > 1) {
+      const bounds = windowBounds(owner);
+      const { X, Y, Width, Height } = windows[0].kCGWindowBounds;
+      if (!bounds || ![X, Y, Width, Height].every((value, index) => Math.abs(value - bounds[index]) < 1)) {
+        covered();
+        return null;
+      }
+    }
+    if (!windows.length || !Number.isSafeInteger(windows[0].kCGWindowNumber) || windows[0].kCGWindowNumber <= 0) return null;
     const events = [$.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp].map(type => {
       const event = $.CGEventCreateMouseEvent(null, type, point, $.kCGMouseButtonLeft);
       $.CGEventSetIntegerValueField(event, $.kCGMouseEventClickState, 1);
@@ -79,11 +93,15 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
 
   function verifiedClick(target, pid, deadline, inspect) {
     const limit = Math.min(deadline, Date.now() + 2500);
-    let current = target;
+    let current = target, raised = false;
+    const raise = () => {
+      if (!raised) $.AXUIElementPerformAction(current.window, "AXRaise");
+      raised = true;
+    };
     for (;;) {
       if (!clickReady(pid, deadline) || !sameControls(target, current)) return null;
       try {
-        const events = buttonClick(current.trust || current.send, pid);
+        const events = buttonClick(current.trust || current.send, pid, current.window, raise);
         if (events) return events;
       } catch (error) {
         if (error !== transientRead) throw error;
@@ -207,11 +225,34 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return { window, dialog: dialog.element, path: paths[0].element, trust: trust.element };
   }
 
+  function withoutOtherPanes(controls, expected) {
+    const isPrompt = node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt";
+    const prompts = controls.filter(isPrompt);
+    if (prompts.length < 2) return controls;
+    const paneOf = node => {
+      for (let parent = node.parent; parent; parent = parent.parent) {
+        if (parent.pane === undefined) {
+          parent.pane = parent.role === "AXGroup" && readAttribute(parent.element, "AXSubrole") === "AXLandmarkRegion"
+            && /^(?:Primary|Secondary) pane$/.test(label(parent.element));
+        }
+        if (parent.pane) return parent;
+      }
+      return null;
+    };
+    const panes = prompts.map(paneOf);
+    const marked = prompts.filter(node => draftText(node.element) === expected);
+    if (marked.length !== 1 || panes.includes(null) || new Set(panes).size !== panes.length) return controls;
+    const own = paneOf(marked[0]);
+    return controls.filter(node => [null, own].includes(paneOf(node)));
+  }
+
   function inspectClaudeDraft(app, cwd, expected, deadline, allowTrust, choosing = false) {
     const view = inspectClaudeWindow(app, deadline);
     if (view.reason) return view;
     if (view.dialog) return allowTrust ? inspectTrustDialog(view, cwd, expected) : { reason: "dialog_present" };
-    const { controls } = view;
+    if (checkDraftText(view.controls, expected).reason === "existing_unsent_draft"
+        && view.controls.some(node => node.label === "Prompt" && draftText(node.element) === expected)) return { reason: "existing_unsent_draft" };
+    const controls = withoutOtherPanes(view.controls, expected);
     const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
     if (prompts.length !== 1) return { reason: "prompt_unavailable" };
     const prompt = prompts[0].element;

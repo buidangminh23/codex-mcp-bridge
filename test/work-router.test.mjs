@@ -58,7 +58,7 @@ describe("planning", () => {
   it("moves work off an exhausted account and says when it returns", () => {
     const reset = "2030-01-01T00:00:00.000Z";
     const [row] = planWork({ tasks: [task("a")], workers: [all[0], worker("codex", "codex", quota(0, reset)), all[2]] });
-    assert.equal(row.agent, "antigravity");
+    assert.equal(row.agent, "claude");
     assert.match(row.reason, /codex is out of quota until 2030-01-01/);
   });
 
@@ -67,13 +67,19 @@ describe("planning", () => {
     assert.equal(row.account, "codex-acc2");
   });
 
+  it("keeps backend on Codex while any Codex account has quota", () => {
+    const workers = [all[0], worker("codex", "codex", quota(0)), worker("codex-acc2", "codex", quota(3)), all[2]];
+    const rows = planWork({ tasks: Array.from({ length: 6 }, (_, index) => task(`t${index}`)), workers });
+    assert.deepEqual([...new Set(rows.map(({ account }) => account))], ["codex-acc2"]);
+  });
+
   it("waits when every account is exhausted", () => {
     const [row] = planWork({ tasks: [task("a")], workers: [worker("codex", "codex", quota(0, "2030-01-02T00:00:00.000Z")), worker("claude", "claude", quota(0, "2030-01-01T00:00:00.000Z"))] });
     assert.deepEqual([row.action, row.agent, row.resetsAt], ["wait", null, "2030-01-01T00:00:00.000Z"]);
   });
 
   it("spreads many tasks and still plans when quota is unknown", () => {
-    const rows = planWork({ tasks: Array.from({ length: 6 }, (_, index) => task(`t${index}`)), workers: all.map((item) => ({ ...item, quota: null })) });
+    const rows = planWork({ tasks: Array.from({ length: 6 }, (_, index) => task(`t${index}`, "debugging")), workers: all.map((item) => ({ ...item, quota: null })) });
     assert.ok(new Set(agents(rows)).size > 1);
     assert.match(rows[0].reason, /quota is unknown/);
   });

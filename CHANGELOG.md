@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.12.1] - 2026-12-25
+
+### Changed
+
+- **`plan_work` keeps backend work on Codex while any Codex account has quota left**, and moves it to Claude when they are all out. Before, it went to Antigravity, and could leave Codex early when quota was low or several tasks were planned at once.
+
 ## [2.12.0] - 2026-12-25
 
 ### Added

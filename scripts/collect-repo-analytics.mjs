@@ -102,7 +102,8 @@ export async function collectSources(options, { gh = github, trafficToken, fetch
       return { version: data.version, license: data.license };
     },
     dependents: async () => {
-      const response = await fetcher(`https://github.com/${options.repo}/network/dependents`, { signal: AbortSignal.timeout(30000) });
+      const [owner, project] = options.repo.split('/');
+      const response = await fetcher(`https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(project)}/network/dependents`, { signal: AbortSignal.timeout(30000) });
       if (!response.ok) throw new Error(`GitHub dependents request failed. (HTTP ${response.status})`);
       return { dependentRepos: dependentRepositories(await response.text(), options) };
     },

@@ -807,7 +807,7 @@ test("sidecar Desktop send with both model and title observes native reply_recei
   assert.equal(receipt.result.reply, "model+title reply");
 });
 
-test("reports modelRequested and sets modelApplied only on readback while plan_work keeps modelApplied false and tells caller to omit null model", async (t) => {
+test("reports modelRequested and sets modelApplied only on readback while plan_work names the model and keeps modelApplied false", async (t) => {
   const { options } = fixture(t);
   const home = fs.realpathSync.native(options.directory);
   const projectId = crypto.randomUUID();
@@ -846,22 +846,23 @@ test("reports modelRequested and sets modelApplied only on readback while plan_w
   fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({
     mcpServers: { "antigravity-bridge": { args: ["/pkg/src/mcp-supervisor.mjs", "antigravity-bridge.mjs"] } },
   }));
-  const { workers } = await readWorkers({
+  const antigravityWorker = async (models) => (await readWorkers({
     caller: "claude",
     env: { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, ".codex") },
     accounts: {},
     quota: async () => null,
-    antigravityModels: async () => [],
-  });
-  const agWorker = workers.find((w) => w.agent === "antigravity");
-  assert.ok(agWorker);
+    antigravityModels: async () => models,
+  })).workers.find((w) => w.agent === "antigravity");
+  assert.equal(await antigravityWorker([]), undefined);
+  const agWorker = await antigravityWorker(["gemini-4-neon-high"]);
   const [assignment] = planWork({
     tasks: [{ id: "r1", title: "Research", kind: "research", difficulty: "complex" }],
     workers: [agWorker],
   });
-  assert.equal(assignment.model, null);
+  assert.equal(assignment.model, "gemini-4-neon-high");
+  assert.equal(assignment.route.tool, "create_antigravity_conversation");
   assert.equal(assignment.route.modelApplied, false);
-  assert.match(assignment.route.how, /omit model when it is null/i);
+  assert.match(assignment.route.how, /Check modelApplied on the receipt/);
 });
 
 test("observeAntigravityDelivery returns pending ANTIGRAVITY_MESSAGE_NOT_OBSERVED for create while summary row is not yet visible and fails after the bounded window", async (t) => {

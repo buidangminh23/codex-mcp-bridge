@@ -942,6 +942,5 @@ test("unverified Claude readiness reports available false with code and reason w
   assert.match(refDoc, /available:\s*false.*code.*reason/i);
   assert.match(refDoc, /modelRequested/);
   assert.match(refDoc, /flash/i);
-  assert.match(refDoc, /omit `model` when it is `null`/i);
   assert.match(refDoc, /exited CLI session previously started by the same sender/i);
 });

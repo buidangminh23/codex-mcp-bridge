@@ -6,6 +6,8 @@ import { StringDecoder } from "node:string_decoder";
 import { homeDir } from "./platform.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MODEL_SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
 
 function failure(message, code, deliveryState = "not-sent") {
   return Object.assign(new Error(message), { code, deliveryState });
@@ -55,6 +57,10 @@ export class AntigravityCliSession {
     this.onStderr = options.onStderr;
     this.requestedConversationId = options.conversationId ?? null;
     if (this.requestedConversationId !== null && !UUID.test(this.requestedConversationId)) throw new Error("Invalid Antigravity conversation ID");
+    this.model = options.model ?? null;
+    if (this.model !== null && (typeof this.model !== "string" || !MODEL_SLUG.test(this.model))) throw new Error("Invalid Antigravity CLI model");
+    this.effort = options.effort ?? null;
+    if (this.effort !== null && !EFFORTS.has(this.effort)) throw new Error("Invalid Antigravity CLI effort");
     this.startupTimeoutMs = positive(options.startupTimeoutMs, 30000, "startupTimeoutMs");
     this.turnTimeoutMs = positive(options.turnTimeoutMs, 600000, "turnTimeoutMs");
     this.closeTimeoutMs = positive(options.closeTimeoutMs, 3000, "closeTimeoutMs");
@@ -96,6 +102,8 @@ export class AntigravityCliSession {
       conversationId: this.conversationId,
       cwd: this.cwd,
       permissionMode: this.permissionMode,
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.effort ? { effort: this.effort } : {}),
       pid: this.child?.pid ?? null,
       status: this.status,
       deliveryState: this.deliveryState,
@@ -115,6 +123,8 @@ export class AntigravityCliSession {
     this.startTimer = setTimeout(() => this.fail(failure("Antigravity CLI did not emit a valid init event before the deadline", "STARTUP_TIMEOUT")), this.startupTimeoutMs);
     const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
     if (this.requestedConversationId) args.push("--conversation", this.requestedConversationId);
+    if (this.model) args.push("--model", this.model);
+    if (this.effort) args.push("--effort", this.effort);
     try {
       this.child = this.spawn(this.binary, args, { cwd: this.cwd, env: this.env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       this.child.on("error", () => this.fail(failure("Antigravity CLI process failed", "PROCESS_ERROR", this.pending ? "unknown" : this.deliveryState)));

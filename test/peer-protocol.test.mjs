@@ -998,6 +998,51 @@ describe("peer endpoint", () => {
     assert.throws(() => first.exportReloadState(), /pending or unconfirmed/);
   });
 
+  it("allows hot reload for a pending Claude-only transcript delivery without a codex account key while rejecting malformed codex keys", async (t) => {
+    const first = new PeerEndpoint({ name: "claude-only-reload-fixture", cwd: sandbox });
+    const second = new PeerEndpoint({ name: "claude-only-restored-fixture", cwd: sandbox });
+    t.after(() => { first.stop(); second.stop(); });
+    const msgId = "8c735afb-c100-49d1-9049-dc07bf64fd94";
+    const sessionId = "df7df7bf-977d-4a93-8cff-c9d3c6b26cc6";
+    const accountContext = { claude: "a".repeat(64) };
+    const transcriptSession = {
+      sessionId,
+      cwd: sandbox,
+      socket: "claude-only-reload-target",
+      entrypoint: "claude-desktop",
+      desktop: { status: "matched", taskId: "local_71ff1c9b-116c-40e2-b95f-de822527c1bc", cwd: sandbox, accountFingerprint: accountContext.claude },
+    };
+    const dir = path.join(projectsDir, "pending-claude-only-reload");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${sessionId}.jsonl`);
+    fs.writeFileSync(file, JSON.stringify({
+      uuid: msgId,
+      sessionId,
+      cwd: sandbox,
+      entrypoint: "claude-desktop",
+      origin: { kind: "peer", msg_id: msgId },
+      message: { role: "user", content: "claude-only handoff" },
+    }) + "\n");
+    const sent = { targetSocket: transcriptSession.socket, transcriptSession, accountContext, sentAt: Date.now() };
+    first.sentMessages.set(msgId, sent);
+    first.pendingMessages.set(msgId, { targetSocket: sent.targetSocket, transcriptSession });
+    first.unconfirmedReplies.set(sent.targetSocket, 1);
+
+    assert.equal(first.reloadReason(), null);
+    const snapshot = first.exportReloadState();
+    second.restoreReloadState(snapshot);
+    assert.equal(second.readDelivery(msgId).pending, true);
+
+    for (const invalidCodex of ["", "not-a-sha256", null, 123]) {
+      const bad = structuredClone(snapshot);
+      bad.sentMessages[0][1].accountContext.codex = invalidCodex;
+      const candidate = new PeerEndpoint({ name: "claude-only-bad-codex", cwd: sandbox });
+      t.after(() => candidate.stop());
+      assert.throws(() => candidate.restoreReloadState(bad), /Invalid/);
+    }
+    fs.rmSync(file, { force: true });
+  });
+
   it("reports a new input after a background wait as interrupted, never as a completed task", () => {
     const dir = path.join(projectsDir, "interrupted-replies");
     fs.mkdirSync(dir, { recursive: true });

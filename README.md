@@ -111,7 +111,7 @@ Native Desktop handoffs can create a missing directory inside the sender's verif
 
 Antigravity Desktop can send and receive in a conversation with multiple folders. The first folder in the conversation is its working directory. The bridge checks that the local inventory and live Antigravity metadata agree on the project and the ordered folders. Every folder must be registered in the project. Additional folders do not expand the set of eligible destinations.
 
-For automatic delivery to an existing idle Desktop conversation, use `list_antigravity_conversations` and `send_to_antigravity_conversation` with the exact conversation ID and primary directory. The native sidecar sends the message directly. Keep the request ID and check `read_antigravity_delivery` for the reply. Inside Antigravity, use `agent_bridge_status` to verify the sender before a return handoff. Native tool approvals still apply.
+For automatic delivery to Antigravity Desktop, use `create_antigravity_conversation` to start a new conversation in the project (with optional `model` and `title`), or `list_antigravity_conversations` and `send_to_antigravity_conversation` to continue an existing idle Desktop conversation (passing `model` selects that model for the turn). The native sidecar sends the message directly. Keep the request ID and pass `waitSec` or check `read_antigravity_delivery` for the reply. Inside Antigravity Desktop or CLI, use `agent_bridge_status` to verify the sender before a return handoff. Native tool approvals still apply.
 
 Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 

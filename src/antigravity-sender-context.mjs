@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readProcessAncestry, runProcessInspector } from "./claude-sender-context.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { nativeCall } from "./native-helper.mjs";
+import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PREFIX = "antigravity.google/";
@@ -54,6 +54,66 @@ async function readExecutables(rows, { platform }) {
     return { pid, executable: result.stdout.trim() };
   }));
   fail("Antigravity Desktop host verification is unsupported on this platform");
+}
+
+async function readCliCommandLine({ pid, platform }) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (platform === "win32") {
+    const native = await nativeProcesses(["agy"], { timeout: 5000 });
+    if (native) return native.find((row) => row.pid === pid)?.commandLine ?? null;
+    const script = `$ErrorActionPreference='Stop'; $p=Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { $p.CommandLine | ConvertTo-Json -Compress }`;
+    const shell = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const result = await runProcessInspector(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { timeout: 5000, maxBuffer: 65536, windowsHide: true });
+    return result.stdout.trim() ? JSON.parse(result.stdout.trim()) : null;
+  }
+  if (platform === "darwin") {
+    const result = await runProcessInspector("/bin/ps", ["-ww", "-p", String(pid), "-o", "args="], { timeout: 5000, maxBuffer: 65536 });
+    return result.stdout.trim() || null;
+  }
+  return null;
+}
+
+function splitCliCommandLine(commandLine, platform) {
+  if (typeof commandLine !== "string" || !commandLine.trim() || /[\r\n\0]/.test(commandLine)) return null;
+  const args = [];
+  let value = "";
+  let quote = null;
+  for (let index = 0; index < commandLine.length; index++) {
+    const char = commandLine[index];
+    if (platform === "win32" && char === "\\") {
+      let end = index;
+      while (commandLine[end] === "\\") end++;
+      const count = end - index;
+      if (commandLine[end] === "\"") {
+        value += "\\".repeat(Math.floor(count / 2));
+        if (count % 2) value += "\"";
+        else quote = quote ? null : "\"";
+        index = end;
+      } else {
+        value += "\\".repeat(count);
+        index = end - 1;
+      }
+      continue;
+    }
+    if (platform !== "win32" && char === "\\" && quote !== "'") {
+      if (index + 1 >= commandLine.length) return null;
+      value += commandLine[++index];
+      continue;
+    }
+    if (char === "\"" || (platform !== "win32" && char === "'")) {
+      if (!quote) quote = char;
+      else if (quote === char) quote = null;
+      else value += char;
+    } else if (!quote && /\s/.test(char)) {
+      if (value) args.push(value);
+      value = "";
+    } else {
+      value += char;
+    }
+  }
+  if (quote) return null;
+  if (value) args.push(value);
+  return args;
 }
 
 function validAncestry(rows, parentPid) {
@@ -110,6 +170,130 @@ function permissions(global, project) {
   return { mode, fingerprint: hash({ preset, execution, sandbox, fileAccess, artifact, browser, globalGrants, projectGrants, globalMigration: settings.permissionGrantsV2Migrated, projectMigration: wrapper.v2Migrated }) };
 }
 
+const CLI_SUBCOMMANDS = new Set(["acp", "agent", "agents", "agentview", "changelog", "conversations", "help", "install", "login", "logout", "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "server", "update", "usage"]);
+const CLI_VALUE_FLAGS = new Set(["--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--hub-port", "-i", "--prompt-interactive", "--input-format", "--json-schema", "--log-file", "--model", "--output-format", "-p", "--print", "--print-timeout", "--project", "--prompt"]);
+const CLI_BOOLEAN_FLAGS = new Set(["-c", "--continue", "--disable-slash-commands", "--hub", "--new-project", "--no-server", "--remote-control"]);
+const CLI_MODES = ["accept-edits", "auto", "plan"];
+
+function parseCliSettings(value) {
+  if (value === undefined) return { permissions: { allow: [], ask: [], deny: [] } };
+  if (!object(value)) fail("Native Antigravity CLI settings must be an object");
+  for (const key of Object.keys(value)) {
+    if (key === "permissions") continue;
+    if (key === "sandbox") {
+      if (typeof value.sandbox !== "boolean") fail("Native Antigravity CLI sandbox setting is invalid");
+      continue;
+    }
+    if (key === "mode") {
+      if (!CLI_MODES.includes(value.mode)) fail("Native Antigravity CLI mode setting is unsupported");
+      continue;
+    }
+    if (key === "dangerouslySkipPermissions") {
+      if (typeof value.dangerouslySkipPermissions !== "boolean") fail("Native Antigravity CLI permission override is invalid");
+      continue;
+    }
+    if (/perm|sandbox|policy|mode|approv|trust/i.test(key)) fail("Native Antigravity CLI settings contain an unsupported permission field");
+  }
+  return {
+    permissions: grants(value.permissions),
+    ...(value.sandbox !== undefined ? { sandbox: value.sandbox } : {}),
+    ...(value.mode !== undefined ? { mode: value.mode } : {}),
+    ...(value.dangerouslySkipPermissions !== undefined ? { dangerouslySkipPermissions: value.dangerouslySkipPermissions } : {}),
+  };
+}
+
+function parseBooleanFlag(raw) {
+  if (raw === undefined || raw === "true") return true;
+  if (raw === "false") return false;
+  fail("Native Antigravity CLI boolean flag value is invalid");
+}
+
+function cliPermissions(commandLine, cliSettings, project, { platform, paths }) {
+  const args = splitCliCommandLine(commandLine, platform);
+  const expectedName = platform === "win32" ? "agy.exe" : "agy";
+  if (!args || !args.length || paths.basename(platform === "win32" ? args[0].toLowerCase() : args[0]) !== expectedName) {
+    fail("Native Antigravity CLI command line could not be verified");
+  }
+  let flagSkip;
+  let flagSandbox;
+  let flagMode;
+  let inlineGrants = { allow: [], ask: [], deny: [] };
+  let inlineSandbox;
+  let inlineMode;
+  let inlineSkip;
+  let sawPositional = false;
+  for (let index = 1; index < args.length; index++) {
+    const token = args[index];
+    if (token === "--") break;
+    if (!token.startsWith("-")) {
+      if (!sawPositional && CLI_SUBCOMMANDS.has(token)) fail("Native Antigravity CLI subcommand permissions cannot be verified");
+      sawPositional = true;
+      continue;
+    }
+    const eq = token.indexOf("=");
+    const flag = eq >= 0 ? token.slice(0, eq) : token;
+    const attached = eq >= 0 ? token.slice(eq + 1) : undefined;
+    if (flag === "--server" || flag === "--remote-agent") fail("Native Antigravity CLI shared server or remote agent permissions cannot be verified");
+    if (CLI_BOOLEAN_FLAGS.has(flag)) {
+      parseBooleanFlag(attached);
+      continue;
+    }
+    if (CLI_VALUE_FLAGS.has(flag)) {
+      if (attached === undefined && ++index >= args.length) fail("Native Antigravity CLI flag is missing its argument");
+      continue;
+    }
+    if (flag === "--dangerously-skip-permissions") {
+      flagSkip = parseBooleanFlag(attached);
+      continue;
+    }
+    if (flag === "--sandbox") {
+      flagSandbox = parseBooleanFlag(attached);
+      continue;
+    }
+    if (flag === "--mode") {
+      const val = attached !== undefined ? attached : args[++index];
+      if (!CLI_MODES.includes(val)) fail("Native Antigravity CLI execution mode is unsupported");
+      flagMode = val;
+      continue;
+    }
+    if (flag === "--settings") {
+      const val = attached !== undefined ? attached : args[++index];
+      if (typeof val !== "string" || !val.trim().startsWith("{")) fail("Native Antigravity CLI external settings file cannot be verified");
+      let parsedInline;
+      try { parsedInline = JSON.parse(val); }
+      catch { fail("Native Antigravity CLI inline settings JSON is invalid"); }
+      const validated = parseCliSettings(parsedInline);
+      inlineGrants = {
+        allow: [...inlineGrants.allow, ...validated.permissions.allow],
+        ask: [...inlineGrants.ask, ...validated.permissions.ask],
+        deny: [...inlineGrants.deny, ...validated.permissions.deny],
+      };
+      if (validated.sandbox !== undefined) inlineSandbox = validated.sandbox;
+      if (validated.mode !== undefined) inlineMode = validated.mode;
+      if (validated.dangerouslySkipPermissions !== undefined) inlineSkip = validated.dangerouslySkipPermissions;
+      continue;
+    }
+    fail("Native Antigravity CLI flag is unsupported for permission verification");
+  }
+  const saved = parseCliSettings(cliSettings);
+  const local = project.settings ?? {};
+  if (!object(local)) fail("Native Antigravity project settings are invalid");
+  const wrapper = project.permissionGrants ?? { v2Migrated: true };
+  if (!object(wrapper) || Object.keys(wrapper).some((key) => !["permissionGrants", "v2Migrated"].includes(key)) || (wrapper.v2Migrated !== undefined && wrapper.v2Migrated !== true)) {
+    fail("Native project permission grants have an unsupported schema");
+  }
+  const projectGrants = grants(wrapper.permissionGrants);
+  const skip = flagSkip ?? inlineSkip ?? saved.dangerouslySkipPermissions ?? false;
+  const sandbox = Boolean((flagSandbox ?? inlineSandbox ?? saved.sandbox ?? false) || local.sandboxMode === true);
+  const execMode = flagMode ?? inlineMode ?? saved.mode ?? null;
+  const restricted = saved.permissions.ask.length + saved.permissions.deny.length + inlineGrants.ask.length + inlineGrants.deny.length + projectGrants.ask.length + projectGrants.deny.length > 0;
+  const unrestricted = skip === true && !sandbox && execMode === null && !restricted;
+  return {
+    mode: unrestricted ? "bypass" : "prompting",
+    fingerprint: hash({ surface: "cli", skip, sandbox, execMode, savedPermissions: saved.permissions, inlineGrants, projectGrants, projectSandbox: local.sandboxMode ?? null }),
+  };
+}
+
 export async function registeredAntigravityFolders(project, { canonical, platform = process.platform, stat = fs.stat }) {
   const reason = "Native Antigravity project folders are missing, invalid or ambiguous";
   const resources = project.projectResources?.resources;
@@ -128,6 +312,15 @@ export async function registeredAntigravityFolders(project, { canonical, platfor
   return folders;
 }
 
+async function readLocalConversationFallback({ home, surface, conversationId }) {
+  const { listAntigravityConversations, verifyNativeTrajectory } = await import("./antigravity-desktop.mjs");
+  const matches = (await listAntigravityConversations({ home, surface, conversationId })).filter((row) => row.conversationId === conversationId && row.surface === surface);
+  if (matches.length !== 1) return null;
+  const trajectory = await verifyNativeTrajectory({ home, surface, conversationId });
+  if (!trajectory.verified) return null;
+  return matches[0];
+}
+
 export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
   let reason = "Native Antigravity caller metadata is missing or invalid";
   try {
@@ -138,7 +331,7 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     const parent = meta[PREFIX + "parent_conversation_id"];
     const root = meta[PREFIX + "root_conversation_id"];
     if ((parent !== undefined && parent !== null && parent !== "") || (root !== undefined && root !== null && root !== "" && root !== conversationId)) fail("Nested Antigravity callers are not supported");
-    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath, stat = fs.stat } = dependencies;
+    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readCliCommandLine: cliCommand = readCliCommandLine, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath, stat = fs.stat } = dependencies;
     const paths = platform === "win32" ? path.win32 : path.posix;
     const canonical = async (value) => {
       if (typeof value !== "string" || value.includes("\0") || !paths.isAbsolute(value)) fail("Native workspace path is invalid");
@@ -150,54 +343,152 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     if (!validAncestry(before, parentPid)) fail(reason);
     const images = await executables(before, { platform });
     if (!Array.isArray(images) || images.length !== before.length || new Set(images.map((image) => image.pid)).size !== before.length) fail(reason);
-    let appIndex = -1;
+    const expectedCliName = platform === "win32" ? "agy.exe" : "agy";
+    const canonicalCliInstall = platform === "win32"
+      ? paths.join(home, "AppData", "Local", "agy", "bin", "agy.exe")
+      : paths.join(home, ".local", "bin", "agy");
+    let cliBinary = null;
+    try {
+      const resolvedCli = await canonical(canonicalCliInstall);
+      if (paths.basename(resolvedCli) === expectedCliName) cliBinary = resolvedCli;
+    } catch { cliBinary = null; }
+    let hostIndex = -1;
+    let hostSurface = null;
     let expected;
     for (let index = 0; index < before.length; index++) {
-      const executable = await canonical(images.find((image) => image.pid === before[index].pid)?.executable);
-      if (expected && executable === expected) { appIndex = index; break; }
+      const rawExecutable = images.find((image) => image.pid === before[index].pid)?.executable;
+      const executable = await canonical(rawExecutable);
+      if (expected && executable === expected) {
+        hostIndex = index;
+        hostSurface = "desktop";
+        break;
+      }
       const suffix = platform === "win32" ? "\\resources\\bin\\language_server.exe" : "/Contents/Resources/bin/language_server";
       if (executable.endsWith(suffix)) {
         const rootPath = executable.slice(0, -suffix.length);
         expected = platform === "win32" ? paths.join(rootPath, "antigravity.exe") : paths.join(rootPath, "Contents", "MacOS", "Antigravity");
+        continue;
+      }
+      if (!expected && cliBinary && executable === cliBinary && paths.basename(executable) === expectedCliName
+          && paths.basename(platform === "win32" ? rawExecutable.toLowerCase() : rawExecutable) === expectedCliName) {
+        hostIndex = index;
+        hostSurface = "cli";
+        break;
       }
     }
-    if (appIndex < 0) fail(reason);
+    if (hostIndex < 0 || !hostSurface) fail(reason);
     reason = "Native Antigravity conversation could not be verified";
-    const readNative = dependencies.readNative ?? ((id) => callAntigravityDesktop({ operation: "read", conversationId: id }, { directory: antigravityBridgeDirectory(home) }));
+    const defaultReadNative = (id) => hostSurface === "cli"
+      ? readLocalConversationFallback({ home, surface: "cli", conversationId: id })
+      : callAntigravityDesktop({ operation: "read", conversationId: id }, { directory: antigravityBridgeDirectory(home) });
+    const readNative = dependencies.readNative ?? defaultReadNative;
     const native = await readNative(conversationId);
-    if (native?.conversationId !== conversationId || native.surface !== "desktop" || !UUID.test(native.projectId)) fail(reason);
+    if (native?.conversationId !== conversationId || native.surface !== hostSurface) fail(reason);
+    const isUuidProject = UUID.test(native.projectId ?? "");
+    const isCliImplicitProject = hostSurface === "cli" && ["default-cli-project", "outside-of-project"].includes(native.projectId);
+    if (!isUuidProject && !isCliImplicitProject) fail(reason);
     const cwd = await canonical(native.cwd);
+    if (!(await stat(cwd)).isDirectory()) fail("Native workspace path is invalid");
     const projectId = native.projectId;
     reason = "Native Antigravity project permissions could not be verified";
     const globalPath = paths.join(home, ".gemini", "config", "config.json");
+    const cliSettingsPath = paths.join(home, ".gemini", "antigravity-cli", "settings.json");
     const projectPath = paths.join(home, ".gemini", "config", "projects", projectId + ".json");
-    const global = await json(globalPath);
-    const project = await json(projectPath);
-    if (project?.id !== projectId) fail(reason);
-    reason = "Native Antigravity project folders are missing, invalid or ambiguous";
-    const folders = await registeredAntigravityFolders(project, { canonical, platform, stat });
-    if (!folders.has(cwd)) fail("Native Antigravity conversation workspace is not a project folder");
+    let global;
+    let cliSettings;
+    let hasCliSettingsFile = false;
+    let beforeCliCommandLine = null;
+    if (hostSurface === "desktop") {
+      global = await json(globalPath);
+    } else {
+      try {
+        cliSettings = await json(cliSettingsPath);
+        hasCliSettingsFile = true;
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        cliSettings = undefined;
+      }
+      beforeCliCommandLine = await cliCommand({ pid: before[hostIndex].pid, platform });
+    }
+    let project;
+    let hasProjectFile = true;
+    if (isCliImplicitProject) {
+      try {
+        project = await json(projectPath);
+        if (project?.id !== projectId) fail(reason);
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        hasProjectFile = false;
+        project = { id: projectId, settings: {}, permissionGrants: { v2Migrated: true } };
+      }
+    } else {
+      project = await json(projectPath);
+      if (project?.id !== projectId) fail(reason);
+    }
     const nativePaths = new Set();
-    if (native.workspacePaths !== undefined) {
-      reason = "Native Antigravity workspace list does not match the conversation and project";
-      if (!Array.isArray(native.workspacePaths) || native.workspacePaths.length < 2 || native.workspacePaths.length > folders.size) fail(reason);
-      for (const workspace of native.workspacePaths) {
-        const folder = await canonical(workspace);
-        if (!folders.has(folder) || nativePaths.has(folder) || (!nativePaths.size && folder !== cwd)) fail(reason);
-        nativePaths.add(folder);
+    if (isUuidProject) {
+      reason = "Native Antigravity project folders are missing, invalid or ambiguous";
+      const folders = await registeredAntigravityFolders(project, { canonical, platform, stat });
+      if (!folders.has(cwd)) fail("Native Antigravity conversation workspace is not a project folder");
+      if (native.workspacePaths !== undefined) {
+        reason = "Native Antigravity workspace list does not match the conversation and project";
+        if (!Array.isArray(native.workspacePaths) || native.workspacePaths.length < 2 || native.workspacePaths.length > folders.size) fail(reason);
+        for (const workspace of native.workspacePaths) {
+          const folder = await canonical(workspace);
+          if (!folders.has(folder) || nativePaths.has(folder) || (!nativePaths.size && folder !== cwd)) fail(reason);
+          nativePaths.add(folder);
+        }
+      }
+      reason = "Reported Antigravity workspace could not be matched to a project folder";
+      for (const workspace of workspaces ?? []) {
+        if (!folders.has(await canonical(workspace))) fail(reason);
+      }
+    } else {
+      if (native.workspacePaths !== undefined) fail("Native Antigravity CLI workspace list must contain a single workspace");
+      reason = "Reported Antigravity workspace could not be matched to the CLI workspace";
+      for (const workspace of workspaces ?? []) {
+        if ((await canonical(workspace)) !== cwd) fail(reason);
       }
     }
-    reason = "Reported Antigravity workspace could not be matched to a project folder";
-    for (const workspace of workspaces ?? []) {
-      if (!folders.has(await canonical(workspace))) fail(reason);
-    }
     reason = "Native Antigravity project permissions could not be verified";
-    const policy = permissions(global, project);
+    const normalizedProject = {
+      ...project,
+      settings: project.settings ?? {},
+      permissionGrants: project.permissionGrants ?? { v2Migrated: true },
+    };
+    const policy = hostSurface === "desktop"
+      ? permissions(global, normalizedProject)
+      : cliPermissions(beforeCliCommandLine, cliSettings, normalizedProject, { platform, paths });
     const after = await readAncestry({ parentPid, platform });
-    if (!validAncestry(after, parentPid) || hash(before.slice(0, appIndex + 1)) !== hash(after.slice(0, appIndex + 1))) fail("Native Antigravity host changed during verification");
-    if (hash(global) !== hash(await json(globalPath)) || hash(project) !== hash(await json(projectPath))) fail("Native Antigravity permissions changed during verification");
+    if (!validAncestry(after, parentPid) || hash(before.slice(0, hostIndex + 1)) !== hash(after.slice(0, hostIndex + 1))) fail("Native Antigravity host changed during verification");
+    const assertStillAbsent = async (targetPath) => {
+      let exists = true;
+      try { await json(targetPath); }
+      catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+        exists = false;
+      }
+      if (exists) fail("Native Antigravity permissions changed during verification");
+    };
+    if (hostSurface === "desktop") {
+      if (hash(global) !== hash(await json(globalPath))) fail("Native Antigravity permissions changed during verification");
+    } else {
+      if (hasCliSettingsFile) {
+        if (hash(cliSettings) !== hash(await json(cliSettingsPath))) fail("Native Antigravity permissions changed during verification");
+      } else {
+        await assertStillAbsent(cliSettingsPath);
+      }
+      if ((await cliCommand({ pid: before[hostIndex].pid, platform })) !== beforeCliCommandLine) {
+        fail("Native Antigravity CLI command line changed during verification");
+      }
+    }
+    if (hasProjectFile) {
+      if (hash(project) !== hash(await json(projectPath))) fail("Native Antigravity permissions changed during verification");
+    } else {
+      await assertStillAbsent(projectPath);
+    }
     return {
-      status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: "desktop",
+      status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: hostSurface,
       mode: policy.mode, permissionFingerprint: policy.fingerprint,
       ...(nativePaths.size ? { workspaceFingerprint: hash([...nativePaths]) } : {}),
     };

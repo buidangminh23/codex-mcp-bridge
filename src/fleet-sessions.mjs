@@ -70,8 +70,8 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
   const snapshots = await Promise.allSettled([
     Promise.resolve().then(codex), Promise.resolve().then(() => claude(cwd, authorize)),
     Promise.resolve().then(async () => {
-      const rows = await antigravity({ limit: 100 });
-      return { rows, ...(rows.length >= 100 ? { note: "Antigravity chỉ hiển thị các phiên từ danh sách gần đây." } : {}) };
+      const rows = await antigravity();
+      return { rows };
     }),
   ]);
   const sessions = [];

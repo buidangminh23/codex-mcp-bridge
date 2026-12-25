@@ -114,10 +114,17 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       && readAttribute(claude.element, "AXKeyShortcutsValue") === "Alt+Meta+ArrowLeft";
   }
 
+  function visibleSize(element) {
+    const size = geometry(element, "AXSize", 2);
+    return !size || (Number.isFinite(size.width) && Number.isFinite(size.height) && size.width > 0 && size.height > 0);
+  }
+
   function modeSwitchHidden(controls) {
-    const toggles = controls.filter(node => node.role === "AXButton" && /^(?:Show|Hide) sidebar$/.test(node.label));
-    return toggles.length === 1 && toggles[0].label === "Show sidebar" && readAttribute(toggles[0].element, "AXEnabled") === true
-      && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label));
+    const showPattern = /^(?:Show|Open|Expand) sidebar(?:\s*\([^)]*\))?$/;
+    const hidePattern = /^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$/;
+    const toggles = controls.filter(node => node.role === "AXButton" && (showPattern.test(node.label) || hidePattern.test(node.label)) && visibleSize(node.element));
+    return toggles.length === 1 && showPattern.test(toggles[0].label) && readAttribute(toggles[0].element, "AXEnabled") === true
+      && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label) && visibleSize(node.element));
   }
 
   function inspectClaudeWindow(app, deadline) {
@@ -205,17 +212,57 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     if (view.dialog) return allowTrust ? inspectTrustDialog(view, cwd, expected) : { reason: "dialog_present" };
     const { controls } = view;
     const prompts = controls.filter(node => ["AXTextArea", "AXTextField"].includes(node.role) && node.label === "Prompt");
-    if (prompts.length !== 1) return { reason: "prompt_unavailable" };
-    const prompt = prompts[0].element;
-    if (draftText(prompt) !== expected || readAttribute(prompt, "AXEnabled") !== true) return { reason: "handshake_mismatch" };
+    if (!prompts.length || choosing && prompts.length !== 1) return { reason: "prompt_unavailable" };
+    if (prompts.length === 1 && (draftText(prompts[0].element) !== expected || readAttribute(prompts[0].element, "AXEnabled") !== true)) {
+      return { reason: "handshake_mismatch" };
+    }
     if (checkDraftText(controls, expected).reason) return { reason: "existing_unsent_draft" };
+    const matchedPrompts = prompts.filter(node => draftText(node.element) === expected && readAttribute(node.element, "AXEnabled") === true);
+    if (matchedPrompts.length !== 1) return { reason: prompts.length === 1 ? "handshake_mismatch" : "prompt_unavailable" };
+    const promptNode = matchedPrompts[0];
+    const prompt = promptNode.element;
+    const claudeRadios = controls.filter(node => node.role === "AXRadioButton" && node.label === "Claude");
     const code = controls.filter(node => node.role === "AXRadioButton" && node.label === "Code");
-    if (code.length ? code.length !== 1 || !codeSelected(code[0], controls) : !modeSwitchHidden(controls)) return { reason: "code_not_selected", loading: code.length <= 1 };
-    const buttons = controls.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
+    if (claudeRadios.length > 1 || code.length > 1 || claudeRadios.some(node => checked(node.element) === true)) {
+      return { reason: "code_not_selected", loading: false };
+    }
+    if (code.length === 1) {
+      if (!codeSelected(code[0], controls)) {
+        const codeState = checked(code[0].element);
+        const unreadableHidden = codeState === null && !visibleSize(code[0].element)
+          && claudeRadios.every(node => checked(node.element) === null && !visibleSize(node.element));
+        if (!unreadableHidden || !modeSwitchHidden(controls)) return { reason: "code_not_selected", loading: true };
+      }
+    } else if (!modeSwitchHidden(controls)) {
+      return { reason: "code_not_selected", loading: true };
+    }
+    const inOtherPromptContainer = node => {
+      if (prompts.length === 1) return false;
+      for (let anc = node.parent; anc && !["AXWindow", "AXWebArea"].includes(anc.role); anc = anc.parent) {
+        if (contains(anc, promptNode)) return false;
+        if (prompts.some(other => other !== promptNode && contains(anc, other))) return true;
+      }
+      return false;
+    };
+    let scopedPane = null;
+    for (let pane = promptNode.parent; pane && !["AXWindow", "AXWebArea"].includes(pane.role); pane = pane.parent) {
+      if (prompts.some(other => other !== promptNode && contains(pane, other))) break;
+      scopedPane = pane;
+    }
+    if (!scopedPane) return { reason: prompts.length > 1 ? "prompt_unavailable" : "draft_scope_unverified" };
+    const paneButtons = controls.filter(node => contains(scopedPane, node) && ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
+    const hasPaneControls = paneButtons.some(node => node.label.startsWith("Folder: ")
+      || /^(?:Runs on|Environment): /.test(node.label)
+      || (node.role === "AXButton" && node.label === "Send"));
+    if (!hasPaneControls) return { reason: "draft_scope_unverified", loading: true };
+    const relevant = controls.filter(node => !inOtherPromptContainer(node));
+    const buttons = relevant.filter(node => ["AXButton", "AXPopUpButton", "AXMenuButton"].includes(node.role));
     const folders = buttons.filter(node => node.label.startsWith("Folder: "));
-    const locations = buttons.filter(node => node.label.startsWith("Runs on: "));
+    const locations = buttons.filter(node => /^(?:Runs on|Environment): /.test(node.label));
     const sends = buttons.filter(node => node.role === "AXButton" && node.label === "Send");
-    if (locations.length !== 1 || locations[0].label !== "Runs on: Local") return { reason: "local_mode_unverified", loading: locations.length === 0 };
+    if (locations.length !== 1 || !["Runs on: Local", "Environment: Local"].includes(locations[0].label)) {
+      return { reason: "local_mode_unverified", loading: locations.length === 0 };
+    }
     if (folders.length > 1) return { reason: "folder_mismatch" };
     if (!choosing) {
       if (folders.length !== 1 || composed(folders[0].label) !== "Folder: " + cwd.slice(cwd.lastIndexOf("/") + 1)) return { reason: "folder_mismatch", loading: folders.length === 0 };
@@ -225,14 +272,10 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       }
     }
     if (sends.length !== 1 || readAttribute(sends[0].element, "AXEnabled") !== true) return { reason: "send_unavailable" };
-    const worktrees = controls.filter(node => /\bworktree\b/i.test(node.label));
+    if (![sends[0], locations[0], ...folders].every(node => contains(scopedPane, node))) return { reason: "draft_scope_unverified" };
+    const worktrees = relevant.filter(node => /\bworktree\b/i.test(node.label));
     if (worktrees.length > 1 || worktrees.length && checked(worktrees[0].element) !== false) return { reason: "worktree_unverified" };
-    for (let pane = prompts[0].parent; pane && !["AXWindow", "AXWebArea"].includes(pane.role); pane = pane.parent) {
-      if ([sends[0], locations[0], ...folders].every(node => contains(pane, node))) {
-        return { prompt, send: sends[0].element, window: view.window };
-      }
-    }
-    return { reason: "draft_scope_unverified" };
+    return { prompt, send: sends[0].element, window: view.window };
   }
 
   function openFolderItem(app) {

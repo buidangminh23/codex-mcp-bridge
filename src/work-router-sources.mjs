@@ -153,7 +153,7 @@ export async function readWorkers({ caller, claudeFingerprint = null, env = proc
   if (reachesAntigravity) {
     workers.push({ id: "antigravity", agent: "antigravity", quota: antigravityQuota(quota), catalog: geminiCatalog,
       route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
-        : { tool: "send_to_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Antigravity Desktop runs the model selected in that conversation. List conversations first; if none fits this project, move the task to another agent." } });
+        : { tool: "create_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Pass this model to create_antigravity_conversation with a fresh requestId (or send_to_antigravity_conversation for an existing idle conversation); omit model when it is null, and check modelApplied on the receipt because Antigravity falls back to flash when a requested model is unavailable." } });
   }
   return { workers, quotaAvailable: quota !== null };
 }

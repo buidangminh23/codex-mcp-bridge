@@ -120,8 +120,16 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
       && !controls.some(node => node.role === "AXRadioButton" && ["Claude", "Code"].includes(node.label));
   }
 
+  function withoutDetachedSessions(windows) {
+    const title = window => readAttribute(window, "AXTitle");
+    const main = windows.filter(window => /(?:^| \u2014 )Claude$/.test(title(window)));
+    if (windows.length < 2 || main.length !== 1) return windows;
+    return windows.filter(window => window === main[0] || !title(window) || readAttribute(window, "AXSubrole") !== "AXStandardWindow"
+      || readAttribute(window, "AXModal") === true);
+  }
+
   function inspectClaudeWindow(app, deadline) {
-    const windows = readAttribute(app, "AXWindows") || [];
+    const windows = withoutDetachedSessions(readAttribute(app, "AXWindows") || []);
     if (windows.length !== 1 || readAttribute(windows[0], "AXMinimized") !== false) return { reason: "window_unavailable" };
     const controls = [];
     const dialogs = [];
@@ -302,7 +310,7 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   }
 
   function localPanel(app, draft, pid, deadline, opened = false) {
-    const windows = (readAttribute(app, "AXWindows") || []).filter(window => !isGoToPanel(window));
+    const windows = withoutDetachedSessions((readAttribute(app, "AXWindows") || []).filter(window => !isGoToPanel(window)));
     if (windows.length !== 1 || !$.CFEqual(windows[0], draft.window) || !clickReady(pid, deadline)
         || readAttribute(draft.window, "AXMinimized") !== false || !opened && draftText(draft.prompt) !== expected) return false;
     const sheets = (readAttribute(draft.window, "AXChildren") || []).filter(child =>

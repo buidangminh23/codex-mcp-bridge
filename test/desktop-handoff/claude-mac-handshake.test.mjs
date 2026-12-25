@@ -508,6 +508,19 @@ it("preflights before opening a new draft without changing any user input or mod
   }
 });
 
+it("uses the main window while sessions are open in their own windows", () => {
+  const detached = { AXRole: "AXWindow", AXSubrole: "AXStandardWindow", AXTitle: "Another session", AXMinimized: false, AXChildren: [] };
+  const arrange = (extra, title = "Session \u2014 Claude") => s => { s.window.AXTitle = title; s.app.AXWindows.unshift(...extra); };
+  for (const title of ["Session \u2014 Claude", "Claude"]) {
+    assert.equal(simulate(arrange([detached, { ...detached, AXTitle: "Third" }], title)).status, "submitted");
+  }
+  for (const [extra, title] of [
+    [[detached], "Unknown"], [[detached], ""],
+    [[{ ...detached, AXTitle: "Copy \u2014 Claude" }]], [[{ ...detached, AXTitle: "" }]],
+    [[{ ...detached, AXSubrole: "AXDialog" }]], [[{ ...detached, AXModal: true }]],
+  ]) assert.deepEqual(simulate(arrange(extra, title), [cwd, nonce, "preflight"]), { status: "blocked", reason: "window_unavailable", actions: 0 });
+});
+
 it("recognizes only its own previously blocked marker when resuming a Mac composer", () => {
   const argv = [cwd, nonce, "resume"];
   const opened = { status: "opened", reason: "existing_handshake", actions: 0 };

@@ -35,10 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+      - uses: actions/setup-node@v7
         with:
-          deno-version: v2.x
-      - run: deno test --allow-env supabase/functions/bridge-usage/contract-check.ts supabase/functions/bridge-stats/contract-check.ts
+          node-version: 24
+      - run: node --test sites/bridge-stats/test/worker.test.mjs
   test:
     strategy:
       fail-fast: false

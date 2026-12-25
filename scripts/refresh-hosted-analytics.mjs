@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collectSources, mergeHistory } from './collect-repo-analytics.mjs';
 import { githubApi, githubClient, publicFiles, publishAnalytics, sanitizeAnalytics } from './publish-repo-analytics.mjs';
-import { TELEMETRY_PUBLIC_KEY } from '../src/telemetry-config.mjs';
+import { TELEMETRY_PUBLIC_KEY, TELEMETRY_STATS_URL } from '../src/telemetry-config.mjs';
 
 const repo = 'buidangminh23/codex-mcp-bridge';
 
@@ -33,7 +33,7 @@ export async function refreshHostedAnalytics({ env = process.env, api = githubAp
   let usage = previous.usage;
   let usageFailed = false;
   try {
-    const response = await fetcher('https://vdbwkowdggtcihixowxi.supabase.co/functions/v1/bridge-stats', {
+    const response = await fetcher(TELEMETRY_STATS_URL, {
       headers: { apikey: TELEMETRY_PUBLIC_KEY }, signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) throw new Error('Stats unavailable');

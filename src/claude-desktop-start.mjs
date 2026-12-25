@@ -138,7 +138,7 @@ export async function prepareClaudeDesktopStart({
         state: "pending", startedAt: now(), created: Boolean(workspace.created || prior?.created), trusted: Boolean(result.changed || prior?.trusted) };
       await receipts.write(key, record);
       let launch, openingError;
-      try { launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(prior ? { resume: true } : {}) }); }
+      try { launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(account?.root ? { root: account.root } : {}), ...(prior ? { resume: true } : {}) }); }
       catch (error) { openingError = error; launch = { status: "blocked" }; }
       const blocked = launch.status === "blocked";
       if (blocked || (!record.trusted && launch.trustConfirmed === true)) {

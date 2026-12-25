@@ -10,7 +10,10 @@ const nonce = "52bb6b69-23a9-4e4a-89a6-ef8ebcb0fbb0";
 const handshake = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
 const bundle = "com.anthropic.claudefordesktop";
 
-function simulate(modify = () => {}, argv = [cwd, nonce]) {
+const mainApp = "/Applications/Claude.app";
+
+function simulate(modify = () => {}, input = [cwd, nonce], instance = ["457", mainApp]) {
+  const argv = [input[0], input[1], input[2] ?? "send", ...input.slice(3), ...instance];
   const code = { AXRole: "AXRadioButton", AXTitle: "Code", AXValue: 1 };
   const folder = { AXRole: "AXPopUpButton", AXDescription: "Folder: Project One" };
   const local = { AXRole: "AXButton", AXTitle: "Runs on: Local" };
@@ -33,7 +36,7 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
     Date: { now: () => time }, delay(seconds) { time += seconds * 1000; state.onDelay?.(); },
     $: Object.assign(value => value, {
       AXIsProcessTrusted: () => state.trusted, CFEqual: Object.is,
-      NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => ({ count: id === bundle ? state.appCount ?? "1" : "0", firstObject: process }) },
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: pid => ({ ...process, isNil: () => pid !== process.processIdentifier }) },
       NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
       NSArray: { arrayWithObject: row => [row] },
@@ -108,6 +111,12 @@ function simulate(modify = () => {}, argv = [cwd, nonce]) {
         }
       },
       AXUIElementPerformAction(element, action) {
+        if (action === "AXRaise") {
+          assert.equal(element, window);
+          state.raises = (state.raises ?? 0) + 1;
+          state.onRaise?.();
+          return 0;
+        }
         actions.push({ element, action });
         return state.actionResult(element);
       },
@@ -481,14 +490,14 @@ it("binds a Mac Code mode with empty radio values to its exact mode-switch short
 it("preflights before opening a new draft without changing any user input or modal", () => {
   const argv = [cwd, nonce, "preflight"];
   const ready = { status: "ready", reason: "no_unsent_draft", actions: 0 };
-  assert.deepEqual(simulate(s => { s.appCount = "0"; }, argv), { ...ready, reason: "desktop_not_running" });
+  assert.deepEqual(simulate(undefined, argv, ["0", mainApp]), { ...ready, reason: "desktop_not_running" });
   assert.deepEqual(simulate(s => { s.prompt.AXValue = ""; }, argv), ready);
   assert.deepEqual(simulate(s => { s.prompt.AXValue = "\n"; }, argv), ready);
   assert.deepEqual(simulate(s => { s.web.AXChildren = [s.code]; }, argv), ready);
   for (const change of [
     workspaceDialog,
     s => { s.trusted = false; },
-    s => { s.appCount = "2"; },
+    s => { s.process.processIdentifier = 458; },
     s => { s.window.AXMinimized = true; },
     s => { s.prompt.AXValue = "private"; },
     s => { s.prompt.AXValue = " "; },
@@ -503,6 +512,61 @@ it("preflights before opening a new draft without changing any user input or mod
     assert.equal(result.status, "blocked");
     assert.equal(result.actions, 0);
   }
+});
+
+it("uses the main window while sessions are open in their own windows", () => {
+  const detached = { AXRole: "AXWindow", AXSubrole: "AXStandardWindow", AXTitle: "Another session", AXMinimized: false, AXChildren: [] };
+  const arrange = (extra, title = "Session \u2014 Claude") => s => { s.window.AXTitle = title; s.app.AXWindows.unshift(...extra); };
+  for (const title of ["Session \u2014 Claude", "Claude"]) {
+    assert.equal(simulate(arrange([detached, { ...detached, AXTitle: "Third" }], title)).status, "submitted");
+  }
+  for (const [extra, title] of [
+    [[detached], "Unknown"], [[detached], ""],
+    [[{ ...detached, AXTitle: "Copy \u2014 Claude" }]], [[{ ...detached, AXTitle: "" }]],
+    [[{ ...detached, AXSubrole: "AXDialog" }]], [[{ ...detached, AXModal: true }]],
+  ]) assert.deepEqual(simulate(arrange(extra, title), [cwd, nonce, "preflight"]), { status: "blocked", reason: "window_unavailable", actions: 0 });
+});
+
+it("submits the marked draft from its own pane beside another open session", () => {
+  const split = (change = () => {}) => s => {
+    const other = { AXRole: "AXGroup", AXSubrole: "AXLandmarkRegion", AXDescription: "Secondary pane", AXChildren: [
+      { AXRole: "AXPopUpButton", AXDescription: "Folder: Other" }, { AXRole: "AXPopUpButton", AXTitle: "Environment: Local" },
+      { AXRole: "AXTextArea", AXDescription: "Prompt", AXEnabled: true, AXValue: "\n" }] };
+    Object.assign(s.pane, { AXSubrole: "AXLandmarkRegion", AXDescription: "Primary pane" });
+    s.web.AXChildren.push(other);
+    change(s, other);
+  };
+  assert.equal(simulate(split()).status, "submitted");
+  for (const change of [
+    (s, other) => { other.AXDescription = "Preview"; },
+    (s, other) => { other.AXChildren[2].AXValue = "private"; },
+    (s, other) => { other.AXChildren[2].AXValue = handshake; },
+    s => { s.folder.AXDescription = "Folder: Other"; },
+    s => { s.pane.AXChildren = s.pane.AXChildren.filter(node => node !== s.send); },
+    s => { s.pane.AXChildren.push({ ...s.prompt, AXValue: "\n" }); },
+  ]) {
+    const result = simulate(split(change));
+    assert.equal(result.status, "blocked");
+    assert.equal(result.actions, 0);
+  }
+});
+
+it("raises the main window once when a detached session covers Send", () => {
+  const frame = (number, X, Width) => ({ kCGWindowOwnerPID: 457, kCGWindowNumber: number, kCGWindowLayer: 0, kCGWindowBounds: { X, Y: 0, Width, Height: 120 } });
+  let state;
+  const covered = raise => s => {
+    state = s;
+    s.sendActions = [];
+    s.send.AXKeyShortcutsValue = "Enter";
+    Object.assign(s.window, { AXPosition: { x: 0, y: 0 }, AXSize: { width: 300, height: 120 } });
+    s.windows = [frame(672, 200, 90), frame(671, 0, 300)];
+    s.hit = {};
+    s.onRaise = () => { if (raise) { s.windows.reverse(); s.hit = null; } };
+  };
+  assert.deepEqual(simulate(covered(true)), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+  assert.equal(state.raises, 1);
+  assert.deepEqual(simulate(covered(false)), { status: "blocked", reason: "send_target_unverified", actions: 0 });
+  assert.equal(state.raises, 1);
 });
 
 it("recognizes only its own previously blocked marker when resuming a Mac composer", () => {

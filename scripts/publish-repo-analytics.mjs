@@ -20,9 +20,9 @@ function sanitizeSnapshot(snapshot) {
   if (snapshot.repository) output.repository = numericFields(snapshot.repository, ['stars', 'forks', 'subscribers']);
   if (snapshot.npm) output.npm = { start: date(snapshot.npm.start), end: date(snapshot.npm.end), downloads: (snapshot.npm.downloads || []).map(row => ({ day: date(row.day), downloads: number(row.downloads) })) };
   if (typeof snapshot.npmMetadata?.version === 'string' && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(snapshot.npmMetadata.version) && typeof snapshot.npmMetadata.license === 'string' && snapshot.npmMetadata.license.trim() && snapshot.npmMetadata.license.length <= 120) output.npmMetadata = { version: snapshot.npmMetadata.version, license: snapshot.npmMetadata.license };
-  if (number(snapshot.librariesio?.dependentRepos) !== null) output.librariesio = { dependentRepos: snapshot.librariesio.dependentRepos };
+  if (number(snapshot.dependents?.dependentRepos) !== null) output.dependents = { dependentRepos: snapshot.dependents.dependentRepos };
   if (snapshot.releases) output.releases = snapshot.releases.map(release => ({ tag: String(release.tag ?? '').slice(0, 120), assets: (release.assets || []).map(asset => ({ name: String(asset.name ?? '').slice(0, 180), downloads: number(asset.downloads) })) }));
-  output.sourceCollectedAt = Object.fromEntries(['views', 'clones', 'npm', 'npmMetadata', 'librariesio', 'repository', 'releases'].filter(source => output[source]).map(source => [source, date(snapshot.sourceCollectedAt?.[source] || snapshot.collectedAt)]));
+  output.sourceCollectedAt = Object.fromEntries(['views', 'clones', 'npm', 'npmMetadata', 'dependents', 'repository', 'releases'].filter(source => output[source]).map(source => [source, date(snapshot.sourceCollectedAt?.[source] || snapshot.collectedAt)]));
   return output;
 }
 
@@ -130,7 +130,7 @@ export function renderPackageBadge(data, kind) {
   const settings = {
     version: { source: 'npmMetadata', label: 'npm', color: '#CB3837', value: row => `v${row.version}`, provider: 'npm registry latest dist-tag' },
     license: { source: 'npmMetadata', label: 'license', color: '#007ec6', value: row => row.license, provider: 'npm registry' },
-    dependents: { source: 'librariesio', label: 'Used by', color: '#0969da', value: row => format(row.dependentRepos), provider: 'Libraries.io dependent repositories (not active installations)' },
+    dependents: { source: 'dependents', label: 'Used by', color: '#0969da', value: row => format(row.dependentRepos), provider: 'GitHub dependent repositories (not active installations)' },
   }[kind];
   if (!settings) throw new Error('Invalid package badge kind.');
   const snapshot = [...data.snapshots].sort((a, b) => String(b.collectedAt).localeCompare(String(a.collectedAt))).find(row => row[settings.source]);

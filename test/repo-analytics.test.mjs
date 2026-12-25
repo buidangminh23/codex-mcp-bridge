@@ -3,9 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { collectSources, httpStatus, mergeHistory, parseArgs, runCollection, defaultOutput } from '../scripts/collect-repo-analytics.mjs';
+import { collectSources, dependentRepositories, httpStatus, mergeHistory, parseArgs, runCollection, defaultOutput } from '../scripts/collect-repo-analytics.mjs';
 
 const options = { repo: 'owner/repo', package: '@owner/pkg' };
+const dependentsUrl = 'https://github.com/owner/repo/network/dependents';
+const dependentsPage = (total, repo = 'owner/repo', name = '@owner/pkg') => `<title>Network Dependents · ${repo} · ${name} repositories · GitHub</title>
+<a class="btn-link selected" href="/${repo}/network/dependents?dependent_type=REPOSITORY">
+  <svg height="16" width="16"><path d="M5.97 5.72a.75.75 0 1 1"></path></svg>
+  ${total}
+  Repositories
+</a>
+<a class="btn-link" href="/${repo}/network/dependents?dependent_type=PACKAGE">9 Packages</a>`;
 
 function dependencies(overrides = {}) {
   return {
@@ -21,7 +29,7 @@ function dependencies(overrides = {}) {
     },
     fetcher: async (url) => {
       if (url === 'https://registry.npmjs.org/%40owner%2Fpkg/latest') return { ok: true, json: async () => ({ name: '@owner/pkg', version: '2.7.5', license: 'MIT', private: 'not persisted' }) };
-      if (url === 'https://libraries.io/api/npm/%40owner%2Fpkg') return { ok: true, json: async () => ({ name: '@owner/pkg', dependent_repos_count: 0, private: 'not persisted' }) };
+      if (url === dependentsUrl) return { ok: true, text: async () => dependentsPage('0') };
       assert.equal(url, 'https://api.npmjs.org/downloads/range/last-month/%40owner%2Fpkg');
       return { ok: true, json: async () => ({ package: '@owner/pkg', start: '2026-08-15', end: '2026-09-14', downloads: [{ day: '2026-09-14', downloads: 20 }] }) };
     },
@@ -66,7 +74,7 @@ test('collects only aggregate fields, paginates releases, and preserves source w
   assert.equal(snapshot.views.uniques, 3);
   assert.equal(snapshot.npm.start, '2026-08-15');
   assert.deepEqual(snapshot.npmMetadata, { version: '2.7.5', license: 'MIT' });
-  assert.deepEqual(snapshot.librariesio, { dependentRepos: 0 });
+  assert.deepEqual(snapshot.dependents, { dependentRepos: 0 });
 });
 
 test('overlapping days upsert counts and never add unique totals across windows', async () => {
@@ -113,7 +121,7 @@ test('invalid counts or package identity become isolated source failures', async
     gh: async (endpoint, paginate) => endpoint.endsWith('/traffic/views') ? { count: -1, uniques: 1, views: [] } : base.gh(endpoint, paginate),
     fetcher: async () => ({ ok: true, json: async () => ({ package: 'wrong', start: '2026-08-15', end: '2026-09-14', downloads: [] }) }),
   }));
-  assert.deepEqual(snapshot.errors.map(row => row.source), ['librariesio', 'npm', 'npmMetadata', 'views']);
+  assert.deepEqual(snapshot.errors.map(row => row.source), ['dependents', 'npm', 'npmMetadata', 'views']);
   assert.equal(snapshot.views, undefined);
   assert.equal(snapshot.repository.stars, 10);
 });
@@ -140,23 +148,31 @@ test('persists partial results, refuses corrupt history, and excludes simultaneo
   }
 });
 
+test('reads the dependent repository total from the GitHub page', () => {
+  assert.equal(dependentRepositories(dependentsPage('2,807,867'), options), 2807867);
+  assert.equal(dependentRepositories(dependentsPage('1').replace('Repositories', 'Repository'), options), 1);
+});
+
 test('package badges reject invalid upstream values and isolate source failures', async () => {
   const base = dependencies();
   for (const [prefix, source, body] of [
     ['https://registry.npmjs.org/', 'npmMetadata', { name: '@owner/pkg', version: '<invalid>', license: 'MIT' }],
     ['https://registry.npmjs.org/', 'npmMetadata', { name: '@owner/pkg', version: '2.7.5', license: {} }],
-    ['https://libraries.io/', 'librariesio', { name: '@owner/pkg', dependent_repos_count: -1 }],
-    ['https://libraries.io/', 'librariesio', { name: '@owner/pkg', dependent_repos_count: '0' }],
-    ['https://libraries.io/', 'librariesio', { name: '@owner/pkg', dependent_repos_count: null }],
+    [dependentsUrl, 'dependents', dependentsPage('-1')],
+    [dependentsUrl, 'dependents', dependentsPage('1,2')],
+    [dependentsUrl, 'dependents', dependentsPage('')],
+    [dependentsUrl, 'dependents', dependentsPage('3', 'other/repo')],
+    [dependentsUrl, 'dependents', dependentsPage('3', 'owner/repo', '@owner/other')],
+    [dependentsUrl, 'dependents', '<title>Sign in to GitHub</title>'],
   ]) {
-    const result = await collectSources(options, dependencies({ fetcher: async url => url.startsWith(prefix) ? { ok: true, json: async () => body } : base.fetcher(url) }));
+    const result = await collectSources(options, dependencies({ fetcher: async url => url.startsWith(prefix) ? { ok: true, json: async () => body, text: async () => body } : base.fetcher(url) }));
     assert.deepEqual(result.errors.map(row => row.source), [source]);
     assert.equal(result[source], undefined);
     assert.equal(result.npm.downloads[0].downloads, 20);
   }
   for (const fetcher of [async () => ({ ok: false }), async () => { throw new Error('timeout private detail'); }, async () => ({ ok: true, json: async () => { throw new Error('malformed JSON'); } })]) {
     const result = await collectSources(options, dependencies({ fetcher }));
-    assert.deepEqual(result.errors.map(row => row.source), ['librariesio', 'npm', 'npmMetadata']);
+    assert.deepEqual(result.errors.map(row => row.source), ['dependents', 'npm', 'npmMetadata']);
     assert.ok(!JSON.stringify(result).includes('private detail'));
   }
 });

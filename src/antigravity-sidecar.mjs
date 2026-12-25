@@ -15,6 +15,26 @@ function publicConversation({ workspacePaths, ...record }) {
   return record;
 }
 
+function assertSidecarProjectScope(request) {
+  if (!request.projectScope) return;
+  if (request.cwd !== request.projectScope.recipient?.path) {
+    throw Object.assign(new Error("The Antigravity worktree does not match the selected checkout"), {
+      code: "ANTIGRAVITY_PROJECT_SCOPE_INVALID",
+      phase: "scope",
+      deliveryState: "not_sent",
+    });
+  }
+  try {
+    recheckCheckoutScope(request.projectScope);
+  } catch (cause) {
+    throw Object.assign(new Error(cause?.message ?? "The Antigravity project scope changed before delivery", { cause }), {
+      code: "ANTIGRAVITY_PROJECT_SCOPE_INVALID",
+      phase: "scope",
+      deliveryState: "not_sent",
+    });
+  }
+}
+
 function isPosixMissingProcess(error, platform) {
   return platform !== "win32" && error?.code === 1 && !error.killed && !error.signal
     && typeof error.stdout === "string" && error.stdout.trim() === ""
@@ -227,10 +247,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
             if (request.expectedProjectId !== undefined && observation?.projectId !== request.expectedProjectId) {
               throw Object.assign(new Error("The selected Antigravity project changed"), { deliveryState: "not_sent" });
             }
-            if (request.projectScope) {
-              if (request.cwd !== request.projectScope.recipient?.path) throw Object.assign(new Error("The Antigravity worktree does not match the selected checkout"), { deliveryState: "not_sent" });
-              recheckCheckoutScope(request.projectScope);
-            }
+            assertSidecarProjectScope(request);
             return deliveries.captureObservation(request.requestId, observation);
           },
         });
@@ -258,10 +275,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       try { return await runNative({ command: "send", conversationId: request.conversationId, expectedCwd: request.cwd, prompt: request.prompt, ...(title !== undefined ? { title } : {}), env,
         beforeDispatch: (observation) => {
           if (request.expectedProjectId !== undefined && observation?.projectId !== request.expectedProjectId) throw Object.assign(new Error("The selected Antigravity project changed"), { deliveryState: "not_sent" });
-          if (request.projectScope) {
-            if (request.cwd !== request.projectScope.recipient?.path) throw Object.assign(new Error("The Antigravity worktree does not match the selected checkout"), { deliveryState: "not_sent" });
-            recheckCheckoutScope(request.projectScope);
-          }
+          assertSidecarProjectScope(request);
           return deliveries.captureObservation(request.requestId, observation);
         } }); }
       finally { sending.delete(request.conversationId); }

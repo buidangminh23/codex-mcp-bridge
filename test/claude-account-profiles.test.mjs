@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "../src/desktop-account-context.mjs";
-import { assertAccountIdentity, matchClaudeAccount, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount } from "../src/bridge-account-context.mjs";
+import { assertAccountIdentity, matchClaudeAccount, namedClaudeAccounts, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount, selectNamedClaudeAccount } from "../src/bridge-account-context.mjs";
 import { readClaudeSenderContext } from "../src/claude-sender-context.mjs";
 
 const IDS = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
@@ -87,4 +87,18 @@ it("maps a receiving session to the account that owns it", (t) => {
   assert.equal(matchClaudeAccount(accounts, {}, owner(IDS[1])).account.accountId, IDS[1]);
   assert.equal(matchClaudeAccount(accounts, {}, owner(IDS[0])).account.accountId, IDS[0]);
   assert.equal(matchClaudeAccount(accounts, {}, owner(IDS[2])), null);
+});
+
+it("names each account window and selects one by name or fingerprint", (t) => {
+  const box = sandbox(t);
+  box.write("Claude-Acc2", IDS[1]);
+  const accounts = box.read();
+  const [first, second] = namedClaudeAccounts(accounts);
+  assert.deepEqual([first.name, first.main, second.name, second.main], ["Claude", true, "Claude-Acc2", false]);
+  for (const wanted of ["claude-acc2", second.fingerprint]) {
+    assert.equal(selectNamedClaudeAccount(accounts, wanted, { platform: "darwin" }).claude.accountId, IDS[1]);
+  }
+  assert.equal(selectNamedClaudeAccount(accounts, "Claude", { platform: "win32" }).claude.accountId, IDS[0]);
+  assert.throws(() => selectNamedClaudeAccount(accounts, "Claude-Acc9", { platform: "darwin" }), { code: "CLAUDE_ACCOUNT_NOT_FOUND" });
+  assert.throws(() => selectNamedClaudeAccount(accounts, "Claude-Acc2", { platform: "win32" }), { code: "CLAUDE_ACCOUNT_SELECTION_UNAVAILABLE" });
 });

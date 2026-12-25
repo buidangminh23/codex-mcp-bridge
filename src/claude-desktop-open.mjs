@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
+import { locateClaudeDesktop } from "./claude-desktop-instance.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 
 const runFile = promisify(execFile);
@@ -13,7 +15,7 @@ export function handshakeText(nonce) {
   return "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
 }
 
-export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, { platform = process.platform, run = runFile } = {}) {
+export async function openClaudeDesktop({ cwd, nonce, verify, root, resume = false }, { platform = process.platform, run = runFile, locate = locateClaudeDesktop, pause = sleep } = {}) {
   const marker = handshakeText(nonce);
   const windows = platform === "win32";
   if (!windows && platform !== "darwin") return { status: "blocked", reason: "desktop_platform_unsupported" };
@@ -37,26 +39,33 @@ export async function openClaudeDesktop({ cwd, nonce, verify, resume = false }, 
     windowId = opened.windowId;
     submit = () => call(shell, [...args, "Submit", "-WindowId", String(opened.windowId), "-TrustWorkspace"]);
   } else {
-    const args = ["-l", "JavaScript", helper("cjs"), cwd, nonce];
     await verify();
-    const ready = await call("/usr/bin/osascript", [...args, resume ? "resume" : "preflight"]);
+    let target = await locate(root);
+    if (target.status === "blocked") return { status: "blocked", reason: target.reason };
+    const script = (mode) => ["-l", "JavaScript", helper("cjs"), cwd, nonce, mode, String(target.pid), target.app];
+    const ready = await call("/usr/bin/osascript", script(resume ? "resume" : "preflight"));
     if (ready.status === "blocked") return ready;
     if (ready.status === "ready") {
       await verify();
       const link = "claude://code/new?q=" + encodeURIComponent(marker);
-      await run("/usr/bin/open", ["-a", "/Applications/Claude.app", link], { shell: false, timeout: 8000, maxBuffer: 4096 });
+      await run("/usr/bin/open", ["-a", target.app, link], { shell: false, timeout: 8000, maxBuffer: 4096 });
+      for (let attempt = 0; target.status === "closed" && attempt < 40; attempt += 1) {
+        target = await locate(root);
+        if (target.status === "closed") await pause(500);
+      }
+      if (target.status !== "running") return { status: "blocked", reason: target.reason ?? "desktop_not_running" };
     } else if (!resume || ready.status !== "opened" || !["existing_handshake", "existing_trust_dialog"].includes(ready.reason)) {
       throw new Error("Claude Desktop preflight was not confirmed.");
     }
     if (ready.status !== "opened" || ready.reason !== "existing_trust_dialog") {
       await verify();
-      const selected = await call("/usr/bin/osascript", [...args, "select"], 55000);
+      const selected = await call("/usr/bin/osascript", script("select"), 55000);
       if (selected.status === "blocked") return selected;
       if (selected.status !== "opened" || selected.reason !== "folder_selected") {
         throw new Error("Claude Desktop folder selection was not confirmed.");
       }
     }
-    submit = () => call("/usr/bin/osascript", [...args, "trust"], 26000);
+    submit = () => call("/usr/bin/osascript", script("trust"), 26000);
   }
   await verify();
   try {

@@ -14,12 +14,14 @@ const opened = { status: "opened", reason: "new_code_draft_requested", windowId 
 const ready = { status: "ready", reason: "no_unsent_draft" };
 const selected = { status: "opened", reason: "folder_selected" };
 const submitted = { status: "submitted", reason: "handshake_invoked" };
+const main = { status: "running", pid: 457, app: "/Applications/Claude.app" };
+const second = { status: "running", pid: 458, app: "/Users/<user>/Applications/Claude Two.app" };
 const uncertain = { status: "uncertain", reason: "handshake_result_unavailable" };
 const helper = extension => fileURLToPath(new URL("../../src/claude-desktop-handshake." + extension, import.meta.url));
 
 function fixture(platform, overrides = {}) {
   const windows = platform === "win32";
-  const calls = [], order = [];
+  const calls = [], order = [], located = [];
   const verify = async () => {
     await Promise.resolve();
     order.push("verify");
@@ -30,13 +32,13 @@ function fixture(platform, overrides = {}) {
     calls.push({ file, args, options });
     const reply = calls.length === 1 ? overrides.initial ?? (windows ? opened : ready)
       : file === "/usr/bin/open" ? overrides.launch ?? ""
-      : args.at(-1) === "select" ? overrides.selection ?? selected
+      : args[5] === "select" ? overrides.selection ?? selected
       : overrides.final ?? (windows ? { ...submitted, windowId } : submitted);
     if (reply instanceof Error) throw reply;
     return { stdout: typeof reply === "string" ? reply : JSON.stringify(reply) + "\r\n" };
   };
-  const open = input => openClaudeDesktop({ cwd: windows ? windowsCwd : macCwd, nonce, verify, message, ...input }, { platform, run });
-  return { open, calls, order };
+  const open = input => openClaudeDesktop({ cwd: windows ? windowsCwd : macCwd, nonce, verify, message, ...input }, { platform, run, locate: async root => { located.push(root); return overrides.locations?.shift() ?? main; }, pause: async () => {} });
+  return { open, calls, order, located };
 }
 
 it("keeps the inert marker identical in Node, PowerShell and JXA", () => {
@@ -52,10 +54,10 @@ it("keeps the folder out of the external link and verifies before and after nati
   const args = ["-l", "JavaScript", helper("cjs"), macCwd, nonce];
   const url = "claude://code/new?q=" + encodeURIComponent(marker);
   assert.deepEqual(calls.map(({ file, args }) => [file, ...args]), [
-    ["/usr/bin/osascript", ...args, "preflight"],
+    ["/usr/bin/osascript", ...args, "preflight", "457", main.app],
     ["/usr/bin/open", "-a", "/Applications/Claude.app", url],
-    ["/usr/bin/osascript", ...args, "select"],
-    ["/usr/bin/osascript", ...args, "trust"],
+    ["/usr/bin/osascript", ...args, "select", "457", main.app],
+    ["/usr/bin/osascript", ...args, "trust", "457", main.app],
   ]);
   assert.deepEqual([...new URL(calls[1].args[2]).searchParams], [["q", marker]]);
 });
@@ -67,7 +69,7 @@ it("never submits when native Mac folder selection fails or is not confirmed", a
     if (selection === blocked) assert.deepEqual(await open(), blocked);
     else await assert.rejects(open(), /selection/);
     assert.equal(calls.length, 3);
-    assert.equal(calls.at(-1).args.at(-1), "select");
+    assert.equal(calls.at(-1).args[5], "select");
   }
 });
 
@@ -113,7 +115,7 @@ it("resumes a blocked macOS handshake without reopening the marked draft", async
   const existing = { status: "opened", reason: "existing_handshake" };
   const { open, calls, order } = fixture("darwin", { initial: existing });
   assert.deepEqual(await open({ resume: true }), submitted);
-  assert.deepEqual(calls.map(c => [c.file, c.args.at(-1)]), [
+  assert.deepEqual(calls.map(c => [c.file, c.args[5]]), [
     ["/usr/bin/osascript", "resume"],
     ["/usr/bin/osascript", "select"],
     ["/usr/bin/osascript", "trust"],
@@ -121,7 +123,7 @@ it("resumes a blocked macOS handshake without reopening the marked draft", async
   assert.deepEqual(order, ["verify", "run", "verify", "run", "verify", "run"]);
   const dialog = fixture("darwin", { initial: { ...existing, reason: "existing_trust_dialog" } });
   assert.deepEqual(await dialog.open({ resume: true }), submitted);
-  assert.deepEqual(dialog.calls.map(c => c.args.at(-1)), ["resume", "trust"]);
+  assert.deepEqual(dialog.calls.map(c => c.args[5]), ["resume", "trust"]);
   const empty = fixture("darwin");
   assert.deepEqual(await empty.open({ resume: true }), submitted);
   assert.equal(empty.calls[1].file, "/usr/bin/open");
@@ -207,4 +209,29 @@ it("refuses invalid project paths, nonce values and unsupported systems before a
   const { open, order } = fixture("linux");
   assert.deepEqual(await open(), { status: "blocked", reason: "desktop_platform_unsupported" });
   assert.deepEqual(order, []);
+});
+
+it("addresses every step to the window that owns the requested account", async () => {
+  const root = "/Users/<user>/Library/Application Support/Claude-Two";
+  const { open, calls, located } = fixture("darwin", { locations: [second] });
+  assert.deepEqual(await open({ root }), submitted);
+  assert.deepEqual(located, [root]);
+  assert.equal(calls[1].args[1], second.app);
+  for (const index of [0, 2, 3]) assert.deepEqual(calls[index].args.slice(-2), ["458", second.app]);
+});
+
+it("waits for the main window to start and refuses an account window that is closed or ambiguous", async () => {
+  const closed = { status: "closed", pid: 0, app: main.app };
+  const cold = fixture("darwin", { locations: [closed, closed, main] });
+  assert.deepEqual(await cold.open(), submitted);
+  assert.deepEqual(cold.calls[0].args.slice(-2), ["0", main.app]);
+  assert.deepEqual(cold.calls[2].args.slice(-2), ["457", main.app]);
+  const never = fixture("darwin", { locations: Array.from({ length: 41 }, () => closed) });
+  assert.deepEqual(await never.open(), { status: "blocked", reason: "desktop_not_running" });
+  assert.equal(never.calls.length, 2);
+  for (const reason of ["account_window_closed", "app_ambiguous", "app_unverified"]) {
+    const attempt = fixture("darwin", { locations: [{ status: "blocked", reason }] });
+    assert.deepEqual(await attempt.open(), { status: "blocked", reason });
+    assert.equal(attempt.calls.length, 0);
+  }
 });

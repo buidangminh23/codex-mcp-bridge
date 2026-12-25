@@ -8,6 +8,7 @@ import { claudeAccounts, readBridgeAccounts } from "./bridge-account-context.mjs
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { homeDir } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { chooseAntigravityModel, headroom } from "./work-router.mjs";
 
 export const QUOTA_URL = "http://127.0.0.1:6736/v1/limits";
 const MAX_QUOTA_BYTES = 1024 * 1024;
@@ -31,14 +32,19 @@ function readJson(file) {
 }
 
 export async function readQuota({ request = fetch, now = Date.now() } = {}) {
+  const quota = new Map();
+  let response;
   try {
-    const response = await request(QUOTA_URL, { redirect: "error", signal: AbortSignal.timeout(2500) });
-    if (!response.ok) return null;
+    response = await request(QUOTA_URL, { redirect: "error", signal: AbortSignal.timeout(2500) });
+  } catch (error) {
+    return error?.name === "TimeoutError" ? quota : null;
+  }
+  try {
+    if (!response.ok) return quota;
     const text = await response.text();
-    if (text.length > MAX_QUOTA_BYTES) return null;
+    if (text.length > MAX_QUOTA_BYTES) return quota;
     const providers = JSON.parse(text).providers;
-    if (!providers || typeof providers !== "object") return null;
-    const quota = new Map();
+    if (!providers || typeof providers !== "object") return quota;
     for (const [id, provider] of Object.entries(providers)) {
       const windows = {};
       for (const [name, value] of Object.entries(provider?.resources ?? {})) {
@@ -50,7 +56,7 @@ export async function readQuota({ request = fetch, now = Date.now() } = {}) {
     }
     return quota;
   } catch {
-    return null;
+    return new Map();
   }
 }
 
@@ -113,47 +119,96 @@ export function claudeQuotaId(account, quota) {
 }
 
 function antigravityQuota(quota) {
-  const accounts = [...(quota ?? new Map())].filter(([id]) => id.startsWith("antigravity@"));
-  if (accounts.length !== 1) return null;
-  const windows = Object.fromEntries(Object.entries(accounts[0][1].windows).filter(([name]) => /^gemini/i.test(name)));
-  return Object.keys(windows).length ? { ...accounts[0][1], windows } : null;
+  const accounts = [...(quota ?? new Map())].filter(([id]) => id.startsWith("antigravity@"))
+    .map(([, value]) => ({ ...value, windows: Object.fromEntries(Object.entries(value.windows).filter(([name]) => /^gemini/i.test(name))) }));
+  if (accounts.length === 1) return { quota: Object.keys(accounts[0].windows).length ? accounts[0] : null };
+  const rooms = accounts.map((account) => ({ account, room: headroom(account) }));
+  if (!rooms.some(({ room }) => room.remaining !== null)) return { quota: null };
+  if (rooms.some(({ room }) => room.remaining !== 0)) return { quota: null, sharedQuota: true };
+  return { quota: rooms.sort((a, b) => (a.room.resetsAt ?? "~").localeCompare(b.room.resetsAt ?? "~"))[0].account };
+}
+
+function accountName(agent, folder) {
+  const suffix = folder.toLowerCase().replace(new RegExp(`^\\.?${agent}[-_ ]?`), "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return `${agent}-${suffix || "custom"}`;
+}
+
+function signedInClaude(accounts, quota) {
+  const found = new Map();
+  for (const account of claudeAccounts(accounts)) {
+    const entry = found.get(account.fingerprint) ?? { id: account === accounts.claude ? "claude" : accountName("claude", path.basename(account.root ?? "")), agent: "claude", fingerprint: account.fingerprint, quota: null };
+    entry.quota ??= quota?.get(claudeQuotaId(account, quota)) ?? null;
+    found.set(account.fingerprint, entry);
+  }
+  return [...found.values()];
+}
+
+const CLAUDE_ROUTES = Object.freeze({
+  claude: { tool: "Agent", modelApplied: true, how: "Run it in this session with the Agent tool and pass this model. Do it yourself when it is only a few steps." },
+  codex: { tool: "send_to_claude_session", target: "new" },
+  antigravity: { tool: "create_agent_task", target: "claude" },
+});
+const CLAUDE_SESSION_MODEL = Object.freeze({ modelApplied: false, how: "Claude Desktop keeps its own session model. Ask the recipient to run the work with the Agent tool on this model." });
+
+function claudeWorkers({ caller, claudeFingerprint, accounts, quota }) {
+  const signedIn = signedInClaude(accounts, quota);
+  const mainOnly = caller === "codex" && accounts?.claude?.status !== "verified";
+  const receiver = caller === "claude" ? signedIn.find(({ fingerprint }) => fingerprint === claudeFingerprint) : mainOnly ? undefined : signedIn[0];
+  const why = caller === "claude" ? "the Agent tool runs on the account of this session. Plan from a session on that account to use it."
+    : "a new Claude session does not open on it. Name one of its open sessions, or switch the main Claude account, to use it.";
+  const route = { ...CLAUDE_ROUTES[caller], ...(caller === "claude" ? {} : CLAUDE_SESSION_MODEL) };
+  const worker = receiver ?? (caller === "claude" ? { id: "claude", agent: "claude", quota: null } : null);
+  return {
+    workers: worker ? [{ id: worker.id, agent: "claude", quota: worker.quota, route }] : [],
+    others: caller === "claude" && !receiver ? [] : signedIn.filter((account) => account !== receiver).map(({ id, quota: left }) => ({ id, agent: "claude", quota: left, why })),
+  };
+}
+
+function codexRoute(caller, server) {
+  if (caller === "codex") return { tool: "self", modelApplied: false, how: "Run it in this task. Use a subagent on this model when your tools allow choosing one." };
+  if (caller === "claude") return { tool: "delegate_to_codex", server, modelApplied: true, how: "Pass this model and effort with a fresh requestId." };
+  return { tool: "create_agent_task", server, target: "codex", modelApplied: false, how: "The new Codex task starts on its default model; name the preferred model in the brief." };
+}
+
+function codexWorkers({ caller, env, home, own, registered, quota }) {
+  const workers = [];
+  const others = [];
+  const seen = new Set();
+  const homes = codexHomes(home, own).map((root) => ({ root, isOwn: sameFile(root, own), server: registered.find((item) => sameFile(item.codexHome, root))?.name ?? null }));
+  const reachable = ({ isOwn, server }) => isOwn || caller !== "codex" && server !== null;
+  for (const item of [...homes.filter(reachable), ...homes.filter((entry) => !reachable(entry))]) {
+    const account = readCodexAccountContext({ env, root: item.root });
+    const verified = account.status === "verified";
+    if (!verified && !(caller === "codex" && item.isOwn) || verified && seen.has(account.fingerprint)) continue;
+    if (verified) seen.add(account.fingerprint);
+    const folder = path.basename(item.root);
+    const entry = { id: folder === ".codex" ? "codex" : accountName("codex", folder), agent: "codex", quota: verified ? quota?.get(`codex@${digest(`${account.accountId}|${account.userId}`)}`) ?? null : null };
+    if (reachable(item)) workers.push({ ...entry, catalog: readCodexCatalog(item.root), route: codexRoute(caller, item.server) });
+    else others.push({ ...entry, why: `${caller === "codex" ? "this task runs on its own account" : "no bridge registered here reaches it"}. Plan from a task on that account to use it.` });
+  }
+  return { workers, others };
+}
+
+function antigravityWorkers({ caller, reaches, catalog, quota }) {
+  if (caller !== "antigravity" && (!reaches || chooseAntigravityModel(catalog, "routine").model === null)) return [];
+  return [{ id: "antigravity", agent: "antigravity", ...antigravityQuota(quota), catalog,
+    route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
+      : { tool: "create_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Pass this model with a fresh requestId, or omit model when it is null. For an existing idle conversation use send_to_antigravity_conversation. Check modelApplied on the receipt; the requested model is not guaranteed." } }];
 }
 
 export async function readWorkers({ caller, claudeFingerprint = null, env = process.env, accounts = readBridgeAccounts({ env }), quota: readQuotas = readQuota, antigravityModels = readAntigravityCatalog } = {}) {
   const home = homeDir(env);
   const own = env.CODEX_HOME ?? path.join(home, ".codex");
-  const [quota, geminiCatalog] = await Promise.all([readQuotas(), antigravityModels({ env })]);
-  const workers = [];
-
-  const signedIn = claudeAccounts(accounts);
-  const claude = caller === "claude" ? signedIn.find((account) => account.fingerprint === claudeFingerprint) : signedIn[0];
-  if (caller === "claude" || claude) workers.push({ id: "claude", agent: "claude", quota: quota?.get(claudeQuotaId(claude, quota)) ?? null });
-  for (const worker of workers) {
-    worker.route = caller === "claude"
-      ? { tool: "Agent", modelApplied: true, how: "Run it in this session with the Agent tool and pass this model. Do it yourself when it is only a few steps." }
-      : { ...(caller === "codex" ? { tool: "send_to_claude_session", target: "new" } : { tool: "create_agent_task", target: "claude" }), modelApplied: false, how: "Claude Desktop keeps its own session model. Ask the recipient to run the work with the Agent tool on this model." };
-  }
-
   const claudeConfig = caller === "claude" ? readJson(path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json")) : null;
   const registered = caller === "claude" ? registeredServers(claudeConfig, "index.mjs", home)
     : caller === "antigravity" ? registeredServers(readJson(path.join(home, ".gemini", "config", "mcp_config.json")), "antigravity-outbound-bridge.mjs", home) : [];
-  for (const root of caller === "codex" ? [own] : codexHomes(home, own)) {
-    const server = registered.find((item) => sameFile(item.codexHome, root))?.name ?? null;
-    if (!sameFile(root, own) && !server) continue;
-    const account = readCodexAccountContext({ env, root });
-    if (account.status !== "verified" && caller !== "codex") continue;
-    const id = path.basename(root) === ".codex" ? "codex" : `codex-${path.basename(root).replace(/^\.codex-?/, "") || "custom"}`;
-    workers.push({ id, agent: "codex", quota: account.status !== "verified" ? null : quota?.get(`codex@${digest(`${account.accountId}|${account.userId}`)}`) ?? null, catalog: readCodexCatalog(root),
-      route: caller === "codex" ? { tool: "self", modelApplied: false, how: "Run it in this task. Use a subagent on this model when your tools allow choosing one." }
-        : caller === "claude" ? { tool: "delegate_to_codex", server, modelApplied: true, how: "Pass this model and effort with a fresh requestId." }
-          : { tool: "create_agent_task", server, target: "codex", modelApplied: false, how: "The new Codex task starts on its default model; name the preferred model in the brief." } });
-  }
-
-  const reachesAntigravity = caller === "antigravity" || (caller === "claude" ? registeredServers(claudeConfig, "antigravity-bridge.mjs", home).length > 0 : codexRunsAntigravityBridge(own));
-  if (reachesAntigravity) {
-    workers.push({ id: "antigravity", agent: "antigravity", quota: antigravityQuota(quota), catalog: geminiCatalog,
-      route: caller === "antigravity" ? { tool: "self", modelApplied: false, how: "Run it in this conversation on the model selected in the app." }
-        : { tool: "create_antigravity_conversation", surface: "desktop", modelApplied: false, how: "Pass this model to create_antigravity_conversation with a fresh requestId (or send_to_antigravity_conversation for an existing idle conversation); omit model when it is null, and check modelApplied on the receipt because Antigravity falls back to flash when a requested model is unavailable." } });
-  }
-  return { workers, quotaAvailable: quota !== null };
+  const reaches = caller === "antigravity" || (caller === "claude" ? registeredServers(claudeConfig, "antigravity-bridge.mjs", home).length > 0 : codexRunsAntigravityBridge(own));
+  const [quota, catalog] = await Promise.all([readQuotas(), reaches ? antigravityModels({ env }) : []]);
+  const claude = claudeWorkers({ caller, claudeFingerprint, accounts, quota });
+  const codex = codexWorkers({ caller, env, home, own, registered, quota });
+  return {
+    workers: [...claude.workers, ...codex.workers, ...antigravityWorkers({ caller, reaches, catalog, quota })],
+    others: [...claude.others, ...codex.others],
+    quotaAvailable: quota !== null,
+  };
 }

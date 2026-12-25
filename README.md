@@ -9,7 +9,7 @@
   <a href="https://www.npmjs.com/package/@minhspark/codex-mcp-bridge"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads.svg" height="20" alt="npm downloads" /></a>
   <a href="https://www.npmcharts.com/compare/%40minhspark%2Fcodex-mcp-bridge?minimal=true"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads-month.svg" height="20" alt="npm downloads / month" /></a>
   <br />
-  <a href="https://github.com/buidangminh23/codex-mcp-bridge/network/dependents"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-used-by.svg" height="20" alt="Used by repositories (Libraries.io)" /></a>
+  <a href="https://github.com/buidangminh23/codex-mcp-bridge/network/dependents"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-used-by.svg" height="20" alt="Used by repositories (GitHub)" /></a>
   <a href="https://skills.sh/buidangminh23/codex-mcp-bridge/codex-bridge"><img src="https://skills.sh/b/buidangminh23/codex-mcp-bridge?label=skills.sh" height="20" alt="skills.sh installs" /></a>
   <a href="https://buidangminh23.github.io/codex-mcp-bridge/"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-github-views.svg" height="20" alt="GitHub views / source window" /></a>
   <a href="LICENSE"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-license.svg" height="20" alt="license" /></a>
@@ -103,7 +103,7 @@ Confirm a reply on each route used. Saved configuration alone does not verify li
 
 - **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
 - **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
-- **Split a job:** “Split this work across Claude, Codex and Antigravity.” The agent calls [`plan_work`](REFERENCE.md#split-work-across-agents), shows who does what on which model, then sends each part.
+- **Split a job:** “Split this work across Claude, Codex and Antigravity.” In any of the three apps, the agent calls [`plan_work`](REFERENCE.md#split-work-across-agents), shows who does what on which model, then sends each part. Reviews go to a different agent than the author when one has quota, and tasks that change the same files run one after another. After a failure or a poor result, the agent plans again with what happened, and the task moves to another account or a stronger model when the rules allow it.
 - **Background work:** “Send this task to a Claude worker in this project.”
 - **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send new work to a new Codex task in the mapped project, or pass `sessionId` to continue related work. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
@@ -157,8 +157,8 @@ Include the **Bridge diagnostic** block when [reporting an issue](https://github
 
 ## Optional active-install statistics
 
-The npm version, license, and Libraries.io dependent-repository badges are generated SVGs hosted on the analytics branch. They refresh hourly and after the Publish workflow succeeds, retaining the last successful values when a source is unavailable. Badge tooltips show the last successful check; source indexing, workflow scheduling, and GitHub caching can delay updates.
+The npm version, license, and GitHub dependent-repository badges are generated SVGs hosted on the analytics branch. They refresh hourly and after the Publish workflow succeeds, retaining the last successful values when a source is unavailable. Badge tooltips show the last successful check; source indexing, workflow scheduling, and GitHub caching can delay updates.
 
-Usage reporting is **off by default**. Use `codex-mcp-bridge telemetry status` to inspect it, or `telemetry enable` / `telemetry disable` to change it. Reports include a random installation ID, UTC day, version, and OS; no chats, paths, accounts, or credentials. `DO_NOT_TRACK=1` or `CODEX_BRIDGE_TELEMETRY=0` disables reporting.
+Usage reporting is **off by default**. Use `codex-mcp-bridge telemetry status` to inspect it, or `telemetry enable` / `telemetry disable` to change it. Reports include a random installation ID, UTC day, version, and OS; no chats, paths, accounts, or credentials. Versions after 2.13.0 send them to `bridge-stats.minhspark.com`, a Cloudflare Worker with a D1 database ([source](https://github.com/buidangminh23/codex-mcp-bridge/tree/main/sites/bridge-stats)), which publishes only aggregate counts and deletes reports after 90 days. Versions up to 2.13.0 keep reporting to the previous service until you update. `DO_NOT_TRACK=1` or `CODEX_BRIDGE_TELEMETRY=0` disables reporting.
 
 [Analytics](https://buidangminh23.github.io/codex-mcp-bridge/) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

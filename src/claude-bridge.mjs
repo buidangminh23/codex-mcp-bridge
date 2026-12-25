@@ -17,7 +17,7 @@ import { assertRecipientClass, preflightFailure, withBridgeDiagnostic } from "./
 import { resolveCodexSenderContext } from "./codex-sender-context.mjs";
 import { ReplyForwarder } from "./reply-forwarder.mjs";
 import { assertRoutingReload, clientReloadReason, createReloadControl, exitWhenClientCloses } from "./reload-control.mjs";
-import { assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, claudeAccounts, matchClaudeAccount, publicAccountState, readBridgeAccounts, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, claudeAccounts, matchClaudeAccount, namedClaudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount, selectNamedClaudeAccount } from "./bridge-account-context.mjs";
 import { createQueuedDeliveryStore, publicQueueReceipt, QUEUE_STATES, queuedDeliveryEnabled } from "./queued-claude-delivery.mjs";
 import { recoverClaudeDesktopSession, resolveClaudeDesktopSession, sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { createHardenedRootPolicy, rootPolicyAccessScope } from "./hardened-root-policy.mjs";
@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.12.4";
+const VERSION = "2.14.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -203,7 +203,8 @@ function withDesktopContext(session, accounts = readBridgeAccounts()) {
     ? { ...session, desktop: matchClaudeAccount(accounts, session)?.context ?? readClaudeDesktopContext(session, { account: accounts.claude }), inbound: readClaudeInboundPolicy(session.cwd) } : session;
 }
 
-function ownerOfRequest(accounts, { target, expectedTaskId }) {
+function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
+  if (claudeAccount !== undefined) return selectNamedClaudeAccount(accounts, claudeAccount);
   if (!accounts.claudeProfiles.length) return accounts;
   if (expectedTaskId !== undefined) {
     const owner = claudeAccounts(accounts).find((account) => {
@@ -407,7 +408,7 @@ registerTool(
           ? `Found ${discovery.candidateCount} registered Claude Desktop candidate(s) with messaging endpoints, but their Desktop task identities could not be verified. Delivery remains blocked.`
           : desktopOnly ? missingDesktopSession : "No live Claude Code session found.";
       return { ...textResult([summary, ...discoveryDetails(discovery), ...(savedTasks.length ? [`Saved Desktop tasks (alive false means the receiving endpoint is unavailable):\n${JSON.stringify(savedTasks, null, 2)}`] : []), ...(relocatedProjects.length ? [`Relocated project candidates (the user must open a new Code session there in Claude Desktop; old tasks are not verified or resumable at the new path):\n${JSON.stringify(relocatedProjects, null, 2)}`] : [])].join("\n")),
-        structuredContent: { account: publicAccountState(account), sessions: sessions.map(({ socket, bridgeSessionId, ...session }) => session), savedTasks, relocatedProjects, discovery } };
+        structuredContent: { account: publicAccountState(account), claudeAccounts: namedClaudeAccounts(accounts), sessions: sessions.map(({ socket, bridgeSessionId, ...session }) => session), savedTasks, relocatedProjects, discovery } };
     } catch (err) {
       return failure(err);
     }
@@ -435,6 +436,7 @@ registerTool(
       message: z.string().describe(`The message text to deliver. ${PROMPT_FIELD_HINT}`),
       expectedCwd: z.string().optional().describe("Exact absolute project directory independently verified by the caller; required in Desktop-only mode"),
       expectedTaskId: z.string().optional().describe("Exact native Claude Desktop task ID from list_claude_sessions; verify its returned title and cwd, using read_claude_transcript for context when needed. No UI interaction is required."),
+      claudeAccount: z.string().optional().describe("With several signed-in Claude Desktop windows, the account to use for auto or new: a name or fingerprint from claudeAccounts in list_claude_sessions. Omit it for the main window."),
       waitSec: z
         .number()
         .int()
@@ -450,13 +452,16 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ target, message, waitSec, expectedCwd, expectedTaskId, requestId, prepareProject = true }, extra) => {
+  async ({ target, message, waitSec, expectedCwd, expectedTaskId, requestId, claudeAccount, prepareProject = true }, extra) => {
     try {
+      if (claudeAccount !== undefined && (!desktopOnly || expectedTaskId !== undefined || !["auto", "new"].includes(target))) {
+        throw preflightFailure("CLAUDE_ACCOUNT_SELECTION_INVALID", "claudeAccount selects the window for auto or new without expectedTaskId in Desktop mode. An exact session or task already identifies its account.");
+      }
       const mayStart = desktopOnly && prepareProject && !queueBlockedByRoots() && expectedTaskId === undefined && ["auto", "new"].includes(target);
       if (target.trim().toLowerCase() === "new" && !mayStart) throw preflightFailure("CLAUDE_DESKTOP_START_UNAVAILABLE", "Use exact lowercase target new in Desktop mode without expectedTaskId. Pinned tasks, disabled preparation and legacy routes cannot create a session.");
       if (!message.trim()) throw preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Supply a nonempty message.");
       runtime.assertCurrent();
-      const accounts = desktopOnly ? ownerOfRequest(readBridgeAccounts(), { target, expectedTaskId }) : null;
+      const accounts = desktopOnly ? ownerOfRequest(readBridgeAccounts(), { target, expectedTaskId, claudeAccount }) : null;
       const selectedAccounts = desktopOnly ? requireBridgeAccounts(accounts) : null;
       let started = null;
       let originalSender;

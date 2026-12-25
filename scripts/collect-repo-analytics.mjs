@@ -48,6 +48,15 @@ function traffic(data, key) {
   return { count: count(data.count), uniques: count(data.uniques), [key]: data[key].map(row => ({ timestamp: `${day(row.timestamp)}T00:00:00Z`, count: count(row.count), uniques: count(row.uniques) })) };
 }
 
+export function dependentRepositories(html, { repo, package: name }) {
+  const title = /<title>([^<]*)<\/title>/.exec(html)?.[1] ?? '';
+  if (!title.split(' · ').includes(repo) || !title.split(/[ ·]+/).includes(name)) throw new Error('Unexpected dependents page.');
+  const link = html.split(`href="/${repo}/network/dependents?dependent_type=REPOSITORY`)[1]?.split('</a>')[0] ?? '';
+  const total = /^\s*(\d{1,3}(?:,\d{3})*|\d+)\s+Repositor(?:y|ies)\s*$/.exec(link.slice(link.lastIndexOf('>') + 1));
+  if (!total) throw new Error('Missing dependents count.');
+  return count(Number(total[1].replaceAll(',', '')));
+}
+
 export function httpStatus(error) {
   const match = /\(HTTP (\d{3})\)/.exec(`${error?.stderr ?? ''}\n${error?.message ?? ''}`);
   return match ? Number(match[1]) : undefined;
@@ -92,18 +101,17 @@ export async function collectSources(options, { gh = github, trafficToken, fetch
       if (data.name !== options.package || typeof data.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(data.version) || typeof data.license !== 'string' || !data.license.trim() || data.license.length > 120) throw new Error('Invalid npm metadata.');
       return { version: data.version, license: data.license };
     },
-    librariesio: async () => {
-      const response = await fetcher(`https://libraries.io/api/npm/${encodeURIComponent(options.package)}`, { signal: AbortSignal.timeout(30000) });
-      if (!response.ok) throw new Error('Libraries.io request failed.');
-      const data = await response.json();
-      if (data.name !== options.package) throw new Error('Invalid Libraries.io package.');
-      return { dependentRepos: count(data.dependent_repos_count) };
+    dependents: async () => {
+      const [owner, project] = options.repo.split('/');
+      const response = await fetcher(`https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(project)}/network/dependents`, { signal: AbortSignal.timeout(30000) });
+      if (!response.ok) throw new Error(`GitHub dependents request failed. (HTTP ${response.status})`);
+      return { dependentRepos: dependentRepositories(await response.text(), options) };
     },
   };
   await Promise.all(Object.entries(jobs).map(async ([source, job]) => {
     try { snapshot[source] = await job(); }
     catch (error) {
-      const entry = { source, message: ['npm', 'npmMetadata', 'librariesio'].includes(source) ? 'Request failed or response invalid. Check package identity, network, and source API availability.' : 'Request failed or response invalid. Check gh authentication, repository permissions, network, and GitHub API limits.' };
+      const entry = { source, message: ['npm', 'npmMetadata', 'dependents'].includes(source) ? 'Request failed or response invalid. Check package identity, network, and source API availability.' : 'Request failed or response invalid. Check gh authentication, repository permissions, network, and GitHub API limits.' };
       const status = httpStatus(error);
       if (status) entry.status = status;
       snapshot.errors.push(entry);
@@ -120,7 +128,7 @@ export function mergeHistory(previous, options, snapshot) {
   const index = history.snapshots.findIndex(row => day(row.collectedAt) === collectionDay);
   const prior = index < 0 ? {} : history.snapshots[index];
   const merged = { ...prior, ...snapshot, sourceCollectedAt: { ...prior.sourceCollectedAt } };
-  for (const source of ['views', 'clones', 'npm', 'npmMetadata', 'librariesio', 'repository', 'releases']) {
+  for (const source of ['views', 'clones', 'npm', 'npmMetadata', 'dependents', 'repository', 'releases']) {
     if (Object.hasOwn(snapshot, source)) merged.sourceCollectedAt[source] = snapshot.collectedAt;
   }
   if (index < 0) history.snapshots.push(merged);

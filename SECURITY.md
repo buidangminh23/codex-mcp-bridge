@@ -12,7 +12,7 @@ Use the latest stable release of `@minhspark/codex-mcp-bridge`. Security fixes a
 
 ## System and Scope
 
-This policy covers the MCP bridge, native Desktop relay, installers and supervisors in `src/` and `scripts/`, the hosted Worker and database schema in `sites/codex-bridge/`, telemetry endpoints in `supabase/functions/`, dependencies, and GitHub Actions workflows.
+This policy covers the MCP bridge, native Desktop relay, installers and supervisors in `src/` and `scripts/`, the hosted Worker and database schema in `sites/codex-bridge/`, the telemetry Worker and database schema in `sites/bridge-stats/`, dependencies, and GitHub Actions workflows.
 
 The local bridge operates with the OS user's privileges and routes operations into Claude Code or Codex Desktop. The Sites connector uses outbound HTTPS to pair a computer with an authenticated account. The hosted Worker stores queued operations, returned results, connector token hashes, and account bindings. Prompts and operation results may contain private data.
 

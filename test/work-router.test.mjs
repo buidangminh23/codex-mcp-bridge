@@ -24,6 +24,15 @@ const quota = (remaining, resetsAt = null) => ({ windows: { weekly: { remaining,
 const worker = (id, agent, value, extra = {}) => ({ id, agent, quota: value, catalog: agent === "codex" ? catalog : ["gemini-9-x-high", "gemini-9-x-low"], route: { tool: agent }, ...extra });
 const task = (id, kind = "backend", extra = {}) => ({ id, title: id, kind, difficulty: "complex", ...extra });
 const agents = (assignments) => assignments.map(({ agent }) => agent);
+const generator = (seed) => {
+  let state = seed;
+  return (limit) => {
+    state = Math.imul(state ^ state >>> 15, state | 1);
+    state ^= state + Math.imul(state ^ state >>> 7, state | 61);
+    state = state + 0x6d2b79f5 | 0;
+    return ((state ^ state >>> 14) >>> 0) % limit;
+  };
+};
 
 describe("model choice", () => {
   it("takes the newest current Codex model for each difficulty", () => {
@@ -191,26 +200,81 @@ describe("planning", () => {
     assert.deepEqual(mixed.map((wave) => wave.map(({ id }) => id)), [["a", "b"], ["c"]]);
   });
 
+  const waveIds = (files) => scheduleWaves(Object.entries(files).map(([id, list]) => task(id, "docs", { files: list }))).map((wave) => wave.map(({ id }) => id));
+
+  it("treats an absolute path with another listed path beneath it as a folder", () => {
+    assert.deepEqual(waveIds({ a: ["C:/work/next.js", "C:/work/next.js/src/a.js"], b: ["src/a.js"] }), [["a"], ["b"]]);
+    assert.deepEqual(waveIds({ a: ["C:/work/next.js/src/a.js"], b: ["src/a.js"] }), [["a"], ["b"]]);
+    assert.deepEqual(waveIds({ a: ["C:/work/next.js"], b: ["C:/work/next.js/src/a.js"], c: ["lib/b.js"] }), [["a"], ["b", "c"]]);
+    assert.deepEqual(waveIds({ a: ["C:/work/next.js", "C:/work/next.js/"], b: ["C:/work/next.json"], c: ["C:/work/a.js"], d: ["lib/b.js"] }), [["a", "b", "c"], ["d"]]);
+    assert.deepEqual(waveIds({ a: ["C:/work/next.js"], b: ["C:/work/next.js"], c: ["lib/b.js"] }), [["a", "c"], ["b"]]);
+  });
+
+  it("finds an overlap that starts in the middle of an absolute path", () => {
+    assert.deepEqual(waveIds({ a: ["/z/a/a/c.js"], b: ["a/c.js"] }), [["a"], ["b"]]);
+    assert.deepEqual(waveIds({ a: ["/w/z/next.js"], b: ["next.js/src/a.js"], c: ["z/next.js"] }), [["a"], ["b", "c"]]);
+    assert.deepEqual(waveIds({ a: ["/w/b/a/x.js"], b: ["b/a/q/r.js"], c: ["a"] }), [["a", "b"], ["c"]]);
+    assert.deepEqual(waveIds({ a: ["/w/next.js"], b: ["next.js/src/a.js"] }), [["a"], ["b"]]);
+  });
+
+  it("groups random paths exactly like a direct comparison", () => {
+    const random = generator(77);
+    const names = ["aa.js", "bb.js", "cc.js"];
+    const split = (file) => file.split("/").filter(Boolean);
+    const starts = (left, right) => left.every((name, index) => right[index] === name);
+    const absolute = (file) => file.startsWith("/");
+    const meets = (left, right) => {
+      if (absolute(left) === absolute(right)) return starts(split(left), split(right)) || starts(split(right), split(left));
+      const [outer, inner] = (absolute(left) ? [left, right] : [right, left]).map(split);
+      return outer.some((_, from) => starts(outer.slice(from), inner) || starts(inner, outer.slice(from)));
+    };
+    let shared = 0;
+    for (let round = 0; round < 6000; round += 1) {
+      const files = Object.fromEntries(Array.from({ length: 2 + random(4) }, (_, index) => [`t${index}`, Array.from({ length: 1 + random(2) }, () => (random(2) ? "/" : "") + Array.from({ length: 1 + random(4) }, () => names[random(3)]).join("/"))]));
+      const everything = Object.values(files).flat().filter(absolute);
+      const wide = (list) => list.some((file) => absolute(file) && everything.some((other) => other.startsWith(`${file}/`)));
+      const relative = (list) => list.some((file) => !absolute(file));
+      const apart = (left, right) => left.some((a) => right.some((b) => meets(a, b))) || wide(left) && relative(right) || wide(right) && relative(left);
+      const expected = [];
+      let open = Object.keys(files);
+      while (open.length) {
+        const wave = [];
+        for (const id of open) if (!wave.some((other) => apart(files[id], files[other]))) wave.push(id);
+        expected.push(wave);
+        open = open.filter((id) => !wave.includes(id));
+      }
+      if (expected[0].length > 1) shared += 1;
+      assert.deepEqual(waveIds(files), expected, JSON.stringify(files));
+    }
+    assert.ok(shared > 1000);
+  });
+
   it("plans the largest allowed input quickly", () => {
     const pad = (text) => text + "x/y".repeat(200).slice(0, 496 - text.length) + "z.js";
     const tasks = Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => pad(`${index % 2 ? "C:/repo/" : ""}src/t${index}/f${file}/`)) }));
     assert.equal(tasks[1].files[0].length, 500);
-    const fastest = (input, waves) => Math.min(...Array.from({ length: 3 }, () => {
-      const started = performance.now();
-      assert.equal(new Set(planWork({ tasks: input, workers: all }).map(({ wave }) => wave)).size, waves);
-      return performance.now() - started;
-    }));
-    assert.ok(fastest(tasks, 1) < 300);
+    const limit = process.env.CI ? 1500 : 300;
+    const fastest = (input, waves) => {
+      let best = Infinity;
+      for (let attempt = 0; attempt < 8 && best >= limit; attempt += 1) {
+        const started = performance.now();
+        assert.equal(new Set(planWork({ tasks: input, workers: all }).map(({ wave }) => wave)).size, waves);
+        best = Math.min(best, performance.now() - started);
+      }
+      return best;
+    };
+    assert.ok(fastest(tasks, 1) < limit);
     const repeated = (name) => Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => name(index, `${index}x${file}`).slice(0, 495) + "z.js") }));
     for (const [name, waves] of [
       [(index, own) => index % 2 ? `/t/${own}/${"a/".repeat(250)}` : `a/b${own}/${"a/".repeat(250)}`, 1],
       [(index, own) => index ? `/t/${own}/${"a/".repeat(250)}` : `a/b${own}/${"a/".repeat(250)}`, 1],
       [(index, own) => index ? `a/b${own}/${"a/".repeat(250)}` : `/t/${own}/${"a/".repeat(250)}`, 1],
       [(index, own) => `${index % 2 ? "/x/" : ""}${"a/".repeat(240)}b${own}`, 1],
+      [(index, own) => index % 2 ? `/t/${"z.js/".repeat(1 + own.split("x")[1] % 97)}` : `b${own}/${"a/".repeat(240)}`, 16],
     ]) {
       const input = repeated(name);
       const took = fastest(input, waves);
-      assert.ok(took < 300, `${input[1].files[0].slice(0, 20)} took ${took} ms`);
+      assert.ok(took < limit, `${input[1].files[0].slice(0, 20)} took ${took} ms`);
     }
   });
 
@@ -267,9 +331,10 @@ describe("planning", () => {
   it("separates tasks that share files and rejects bad dependencies", () => {
     const waves = scheduleWaves([task("a", "backend", { files: ["src/api/"] }), task("b", "backend", { files: ["./SRC\\api\\x.js"] }), task("c", "docs", { files: ["src/api-docs.md"] })]);
     assert.deepEqual(waves.map((wave) => wave.map(({ id }) => id)), [["a", "c"], ["b"]]);
-    assert.throws(() => scheduleWaves([task("a", "docs", { dependsOn: ["b"] }), task("b", "docs", { dependsOn: ["a"] })]), /cycle/);
-    assert.throws(() => scheduleWaves([task("a", "docs", { dependsOn: ["x"] })]), /not in this plan/);
-    assert.throws(() => scheduleWaves([task("a"), task("a")]), /unique/);
+    const waiting = task("later", "docs", { dependsOn: ["b"] });
+    assert.throws(() => scheduleWaves([task("free"), waiting, task("a", "docs", { dependsOn: ["b"] }), task("b", "docs", { dependsOn: ["a"] })]), { message: "These task dependencies form a cycle: a, b" });
+    assert.throws(() => scheduleWaves([task("a", "docs", { dependsOn: ["x"] })]), /Task a depends on x, which is not in this plan. Send every task of the job again and mark finished ones with status "done" and doneBy/);
+    assert.throws(() => scheduleWaves([task("a"), task("b"), task("a")]), { message: "Every task needs a unique id, but a is used more than once" });
   });
 
   it("treats . and .. paths as the files they name", () => {
@@ -444,14 +509,39 @@ describe("plan_work tool", () => {
     assert.equal((await call({ dependsOn: ["api"] })).isError, undefined);
     const again = await call({ size: "large", area: "backend", status: "failed", failure: "poor_result", doneBy: { agent: "codex", account: "codex", model: "gpt-7-day" } });
     assert.deepEqual([again.structuredContent.assignments[1].model, again.structuredContent.summary.toDo], ["gpt-7-top", 2]);
-    assert.equal((await call({ status: "done", doneBy: { agent: "codex", acount: "codex" } })).isError, true);
+    const typo = await call({ status: "done", doneBy: { agent: "codex", acount: "codex", effort: "high" } });
+    assert.equal(typo.isError, true);
+    assert.match(typo.content[0].text, /Task ui has unknown doneBy fields: acount, effort. Allowed fields: agent, account, model/);
+    const { tools } = await client.listTools();
+    const { doneBy } = tools[0].inputSchema.properties.tasks.items.properties;
+    assert.deepEqual([doneBy.additionalProperties, doneBy.required], [false, ["agent"]]);
     const incomplete = await call({ status: "failed", doneBy: { agent: "codex" } });
     assert.match(incomplete.content[0].text, /Task ui is failed, so it needs failure/);
+  });
+
+  it("accepts a row without a model as doneBy", async (t) => {
+    const server = new McpServer({ name: "router", version: "1.0.0" });
+    registerWorkRouterTools((...args) => server.registerTool(...args), { caller: "claude", load: async () => ({ workers: [worker("codex", "codex", quota(50), { catalog: [] })], quotaAvailable: true }) });
+    const client = new Client({ name: "test", version: "1.0.0" });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(left), client.connect(right)]);
+    t.after(() => client.close());
+    const call = async (extra) => (await client.callTool({ name: "plan_work", arguments: { tasks: [task("api", "backend", extra)] } })).structuredContent.assignments[0];
+    const { agent, account, model: name } = await call({});
+    assert.deepEqual([agent, account, name], ["codex", "codex", null]);
+    const again = await call({ status: "failed", failure: "error", doneBy: { agent, account, model: name } });
+    assert.deepEqual([again.action, again.account], ["dispatch", "codex"]);
+    const poor = await call({ status: "failed", failure: "poor_result", doneBy: { agent, account: null, model: name } });
+    assert.equal(poor.action, "ask_user");
+    assert.match(poor.reason, /the codex model list is unavailable, so no stronger model could be chosen/);
+    assert.doesNotMatch(`${poor.reason} ${poor.fallbackReason}`, /every stronger option|No stronger option/);
   });
 });
 
 const agentOf = (account) => account.split("-")[0];
-const reading = (account, remaining) => remaining === null ? null : { windows: { weekly: { remaining, resetsAt: null }, ...(agentOf(account) === "claude" ? { fable: { remaining, resetsAt: null } } : {}) } };
+const stale = (last) => ({ last });
+const reading = (account, value) => value?.last !== undefined ? { ...reading(account, value.last), stale: true } : value === null ? null : levels(account, value);
+const levels = (account, remaining) => ({ windows: { weekly: { remaining, resetsAt: null }, ...(agentOf(account) === "claude" ? { fable: { remaining, resetsAt: null } } : {}) } });
 const team = (levels) => Object.entries(levels).map(([account, remaining]) => worker(account, agentOf(account), reading(account, remaining)));
 const FULL = { claude: 80, codex: 80, antigravity: 80 };
 const job = (id, work, extra = {}) => {
@@ -507,6 +597,64 @@ describe("planning again", () => {
     assert.match(rows[0].fallbackReason, /Only codex, the author/);
   });
 
+  it("excludes every account that ran out in an earlier attempt", () => {
+    const two = team({ claude: 80, codex: null, "codex-acc2": null });
+    const plan = (extra, workersHere = two) => buildPlan({ workers: workersHere, tasks: [job("a", "backend", extra)] });
+    const [first] = plan(failed("quota", "codex")).assignments;
+    assert.deepEqual([first.account, first.spentAccounts], ["codex-acc2", ["codex"]]);
+    const [second] = plan(failed("quota", "codex-acc2", null, { spentAccounts: first.spentAccounts })).assignments;
+    assert.deepEqual([second.account, second.spentAccounts], ["claude", ["codex", "codex-acc2"]]);
+    assert.match(second.reason, /codex ran out of quota on earlier attempts/);
+    const [third] = plan(failed("error", "claude", null, { spentAccounts: second.spentAccounts })).assignments;
+    assert.deepEqual([third.account, third.spentAccounts], ["claude", ["codex", "codex-acc2"]]);
+    const [open] = plan({ spentAccounts: ["codex"] }).assignments;
+    assert.equal(open.account, "codex-acc2");
+    const [wait] = plan(failed("quota", "claude", null, { spentAccounts: second.spentAccounts })).assignments;
+    assert.equal(wait.action, "wait");
+    assert.match(wait.reason, /claude, codex and codex-acc2 ran out on earlier attempts, so send this task without status and spentAccounts once one of them has quota again/);
+    assert.equal(plan({}).assignments[0].spentAccounts, undefined);
+    const warned = plan({ spentAccounts: ["codex", "codex-old"] }, team(FULL)).summary.warnings.join();
+    assert.match(warned, /codex ran out of quota on a, but its reading still shows 80% left/);
+    assert.match(warned, /a names account codex-old, which is not signed in here/);
+    assert.equal(plan(failed("quota", "codex-old")).summary.warnings.length, 1);
+  });
+
+  it("counts an out-of-date reading as a usable route behind a current one", () => {
+    const mixed = team({ claude: 80, codex: 60, "codex-acc2": stale(80) });
+    const [plain] = planWork({ workers: mixed, tasks: [job("a", "backend")] });
+    assert.deepEqual([plain.account, plain.fallback?.account], ["codex", "codex-acc2"]);
+    const [moved] = planWork({ workers: mixed, tasks: [job("a", "backend", failed("error", "codex", "gpt-7-top"))] });
+    assert.deepEqual([moved.account, moved.fallback], ["codex-acc2", null]);
+    assert.match(moved.reason, /the quota reading is out of date \(last known 80%\)/);
+    assert.match(moved.fallbackReason, /The only other usable route failed/);
+    const [critical] = planWork({ workers: team({ codex: 5, "codex-acc2": stale(90) }), tasks: [job("a", "backend/critical")] });
+    assert.deepEqual([critical.account, critical.fallback.account], ["codex-acc2", "codex"]);
+    const [current] = planWork({ workers: team({ codex: 40, "codex-acc2": stale(90) }), tasks: [job("a", "backend/critical")] });
+    assert.equal(current.account, "codex");
+    const [routine] = planWork({ workers: team({ codex: 5, "codex-acc2": stale(90) }), tasks: [job("a", "backend")] });
+    assert.equal(routine.account, "codex");
+    const others = [{ id: "codex-acc3", agent: "codex", quota: quota(70), why: "plan there" }];
+    assert.deepEqual(planWork({ workers: mixed, others, tasks: [job("a", "backend")] })[0].notes, ["codex-acc3 has 70% quota left, but plan there"]);
+  });
+
+  it("keeps a raised model tier when the next attempt fails for another reason", () => {
+    const plan = (work, extra, levelsHere = FULL) => planWork({ workers: team(levelsHere), tasks: [job("a", work, extra)] })[0];
+    const same = plan("frontend/routine", failed("error", "claude", "opus"), { claude: 80 });
+    assert.deepEqual([same.model, same.effort], ["opus", "high"]);
+    assert.match(same.reason, /the last attempt already used opus, so the model tier is not lowered/);
+    assert.equal(plan("frontend/routine", failed("quota", "claude", "opus")).model, "gemini-9-x-high");
+    assert.equal(plan("review/mechanical", failed("error", "antigravity", "gemini-9-x-high"), { antigravity: 80 }).model, "gemini-9-x-high");
+    const lower = plan("frontend/complex", failed("error", "claude", "haiku"), { claude: 80 });
+    assert.equal(lower.model, "opus");
+    assert.doesNotMatch(lower.reason, /not lowered/);
+    const own = worker("codex-acc2", "codex", quota(80), { catalog: [model("solo-top", 1, "Best."), model("solo-day", 3, "For everyday work.")] });
+    const [other] = planWork({ workers: [...team({ codex: 80 }), own], tasks: [job("a", "backend/mechanical", failed("error", "codex-acc2", "solo-top"))] });
+    assert.deepEqual([other.account, other.model], ["codex", "gpt-7-top"]);
+    const equal = plan("backend/complex", failed("quota", "codex", "gpt-7-top"));
+    assert.deepEqual([equal.model, equal.effort], ["opus", "high"]);
+    assert.doesNotMatch(equal.reason, /not lowered/);
+  });
+
   it("warns when the failed account is not named or not known", () => {
     const warnings = (doneBy) => buildPlan({ workers: team({ ...FULL, "codex-acc2": 80 }), tasks: [job("a", "backend", { status: "failed", failure: "error", doneBy })] }).summary.warnings.join();
     assert.match(warnings({ agent: "codex" }), /a failed on codex, but doneBy.account is missing/);
@@ -548,6 +696,44 @@ describe("escalation", () => {
     assert.equal(retry("backend/mechanical", "codex", "gpt-forgotten").model, "gpt-7-day");
     assert.equal(retry("review/mechanical", "claude").model, "fable");
     assert.equal(retry("docs/critical", "claude", "haiku").model, "fable");
+    assert.equal(retry("docs/routine", "claude", "Claude-Opus-5.6").model, "fable");
+  });
+
+  it("starts from the model Antigravity really gets for the stated difficulty", () => {
+    const [first] = planWork({ workers: team({ antigravity: 80 }), tasks: [job("a", "review/mechanical")] });
+    assert.deepEqual([first.model, first.effort], ["gemini-9-x-low", "low"]);
+    for (const [work, name] of [["review/mechanical", undefined], ["debugging/routine", "gemini-forgotten"], ["architecture/routine", undefined]]) {
+      const row = retry(work, "antigravity", name, { antigravity: 80 });
+      assert.deepEqual([row.action, row.model], ["dispatch", "gemini-9-x-high"], work);
+    }
+    assert.equal(retry("review/complex", "antigravity", undefined, { antigravity: 80 }).action, "ask_user");
+    const [step] = planWork({ workers: [worker("antigravity", "antigravity", quota(80), { catalog: ["low", "high", "xhigh"].map((effort) => `gemini-9-x-${effort}`) })], tasks: [job("a", "review/mechanical", failed("poor_result", "antigravity"))] });
+    assert.equal(step.model, "gemini-9-x-high");
+  });
+
+  it("says that the model list was unavailable when it moves on", () => {
+    const [row] = planWork({ workers: [worker("codex", "codex", quota(80), { catalog: [] }), ...team({ claude: 80 })], tasks: [job("a", "tests", failed("poor_result", "codex"))] });
+    assert.equal(row.agent, "claude");
+    assert.match(row.reason, /the codex model list is unavailable/);
+  });
+
+  it("keeps the retry with the previous agent before the better-placed ones", () => {
+    const row = retry("research/routine", "codex", "gpt-7-day");
+    assert.deepEqual([row.agent, row.model], ["codex", "gpt-7-top"]);
+    assert.match(row.reason, /codex is choice 3 for research work; the retry stays with codex; the retry stays with codex/);
+    const low = retry("frontend/critical", "claude", "opus", { claude: 5, codex: 90, antigravity: 90 });
+    assert.deepEqual([low.agent, low.model], ["claude", "fable"]);
+  });
+
+  it("lets backend work return to an earlier agent and waits only for agents it may use", () => {
+    const back = retry("backend", "antigravity", "gemini-9-x-high", { claude: 80, antigravity: 80 });
+    assert.deepEqual([back.agent, back.model], ["claude", "fable"]);
+    assert.equal(retry("backend", "codex", "gpt-7-top", { codex: 80, claude: 0 }).action, "ask_user");
+    const spent = retry("docs/routine", "codex", "gpt-7-day", { claude: 80, codex: 0 });
+    assert.deepEqual([spent.agent, spent.model], ["claude", "fable"]);
+    const review = planWork({ workers: team({ claude: 80, codex: 0 }), tasks: [job("w", "backend", done("codex")), job("rv", "review", { reviewOf: "w", ...failed("poor_result", "claude", "fable") })] });
+    assert.deepEqual(review.map(show), ["rv 1 ask_user - -"]);
+    assert.equal(retry("docs", "claude", "opus", { claude: 80 }).fallbackReason, "No other stronger option is usable");
   });
 
   it("moves to the next agent at its strongest model from the top tier", () => {
@@ -613,7 +799,41 @@ describe("capacity", () => {
     assert.match(buildPlan({ workers: team({ codex: 1 }), tasks: [job("a", "backend")] }).summary.warnings[0], /no other account here has more room/);
   });
 
+  it("counts an account as low below 20 percent", () => {
+    for (const work of ["tests/critical", "debugging"]) {
+      assert.deepEqual([19, 20, 21].map((left) => planWork({ workers: team({ codex: left, claude: 80 }), tasks: [job("a", work)] })[0].agent), ["claude", "codex", "codex"], work);
+    }
+  });
+
+  it("puts a failed route last even when critical work then uses a low account", () => {
+    const { assignments: [row], summary } = buildPlan({ workers: team({ claude: 80, codex: 5 }), tasks: [job("a", "docs/critical", failed("error", "claude"))] });
+    assert.deepEqual([row.account, row.fallback], ["codex", null]);
+    assert.equal(row.fallbackReason, "The only other usable route failed on the last attempt");
+    assert.match(summary.warnings.join(), /codex is planned for about 10%.*claude has more room, about 80%/);
+  });
+
+  it("shares the load of an agent over its healthy accounts", () => {
+    const stays = (accounts) => planWork({ workers: team({ claude: 80, ...accounts }), tasks: many(8, "debugging") }).findIndex(({ agent }) => agent === "claude");
+    assert.deepEqual([stays({ codex: 80 }), stays({ codex: 80, "codex-acc2": 80 }), stays({ codex: 80, "codex-acc2": 10 })], [3, 6, 3]);
+  });
+
+  it("ranks an unread account with the lowest reading of its agent, and behind it on a tie", () => {
+    const split = (accounts, count = 2) => planWork({ workers: team(accounts), tasks: many(count, "backend") }).map(({ account }) => account);
+    assert.deepEqual(split({ codex: null, "codex-acc2": 40 }), ["codex-acc2", "codex"]);
+    assert.deepEqual(split({ "codex-acc2": 30, codex: 90 }), ["codex", "codex"]);
+    assert.deepEqual(split({ codex: 90, "codex-acc2": 30, "codex-acc3": null }, 4), ["codex", "codex", "codex-acc2", "codex-acc3"]);
+  });
+
+  it("names the roomier account of the same agent first, less what it is planned for", () => {
+    const large = { size: "large" };
+    const warn = (accounts, tasks) => buildPlan({ workers: team(accounts), tasks }).summary.warnings;
+    assert.deepEqual(warn({ claude: 80, codex: 15, "codex-acc2": 10 }, [job("a", "backend/critical", large)]), ["codex is planned for about 20% of its quota but has 15% left; codex-acc2 has more room, about 10% after this plan."]);
+    assert.deepEqual(warn({ claude: 80, antigravity: 77, codex: 15 }, [job("a", "backend/critical", large), job("b", "frontend")]), ["codex is planned for about 20% of its quota but has 15% left; antigravity has more room, about 77% after this plan."]);
+    assert.deepEqual(warn({ claude: 80, codex: 15 }, [job("a", "backend/critical", large), job("b", "frontend")]), ["codex is planned for about 20% of its quota but has 15% left; claude has more room, about 75% after this plan."]);
+  });
+
   it("counts size and difficulty and makes no claim about unknown quota", () => {
+    assert.deepEqual(["critical", "complex", "routine", "mechanical"].map((difficulty) => buildPlan({ workers: team({ codex: 80 }), tasks: [job("a", `backend/${difficulty}`)] }).summary.perAccount[0].estimatedShare), [10, 5, 2, 1]);
     const share = (extra) => buildPlan({ workers: team({ codex: 80 }), tasks: [job("a", "backend/routine", extra)] }).summary.perAccount[0].estimatedShare;
     assert.deepEqual([share({ size: "small" }), share({}), share({ size: "medium" }), share({ size: "large" })], [1, 2, 2, 4]);
     const unknown = buildPlan({ workers: team({ codex: null }), tasks: many(30, "backend/critical", () => ({ size: "large" })) }).summary;
@@ -657,6 +877,17 @@ describe("fallback, area and summary", () => {
     assert.match(row.q.checkBeforeNext, /answers the task and that it changed no files/);
     assert.match(row.z.checkBeforeNext, /which files it changed, because none were listed/);
     assert.match(row.n.checkBeforeNext, /changed no files/);
+    const check = (kind, extra) => planWork({ workers: team(FULL), tasks: [job("a", kind, extra)] })[0].checkBeforeNext;
+    assert.equal(check("docs", { files: ["README.md"] }), "Check that its text is correct and that only the listed files changed: README.md.");
+    assert.equal(check("visual", { files: ["ui.css"] }), "Check that its result looks right and that only the listed files changed: ui.css.");
+    assert.equal(check("docs", { files: undefined }), "Check that its text is correct and which files it changed, because none were listed.");
+    assert.equal(check("architecture", { files: ["plan.md"] }), "Check that its result answers the task and that only the listed files changed: plan.md.");
+    const [doc, review] = planWork({ workers: team({ claude: 80, codex: 80 }), tasks: [job("doc", "docs"), job("rv", "review", { reviewOf: "doc" })] });
+    assert.match(doc.checkBeforeNext, / If the fallback did this work, plan again before rv reviews it\.$/);
+    assert.doesNotMatch(review.checkBeforeNext, /fallback/);
+    const [redone] = planWork({ workers: team({ claude: 80, codex: 80 }), tasks: [job("doc", "docs"), job("rv", "review", { reviewOf: "doc", ...done("codex") })] });
+    assert.equal(redone.fallback.agent, "codex");
+    assert.doesNotMatch(redone.checkBeforeNext, /fallback/);
     assert.deepEqual([summary.waves, summary.toDo, summary.done, summary.warnings], [2, 5, 0, []]);
   });
 
@@ -709,6 +940,13 @@ const scenarios = [
   ["quota failure with a second account", { ...FULL, "codex-acc2": 30 }, [job("api", "backend", failed("quota", "codex", T)), job("rv", "review", { reviewOf: "api" })], [`api 1 dispatch codex-acc2 ${T}`, "rv 2 dispatch claude opus"]],
   ["quota failure of the only codex account", FULL, [job("api", "backend", failed("quota", "codex", T)), job("rv", "review", { reviewOf: "api" })], ["api 1 dispatch claude opus", `rv 2 dispatch codex ${T}`]],
   ["quota failure of the last account", { claude: 30 }, [job("ui", "frontend", failed("quota", "claude", "opus"))], ["ui 1 wait - -"]],
+  ["error with an out-of-date second account", { claude: 80, codex: 60, "codex-acc2": stale(80) }, [job("api", "backend", failed("error", "codex", T))], [`api 1 dispatch codex-acc2 ${T}`]],
+  ["critical work beside an out-of-date healthy account", { claude: 80, codex: 5, "codex-acc2": stale(90) }, [job("api", "backend/critical"), job("fix", "backend", oneFile())], [`api 1 dispatch codex-acc2 ${T}`, `fix 1 dispatch codex ${T}`]],
+  ["out-of-date account behind a current one", { codex: 30, "codex-acc2": stale(90) }, many(3, "backend"), many(3, "backend").map(({ id }) => `${id} 1 dispatch codex ${T}`)],
+  ["both codex accounts ran out one after the other", { claude: 80, codex: null, "codex-acc2": null }, [job("api", "backend", failed("quota", "codex-acc2", T, { spentAccounts: ["codex"] }))], ["api 1 dispatch claude opus"]],
+  ["raised model then a route error", { claude: 80 }, [job("ui", "frontend/routine", failed("error", "claude", "opus"))], ["ui 1 dispatch claude opus"]],
+  ["fallback did the reviewed work", { claude: 80, codex: 80 }, [job("doc", "docs", done("codex", T)), job("rv", "review", { reviewOf: "doc" })], ["rv 1 dispatch claude opus"]],
+  ["poor antigravity review without its model", { antigravity: 80 }, [job("rv", "review/mechanical", failed("poor_result", "antigravity"))], [`rv 1 dispatch antigravity ${G}`]],
   ["error with a second account", { ...FULL, "codex-acc2": 30 }, [job("api", "backend", failed("error", "codex", T))], [`api 1 dispatch codex-acc2 ${T}`]],
   ["error on a frontend route", FULL, [job("ui", "frontend/routine", failed("error", "claude", "sonnet"))], [`ui 1 dispatch antigravity ${g}`]],
   ["error on the only route", { claude: 80 }, [job("ui", "frontend/routine", failed("error", "claude", "sonnet"))], ["ui 1 dispatch claude sonnet"]],
@@ -729,15 +967,6 @@ describe("scenarios", () => {
 });
 
 describe("random plans", () => {
-  const generator = (seed) => {
-    let state = seed;
-    return (limit) => {
-      state = Math.imul(state ^ state >>> 15, state | 1);
-      state ^= state + Math.imul(state ^ state >>> 7, state | 61);
-      state = state + 0x6d2b79f5 | 0;
-      return ((state ^ state >>> 14) >>> 0) % limit;
-    };
-  };
   const kinds = ["architecture", "backend", "frontend", "debugging", "review", "tests", "docs", "research", "visual"];
   const names = ["claude", "claude-acc2", "codex", "codex-acc2", "antigravity"];
   const models = { claude: ["haiku", "sonnet", "opus", "fable"], codex: [L, D, T], antigravity: [g, G] };
@@ -746,7 +975,7 @@ describe("random plans", () => {
   const randomPlan = (random) => {
     const one = (list) => list[random(list.length)];
     const accounts = names.filter(() => random(4));
-    const workers = team(Object.fromEntries((accounts.length ? accounts : ["codex"]).map((account) => [account, one([null, 0, 0, 1, 10, 19, 20, 35, 60, 80, 100])])));
+    const workers = team(Object.fromEntries((accounts.length ? accounts : ["codex"]).map((account) => [account, one([null, 0, 0, 1, 10, 19, 20, 35, 60, 80, 100, stale(0), stale(15), stale(70), stale(90)])])));
     const tasks = Array.from({ length: 1 + random(8) }, (_, index) => {
       const earlier = () => `t${random(index)}`;
       const account = one(names);
@@ -756,6 +985,7 @@ describe("random plans", () => {
         ...(index && !random(3) ? { dependsOn: [earlier()] } : {}), ...(index && !random(3) ? { reviewOf: earlier() } : {}),
         ...(random(6) ? {} : { irreversible: true }), ...(random(2) ? { size: one(["small", "medium", "large"]) } : {}), ...(random(2) ? { area: one(["backend", "frontend"]) } : {}),
         ...(status ? { status, doneBy: { agent: agentOf(account), ...(random(4) ? { account } : {}), ...(random(4) ? { model: one(models[agentOf(account)]) } : {}) } } : {}),
+        ...(random(5) ? {} : { spentAccounts: [one(names)] }),
         ...(status === "failed" ? { failure: one(["quota", "poor_result", "error"]) } : {}) };
     });
     return { workers, tasks };
@@ -768,8 +998,9 @@ describe("random plans", () => {
   const checkRow = (row, input, plan) => {
     const item = input.tasks.find(({ id }) => id === row.taskId);
     const own = input.workers.filter(({ agent }) => agent === item.doneBy?.agent);
-    const ranOut = item.failure === "quota" ? item.doneBy.account ?? (own.length === 1 ? own[0].id : null) : null;
-    const usable = input.workers.filter(({ id, quota: value }) => id !== ranOut && headroom(value).remaining !== 0);
+    const failedId = item.status === "failed" ? item.doneBy.account ?? (own.length === 1 ? own[0].id : null) : null;
+    const ranOut = [...(item.spentAccounts ?? []), ...(item.failure === "quota" ? [failedId] : [])];
+    const usable = input.workers.filter(({ id, quota: value }) => !ranOut.includes(id) && headroom(value).remaining !== 0);
     const reviewed = input.tasks.find(({ id }) => id === item.reviewOf);
     const author = reviewed ? plan.assignments.find(({ taskId }) => taskId === reviewed.id)?.agent ?? reviewed.doneBy?.agent ?? null : null;
     const strict = item.kind === "backend" || ["debugging", "tests"].includes(item.kind) && item.area === "backend";
@@ -787,8 +1018,24 @@ describe("random plans", () => {
     if (row.action === "wait") return assert.ok(item.failure === "poor_result" || !usable.length);
     assert.ok(row.fallback ? row.fallback.account !== row.account && !row.fallbackReason : row.fallbackReason, "fallback");
     if (!row.agent) assert.ok(row.action === "ask_user" && item.failure === "poor_result");
-    if (item.failure === "error" && row.account === item.doneBy.account) assert.equal(new Set((strict ? allowed.filter(({ agent }) => agent === leader) : allowed).map(({ id }) => id)).size, 1, "a failed route came first");
-    if (item.failure === "poor_result" && row.agent === item.doneBy.agent && item.doneBy.model) assert.ok(models[row.agent].indexOf(row.model) > models[row.agent].indexOf(item.doneBy.model), "a stronger model");
+    const routes = strict ? allowed.filter(({ agent }) => agent === leader) : allowed;
+    const others = routes.filter(({ id }) => item.failure !== "error" || id !== failedId);
+    if (item.failure !== "poor_result") {
+      if (others.length) assert.ok(others.some(({ id }) => id === row.account), "a failed route came first");
+      assert.equal(row.fallback !== null, others.some(({ id }) => id !== row.account), "a usable fallback was left out");
+      const chosen = input.workers.find(({ id }) => id === row.account);
+      const left = ({ quota: value }) => value?.windows.weekly.remaining ?? 100;
+      if (item.difficulty === "critical" && others.some((entry) => left(entry) >= 20)) assert.ok(left(chosen) >= 20, "critical work on a low account");
+      const used = Math.min(models[item.doneBy?.agent]?.indexOf(item.doneBy.model) ?? -1, chosen.quota?.windows.fable?.remaining === 0 ? models.claude.indexOf("opus") : Infinity);
+      if (item.status === "failed" && row.agent === item.doneBy.agent && used >= 0) assert.ok(models[row.agent].indexOf(row.model) >= used, "the tier was lowered");
+      return;
+    }
+    const { agent: before, model: used } = item.doneBy;
+    const best = ({ quota: value }) => before === "claude" && value?.windows.fable.remaining === 0 ? "opus" : models[before].at(-1);
+    if (used && routes.some((entry) => entry.agent === before && models[before].indexOf(best(entry)) > models[before].indexOf(used))) {
+      assert.equal(row.agent, before, "the retry left its agent");
+      assert.ok(models[before].indexOf(row.model) > models[before].indexOf(used), "a stronger model");
+    } else if (used) assert.notEqual(row.agent, before, "no stronger model was left");
   };
 
   it("keep every rule and repeat exactly", () => {

@@ -49,8 +49,18 @@ function modelTier({ kind, difficulty }) {
   return REASONING_KINDS.has(kind) && TIERS.indexOf(difficulty) < TIERS.indexOf(REASONING_TIER) ? REASONING_TIER : difficulty;
 }
 
-export function chooseModel(worker, task) {
+const baseTier = ({ agent }, task) => agent === "antigravity" ? task.difficulty : modelTier(task);
+
+function lastTier(worker, model) {
+  if (!model) return -1;
+  if (worker.agent === "claude") return previousTier(worker, null, model);
+  return TIERS.findIndex((tier) => CHOOSE[worker.agent](worker, tier, tier).model === model);
+}
+
+export function chooseModel(worker, task, previous = null) {
   const { difficulty } = task;
+  const reached = previous ? TIERS[lastTier(previous, task.doneBy.model)] : undefined;
+  if (TIERS.indexOf(reached) > TIERS.indexOf(baseTier(worker, task))) return { chosen: CHOOSE[worker.agent](worker, reached, reached), kept: true };
   const chosen = CHOOSE[worker.agent](worker, modelTier(task), difficulty);
   return { chosen, floored: chosen.model !== CHOOSE[worker.agent](worker, difficulty, difficulty).model };
 }
@@ -65,9 +75,10 @@ function previousTier({ agent }, ladder, model) {
 
 export function strongerModel(worker, task, model) {
   const ladder = TIERS.map((tier) => CHOOSE[worker.agent](worker, tier, tier));
-  const planned = TIERS.indexOf(modelTier(task));
+  const floor = TIERS.indexOf(modelTier(task));
+  const base = TIERS.indexOf(baseTier(worker, task));
   const known = previousTier(worker, ladder, model);
-  const from = known < 0 ? ladder[planned].model : worker.agent === "claude" ? CLAUDE_MODEL[TIERS[known]] : model;
-  const chosen = ladder.find((rung, index) => index > (known < 0 ? planned : known) && index >= planned && rung.model !== null && rung.model !== from);
+  const from = known < 0 ? ladder[base].model : worker.agent === "claude" ? CLAUDE_MODEL[TIERS[known]] : model;
+  const chosen = ladder.find((rung, index) => index > (known < 0 ? base : known) && index >= floor && rung.model !== null && rung.model !== from);
   return { from: model ?? from, chosen: chosen ?? null };
 }

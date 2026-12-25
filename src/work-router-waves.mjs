@@ -22,6 +22,11 @@ function outermost(files) {
   return kept;
 }
 
+function foldersIn(files) {
+  const sorted = [...new Set(files)].sort();
+  return new Set(sorted.filter((file, index) => sorted[index + 1]?.startsWith(file)));
+}
+
 function markNested(entries, mark) {
   entries.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
   const outer = [];
@@ -122,6 +127,7 @@ function fileConflicts(tasks) {
   const conflicts = new Map(tasks.map(({ id }) => [id, new Set()]));
   const mark = (left, right) => { conflicts.get(left).add(right); conflicts.get(right).add(left); };
   const absolute = [];
+  const listed = [];
   const relative = [];
   const inside = [];
   const writers = [];
@@ -131,11 +137,15 @@ function fileConflicts(tasks) {
     if (normal.some((file, index) => mayHoldProject(task.files[index], file))) wide.add(task.id);
     const files = [...new Set(normal)].map((file) => file && `${file}/`);
     const add = (list, own) => list.push(...outermost(own).map((file) => ({ id: task.id, file })));
-    add(absolute, files.filter((file) => ABSOLUTE.test(file)));
+    const rooted = files.filter((file) => ABSOLUTE.test(file));
+    listed.push(...rooted);
+    add(absolute, rooted);
     add(relative, files.filter((file) => !ABSOLUTE.test(file)));
     add(inside, files.filter((file) => !ABSOLUTE.test(file)).map((file) => file.replace(/^(?:\.\.\/)+/, "")));
     if (files.length || unknownScope(task)) writers.push(task);
   }
+  const parents = foldersIn(listed);
+  for (const { id, file } of absolute) if (parents.has(file)) wide.add(id);
   markNested(absolute, mark);
   markNested(relative, mark);
   if (absolute.length && inside.length) markTails(absolute, inside, mark);
@@ -144,14 +154,24 @@ function fileConflicts(tasks) {
   return conflicts;
 }
 
+function cycleIn(tasks, needs) {
+  let left = tasks;
+  for (let size = Infinity; left.length < size;) {
+    size = left.length;
+    left = left.filter(({ id }) => left.some((other) => needs.get(other.id).has(id)));
+  }
+  return left.map(({ id }) => id).join(", ");
+}
+
 export function scheduleWaves(tasks) {
   const byId = new Map(tasks.map((task) => [task.id, task]));
-  if (byId.size !== tasks.length) throw invalid("Every task needs a unique id");
+  const repeated = tasks.find((task) => byId.get(task.id) !== task);
+  if (repeated) throw invalid(`Every task needs a unique id, but ${repeated.id} is used more than once`);
   const needs = new Map();
   for (const task of tasks) {
     const required = new Set([...(task.dependsOn ?? []), ...(task.reviewOf ? [task.reviewOf] : [])]);
     for (const id of required) {
-      if (!byId.has(id)) throw invalid(`Task ${task.id} depends on ${id}, which is not in this plan`);
+      if (!byId.has(id)) throw invalid(`Task ${task.id} depends on ${id}, which is not in this plan. Send every task of the job again and mark finished ones with status "done" and doneBy`);
       if (id === task.id) throw invalid(`Task ${task.id} depends on itself`);
     }
     needs.set(task.id, required);
@@ -166,7 +186,7 @@ export function scheduleWaves(tasks) {
       if (done.has(task.id) || [...needs.get(task.id)].some((id) => !done.has(id))) continue;
       if (!wave.some((other) => conflicts.get(task.id).has(other.id))) wave.push(task);
     }
-    if (!wave.length) throw invalid("The task dependencies form a cycle");
+    if (!wave.length) throw invalid(`These task dependencies form a cycle: ${cycleIn(open.filter(({ id }) => !done.has(id)), needs)}`);
     for (const task of wave) done.add(task.id);
     waves.push(wave);
   }

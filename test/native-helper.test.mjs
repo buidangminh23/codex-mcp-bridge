@@ -87,6 +87,34 @@ it("falls back when Windows cannot start the packaged helper", { skip: process.p
   assert.deepEqual(JSON.parse(output), [true, true]);
 });
 
+it("recovers after a verified helper binary is removed and restored", { skip: process.platform !== "win32" || !available }, () => {
+  const directory = path.join(sandbox, "heal");
+  const packaged = path.join(directory, "src", "native", `win32-${process.arch}`);
+  const home = path.join(directory, "home");
+  fs.mkdirSync(packaged, { recursive: true });
+  const sourceExe = fileURLToPath(new URL(`../src/native/win32-${process.arch}/bridge-native.exe`, import.meta.url));
+  const stagedExe = path.join(packaged, "bridge-native.exe");
+  fs.copyFileSync(sourceExe, stagedExe);
+  fs.copyFileSync(fileURLToPath(new URL("../src/native-helper.mjs", import.meta.url)), path.join(directory, "src", "native-helper.mjs"));
+  const helperModule = pathToFileURL(path.join(directory, "src", "native-helper.mjs")).href;
+  const output = execFileSync(process.execPath, ["--input-type=module", "-e",
+    `import fs from "node:fs";
+     import path from "node:path";
+     import { nativeCall } from ${JSON.stringify(helperModule)};
+     const first = await nativeCall(["version"]);
+     const root = path.join(process.env.CODEX_HOME, "bridge-native");
+     for (const entry of fs.readdirSync(root)) fs.unlinkSync(path.join(root, entry, "bridge-native.exe"));
+     const staged = ${JSON.stringify(stagedExe)};
+     const backup = staged + ".bak";
+     fs.renameSync(staged, backup);
+     const missing = await nativeCall(["version"]);
+     fs.renameSync(backup, staged);
+     const healed = await nativeCall(["version"]);
+     console.log(JSON.stringify({ first: first !== undefined, missing: missing === undefined, healed: healed !== undefined }));`],
+  { encoding: "utf8", env: { ...process.env, CODEX_HOME: home } });
+  assert.deepEqual(JSON.parse(output), { first: true, missing: true, healed: true });
+});
+
 describe("native helper results", native, () => {
   it("reads the same process identity as PowerShell", () => {
     const start = shell(`[Diagnostics.Process]::GetProcessById(${process.pid}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`);

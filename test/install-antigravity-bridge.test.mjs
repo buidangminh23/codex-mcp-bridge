@@ -86,7 +86,19 @@ test("enables only the owned sidecar and retains native permission configuration
   const definition = read(path.join(options.home, ".gemini/config/sidecars/codex-bridge/sidecar.json"));
   assert.equal(definition.command, node);
   assert.deepEqual(definition.args, [sidecarEntry]);
-  assert.equal(definition.restart_policy, "on-failure");
+  assert.equal(definition.restart_policy, "always");
+});
+
+test("automatic setup migrates legacy on-failure restart policy to always idempotently", () => {
+  const options = fixture();
+  const definitionPath = write(options.home, ".gemini/config/sidecars/codex-bridge/sidecar.json", {
+    command: node, args: [sidecarEntry], display_name: "Codex / Claude Antigravity Bridge", restart_policy: "on-failure",
+  });
+  write(options.home, ".gemini/config/config.json", { sidecars: { "codex-bridge": { enabled: true } } });
+  const plan = planAntigravityInstallation({ ...options, targets: ["desktop"], setup: true });
+  applyJsonEdits(plan.edits);
+  assert.equal(read(definitionPath).restart_policy, "always");
+  assert.equal(planAntigravityInstallation({ ...options, targets: ["desktop"], setup: true }).edits.length, 0);
 });
 
 test("uses a separate Claude configuration directory without changing the home configuration", () => {

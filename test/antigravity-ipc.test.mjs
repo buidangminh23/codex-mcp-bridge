@@ -209,3 +209,24 @@ test("Unix sidecar safely replaces the socket left by a crashed owner", { skip: 
   t.after(() => service.close());
   assert.deepEqual(await callAntigravityDesktop({ operation: "status" }, { directory, timeoutMs: 2000 }), { recovered: true });
 });
+
+test("Windows sidecar retries transient EADDRINUSE pipe binds and still fails when held", { skip: process.platform !== "win32", timeout: 10000 }, async (t) => {
+  const directory = fixture(t);
+  const socketPath = antigravitySocket(directory);
+  const holder = net.createServer();
+  await new Promise((resolve, reject) => holder.once("error", reject).listen(socketPath, resolve));
+  const releaser = setTimeout(() => holder.close(), 120);
+  t.after(() => { clearTimeout(releaser); if (holder.listening) holder.close(); });
+  const service = await serveAntigravityDesktop(async () => ({ retried: true }), { directory, listenRetryMs: 1500, listenRetryStepMs: 25 });
+  t.after(() => service.close());
+  assert.deepEqual(await callAntigravityDesktop({ operation: "status" }, { directory, timeoutMs: 2000 }), { retried: true });
+
+  const held = fixture(t);
+  const persistent = net.createServer();
+  await new Promise((resolve, reject) => persistent.once("error", reject).listen(antigravitySocket(held), resolve));
+  t.after(() => new Promise((resolve) => persistent.close(resolve)));
+  await assert.rejects(
+    serveAntigravityDesktop(async () => ({}), { directory: held, listenRetryMs: 120, listenRetryStepMs: 25 }),
+    (error) => error?.code === "EADDRINUSE",
+  );
+});

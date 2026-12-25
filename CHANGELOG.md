@@ -2,6 +2,15 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.12.3] - 2026-12-25
+
+### Fixed
+
+- **Empty Windows process-ancestry snapshots while `language_server` is still alive no longer stop the Antigravity sidecar with exit code `0`:** `createAntigravityParentGuard` probes whether the parent PID is still alive before classifying an empty ancestry response as parent loss, treating live-parent empty snapshots as transient inspection failures (`not_sent`) instead of permanent shutdowns.
+- **Transient Windows spawn errors no longer disable `bridge-native.exe` for the rest of a long-running sidecar process:** once a helper binary has been verified in the current process, temporary errors do not latch it off permanently, and missing private copies (`ENOENT`) clear the path cache so the next check reinstalls the helper instead of falling back to cold PowerShell C# compilation every 5 seconds.
+- **Hot-reloading the Antigravity sidecar on Windows no longer crashes immediately with `EADDRINUSE`:** `serveAntigravityDesktop` retries transient `EADDRINUSE` named-pipe binds within a bounded window while the retiring sidecar releases its pipe.
+- **Managed Antigravity sidecar definitions now use `restart_policy: "always"`:** fresh installs and automatic setup migrate legacy `"on-failure"` sidecar entries to `"always"` (while preserving explicit custom settings such as `"never"`) so Antigravity always restarts `codex-bridge` if it stops while `language_server` is running.
+
 ## [2.12.2] - 2026-12-25
 
 ### Fixed

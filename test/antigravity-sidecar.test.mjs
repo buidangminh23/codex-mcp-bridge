@@ -355,3 +355,57 @@ test("D1: parent guard and sidecar survive transient inspection failures, bound 
   assert.equal(reused.state.lost, 1);
   assert.equal(reusedExhausted, 0);
 });
+
+test("parent guard treats empty ancestry as transient while parent PID is alive and lost when dead", async (t) => {
+  let alive = true;
+  let empty = false;
+  let exhausted = 0;
+  const { state, options } = fixture(t);
+  options.onInspectionFailure = () => { exhausted++; };
+  options.createParentGuard = () => createAntigravityParentGuard({
+    parentPid: 100,
+    maxInspectionFailures: 3,
+    probeAlive: () => alive,
+    inspect: async () => empty ? [] : [{ pid: 100, processStart: "start-1" }],
+  });
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+
+  empty = true;
+  await assert.rejects(
+    state.handler({ operation: "status" }),
+    (error) => error.code === "ANTIGRAVITY_PARENT_UNVERIFIED" && error.deliveryState === "not_sent" && error.parentOutcome === "failed",
+  );
+  assert.equal(state.closed, 0);
+  assert.equal(state.lost, 0);
+
+  empty = false;
+  assert.equal((await state.handler({ operation: "status" })).available, true);
+
+  empty = true;
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.parentOutcome === "failed");
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.parentOutcome === "failed");
+  assert.equal(state.closed, 0);
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.parentOutcome === "exhausted");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.closed, 1);
+  assert.equal(exhausted, 1);
+  assert.equal(state.lost, 0);
+
+  const dead = fixture(t);
+  let deadCalls = 0;
+  dead.options.createParentGuard = () => createAntigravityParentGuard({
+    parentPid: 100,
+    probeAlive: () => false,
+    inspect: async () => ++deadCalls <= 2 ? [{ pid: 100, processStart: "start-1" }] : [],
+  });
+  const deadSidecar = await startAntigravitySidecar(dead.options);
+  t.after(() => deadSidecar.close());
+  await assert.rejects(
+    dead.state.handler({ operation: "status" }),
+    (error) => error.code === "ANTIGRAVITY_PARENT_LOST" && error.parentOutcome === "lost",
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(dead.state.closed, 1);
+  assert.equal(dead.state.lost, 1);
+});

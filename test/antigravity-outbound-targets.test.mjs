@@ -947,9 +947,8 @@ test("unverified Claude readiness reports available false with code and reason w
 });
 
 function gitExec(cwd, ...args) {
-  const env = { ...process.env };
-  for (const name of Object.keys(env)) if (name.startsWith("GIT_")) delete env[name];
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(cwd, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" });
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const env = { ...inherited, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(cwd, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" };
   return execFileSync("git", [
     "-c", "user.name=Outbound Tests",
     "-c", "user.email=outbound-tests@example.invalid",

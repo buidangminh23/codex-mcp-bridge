@@ -1019,9 +1019,8 @@ test("sidecar refuses create and send before dispatch when projectScope changes"
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sidecar-scope-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
   const git = (cwd, ...args) => {
-    const env = { ...process.env };
-    for (const name of Object.keys(env)) if (name.startsWith("GIT_")) delete env[name];
-    Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" });
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+    const env = { ...inherited, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" };
     return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", ...args], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
   };
   const main = path.join(root, "repo");

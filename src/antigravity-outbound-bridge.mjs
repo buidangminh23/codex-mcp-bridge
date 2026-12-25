@@ -134,13 +134,14 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
 
   async function resolveAutoDestination(target, cwd, identity, extra) {
     const rows = await targets.list({ target, sender: identity, beforeSend: recheck(identity, extra) });
-    const scoped = (Array.isArray(rows) ? rows : []).filter((row) => {
+    const listRows = Array.isArray(rows) ? rows : Array.isArray(rows?.items) ? rows.items : [];
+    const scoped = listRows.filter((row) => {
       if (row?.target && row.target !== target) return false;
       if (!row?.cwd) return true;
       try { scope(cwd, row.cwd); return true; }
       catch { return false; }
     });
-    const candidates = scoped.filter((row) => row.status !== "dormant" && row.compatible !== false && (row.ready ?? true));
+    const candidates = scoped.filter((row) => row.ready === true && row.compatible !== false && row.state !== "dormant" && row.status !== "dormant");
     if (!candidates.length) {
       throw preflightFailure("ANTIGRAVITY_RECIPIENT_MISSING", scoped.length
         ? `No ready compatible ${target} task is available in this project (${scoped.length} busy/dormant/incompatible).`
@@ -195,7 +196,14 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       }
     }
     if (record.surface === "codex" && record.result?.codexTracked === true && ["accepted", "unknown"].includes(record.status)) {
-      const observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: record.cwd, sender: identity, beforeSend: recheck(identity, extra) });
+      let observed;
+      try {
+        observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: record.cwd, sender: identity, beforeSend: recheck(identity, extra) });
+      } catch (error) {
+        if (error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
+        const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, conversationId: record.conversationId });
+        return { ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
+      }
       if (observed?.status === "reply_received") {
         return deliveries.refresh(requestId, () => ({
           ...record,
@@ -270,7 +278,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         scope(identity.cwd, identity.cwd);
         readiness = await targets.readiness({ sender: identity, beforeSend: recheck(identity, extra) });
       } catch (error) {
-        readiness = { error: error.message };
+        const readinessDiagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "agent_bridge_status", readOnly: true });
+        readiness = { available: false, code: readinessDiagnostic.code, reason: readinessDiagnostic.reason, error: readinessDiagnostic.reason };
       }
     }
     return { version, sender: identity, metadataFields, targets: desktopTargets, creatableTargets, permissions: "native-unchanged", createsConversations: true, ...(readiness ? { readiness } : {}), ...(diagnostic ? { diagnostic } : {}) };

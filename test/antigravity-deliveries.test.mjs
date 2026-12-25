@@ -272,3 +272,13 @@ test("refresh recovers reply_received from an orphaned pending receipt after res
   assert.equal(persisted.result.reply, "recovered after crash");
   release({});
 });
+
+test("E2: list surfaces unreadable or replaced delivery directories instead of returning an empty array", (t) => {
+  const { store, directory } = fixture(t);
+  const filePath = path.join(directory, "not-a-directory");
+  fs.writeFileSync(filePath, "not a directory");
+  store.directory = filePath;
+  assert.throws(() => store.list(), /directory|ENOTDIR/i);
+  store.directory = path.join(directory, "missing-subdir");
+  assert.deepEqual(store.list(), []);
+});

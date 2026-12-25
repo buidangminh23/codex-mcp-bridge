@@ -7,7 +7,7 @@ import { readBridgeAccounts, requireBridgeAccounts, assertAccountIdentity, claud
 import { PeerEndpoint, listClaudeSessions, assertClaudeSessionProcess, readTranscript, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
-import { assertRecipientClass } from "./recipient-preflight.mjs";
+import { assertRecipientClass, bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { recoverClaudeDesktopSession, sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
@@ -30,6 +30,19 @@ function codexThreadState(thread) {
   const type = thread?.status?.type ?? thread?.status;
   if (thread?.status?.activeFlags?.some((flag) => ["waitingOnApproval", "waitingOnUserInput"].includes(flag))) return "waiting";
   return type === "idle" ? "idle" : type === "active" ? "running" : "unknown";
+}
+
+function claudeSessionState(activity) {
+  const normalized = typeof activity === "string" ? activity.trim().toLowerCase().replace(/[_\s-]+/g, "") : "";
+  if (normalized === "idle") return "idle";
+  if (["running", "busy", "working", "active", "inprogress"].includes(normalized)) return "running";
+  if (["waiting", "waitingforinput", "waitingforapproval", "needsinput", "blocked"].includes(normalized)) return "waiting";
+  return "unknown";
+}
+
+function sourceFailure(source, error, operation = "list_agent_tasks") {
+  const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation, readOnly: true });
+  return { source, code: diagnostic.code, reason: diagnostic.reason };
 }
 
 function extractCodexMessages(turns) {
@@ -129,18 +142,39 @@ export function createAntigravityOutboundTargets(options = {}) {
     }
   }
 
-  function persistCodexReceipt(requestId, record) {
+  function persistCodexReceipt(requestId, record, { requireDurable = false } = {}) {
+    if (!UUID.test(requestId ?? "")) return { tracked: false, durable: false };
     codexReceipts.set(requestId, record);
-    if (!observationDirectory || !UUID.test(requestId)) return;
+    if (!observationDirectory) return { tracked: true, durable: false };
     const targetFile = path.join(observationDirectory, `${requestId}.json`);
     const temporary = `${targetFile}.${crypto.randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
       replaceFileSync(temporary, targetFile);
-    } catch {} finally {
+    } catch (cause) {
+      const persistError = Object.assign(new Error("Could not persist the durable Codex reply observation receipt"), {
+        code: "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED",
+        deliveryState: "not_sent",
+        cause,
+      });
+      if (requireDurable) {
+        codexReceipts.delete(requestId);
+        throw persistError;
+      }
+      return { tracked: true, durable: false, code: persistError.code, reason: persistError.message };
+    } finally {
       fs.rmSync(temporary, { force: true });
     }
     pruneCodexObservations();
+    return { tracked: true, durable: true };
+  }
+
+  function removeCodexReceipt(requestId) {
+    if (!UUID.test(requestId ?? "")) return;
+    codexReceipts.delete(requestId);
+    if (!observationDirectory) return;
+    try { fs.rmSync(path.join(observationDirectory, `${requestId}.json`), { force: true }); }
+    catch {}
   }
 
   function loadCodexReceipt(requestId) {
@@ -187,7 +221,9 @@ export function createAntigravityOutboundTargets(options = {}) {
     const identity = senderIdentity(sender);
     const cwd = captureDirectory(identity.cwd);
     const root = roots.capture(cwd.path, "Antigravity sender project");
-    const accounts = readAccounts();
+    const rawAccounts = readAccounts();
+    const fallbackClaude = target === "codex" || rawAccounts?.claude?.status === "verified" ? null : claudeAccounts(rawAccounts)[0] ?? null;
+    const accounts = fallbackClaude ? { ...rawAccounts, claude: fallbackClaude } : rawAccounts;
     const accountContext = requireBridgeAccounts(accounts, { providers: target === "codex" ? ["codex"] : ["claude", "codex"] });
     const checkFor = (selected) => async () => {
       if (closed || paused) throw blocked("Antigravity outbound targets are closed or quiesced");
@@ -238,12 +274,14 @@ export function createAntigravityOutboundTargets(options = {}) {
 
   async function projects(context) {
     const result = await request(context, "list_projects", {});
-    if (!Array.isArray(result?.projects)) throw blocked("Native Codex saved projects are unavailable");
+    if (!Array.isArray(result?.projects)) throw Object.assign(blocked("Native Codex saved projects are unavailable"), { code: "CODEX_PROJECTS_UNAVAILABLE" });
     const matches = result.projects.filter((project) => {
       try { return project.projectKind === "local" && project.hostId === "local" && typeof project.projectId === "string" && project.projectId && sameDirectory(captureDirectory(project.path).path, context.cwd); }
       catch { return false; }
     });
-    if (matches.length !== 1 || result.projects.filter((project) => project.projectId === matches[0].projectId).length !== 1) throw blocked("Sender project must match exactly one saved local Codex project");
+    if (matches.length !== 1 || result.projects.filter((project) => project.projectId === matches[0].projectId).length !== 1) {
+      throw Object.assign(blocked("Sender project must match exactly one saved local Codex project"), { code: "CODEX_PROJECT_UNMATCHED" });
+    }
     return matches[0];
   }
 
@@ -326,9 +364,25 @@ export function createAntigravityOutboundTargets(options = {}) {
     };
     const listClaude = async (caller) => {
       const rows = [];
+      const failures = [];
+      let succeeded = 0;
       const sessions = listSessions({ includeActivity: true });
-      for (const context of claudeContexts(caller)) await listClaudeAccount(context, sessions, rows);
-      return rows;
+      for (const context of claudeContexts(caller)) {
+        try {
+          await context.check();
+          await listClaudeAccount(context, sessions, rows);
+          succeeded += 1;
+        } catch (error) {
+          failures.push(sourceFailure("claude", error));
+        }
+      }
+      if (!rows.length && succeeded === 0 && failures.length > 0) {
+        throw Object.assign(blocked(failures.map((item) => `${item.source} (${item.code}): ${item.reason}`).join("; ")), {
+          code: failures[0].code,
+          unavailable: failures,
+        });
+      }
+      return { rows, failures };
     };
     const listClaudeAccount = async (context, sessions, rows) => {
       for (const session of sessions) {
@@ -339,9 +393,10 @@ export function createAntigravityOutboundTargets(options = {}) {
           let compatibilityReason;
           try { assertRecipientClass(verified, context.identity); }
           catch (error) { compatible = false; compatibilityReason = error.message; }
-          const activity = String(session.activity || "").toLowerCase();
-          const state = activity === "idle" ? "idle" : ["running", "busy", "working", "active"].includes(activity) ? "running" : "ready";
-          rows.push({ target: "claude", sessionId: verified.sessionId, conversationId: verified.sessionId, taskId: verified.desktop.taskId, cwd: context.cwd, title: verified.desktop.title ?? null, permissionClass: verified.desktop.permissionClass ?? null, inboundPolicy: verified.inbound?.value ?? null, status: "ready", state, ready: state !== "running" && compatible, compatible, ...(compatibilityReason ? { compatibilityReason } : {}) });
+          const state = claudeSessionState(session.activity);
+          const ready = state === "idle" && compatible;
+          const rowStatus = ready ? "ready" : state === "unknown" ? "connected" : state;
+          rows.push({ target: "claude", sessionId: verified.sessionId, conversationId: verified.sessionId, taskId: verified.desktop.taskId, cwd: context.cwd, title: verified.desktop.title ?? null, permissionClass: verified.desktop.permissionClass ?? null, inboundPolicy: verified.inbound?.value ?? null, status: rowStatus, state, ready, compatible, ...(compatibilityReason ? { compatibilityReason } : {}) });
         } catch {}
       }
       const tasks = await listTasks(context.accounts.claude);
@@ -352,6 +407,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       }
     };
     let records = [];
+    const unavailable = [];
     if (target === "all") {
       const codexTask = Promise.resolve().then(async () => {
         const ctx = operation(sender, beforeSend, false, "codex");
@@ -365,21 +421,39 @@ export function createAntigravityOutboundTargets(options = {}) {
       });
       const [codexRes, claudeRes] = await Promise.allSettled([codexTask, claudeTask]);
       if (codexRes.status === "fulfilled") records.push(...codexRes.value);
-      if (claudeRes.status === "fulfilled") records.push(...claudeRes.value);
-      if (codexRes.status === "rejected" && claudeRes.status === "rejected") throw codexRes.reason;
+      else unavailable.push(sourceFailure("codex", codexRes.reason));
+      if (claudeRes.status === "fulfilled") {
+        records.push(...claudeRes.value.rows);
+        unavailable.push(...claudeRes.value.failures);
+      } else {
+        unavailable.push(sourceFailure("claude", claudeRes.reason));
+      }
+      if (unavailable.length && codexRes.status === "rejected" && claudeRes.status === "rejected") {
+        throw Object.assign(blocked(unavailable.map((item) => `${item.source} (${item.code}): ${item.reason}`).join("; ")), {
+          code: unavailable[0].code,
+          unavailable,
+          cause: codexRes.reason,
+        });
+      }
     } else {
       const context = operation(sender, beforeSend, false, target);
       await context.check();
-      records = target === "codex" ? await listCodex(context) : await listClaude(context);
+      if (target === "codex") {
+        records = await listCodex(context);
+      } else {
+        const claudeResult = await listClaude(context);
+        records = claudeResult.rows;
+        unavailable.push(...claudeResult.failures);
+      }
       await context.check();
     }
     const needle = searchTerm?.trim().toLowerCase();
     const filtered = records.filter((row) => {
       if (status && status !== "all") {
-        if (status === "ready" && !row.ready) return false;
-        if (status === "idle" && row.state !== "idle" && row.status !== "ready") return false;
+        if (status === "ready" && row.ready !== true) return false;
+        if (status === "idle" && row.state !== "idle") return false;
         if (status === "busy" && row.state !== "running" && row.state !== "waiting") return false;
-        if (status === "dormant" && row.status !== "dormant") return false;
+        if (status === "dormant" && row.state !== "dormant") return false;
       }
       if (needle) {
         const haystack = `${row.title ?? ""} ${row.conversationId ?? ""} ${row.threadId ?? ""} ${row.taskId ?? ""}`.toLowerCase();
@@ -387,7 +461,8 @@ export function createAntigravityOutboundTargets(options = {}) {
       }
       return true;
     });
-    return limit ? filtered.slice(0, limit) : filtered;
+    const items = limit ? filtered.slice(0, limit) : filtered;
+    return unavailable.length ? { partial: true, items, unavailable } : items;
   }
 
   async function send({ target, threadId, sessionId, taskId, requestId, cwd, prompt, sender, beforeSend } = {}) {
@@ -399,6 +474,10 @@ export function createAntigravityOutboundTargets(options = {}) {
     if (target === "codex") {
       const recipient = await codexRecipient(context, threadId);
       const watermark = captureWatermark({ threadId, expectedCwd: context.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
+      let tracking = { tracked: false, durable: false };
+      if (requestId && UUID.test(requestId)) {
+        tracking = persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd }, { requireDurable: Boolean(observationDirectory) });
+      }
       try {
         const result = await request(context, "send_message_to_thread", { threadId, prompt: text }, async () => {
           await context.check();
@@ -406,16 +485,12 @@ export function createAntigravityOutboundTargets(options = {}) {
           if (current.projectId !== recipient.projectId || !sameDirectory(current.cwd, recipient.cwd)) throw blocked("Codex destination changed before delivery");
           await context.check();
         });
-        if (requestId && UUID.test(requestId)) {
-          persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
-        }
-        return { target, threadId, conversationId: threadId, cwd: context.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: true } : {}), result };
+        return { target, threadId, conversationId: threadId, cwd: context.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: tracking.tracked, codexObservationDurable: tracking.durable } : {}), result };
       } catch (error) {
         if (!error.deliveryState) error.deliveryState = error.sent === false || error.reachedCompanion === false ? "not_sent" : "unknown";
-        if (error.deliveryState === "unknown") {
-          if (requestId && UUID.test(requestId)) {
-            persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
-          }
+        if (error.deliveryState === "not_sent" && tracking.tracked) {
+          removeCodexReceipt(requestId);
+        } else if (error.deliveryState === "unknown") {
           error.conversationId = threadId;
           error.accountContext = context.accountContext;
         }
@@ -588,8 +663,9 @@ export function createAntigravityOutboundTargets(options = {}) {
       } catch {}
       await pause(500);
     }
+    let tracking = { tracked: false, durable: false };
     if (executorThreadId && turnId) {
-      persistCodexReceipt(requestId, { operation: "create_thread", threadId, turnId, expectedCwd: context.cwd, executorThreadId, prompt: text, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+      tracking = persistCodexReceipt(requestId, { operation: "create_thread", threadId, turnId, expectedCwd: context.cwd, executorThreadId, prompt: text, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
     }
     try { await context.check(); }
     catch (error) {
@@ -598,7 +674,21 @@ export function createAntigravityOutboundTargets(options = {}) {
       error.accountContext = context.accountContext;
       throw error;
     }
-    return { target: "codex", threadId, conversationId: threadId, turnId, cwd: context.cwd, title, status: "accepted", completed: false, newTask: true, codexTracked: Boolean(executorThreadId && turnId), accountContext: context.accountContext };
+    return {
+      target: "codex",
+      threadId,
+      conversationId: threadId,
+      turnId,
+      cwd: context.cwd,
+      title,
+      status: "accepted",
+      completed: false,
+      newTask: true,
+      codexTracked: tracking.tracked,
+      codexObservationDurable: tracking.durable,
+      ...(tracking.code ? { replyObservation: { status: "memory_only", code: tracking.code, reason: tracking.reason } } : {}),
+      accountContext: context.accountContext,
+    };
   }
 
   async function read({ target, threadId, sessionId, taskId, cwd, msgId, requestId, turnId, limit, includeOutputs, includeTranscript, sender, beforeSend } = {}) {
@@ -608,7 +698,7 @@ export function createAntigravityOutboundTargets(options = {}) {
     if (target === "codex") {
       if (requestId !== undefined) {
         const receipt = loadCodexReceipt(requestId);
-        if (!receipt) throw Object.assign(blocked("The native Codex observation receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
+        if (!receipt) throw Object.assign(new Error("The native Codex observation receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
         if (receipt.sender.id !== context.identity.id || !sameDirectory(receipt.cwd, context.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
         assertAccounts(receipt.accountContext);
         const recipient = await codexRecipient(context, receipt.threadId);
@@ -697,7 +787,7 @@ export function createAntigravityOutboundTargets(options = {}) {
           }
         }
       }
-      throw Object.assign(blocked("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
+      throw Object.assign(new Error("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
     }
     if (receipt.sender.id !== context.identity.id || !sameDirectory(receipt.cwd, context.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
     assertAccounts(receipt.accountContext);
@@ -776,24 +866,46 @@ export function createAntigravityOutboundTargets(options = {}) {
     const accounts = readAccounts();
     const accountSummary = {
       codex: accounts?.codex?.status ?? "unavailable",
-      claude: accounts?.claude?.status ?? "unavailable",
+      claude: claudeAccounts(accounts).length ? "verified" : (accounts?.claude?.status ?? "unavailable"),
     };
     const [codexRes, claudeRes] = await Promise.allSettled([
       list({ target: "codex", sender, beforeSend }),
       list({ target: "claude", sender, beforeSend }),
     ]);
     const codex = codexRes.status === "fulfilled"
-      ? { available: true, total: codexRes.value.length, ready: codexRes.value.filter((row) => row.ready).length, canCreate: true }
-      : { available: false, reason: codexRes.reason?.message ?? "Codex tasks unavailable" };
+      ? (() => {
+          const codexRows = Array.isArray(codexRes.value) ? codexRes.value : codexRes.value.items;
+          return {
+            available: true,
+            total: codexRows.length,
+            idle: codexRows.filter((row) => row.state === "idle").length,
+            busy: codexRows.filter((row) => row.state === "running" || row.state === "waiting").length,
+            ready: codexRows.filter((row) => row.ready === true).length,
+            canCreate: true,
+          };
+        })()
+      : (() => {
+          const failed = sourceFailure("codex", codexRes.reason, "agent_bridge_status");
+          return { available: false, code: failed.code, reason: failed.reason };
+        })();
     const claude = claudeRes.status === "fulfilled"
-      ? {
-          available: true,
-          total: claudeRes.value.length,
-          ready: claudeRes.value.filter((row) => row.status === "ready").length,
-          compatible: claudeRes.value.filter((row) => row.compatible).length,
-          dormant: claudeRes.value.filter((row) => row.status === "dormant").length,
-        }
-      : { available: false, reason: claudeRes.reason?.message ?? "Claude sessions unavailable" };
+      ? (() => {
+          const claudeRows = Array.isArray(claudeRes.value) ? claudeRes.value : claudeRes.value.items;
+          return {
+            available: true,
+            total: claudeRows.length,
+            idle: claudeRows.filter((row) => row.state === "idle").length,
+            busy: claudeRows.filter((row) => row.state === "running" || row.state === "waiting").length,
+            ready: claudeRows.filter((row) => row.ready === true).length,
+            compatible: claudeRows.filter((row) => row.compatible === true).length,
+            dormant: claudeRows.filter((row) => row.state === "dormant").length,
+            ...(claudeRes.value?.partial ? { partial: true, unavailable: claudeRes.value.unavailable } : {}),
+          };
+        })()
+      : (() => {
+          const failed = sourceFailure("claude", claudeRes.reason, "agent_bridge_status");
+          return { available: false, code: failed.code, reason: failed.reason };
+        })();
     return { accounts: accountSummary, codex, claude };
   }
 

@@ -257,3 +257,101 @@ test("sidecar keeps unknown reply observations unconfirmed", async (t) => {
   assert.equal(receipt.result.completed, false);
   assert.equal(receipt.replyObservation.status, "unavailable");
 });
+
+test("D1: parent guard and sidecar survive transient inspection failures, bound consecutive failures, and close on real death or PID reuse", async (t) => {
+  let step = 0;
+  const transientGuard = await createAntigravityParentGuard({
+    parentPid: 100,
+    maxInspectionFailures: 3,
+    inspect: async () => {
+      step++;
+      if (step === 2) throw Object.assign(new Error("Process inspection deadline elapsed"), { code: "ETIMEDOUT" });
+      return [{ pid: 100, processStart: "one" }];
+    },
+  });
+  await assert.rejects(transientGuard(), (error) => error.deliveryState === "not_sent" && error.parentOutcome === "failed");
+  await transientGuard();
+
+  for (const platform of ["win32", "darwin"]) {
+    let calls = 0;
+    const posixDeadGuard = await createAntigravityParentGuard({
+      parentPid: 100,
+      platform,
+      inspect: async () => {
+        if (++calls === 1) return [{ pid: 100, processStart: "one" }];
+        if (platform === "win32") return [];
+        throw Object.assign(new Error("Command failed: /bin/ps"), { code: 1, killed: false, signal: null, stdout: "", stderr: "" });
+      },
+    });
+    await assert.rejects(posixDeadGuard(), (error) => error.deliveryState === "not_sent" && error.parentOutcome === "lost");
+    await assert.rejects(posixDeadGuard(), (error) => error.parentOutcome === "lost");
+    assert.equal(calls, 2);
+  }
+
+  const { state, options } = fixture(t);
+  let mode = "alive";
+  let inspected = 0;
+  let inspectionExhausted = 0;
+  let sends = 0;
+  options.parentCheckIntervalMs = 15;
+  options.onInspectionFailure = () => { inspectionExhausted++; };
+  options.runNative = async () => { sends++; return { status: "accepted", completed: false }; };
+  options.createParentGuard = () => createAntigravityParentGuard({
+    parentPid: 100,
+    maxInspectionFailures: 3,
+    inspect: async () => {
+      inspected++;
+      if (mode === "alive") return [{ pid: 100, processStart: "start-1" }];
+      if (mode === "transient") throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
+      if (mode === "reused") return [{ pid: 100, processStart: "start-2" }];
+      return [];
+    },
+  });
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+
+  mode = "transient";
+  await assert.rejects(
+    state.handler({ operation: "send", requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), cwd: options.directory, sender: { provider: "codex", id: crypto.randomUUID() }, prompt: "Must not dispatch" }),
+    (error) => error.deliveryState === "not_sent",
+  );
+  assert.equal(sends, 0);
+  assert.equal(state.closed, 0);
+  assert.equal(state.lost, 0);
+
+  mode = "transient";
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.deliveryState === "not_sent");
+  assert.equal(state.closed, 0);
+
+  mode = "alive";
+  assert.equal((await state.handler({ operation: "status" })).available, true);
+  assert.equal(state.closed, 0);
+
+  mode = "transient";
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.deliveryState === "not_sent");
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.deliveryState === "not_sent");
+  assert.equal(state.closed, 0);
+  assert.equal(inspectionExhausted, 0);
+  await assert.rejects(state.handler({ operation: "status" }), (error) => error.deliveryState === "not_sent" && error.parentOutcome === "exhausted");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.closed, 1);
+  assert.equal(inspectionExhausted, 1);
+  assert.equal(state.lost, 0);
+
+  const reused = fixture(t);
+  let reusedStep = 0;
+  let reusedExhausted = 0;
+  reused.options.onInspectionFailure = () => { reusedExhausted++; };
+  reused.options.createParentGuard = () => createAntigravityParentGuard({
+    parentPid: 100,
+    maxInspectionFailures: 3,
+    inspect: async () => [{ pid: 100, processStart: ++reusedStep <= 2 ? "start-1" : "start-2" }],
+  });
+  const reusedSidecar = await startAntigravitySidecar(reused.options);
+  t.after(() => reusedSidecar.close());
+  await assert.rejects(reused.state.handler({ operation: "status" }), (error) => error.deliveryState === "not_sent" && error.parentOutcome === "lost");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reused.state.closed, 1);
+  assert.equal(reused.state.lost, 1);
+  assert.equal(reusedExhausted, 0);
+});

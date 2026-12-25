@@ -25,9 +25,23 @@ function parentFailure(message, code, parentOutcome) {
   return Object.assign(new Error(message), { code, parentOutcome, deliveryState: "not_sent" });
 }
 
-export async function createAntigravityParentGuard({ parentPid = process.ppid, inspect = readProcessAncestry, platform = process.platform, maxInspectionFailures = 6 } = {}) {
+function defaultProbeAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH" && error?.code !== "EPERM";
+  }
+}
+
+export async function createAntigravityParentGuard({ parentPid = process.ppid, inspect = readProcessAncestry, platform = process.platform, maxInspectionFailures = 6, probeAlive } = {}) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 1 || parentPid > 0xffffffff) throw new Error("Antigravity sidecar parent is unavailable; relaunch it from the native app");
   const failureLimit = Number.isSafeInteger(maxInspectionFailures) && maxInspectionFailures >= 1 ? maxInspectionFailures : 6;
+  const checkAlive = typeof probeAlive === "function" ? probeAlive : inspect === readProcessAncestry ? defaultProbeAlive : () => false;
+  const parentStillExists = async () => {
+    try { return Boolean(await checkAlive(parentPid)); }
+    catch { return false; }
+  };
   const read = async () => {
     const rows = await inspect({ parentPid, maxDepth: 1 });
     if (!Array.isArray(rows)) throw new Error("Invalid process ancestry response");
@@ -41,29 +55,39 @@ export async function createAntigravityParentGuard({ parentPid = process.ppid, i
   let exhausted = false;
   let consecutiveFailures = 0;
   let pending;
+  const recordFailure = () => {
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= failureLimit) {
+      exhausted = true;
+      return "exhausted";
+    }
+    return "failed";
+  };
   return async () => {
     if (lost) throw parentFailure("Antigravity sidecar parent exited or changed; relaunch it from the native app", "ANTIGRAVITY_PARENT_LOST", "lost");
     if (exhausted) throw parentFailure("Antigravity sidecar parent could not be verified after repeated inspection failures", "ANTIGRAVITY_PARENT_INSPECTION_EXHAUSTED", "exhausted");
     pending ??= (async () => {
       try {
         const current = await read();
-        if (!current || current.pid !== initial.pid || current.processStart !== initial.processStart) {
+        if (!current) {
+          if (!await parentStillExists()) {
+            lost = true;
+            return "lost";
+          }
+          return recordFailure();
+        }
+        if (current.pid !== initial.pid || current.processStart !== initial.processStart) {
           lost = true;
           return "lost";
         }
         consecutiveFailures = 0;
         return "alive";
       } catch (error) {
-        if (isPosixMissingProcess(error, platform)) {
+        if (isPosixMissingProcess(error, platform) && !await parentStillExists()) {
           lost = true;
           return "lost";
         }
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= failureLimit) {
-          exhausted = true;
-          return "exhausted";
-        }
-        return "failed";
+        return recordFailure();
       }
     })();
     let outcome;

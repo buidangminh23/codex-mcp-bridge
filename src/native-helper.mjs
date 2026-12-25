@@ -11,7 +11,9 @@ const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 const REVISION = /^[a-f0-9]{64}$/;
 const UNUSABLE = new Set(["ENOENT", "EACCES", "EPERM", "EINVAL", "UNKNOWN", "ENOEXEC", "EFTYPE"]);
 const located = new Map();
-let blocked = false;
+const verified = new Set();
+const blockedKeys = new Set();
+const helperKey = () => `${process.env.CODEX_HOME ?? ""}\0${os.homedir()}`;
 
 const packagedHelper = (arch) => fileURLToPath(new URL(`./native/win32-${arch}/${NAME}`, import.meta.url));
 
@@ -62,9 +64,8 @@ export function installNativeHelper({ source = packagedHelper(process.arch), roo
   return target;
 }
 
-function nativeHelperPath() {
-  if (blocked || process.platform !== "win32" || process.env.CODEX_BRIDGE_NATIVE === "0") return null;
-  const key = `${process.env.CODEX_HOME ?? ""}\0${os.homedir()}`;
+function nativeHelperPath(key = helperKey()) {
+  if (blockedKeys.has(key) || process.platform !== "win32" || process.env.CODEX_BRIDGE_NATIVE === "0") return null;
   if (!located.has(key)) {
     let target = null;
     try { target = installNativeHelper(); } catch {}
@@ -73,29 +74,41 @@ function nativeHelperPath() {
   return located.get(key);
 }
 
-function failed(error) {
-  if (typeof error?.status !== "number" && typeof error?.code === "string" && UNUSABLE.has(error.code)) blocked = true;
+function failed(error, key) {
+  if (verified.has(key)) {
+    if (error?.code === "ENOENT") located.delete(key);
+    return;
+  }
+  if (typeof error?.status !== "number" && typeof error?.code === "string" && UNUSABLE.has(error.code)) blockedKeys.add(key);
 }
 
 const settings = ({ timeout = 10000, maxBuffer = 1024 * 1024 }) => ({ timeout, maxBuffer, encoding: "utf8", windowsHide: true, shell: false });
 
 export function nativeCallSync(args, { input, ...options } = {}) {
-  const helper = nativeHelperPath();
+  const key = helperKey();
+  const helper = nativeHelperPath(key);
   if (!helper) return undefined;
   try {
-    return JSON.parse(execFileSync(helper, args, { ...settings(options), input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] }));
-  } catch (error) { failed(error); return undefined; }
+    const parsed = JSON.parse(execFileSync(helper, args, { ...settings(options), input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] }));
+    verified.add(key);
+    return parsed;
+  } catch (error) { failed(error, key); return undefined; }
 }
 
 export function nativeCall(args, options = {}) {
-  const helper = nativeHelperPath();
+  const key = helperKey();
+  const helper = nativeHelperPath(key);
   if (!helper) return Promise.resolve(undefined);
   return new Promise((resolve) => {
-    const unusable = (error) => { failed(error); resolve(undefined); };
+    const unusable = (error) => { failed(error, key); resolve(undefined); };
     try {
       execFile(helper, args, settings(options), (error, stdout) => {
         if (error) return unusable(error);
-        try { resolve(JSON.parse(stdout)); } catch { resolve(undefined); }
+        try {
+          const parsed = JSON.parse(stdout);
+          verified.add(key);
+          resolve(parsed);
+        } catch { resolve(undefined); }
       });
     } catch (error) { unusable(error); }
   });

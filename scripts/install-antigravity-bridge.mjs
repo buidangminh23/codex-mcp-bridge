@@ -181,7 +181,9 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     let definition = null;
     if (remove) { if (config.sidecars) delete config.sidecars[SIDECAR]; }
     else {
-      definition = { ...originalSidecar.value, command: node, args: [sidecarEntry], restart_policy: originalSidecar.value.restart_policy ?? "on-failure", display_name: setup ? originalSidecar.value.display_name ?? "Codex / Claude Antigravity Bridge" : "Codex / Claude Antigravity Bridge" };
+      const savedPolicy = originalSidecar.value.restart_policy;
+      const restartPolicy = savedPolicy === undefined || savedPolicy === "on-failure" ? "always" : savedPolicy;
+      definition = { ...originalSidecar.value, command: node, args: [sidecarEntry], restart_policy: restartPolicy, display_name: setup ? originalSidecar.value.display_name ?? "Codex / Claude Antigravity Bridge" : "Codex / Claude Antigravity Bridge" };
       if (definition.builtin !== undefined) throw new Error("A builtin Antigravity sidecar cannot be replaced");
       config.sidecars ??= {};
       const enabled = setup ? config.sidecars[SIDECAR]?.enabled ?? true : true;

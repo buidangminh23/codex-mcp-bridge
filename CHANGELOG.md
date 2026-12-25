@@ -4,6 +4,8 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 ## [Unreleased]
 
+## [2.15.2] - 2026-12-25
+
 ### Fixed
 
 - **Antigravity handoffs now match registered Git worktrees of the same repository** in both directions (`antigravity-bridge` and `agent-bridge`), while unrelated repositories, nested separate repositories, non-root subdirectories, unregistered or tampered worktrees, and mid-flight scope changes are refused before dispatch (`not_sent`). Automatic selection without a `conversationId` stays in the exact `args.cwd` on inbound sends and the sender's exact directory on outbound sends, `create_agent_task` stays in the sender's directory, and delivery receipts stay bound to the exact sender.

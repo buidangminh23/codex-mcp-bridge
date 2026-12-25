@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -943,4 +944,385 @@ test("unverified Claude readiness reports available false with code and reason w
   assert.match(refDoc, /modelRequested/);
   assert.match(refDoc, /flash/i);
   assert.match(refDoc, /exited CLI session previously started by the same sender/i);
+});
+
+function gitExec(cwd, ...args) {
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (name.startsWith("GIT_")) delete env[name];
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(cwd, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" });
+  return execFileSync("git", [
+    "-c", "user.name=Outbound Tests",
+    "-c", "user.email=outbound-tests@example.invalid",
+    "-c", "commit.gpgsign=false",
+    "-c", "core.hooksPath=",
+    ...args,
+  ], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
+}
+
+function createOutboundWorktrees(t) {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-out-wt-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const initRepo = (dir) => {
+    fs.mkdirSync(dir, { recursive: true });
+    gitExec(dir, "init", "--quiet", "--initial-branch=main");
+    fs.writeFileSync(path.join(dir, "README.md"), "outbound fixture\n");
+    gitExec(dir, "add", "--", "README.md");
+    gitExec(dir, "commit", "--quiet", "-m", "init");
+    return fs.realpathSync.native(dir);
+  };
+  const main = initRepo(path.join(root, "repo"));
+  const wtAPath = path.join(main, ".claude", "worktrees", "alpha");
+  fs.mkdirSync(path.dirname(wtAPath), { recursive: true });
+  gitExec(main, "worktree", "add", "--quiet", "--detach", wtAPath, "HEAD");
+  const wtA = fs.realpathSync.native(wtAPath);
+  const wtBPath = path.join(root, "sibling-beta");
+  gitExec(main, "worktree", "add", "--quiet", "--detach", wtBPath, "HEAD");
+  const wtB = fs.realpathSync.native(wtBPath);
+  const unrelated = initRepo(path.join(root, "unrelated"));
+  const nested = initRepo(path.join(main, "nested-repo"));
+  const subdir = path.join(main, "subdir");
+  fs.mkdirSync(subdir, { recursive: true });
+  const tampered = path.join(root, "tampered-wt");
+  fs.mkdirSync(tampered, { recursive: true });
+  const fakeGitDir = path.join(root, "fake-gitdir");
+  fs.mkdirSync(fakeGitDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeGitDir, "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(fakeGitDir, "commondir"), `${path.join(main, ".git")}\n`);
+  fs.writeFileSync(path.join(fakeGitDir, "gitdir"), `${path.join(tampered, ".git")}\n`);
+  fs.writeFileSync(path.join(tampered, ".git"), `gitdir: ${fakeGitDir}\n`);
+  const plain = path.join(root, "plain-non-git");
+  fs.mkdirSync(plain, { recursive: true });
+  return { root, main, wtA, wtB, unrelated, nested, subdir, tampered, plain };
+}
+
+test("outbound targets reach Codex and Claude across main checkout and sibling worktrees using recipient real directories", async (t) => {
+  const topo = createOutboundWorktrees(t);
+  const obsDir = path.join(topo.root, "codex-obs");
+  const senderId = crypto.randomUUID();
+  const senderWtA = { provider: "antigravity", id: senderId, conversationId: senderId, cwd: topo.wtA, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const senderMainId = crypto.randomUUID();
+  const senderMain = { provider: "antigravity", id: senderMainId, conversationId: senderMainId, cwd: topo.main, mode: "bypass", permissionFingerprint: "e".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const projects = [{ projectId: "proj-main", projectKind: "local", hostId: "local", path: topo.main }];
+  const threadMain = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-main", cwd: topo.main, title: "Codex Main", status: { type: "idle", activeFlags: [] } };
+  const threadWtB = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-main", cwd: topo.wtB, title: "Codex Sibling B", status: { type: "idle", activeFlags: [] } };
+  const threadOther = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-other", cwd: topo.unrelated, title: "Codex Unrelated", status: { type: "idle", activeFlags: [] } };
+  const threadMissingProj = { id: crypto.randomUUID(), kind: "codex", hostId: "local", cwd: topo.wtB, title: "Codex No ProjectId", status: { type: "idle", activeFlags: [] } };
+  const threadMissingDir = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-main", cwd: path.join(topo.root, "nonexistent"), title: "Unverifiable Codex", status: { type: "idle", activeFlags: [] } };
+  const threads = [threadMain, threadWtB, threadOther, threadMissingProj, threadMissingDir];
+
+  const claudeMain = { sessionId: crypto.randomUUID(), pid: 910, processStart: "s-main", socket: "sock-main", alive: true, entrypoint: "claude-desktop", cwd: topo.main, activity: "idle" };
+  const claudeWtB = { sessionId: crypto.randomUUID(), pid: 911, processStart: "s-wtb", socket: "sock-wtb", alive: true, entrypoint: "claude-desktop", cwd: topo.wtB, activity: "idle" };
+  const claudeWtA = { sessionId: crypto.randomUUID(), pid: 912, processStart: "s-wta", socket: "sock-wta", alive: true, entrypoint: "claude-desktop", cwd: topo.wtA, activity: "idle" };
+  const claudeUnrelated = { sessionId: crypto.randomUUID(), pid: 913, processStart: "s-other", socket: "sock-other", alive: true, entrypoint: "claude-desktop", cwd: topo.unrelated, activity: "idle" };
+  const taskMainId = `local_${crypto.randomUUID()}`;
+  const taskWtBId = `local_${crypto.randomUUID()}`;
+  const taskWtAId = `local_${crypto.randomUUID()}`;
+  const taskOtherId = `local_${crypto.randomUUID()}`;
+  const claudeContexts = new Map([
+    [claudeMain.sessionId, { status: "matched", taskId: taskMainId, title: "Claude Main", cwd: topo.main, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }],
+    [claudeWtB.sessionId, { status: "matched", taskId: taskWtBId, title: "Claude Sibling B", cwd: topo.wtB, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }],
+    [claudeWtA.sessionId, { status: "matched", taskId: taskWtAId, title: "Claude Worktree A", cwd: topo.wtA, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }],
+    [claudeUnrelated.sessionId, { status: "matched", taskId: taskOtherId, title: "Claude Unrelated", cwd: topo.unrelated, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }],
+  ]);
+
+  const observedCwds = [];
+  const inspectedCwds = [];
+  const transcriptCwds = [];
+  const outcomeCwds = [];
+  const peerCalls = [];
+  let msgSeq = 0;
+  const peer = {
+    async start() {},
+    async sendAndWait(socket, text, options) {
+      await options.beforeSend();
+      const msgId = `msg-${++msgSeq}`;
+      peerCalls.push({ socket, text, options, msgId });
+      return { msgId, delivery: { status: "sent_unconfirmed" } };
+    },
+    readDelivery(msgId) { return { msgId, status: "reply_received", reply: `reply for ${msgId}` }; },
+    reloadReason: () => null,
+    async quiesce() {},
+    exportReloadState() { return { name: "p", messageSequence: msgSeq, inbox: [], sentMessages: peerCalls.map((c) => [c.msgId, { targetSocket: c.socket, sentAt: 1 }]), deliveryReceipts: [] }; },
+    restoreReloadState() {},
+    async resume() {},
+    stop() {},
+    closed: Promise.resolve(),
+  };
+
+  const makeOptions = () => ({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [claudeMain, claudeWtB, claudeWtA, claudeUnrelated],
+    listTasks: () => [],
+    readContext: (session) => claudeContexts.get(session.sessionId) ?? { status: "missing" },
+    readInbound: () => ({ value: null, source: null }),
+    assertProcess() {},
+    peerFactory: () => peer,
+    captureWatermark: ({ threadId, expectedCwd }) => {
+      observedCwds.push({ stage: "watermark", threadId, expectedCwd });
+      return { status: "available", threadId, size: 10, prefixSha256: "0".repeat(64) };
+    },
+    observeDispatch: (binding) => {
+      observedCwds.push({ stage: "observe", threadId: binding.threadId, expectedCwd: binding.expectedCwd });
+      return { status: "completed", threadId: binding.threadId, turnId: "turn-1", text: `codex reply from ${binding.expectedCwd}`, source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [] };
+    },
+    inspectTurn: ({ threadId, turnId, expectedCwd }) => {
+      inspectedCwds.push({ threadId, turnId, expectedCwd });
+      return { status: "completed", threadId, turnId, text: "turn ok" };
+    },
+    readClaudeTranscript: (sid, dir) => {
+      transcriptCwds.push({ sid, dir });
+      return { messages: [{ role: "assistant", text: `transcript in ${dir}` }] };
+    },
+    readClaudeOutcome: (sid, dir, mid) => {
+      outcomeCwds.push({ sid, dir, mid });
+      return { status: "reply_received", reply: { inReplyTo: mid, text: `recovered from ${dir}` } };
+    },
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects } };
+        if (name === "list_threads") return { result: { threads, pinnedThreads: [] } };
+        if (name === "read_thread") {
+          const found = threads.find((item) => item.id === args.threadId);
+          return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: "turn-0" }] } };
+        }
+        if (name === "send_message_to_thread") return { result: { success: true } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+
+  const backend = createAntigravityOutboundTargets(makeOptions());
+  t.after(() => backend.close());
+
+  const listed = await backend.list({ target: "all", sender: senderWtA, beforeSend: async () => senderWtA });
+  assert.equal(Array.isArray(listed), true);
+  const codexRows = listed.filter((r) => r.target === "codex");
+  assert.deepEqual(codexRows.map((r) => [r.threadId, r.cwd]), [
+    [threadMain.id, topo.main],
+    [threadWtB.id, topo.wtB],
+  ]);
+  const claudeRows = listed.filter((r) => r.target === "claude");
+  assert.deepEqual(claudeRows.map((r) => [r.sessionId, r.cwd]), [
+    [claudeMain.sessionId, topo.main],
+    [claudeWtB.sessionId, topo.wtB],
+    [claudeWtA.sessionId, topo.wtA],
+  ]);
+
+  const codexReqId = crypto.randomUUID();
+  const sentCodexMain = await backend.send({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, prompt: "Worktree A to Codex Main", sender: senderWtA, beforeSend: async () => senderWtA });
+  assert.equal(sentCodexMain.cwd, topo.main);
+  assert.equal(observedCwds[0].expectedCwd, topo.main);
+
+  const sentCodexSibling = await backend.send({ target: "codex", threadId: threadWtB.id, requestId: crypto.randomUUID(), cwd: topo.wtB, prompt: "Worktree A to Codex Sibling B", sender: senderWtA, beforeSend: async () => senderWtA });
+  assert.equal(sentCodexSibling.cwd, topo.wtB);
+
+  const sentCodexReverse = await backend.send({ target: "codex", threadId: threadWtB.id, requestId: crypto.randomUUID(), cwd: topo.wtB, prompt: "Main to Codex Worktree B", sender: senderMain, beforeSend: async () => senderMain });
+  assert.equal(sentCodexReverse.cwd, topo.wtB);
+
+  const codexRead = await backend.read({ target: "codex", threadId: threadMain.id, turnId: crypto.randomUUID(), sender: senderWtA });
+  assert.equal(codexRead.cwd, topo.main);
+  assert.equal(inspectedCwds[0].expectedCwd, topo.main);
+
+  const codexDelivery = await backend.read({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, sender: senderWtA });
+  assert.equal(codexDelivery.status, "reply_received");
+  assert.equal(codexDelivery.reply, `codex reply from ${topo.main}`);
+
+  await assert.rejects(
+    backend.read({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, sender: senderMain }),
+    /does not belong/,
+  );
+
+  await assert.rejects(
+    backend.send({ target: "codex", threadId: threadMissingProj.id, cwd: topo.wtB, prompt: "Missing projectId must fail", sender: senderWtA, beforeSend: async () => senderWtA }),
+    (error) => error.deliveryState === "not_sent",
+  );
+
+  const sentClaudeMain = await backend.send({ target: "claude", sessionId: claudeMain.sessionId, taskId: taskMainId, cwd: topo.main, prompt: "Worktree A to Claude Main", sender: senderWtA, beforeSend: async () => senderWtA });
+  assert.equal(sentClaudeMain.cwd, topo.main);
+  const sentClaudeSibling = await backend.send({ target: "claude", sessionId: claudeWtB.sessionId, taskId: taskWtBId, cwd: topo.wtB, prompt: "Worktree A to Claude Sibling B", sender: senderWtA, beforeSend: async () => senderWtA });
+  assert.equal(sentClaudeSibling.cwd, topo.wtB);
+  const sentClaudeReverse = await backend.send({ target: "claude", sessionId: claudeWtA.sessionId, taskId: taskWtAId, cwd: topo.wtA, prompt: "Main to Claude Worktree A", sender: senderMain, beforeSend: async () => senderMain });
+  assert.equal(sentClaudeReverse.cwd, topo.wtA);
+
+  const claudeRead = await backend.read({ target: "claude", sessionId: claudeMain.sessionId, taskId: taskMainId, includeTranscript: true, sender: senderWtA });
+  assert.equal(claudeRead.cwd, topo.main);
+  assert.equal(transcriptCwds[0].dir, topo.main);
+
+  await assert.rejects(
+    backend.read({ target: "claude", msgId: sentClaudeMain.msgId, sender: senderMain }),
+    /does not belong/,
+  );
+
+  await backend.quiesce();
+  const reloadSnapshot = backend.exportReloadState();
+  const reloaded = createAntigravityOutboundTargets(makeOptions());
+  reloaded.restoreReloadState(reloadSnapshot);
+  await reloaded.activate();
+  t.after(() => reloaded.close());
+  const reloadedClaude = await reloaded.read({ target: "claude", msgId: sentClaudeMain.msgId, sender: senderWtA });
+  assert.equal(reloadedClaude.status, "reply_received");
+  const reloadedCodex = await reloaded.read({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, sender: senderWtA });
+  assert.equal(reloadedCodex.status, "reply_received");
+
+  const restarted = createAntigravityOutboundTargets(makeOptions());
+  t.after(() => restarted.close());
+  const diskCodex = await restarted.read({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, sender: senderWtA });
+  assert.equal(diskCodex.status, "reply_received");
+  const recoveredClaude = await restarted.read({ target: "claude", msgId: sentClaudeMain.msgId, sessionId: claudeMain.sessionId, sender: senderWtA });
+  assert.equal(recoveredClaude.status, "reply_received");
+  assert.equal(recoveredClaude.cwd, topo.main);
+  assert.equal(outcomeCwds[0].dir, topo.main);
+
+  const plainSenderId = crypto.randomUUID();
+  const plainSender = { provider: "antigravity", id: plainSenderId, conversationId: plainSenderId, cwd: topo.plain, mode: "bypass", permissionFingerprint: "d".repeat(64) };
+  const plainThread = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-plain", cwd: topo.plain, title: "Plain Codex", status: { type: "idle", activeFlags: [] } };
+  const plainClaude = { sessionId: crypto.randomUUID(), pid: 930, processStart: "s-plain", socket: "sock-plain", alive: true, entrypoint: "claude-desktop", cwd: topo.plain, activity: "idle" };
+  const plainTaskId = `local_${crypto.randomUUID()}`;
+  const plainBackend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [plainClaude],
+    listTasks: () => [],
+    readContext: () => ({ status: "matched", taskId: plainTaskId, title: "Plain Claude", cwd: topo.plain, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }),
+    readInbound: () => ({ value: null, source: null }),
+    assertProcess() {},
+    peerFactory: () => peer,
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, _args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: [{ projectId: "proj-plain", projectKind: "local", hostId: "local", path: topo.plain }] } };
+        if (name === "list_threads") return { result: { threads: [plainThread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-p", result: { thread: plainThread, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") return { result: { success: true } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => plainBackend.close());
+  assert.equal((await plainBackend.send({ target: "codex", threadId: plainThread.id, cwd: topo.plain, prompt: "Plain Codex", sender: plainSender, beforeSend: async () => plainSender })).cwd, topo.plain);
+  assert.equal((await plainBackend.send({ target: "claude", sessionId: plainClaude.sessionId, taskId: plainTaskId, cwd: topo.plain, prompt: "Plain Claude", sender: plainSender, beforeSend: async () => plainSender })).cwd, topo.plain);
+});
+
+test("outbound targets refuse invalid worktrees, mid-flight scope changes, outside-rootPolicy checkouts, and cross-worktree create", async (t) => {
+  const topo = createOutboundWorktrees(t);
+  const senderId = crypto.randomUUID();
+  const senderMain = { provider: "antigravity", id: senderId, conversationId: senderId, cwd: topo.main, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const threadWtB = { id: crypto.randomUUID(), kind: "codex", hostId: "local", projectId: "proj-main", cwd: topo.wtB, title: "Codex WtB", status: { type: "idle", activeFlags: [] } };
+  const claudeWtB = { sessionId: crypto.randomUUID(), pid: 920, processStart: "s-wtb", socket: "sock-wtb", alive: true, entrypoint: "claude-desktop", cwd: topo.wtB, activity: "idle" };
+  const taskWtBId = `local_${crypto.randomUUID()}`;
+  const wtBGit = path.join(topo.wtB, ".git");
+  const originalGit = fs.readFileSync(wtBGit, "utf8");
+  let codexDispatched = 0;
+  let claudeDispatched = 0;
+  let tamperBeforeDispatch = false;
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [claudeWtB],
+    listTasks: () => [],
+    readContext: () => ({ status: "matched", taskId: taskWtBId, title: "Claude WtB", cwd: topo.wtB, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }),
+    readInbound: () => ({ value: null, source: null }),
+    assertProcess() {},
+    captureWatermark: () => ({ status: "available" }),
+    peerFactory: () => ({
+      async start() {},
+      async sendAndWait(_socket, _text, options) {
+        if (tamperBeforeDispatch) {
+          fs.rmSync(wtBGit, { force: true });
+          fs.writeFileSync(wtBGit, "gitdir: /nonexistent/changed\n");
+        }
+        await options.beforeSend();
+        claudeDispatched++;
+        return { msgId: "m1" };
+      },
+      stop() {},
+      closed: Promise.resolve(),
+    }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        if (name === "send_message_to_thread" && tamperBeforeDispatch) {
+          fs.rmSync(wtBGit, { force: true });
+          fs.writeFileSync(wtBGit, "gitdir: /nonexistent/changed\n");
+        }
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: [{ projectId: "proj-main", projectKind: "local", hostId: "local", path: topo.main }] } };
+        if (name === "list_threads") return { result: { threads: [threadWtB], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: threadWtB, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") { codexDispatched++; return { result: { success: true } }; }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+
+  for (const badCwd of [topo.unrelated, topo.nested, topo.subdir, topo.tampered]) {
+    await assert.rejects(
+      backend.send({ target: "codex", threadId: threadWtB.id, cwd: badCwd, prompt: "Must fail", sender: senderMain, beforeSend: async () => senderMain }),
+      (error) => error.deliveryState === "not_sent",
+    );
+    await assert.rejects(
+      backend.send({ target: "claude", sessionId: claudeWtB.sessionId, taskId: taskWtBId, cwd: badCwd, prompt: "Must fail", sender: senderMain, beforeSend: async () => senderMain }),
+      (error) => error.deliveryState === "not_sent",
+    );
+  }
+
+  await assert.rejects(
+    backend.create({ target: "codex", requestId: crypto.randomUUID(), cwd: topo.wtB, prompt: "Create must stay in sender directory", sender: senderMain, beforeSend: async () => senderMain }),
+    (error) => error.deliveryState === "not_sent",
+  );
+
+  tamperBeforeDispatch = true;
+  try {
+    await assert.rejects(
+      backend.send({ target: "codex", threadId: threadWtB.id, cwd: topo.wtB, prompt: "Must stop before Codex dispatch", sender: senderMain, beforeSend: async () => senderMain }),
+      (error) => error.deliveryState === "not_sent",
+    );
+    fs.rmSync(wtBGit, { force: true });
+    fs.writeFileSync(wtBGit, originalGit);
+    await assert.rejects(
+      backend.send({ target: "claude", sessionId: claudeWtB.sessionId, taskId: taskWtBId, cwd: topo.wtB, prompt: "Must stop before Claude dispatch", sender: senderMain, beforeSend: async () => senderMain }),
+      (error) => error.deliveryState === "not_sent",
+    );
+  } finally {
+    tamperBeforeDispatch = false;
+    fs.rmSync(wtBGit, { force: true });
+    fs.writeFileSync(wtBGit, originalGit);
+  }
+  assert.equal(codexDispatched, 0);
+  assert.equal(claudeDispatched, 0);
+
+  const restrictedBackend = createAntigravityOutboundTargets({
+    env: {
+      CODEX_BRIDGE_HARDENED: "1",
+      CODEX_BRIDGE_ALLOWED_ROOTS: topo.main,
+      CODEX_BRIDGE_DESKTOP_TASKS: "1",
+      CODEX_BRIDGE_THREAD_POLICY: "roots",
+      CODEX_BRIDGE_REMAP: "0",
+      CODEX_BRIDGE_AUTOSTART: "0",
+    },
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [claudeWtB],
+    listTasks: () => [],
+    readContext: () => ({ status: "matched", taskId: taskWtBId, title: "Claude WtB", cwd: topo.wtB, accountFingerprint: accounts.claude.fingerprint, permissionClass: "bypass", permissionMode: "bypassPermissions" }),
+    readInbound: () => ({ value: null, source: null }),
+    assertProcess() {},
+    relay: { async requestDesktop() { assert.fail("Must not reach relay when destination is outside allowed roots"); } },
+  });
+  t.after(() => restrictedBackend.close());
+  await assert.rejects(
+    restrictedBackend.send({ target: "codex", threadId: threadWtB.id, cwd: topo.wtB, prompt: "Outside allowed roots", sender: senderMain, beforeSend: async () => senderMain }),
+    (error) => error.deliveryState === "not_sent",
+  );
+  assert.deepEqual(await restrictedBackend.list({ target: "claude", sender: senderMain }), []);
 });

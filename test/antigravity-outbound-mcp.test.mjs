@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -565,4 +566,89 @@ test("a failure while waiting after dispatch never reports the sent message as n
       }
     }
   }
+});
+
+test("outbound MCP allows cross-worktree sends and delivery reads while keeping auto-selection and create_agent_task in sender exact directory", async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-out-mcp-wt-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const git = (cwd, ...args) => {
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) if (name.startsWith("GIT_")) delete env[name];
+    Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" });
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", ...args], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
+  };
+  const main = path.join(root, "repo");
+  fs.mkdirSync(main, { recursive: true });
+  git(main, "init", "--quiet", "--initial-branch=main");
+  fs.writeFileSync(path.join(main, "README.md"), "mcp wt\n");
+  git(main, "add", "--", "README.md");
+  git(main, "commit", "--quiet", "-m", "init");
+  const wtAPath = path.join(main, ".claude", "worktrees", "alpha");
+  fs.mkdirSync(path.dirname(wtAPath), { recursive: true });
+  git(main, "worktree", "add", "--quiet", "--detach", wtAPath, "HEAD");
+  const wtA = fs.realpathSync.native(wtAPath);
+  const unrelated = path.join(root, "unrelated");
+  fs.mkdirSync(unrelated, { recursive: true });
+  git(unrelated, "init", "--quiet", "--initial-branch=main");
+  fs.writeFileSync(path.join(unrelated, "README.md"), "other\n");
+  git(unrelated, "add", "--", "README.md");
+  git(unrelated, "commit", "--quiet", "-m", "init");
+
+  const mainCodexId = crypto.randomUUID();
+  const wtACodexId = crypto.randomUUID();
+  let wtAReady = false;
+  const f = await fixture(t, {
+    directory: wtA,
+    send: (req) => ({ target: req.target, conversationId: req.conversationId, threadId: req.threadId, cwd: main, status: "accepted", completed: false, codexTracked: false }),
+  });
+  f.targets.list = async (req) => {
+    await req.beforeSend();
+    return [
+      { target: "codex", threadId: mainCodexId, conversationId: mainCodexId, cwd: main, title: "Main Ready", state: "idle", ready: true, compatible: true },
+      ...(wtAReady ? [{ target: "codex", threadId: wtACodexId, conversationId: wtACodexId, cwd: wtA, title: "WtA Ready", state: "idle", ready: true, compatible: true }] : []),
+    ];
+  };
+  f.targets.create = async (req) => {
+    await req.beforeSend();
+    return { target: req.target, conversationId: crypto.randomUUID(), cwd: req.cwd, status: "accepted", completed: false, newTask: true };
+  };
+
+  const reqId = crypto.randomUUID();
+  const sentToMain = await f.call("send_to_agent_task", { target: "codex", conversationId: mainCodexId, requestId: reqId, cwd: main, prompt: "Cross-worktree send" });
+  assert.equal(sentToMain.isError, undefined, JSON.stringify(sentToMain));
+  await new Promise(setImmediate);
+  const receipt = await f.call("read_agent_delivery", { requestId: reqId });
+  assert.equal(receipt.isError, undefined, JSON.stringify(receipt));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.cwd, main);
+
+  const deliveries = await f.call("list_agent_deliveries", {});
+  assert.equal(deliveries.isError, undefined, JSON.stringify(deliveries));
+  assert.equal(deliveries[0].requestId, reqId);
+
+  const readMain = await f.call("read_agent_task", { target: "codex", conversationId: mainCodexId });
+  assert.equal(readMain.isError, undefined, JSON.stringify(readMain));
+
+  const autoMissing = await f.call("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: wtA, prompt: "Auto must stay in sender directory" });
+  assert.equal(autoMissing.isError, true);
+  assert.equal(autoMissing.structuredContent.diagnostic.code, "ANTIGRAVITY_RECIPIENT_MISSING");
+  assert.equal(autoMissing.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  wtAReady = true;
+  const autoPicked = await f.call("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: wtA, prompt: "Auto picks only sender exact directory" });
+  assert.equal(autoPicked.isError, undefined, JSON.stringify(autoPicked));
+  assert.equal(autoPicked.conversationId, wtACodexId);
+
+  const createInOtherWt = await f.call("create_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: main, prompt: "Create must stay in sender directory" });
+  assert.equal(createInOtherWt.isError, true);
+  assert.equal(createInOtherWt.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  const unrelatedSend = await f.call("send_to_agent_task", { target: "codex", conversationId: mainCodexId, requestId: crypto.randomUUID(), cwd: unrelated, prompt: "Must fail" });
+  assert.equal(unrelatedSend.isError, true);
+  assert.equal(unrelatedSend.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  f.change({ ...f.identity, id: crypto.randomUUID(), cwd: main });
+  const foreignReceipt = await f.call("read_agent_delivery", { requestId: reqId });
+  assert.equal(foreignReceipt.isError, true);
+  assert.equal(foreignReceipt.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
 });

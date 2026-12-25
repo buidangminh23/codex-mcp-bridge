@@ -10,6 +10,7 @@ import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { recoverClaudeDesktopSession, sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
+import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { cloneReloadState } from "./reload-control.mjs";
 import { captureCodexRolloutWatermark, inspectCodexNativeTurn, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
@@ -123,6 +124,52 @@ export function createAntigravityOutboundTargets(options = {}) {
   const codexReceipts = new Map();
   let lastObservationPruneAt = 0;
 
+  function captureTargetScope(senderCwd, recipientCwd) {
+    let scope;
+    try {
+      scope = captureCheckoutScope(senderCwd, recipientCwd);
+    } catch (cause) {
+      const suffix = cause?.message ? ` (${cause.message})` : "";
+      throw Object.assign(blocked(`Destination directory must match the verified Antigravity sender project or a registered worktree of the same repository${suffix}`), { cause });
+    }
+    try {
+      const senderRoot = roots.capture(scope.sender.path, "Antigravity sender project");
+      const recipientRoot = sameDirectory(scope.sender.path, scope.recipient.path) ? senderRoot : roots.capture(scope.recipient.path, "Antigravity destination project");
+      return { scope, senderRoot, recipientRoot, cwd: scope.recipient.path };
+    } catch (cause) {
+      throw Object.assign(blocked(cause?.message ?? "Destination directory is outside allowed roots"), { cause });
+    }
+  }
+
+  function recheckTargetScope(binding) {
+    try {
+      const current = recheckCheckoutScope(binding.scope);
+      roots.recheck(binding.senderRoot, "Antigravity sender project");
+      if (binding.recipientRoot !== binding.senderRoot) roots.recheck(binding.recipientRoot, "Antigravity destination project");
+      return current;
+    } catch (cause) {
+      throw Object.assign(blocked(cause?.message ?? "Destination project scope changed before delivery"), { cause });
+    }
+  }
+
+  function createScopeMatcher(senderCwd) {
+    const cache = new Map();
+    return (candidateCwd) => {
+      if (typeof candidateCwd !== "string" || !candidateCwd) return null;
+      if (cache.has(candidateCwd)) return cache.get(candidateCwd);
+      let matched = null;
+      try { matched = captureTargetScope(senderCwd, candidateCwd); }
+      catch {}
+      cache.set(candidateCwd, matched);
+      return matched;
+    };
+  }
+
+  function hasValidStoredScope(senderCwd, recipientCwd) {
+    try { captureTargetScope(senderCwd, recipientCwd); return true; }
+    catch { return false; }
+  }
+
   function pruneCodexObservations(currentMs = now()) {
     if (!observationDirectory || currentMs - lastObservationPruneAt < OBSERVATION_PRUNE_INTERVAL_MS) return;
     lastObservationPruneAt = currentMs;
@@ -203,7 +250,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       if (!parsed || typeof parsed !== "object" || typeof parsed.cwd !== "string" || !path.isAbsolute(parsed.cwd)
           || !parsed.accountContext || typeof parsed.accountContext.codex !== "string" || !parsed.accountContext.codex) return null;
       const identity = senderIdentity(parsed.sender);
-      if (!sameDirectory(parsed.cwd, identity.cwd)) return null;
+      if (!hasValidStoredScope(identity.cwd, parsed.cwd)) return null;
       const normalized = { ...parsed, sender: identity };
       codexReceipts.set(requestId, normalized);
       return normalized;
@@ -273,81 +320,121 @@ export function createAntigravityOutboundTargets(options = {}) {
     return response.result;
   }
 
-  async function projects(context) {
+  async function projects(context, matchScope = null) {
     const result = await request(context, "list_projects", {});
     if (!Array.isArray(result?.projects)) throw Object.assign(blocked("Native Codex saved projects are unavailable"), { code: "CODEX_PROJECTS_UNAVAILABLE" });
-    const matches = result.projects.filter((project) => {
-      try { return project.projectKind === "local" && project.hostId === "local" && typeof project.projectId === "string" && project.projectId && sameDirectory(captureDirectory(project.path).path, context.cwd); }
-      catch { return false; }
-    });
-    if (matches.length !== 1 || result.projects.filter((project) => project.projectId === matches[0].projectId).length !== 1) {
-      throw Object.assign(blocked("Sender project must match exactly one saved local Codex project"), { code: "CODEX_PROJECT_UNMATCHED" });
+    const idCounts = new Map();
+    for (const project of result.projects) {
+      if (typeof project?.projectId === "string" && project.projectId) {
+        idCounts.set(project.projectId, (idCounts.get(project.projectId) ?? 0) + 1);
+      }
     }
-    return matches[0];
+    const matcher = matchScope ?? createScopeMatcher(context.cwd);
+    const byId = new Map();
+    const byCwd = new Map();
+    for (const project of result.projects) {
+      if (project?.projectKind !== "local" || project.hostId !== "local" || typeof project.projectId !== "string" || !project.projectId) continue;
+      const targetScope = matcher(project.path);
+      if (!targetScope) continue;
+      if (idCounts.get(project.projectId) !== 1 || byCwd.has(targetScope.cwd)) {
+        throw Object.assign(blocked("Sender project must match at most one saved local Codex project per checkout"), { code: "CODEX_PROJECT_UNMATCHED" });
+      }
+      byId.set(project.projectId, project);
+      byCwd.set(targetScope.cwd, project);
+    }
+    if (!byId.size) {
+      throw Object.assign(blocked("Sender project must match at least one saved local Codex project"), { code: "CODEX_PROJECT_UNMATCHED" });
+    }
+    return { byId, byCwd };
   }
 
-  function threadRecord(thread, threadId, project, context, requireProjectId = true) {
-    if (thread?.id !== threadId || thread.kind !== "codex" || thread.hostId !== "local"
-        || (requireProjectId || thread.projectId !== undefined) && thread.projectId !== project.projectId
-        || !sameDirectory(captureDirectory(thread.cwd).path, context.cwd)) throw blocked("Exact Codex task does not belong to the current account's matching saved project");
+  function threadRecord(thread, threadId, projectCatalog, context, requireProjectId = true, matchScope = null, expectedProjectId = undefined) {
+    if (thread?.id !== threadId || thread.kind !== "codex" || thread.hostId !== "local") throw blocked("Exact Codex task does not belong to the current account's matching saved project");
+    const targetScope = matchScope ? matchScope(thread.cwd) : captureTargetScope(context.cwd, thread.cwd);
+    if (!targetScope) throw blocked("Exact Codex task does not belong to the current account's matching saved project");
+    if (expectedProjectId !== undefined) {
+      if ((requireProjectId || thread.projectId !== undefined) && thread.projectId !== expectedProjectId) {
+        throw blocked("Exact Codex task does not belong to the current account's matching saved project");
+      }
+    } else if (requireProjectId && (typeof thread.projectId !== "string" || !projectCatalog?.byId?.has(thread.projectId))
+        || thread.projectId !== undefined && !projectCatalog?.byId?.has(thread.projectId)) {
+      throw blocked("Exact Codex task does not belong to the current account's matching saved project");
+    }
     const state = codexThreadState(thread);
-    return { threadId, conversationId: threadId, projectId: project.projectId, cwd: context.cwd, title: thread.title ?? null, status: thread.status ?? null, state, ready: state === "idle", compatible: true, ...(thread.updatedAt ? { updatedAt: thread.updatedAt } : {}), hostId: "local", target: "codex" };
+    return { threadId, conversationId: threadId, projectId: thread.projectId ?? expectedProjectId, cwd: targetScope.cwd, title: thread.title ?? null, status: thread.status ?? null, state, ready: state === "idle", compatible: true, ...(thread.updatedAt ? { updatedAt: thread.updatedAt } : {}), hostId: "local", target: "codex" };
   }
 
   async function codexRecipient(context, threadId) {
     if (!UUID.test(threadId ?? "")) throw blocked("An exact existing Codex task UUID is required");
-    const project = await projects(context);
+    const projectCatalog = await projects(context);
     const inventory = await request(context, "list_threads", { limit: 50 });
     if (!Array.isArray(inventory?.threads) || !Array.isArray(inventory?.pinnedThreads ?? [])) throw blocked("Native Codex task inventory is unavailable");
     const matches = [...(inventory.pinnedThreads ?? []), ...inventory.threads].filter((thread) => thread?.id === threadId);
     if (!matches.length) throw blocked("Exact Codex task must be an existing recent or pinned task");
-    for (const thread of matches) threadRecord(thread, threadId, project, context);
+    let matched;
+    for (const thread of matches) {
+      const candidate = threadRecord(thread, threadId, projectCatalog, context, true);
+      if (matched && (matched.projectId !== candidate.projectId || !sameDirectory(matched.cwd, candidate.cwd))) {
+        throw blocked("Exact Codex task has conflicting project metadata");
+      }
+      matched = candidate;
+    }
+    const targetScope = captureTargetScope(context.cwd, matched.cwd);
     const envelope = await relay.requestDesktop("read_thread", { threadId, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, { accountContext: context.accountContext, beforeSend: context.check });
     await context.check();
-    const record = threadRecord(envelope.result?.thread, threadId, project, context, false);
-    return { ...record, executorThreadId: envelope.executorThreadId ?? null, latestTurnId: envelope.result?.turns?.[0]?.id ?? null, thread: envelope.result?.thread };
+    const record = threadRecord(envelope.result?.thread, threadId, projectCatalog, context, false, null, matched.projectId);
+    if (!sameDirectory(record.cwd, matched.cwd)) throw blocked("Exact Codex task workspace changed during inspection");
+    recheckTargetScope(targetScope);
+    return { ...record, targetScope, executorThreadId: envelope.executorThreadId ?? null, latestTurnId: envelope.result?.turns?.[0]?.id ?? null, thread: envelope.result?.thread };
   }
 
-  function claudeRecipient(context, sessionId, taskId) {
+  function claudeRecipient(context, sessionId, taskId, matchScope = null) {
     if (typeof sessionId !== "string" || !sessionId || typeof taskId !== "string" || !taskId) throw blocked("Exact Claude sessionId and native taskId are required");
     const candidates = listSessions().filter((session) => session.sessionId === sessionId);
     if (candidates.length !== 1) throw blocked("Exact Claude session is missing or ambiguous");
     const session = candidates[0];
-    if (!session.alive || session.entrypoint !== "claude-desktop" || !session.socket || !sameDirectory(captureDirectory(session.cwd).path, context.cwd)) throw blocked("Claude destination must be a live Desktop Code session in the sender project");
+    if (!session.alive || session.entrypoint !== "claude-desktop" || !session.socket) throw blocked("Claude destination must be a live Desktop Code session in the sender project");
+    const targetScope = matchScope ? matchScope(session.cwd) : captureTargetScope(context.cwd, session.cwd);
+    if (!targetScope) throw blocked("Claude destination must be a live Desktop Code session in the sender project");
     assertProcess(session);
     const desktop = readContext(session, context.accounts.claude);
     if (desktop?.status !== "matched" || desktop.taskId !== taskId || desktop.accountFingerprint !== context.accountContext.claude
-        || !sameDirectory(captureDirectory(desktop.cwd).path, context.cwd)) throw blocked("Claude native task identity or current account does not match");
-    return { ...session, desktop, inbound: readInbound(session.cwd) };
+        || !sameDirectory(captureDirectory(desktop.cwd).path, targetScope.cwd)) throw blocked("Claude native task identity or current account does not match");
+    return { ...session, cwd: targetScope.cwd, targetScope, desktop, inbound: readInbound(targetScope.cwd) };
   }
 
-  function savedClaudeTask(context, tasks, sessionId, taskId) {
+  function savedClaudeTask(context, tasks, sessionId, taskId, matchScope = null) {
     if (!Array.isArray(tasks) || tasks.length > 8192) throw blocked("Saved Claude Desktop tasks cannot be verified");
     const matches = tasks.filter((task) => task.taskId === taskId);
     const task = matches[0];
     if (matches.length !== 1 || typeof taskId !== "string" || !taskId.startsWith("local_") || !UUID.test(taskId.slice(6)) || task.fileTaskId !== taskId || task.isArchived !== false
-        || !UUID.test(sessionId ?? "") || task.cliSessionId !== sessionId || !sameDirectory(captureDirectory(task.cwd).path, context.cwd)
+        || !UUID.test(sessionId ?? "") || task.cliSessionId !== sessionId
         || typeof task.title !== "string" || !task.title.trim() || task.title.length > 1024 || /[\u0000-\u001f\u007f]/u.test(task.title)) throw blocked("Exact saved Claude Desktop task and session identity cannot be verified");
-    return { target: "claude", sessionId, taskId, cwd: context.cwd, title: task.title, status: "dormant", recoverable: false, code: "CLAUDE_SESSION_NOT_READY" };
+    const targetScope = matchScope ? matchScope(task.cwd) : captureTargetScope(context.cwd, task.cwd);
+    if (!targetScope) throw blocked("Exact saved Claude Desktop task and session identity cannot be verified");
+    return { target: "claude", sessionId, taskId, cwd: targetScope.cwd, title: task.title, status: "dormant", recoverable: false, code: "CLAUDE_SESSION_NOT_READY" };
   }
 
   async function recoverClaudeRecipient(context, sessionId, taskId) {
     if (listSessions().some((session) => session.sessionId === sessionId && session.alive)) return claudeRecipient(context, sessionId, taskId);
-    savedClaudeTask(context, await listTasks(context.accounts.claude), sessionId, taskId);
+    const saved = savedClaudeTask(context, await listTasks(context.accounts.claude), sessionId, taskId);
     await context.check();
     const resolved = await recoverClaudeDesktopSession({
-      target: "auto", expectedCwd: context.cwd, expectedTaskId: taskId, sessions: listSessions(), account: context.accounts.claude, readContext,
+      target: "auto", expectedCwd: saved.cwd, expectedTaskId: taskId, sessions: listSessions(), account: context.accounts.claude, readContext,
     }, {
       listTasks: () => listTasks(context.accounts.claude), listSessions, beforeInspect: context.check,
     });
     await context.check();
-    return claudeRecipient(context, resolved.session.sessionId, taskId);
+    const recovered = claudeRecipient(context, resolved.session.sessionId, taskId);
+    if (!sameDirectory(recovered.cwd, saved.cwd)) throw blocked("Claude destination workspace changed during recovery");
+    return recovered;
   }
 
   async function list({ target = "all", sender, beforeSend, searchTerm, status = "all", limit } = {}) {
     if (!["all", "codex", "claude"].includes(target)) throw blocked("Target must be codex, claude, or all");
     const listCodex = async (context) => {
-      const project = await projects(context);
+      const matchScope = createScopeMatcher(context.cwd);
+      const projectCatalog = await projects(context, matchScope);
       const result = await request(context, "list_threads", { limit: 50 });
       if (!Array.isArray(result?.threads) || !Array.isArray(result?.pinnedThreads ?? [])) throw blocked("Native Codex task inventory is unavailable");
       const records = [];
@@ -355,7 +442,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       for (const thread of [...(result.pinnedThreads ?? []), ...result.threads]) {
         if (seen.has(thread?.id)) continue;
         try {
-          const row = threadRecord(thread, thread.id, project, context);
+          const row = threadRecord(thread, thread.id, projectCatalog, context, true, matchScope);
           if (!UUID.test(row.threadId)) continue;
           records.push(row);
           seen.add(thread.id);
@@ -368,10 +455,11 @@ export function createAntigravityOutboundTargets(options = {}) {
       const failures = [];
       let succeeded = 0;
       const sessions = listSessions({ includeActivity: true });
+      const matchScope = createScopeMatcher(caller.cwd);
       for (const context of claudeContexts(caller)) {
         try {
           await context.check();
-          await listClaudeAccount(context, sessions, rows);
+          await listClaudeAccount(context, sessions, rows, matchScope);
           succeeded += 1;
         } catch (error) {
           failures.push(sourceFailure("claude", error));
@@ -385,11 +473,11 @@ export function createAntigravityOutboundTargets(options = {}) {
       }
       return { rows, failures };
     };
-    const listClaudeAccount = async (context, sessions, rows) => {
+    const listClaudeAccount = async (context, sessions, rows, matchScope) => {
       for (const session of sessions) {
         try {
           const desktop = readContext(session, context.accounts.claude);
-          const verified = claudeRecipient(context, session.sessionId, desktop?.taskId);
+          const verified = claudeRecipient(context, session.sessionId, desktop?.taskId, matchScope);
           let compatible = true;
           let compatibilityReason;
           try { assertRecipientClass(verified, context.identity); }
@@ -397,14 +485,14 @@ export function createAntigravityOutboundTargets(options = {}) {
           const state = claudeSessionState(session.activity);
           const ready = state === "idle" && compatible;
           const rowStatus = ready ? "ready" : state === "unknown" ? "connected" : state;
-          rows.push({ target: "claude", sessionId: verified.sessionId, conversationId: verified.sessionId, taskId: verified.desktop.taskId, cwd: context.cwd, title: verified.desktop.title ?? null, permissionClass: verified.desktop.permissionClass ?? null, inboundPolicy: verified.inbound?.value ?? null, status: rowStatus, state, ready, compatible, ...(compatibilityReason ? { compatibilityReason } : {}) });
+          rows.push({ target: "claude", sessionId: verified.sessionId, conversationId: verified.sessionId, taskId: verified.desktop.taskId, cwd: verified.cwd, title: verified.desktop.title ?? null, permissionClass: verified.desktop.permissionClass ?? null, inboundPolicy: verified.inbound?.value ?? null, status: rowStatus, state, ready, compatible, ...(compatibilityReason ? { compatibilityReason } : {}) });
         } catch {}
       }
       const tasks = await listTasks(context.accounts.claude);
       if (!Array.isArray(tasks) || tasks.length > 8192) throw blocked("Saved Claude Desktop tasks cannot be verified");
       for (const task of tasks) {
         if (rows.some((row) => row.taskId === task.taskId) || sessions.some((session) => session.sessionId === task.cliSessionId && session.alive)) continue;
-        try { rows.push({ ...savedClaudeTask(context, tasks, task.cliSessionId, task.taskId), conversationId: task.cliSessionId, state: "dormant", ready: false, compatible: false }); } catch {}
+        try { rows.push({ ...savedClaudeTask(context, tasks, task.cliSessionId, task.taskId, matchScope), conversationId: task.cliSessionId, state: "dormant", ready: false, compatible: false }); } catch {}
       }
     };
     let records = [];
@@ -468,25 +556,28 @@ export function createAntigravityOutboundTargets(options = {}) {
 
   async function send({ target, threadId, sessionId, taskId, requestId, cwd, prompt, sender, beforeSend } = {}) {
     let context = operation(sender, beforeSend, true, target);
-    if (!sameDirectory(captureDirectory(cwd).path, context.cwd)) throw blocked("Destination directory must match the verified Antigravity sender project");
+    const requestedScope = captureTargetScope(context.cwd, cwd);
     if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 65536) throw blocked("Prompt must contain between 1 and 65536 UTF-8 bytes");
     await context.check();
     const text = `[Agent handoff from Antigravity conversation ${context.identity.id}; native recipient permissions remain in effect.]\n\n${prompt}`;
     if (target === "codex") {
       const recipient = await codexRecipient(context, threadId);
-      const watermark = captureWatermark({ threadId, expectedCwd: context.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
+      const watermark = captureWatermark({ threadId, expectedCwd: recipient.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
       let tracking = { tracked: false, durable: false };
       if (requestId && UUID.test(requestId)) {
-        tracking = persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: context.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: context.cwd }, { requireDurable: Boolean(observationDirectory) });
+        tracking = persistCodexReceipt(requestId, { operation: "send_message_to_thread", threadId, previousTurnId: recipient.latestTurnId, expectedCwd: recipient.cwd, executorThreadId: recipient.executorThreadId, prompt: text, watermark, sender: context.identity, accountContext: context.accountContext, cwd: recipient.cwd }, { requireDurable: Boolean(observationDirectory) });
       }
       try {
         const result = await request(context, "send_message_to_thread", { threadId, prompt: text }, async () => {
           await context.check();
+          recheckTargetScope(requestedScope);
+          recheckTargetScope(recipient.targetScope);
           const current = await codexRecipient(context, threadId);
           if (current.projectId !== recipient.projectId || !sameDirectory(current.cwd, recipient.cwd)) throw blocked("Codex destination changed before delivery");
+          recheckTargetScope(current.targetScope);
           await context.check();
         });
-        return { target, threadId, conversationId: threadId, cwd: context.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: tracking.tracked, codexObservationDurable: tracking.durable } : {}), result };
+        return { target, threadId, conversationId: threadId, cwd: recipient.cwd, status: "accepted", completed: false, accountContext: context.accountContext, ...(requestId ? { codexTracked: tracking.tracked, codexObservationDurable: tracking.durable } : {}), result };
       } catch (error) {
         if (!error.deliveryState) error.deliveryState = error.sent === false || error.reachedCompanion === false ? "not_sent" : "unknown";
         if (error.deliveryState === "not_sent" && tracking.tracked) {
@@ -514,18 +605,21 @@ export function createAntigravityOutboundTargets(options = {}) {
         recipient: { permissionMode: recipient.desktop.permissionMode ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null },
         beforeSend: async () => {
           await context.check();
+          recheckTargetScope(requestedScope);
+          recheckTargetScope(recipient.targetScope);
           const current = claudeRecipient(context, recipient.sessionId, taskId);
-          if (!sameClaudeDesktopRecipient(recipient, current)) throw blocked("Claude session process or socket changed before delivery");
+          if (!sameClaudeDesktopRecipient(recipient, current) || !sameDirectory(recipient.cwd, current.cwd)) throw blocked("Claude session process or socket changed before delivery");
+          recheckTargetScope(current.targetScope);
           assertRecipientClass(current, context.identity);
           await context.check();
         },
       });
       msgId = outcome.msgId;
-      receipts.set(msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+      receipts.set(msgId, { sender: context.identity, accountContext: context.accountContext, cwd: recipient.cwd });
       await context.check();
-      return { target, sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, accountContext: context.accountContext };
+      return { target, sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId, cwd: recipient.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, accountContext: context.accountContext };
     } catch (error) {
-      if (error.msgId && error.code !== "PEER_REPLY_PENDING") receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+      if (error.msgId && error.code !== "PEER_REPLY_PENDING") receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: recipient.cwd });
       if (msgId) error.msgId = msgId;
       if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
       else if (!error.deliveryState) error.deliveryState = "not_sent";
@@ -694,15 +788,16 @@ export function createAntigravityOutboundTargets(options = {}) {
 
   async function read({ target, threadId, sessionId, taskId, cwd, msgId, requestId, turnId, limit, includeOutputs, includeTranscript, sender, beforeSend } = {}) {
     let context = operation(sender, beforeSend, false, target);
-    if (cwd !== undefined && !sameDirectory(captureDirectory(cwd).path, context.cwd)) throw blocked("Destination directory must match the verified Antigravity sender project");
+    if (cwd !== undefined) captureTargetScope(context.cwd, cwd);
     await context.check();
     if (target === "codex") {
       if (requestId !== undefined) {
         const receipt = loadCodexReceipt(requestId);
         if (!receipt) throw Object.assign(new Error("The native Codex observation receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
-        if (receipt.sender.id !== context.identity.id || !sameDirectory(receipt.cwd, context.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
+        if (receipt.sender.id !== context.identity.id || !hasValidStoredScope(context.cwd, receipt.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
         assertAccounts(receipt.accountContext);
         const recipient = await codexRecipient(context, receipt.threadId);
+        if (!sameDirectory(recipient.cwd, receipt.cwd)) throw blocked("Codex destination changed");
         if (receipt.executorThreadId && recipient.executorThreadId && recipient.executorThreadId !== receipt.executorThreadId) {
           return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, replyObservation: { status: "unavailable", reason: "Codex relay executor changed" } };
         }
@@ -734,63 +829,62 @@ export function createAntigravityOutboundTargets(options = {}) {
       }
       const recipient = await codexRecipient(context, threadId);
       if (turnId) {
-        const inspected = inspectTurn({ threadId, turnId, expectedCwd: context.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
-        return { target: "codex", threadId, conversationId: threadId, cwd: context.cwd, turnId, ...inspected };
+        const inspected = inspectTurn({ threadId, turnId, expectedCwd: recipient.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
+        return { target: "codex", threadId, conversationId: threadId, cwd: recipient.cwd, turnId, ...inspected };
       }
       const result = await request(context, "read_thread", { threadId, hostId: "local", turnLimit: limit ? Math.min(limit, 10) : 3, includeOutputs: Boolean(includeOutputs), maxOutputCharsPerItem: limit ? 8000 : 4000 });
-      threadRecord(result?.thread, threadId, { projectId: recipient.projectId }, context, false);
-      return { target: "codex", threadId, conversationId: threadId, cwd: context.cwd, threadStatus: codexThreadState(result?.thread), latestTurnId: result?.turns?.[0]?.id ?? null, messages: extractCodexMessages(result?.turns), result };
+      const current = threadRecord(result?.thread, threadId, null, context, false, null, recipient.projectId);
+      if (!sameDirectory(current.cwd, recipient.cwd)) throw blocked("Codex destination changed");
+      return { target: "codex", threadId, conversationId: threadId, cwd: recipient.cwd, threadStatus: codexThreadState(result?.thread), latestTurnId: result?.turns?.[0]?.id ?? null, messages: extractCodexMessages(result?.turns), result };
     }
     if (target !== undefined && target !== "claude") throw blocked("Target must be codex or claude");
     if (sessionId !== undefined) context = await claudeOwner(context, sessionId, taskId);
     if (msgId === undefined) {
       if (!listSessions().some((session) => session.sessionId === sessionId && session.alive)) {
         const task = savedClaudeTask(context, await listTasks(context.accounts.claude), sessionId, taskId);
-        const messages = includeTranscript === true ? readClaudeTranscript(sessionId, context.cwd, limit ?? 10).messages : undefined;
+        const messages = includeTranscript === true ? readClaudeTranscript(sessionId, task.cwd, limit ?? 10).messages : undefined;
         await context.check();
         return { ...task, ...(messages ? { messages } : {}) };
       }
       const recipient = claudeRecipient(context, sessionId, taskId);
       const messages = includeTranscript === true ? readClaudeTranscript(recipient.sessionId, recipient.cwd, limit ?? 10).messages : undefined;
       await context.check();
-      return { target: "claude", sessionId, conversationId: sessionId, taskId, cwd: context.cwd, title: recipient.desktop.title ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null, ...(messages ? { messages } : {}) };
+      return { target: "claude", sessionId, conversationId: sessionId, taskId, cwd: recipient.cwd, title: recipient.desktop.title ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null, ...(messages ? { messages } : {}) };
     }
     const receipt = receipts.get(msgId);
     if (!receipt) {
       if (UUID.test(sessionId ?? "")) {
-        let verifiedSession = false;
+        let verifiedCwd = null;
         try {
           const live = listSessions().find((item) => item.sessionId === sessionId && item.alive);
           if (live) {
             const desktop = readContext(live, context.accounts.claude);
-            claudeRecipient(context, sessionId, desktop?.taskId);
-            verifiedSession = true;
+            verifiedCwd = claudeRecipient(context, sessionId, desktop?.taskId).cwd;
           } else {
             const tasks = await listTasks(context.accounts.claude);
             const matchedTask = Array.isArray(tasks) ? tasks.find((item) => item.cliSessionId === sessionId && item.isArchived === false) : null;
             if (matchedTask) {
-              savedClaudeTask(context, tasks, sessionId, matchedTask.taskId);
-              verifiedSession = true;
+              verifiedCwd = savedClaudeTask(context, tasks, sessionId, matchedTask.taskId).cwd;
             }
           }
-        } catch { verifiedSession = false; }
-        if (verifiedSession) {
-          const seen = readClaudeOutcome(sessionId, context.cwd, msgId, { reportMissing: true });
+        } catch { verifiedCwd = null; }
+        if (verifiedCwd) {
+          const seen = readClaudeOutcome(sessionId, verifiedCwd, msgId, { reportMissing: true });
           await context.check();
           if (seen?.status === "reply_received" && seen.reply?.inReplyTo === msgId && typeof seen.reply.text === "string") {
-            return { msgId, status: "reply_received", reply: seen.reply.text, source: "transcript-recovery", sessionId, cwd: context.cwd };
+            return { msgId, status: "reply_received", reply: seen.reply.text, source: "transcript-recovery", sessionId, cwd: verifiedCwd };
           }
           if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === msgId) {
-            return { msgId, status: "failed", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
+            return { msgId, status: "failed", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: verifiedCwd };
           }
           if (seen?.status === "interrupted") {
-            return { msgId, status: "interrupted", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: context.cwd };
+            return { msgId, status: "interrupted", reasonCode: seen.reasonCode, reason: seen.reason, source: "transcript-recovery", sessionId, cwd: verifiedCwd };
           }
         }
       }
       throw Object.assign(new Error("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
     }
-    if (receipt.sender.id !== context.identity.id || !sameDirectory(receipt.cwd, context.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
+    if (receipt.sender.id !== context.identity.id || !hasValidStoredScope(context.cwd, receipt.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
     assertAccounts(receipt.accountContext);
     const result = peer.readDelivery(msgId);
     await context.check();
@@ -830,7 +924,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !pair[0] || restored.has(pair[0])) throw new Error("Invalid Antigravity receipt reload record");
       const record = pair[1];
       const identity = senderIdentity(record?.sender);
-      if (typeof record.cwd !== "string" || !path.isAbsolute(record.cwd) || typeof identity.cwd !== "string" || !sameDirectory(record.cwd, identity.cwd)
+      if (typeof record.cwd !== "string" || !path.isAbsolute(record.cwd) || typeof identity.cwd !== "string" || !hasValidStoredScope(identity.cwd, record.cwd)
         || !record.accountContext || (record.accountContext.codex !== undefined && (typeof record.accountContext.codex !== "string" || !record.accountContext.codex))
         || typeof record.accountContext.claude !== "string" || !record.accountContext.claude) throw new Error("Invalid Antigravity receipt ownership reload record");
       restored.set(pair[0], { ...record, sender: identity });
@@ -840,7 +934,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !UUID.test(pair[0]) || restoredCodex.has(pair[0])) throw new Error("Invalid Antigravity Codex receipt reload record");
       const record = pair[1];
       const identity = senderIdentity(record?.sender);
-      if (typeof record.cwd !== "string" || !path.isAbsolute(record.cwd) || typeof identity.cwd !== "string" || !sameDirectory(record.cwd, identity.cwd)
+      if (typeof record.cwd !== "string" || !path.isAbsolute(record.cwd) || typeof identity.cwd !== "string" || !hasValidStoredScope(identity.cwd, record.cwd)
         || !record.accountContext || typeof record.accountContext.codex !== "string" || !record.accountContext.codex) throw new Error("Invalid Antigravity Codex receipt ownership reload record");
       restoredCodex.set(pair[0], { ...record, sender: identity });
     }

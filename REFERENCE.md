@@ -4,7 +4,7 @@
 
 ### Split work across agents
 
-`plan_work` is available in Claude, Codex and Antigravity. The calling agent splits the job into tasks and the tool decides who does each one. It is read-only: the agent then sends the work with the usual tools, so every send keeps its own project, account and permission checks.
+`plan_work` is registered by `codex-mcp-bridge` (Claude), `claude-bridge` (Codex) and `agent-bridge` (Antigravity). The calling agent splits the job into tasks and the tool decides who does each one. It is read-only: the agent then sends the work with the usual tools, so every send keeps its own project, account and permission checks.
 
 Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `review`, `tests`, `docs`, `research`, `visual`) and a `difficulty`:
 
@@ -15,12 +15,28 @@ Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `rev
 | `routine` | `sonnet` | everyday model, `medium` | first family, `medium` |
 | `mechanical` | `haiku` | light model, `low` | first family, `low` |
 
-Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped.
+Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped. `review`, `architecture` and `debugging` tasks use at least the `complex` model on Claude and Codex, while effort still follows the stated difficulty. The row's `notes` say when this raised the model. Gemini uses one model family at every difficulty, so only its effort changes.
 
-- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Backend work is the exception: it stays on Codex while any Codex account has quota, then moves to Claude while any Claude account has quota, and goes to Antigravity only when both are out. Without Quota Control, tasks are assigned by fit alone.
+Task fields are `id`, `title`, `kind`, `difficulty`, `files`, `dependsOn`, `reviewOf` and `irreversible`. An unknown field is rejected with its name and the task id.
+
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. An out-of-date reading ranks below a current reading of the same agent, and an empty window counts as empty until its reset time. The plan's `quota` field is one of:
+  - `live`: every account in the plan has a current reading.
+  - `partial: ...`: Quota Control is running, but the named accounts have no current reading.
+  - `unavailable: ...`: Quota Control is not running, or it is running without a current reading for any account here. The text says which.
+- **Backend work** stays on Codex while any Codex account this conversation can use has quota, then moves to Claude on the same condition, and goes to Antigravity only when both are out. A backend task with `reviewOf` follows the review rule first.
+- **Reviews:** a task with `reviewOf` goes to an agent other than the author whenever one has usable quota, even if that agent is busy or low. Unknown quota counts as usable. The author reviews its own work only when no other agent is left, and the reason says so.
+- **Accounts:** a plan uses only accounts that this conversation can send new work to.
+  - From Claude: the Claude account of this session, and each Codex account with a registered bridge.
+  - From Codex: the main Claude account and the Codex account of this task.
+  - From Antigravity: the main Claude account (or the first signed-in one when the main account is signed out), and each Codex account with a registered bridge.
+  - When another signed-in account has more quota, `notes` on the affected rows name it, its remaining quota and how to use it.
+- **Antigravity** is offered to Claude and Codex only when its bridge is registered and `agy models` lists a Gemini model. Otherwise the reason says it is not available here.
 - **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
-- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account is out of quota until `resetsAt`.
-- **`modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation.
+  - List files and folders relative to the project. A glob covers everything under the folder before its first wildcard. An absolute path matches a relative one when they share the same trailing folders and file name.
+  - A `backend`, `frontend`, `debugging`, `tests`, `docs` or `visual` task without `files` runs apart from every other writing task, and its `notes` say so. Use `files: []` for a task that changes nothing. `review`, `research` and `architecture` tasks without `files` can run in parallel.
+- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account this conversation can use is out of quota; `resetsAt` is the earliest known reset. Irreversible tasks carry `needsApproval: true`, also while they wait.
+- **Reasons and notes:** `reason` explains the chosen agent and why each better-placed agent was skipped. `notes` appears only when there is something to tell the user.
+- **`route.modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation. When the model list is unavailable, `model` is `null` and `route.how` tells the agent to omit the model and effort.
 
 ### Cross-machine AI sessions
 
@@ -592,6 +608,7 @@ On macOS and Linux the `codex` launcher is a Node script with a `#!/usr/bin/env 
 | `open_codex_thread` | **Windows or macOS**: brings a thread to the front in the Codex desktop app via `codex://threads/<id>` so a human can watch it work. Pass `background: true` to open without stealing focus. | writes |
 | `stop_codex_app_server` | Stops the shared app-server once a hand-off is done, so it stops competing with Codex Desktop for the `~/.codex` state. The bridge starts a new one when it next needs it. | destructive |
 | `codex_bridge_status` | Reports the environment: platform, resolved `codex` binary, whether the app-server endpoint is live, plus the macOS integrations (LaunchAgent, desktop app), and **warns when two app-servers are running**. Start here when something misbehaves. | read-only |
+| `plan_work` | Splits a job across the Claude, Codex and Antigravity accounts this conversation can use, by task kind, difficulty, quota and file overlap. It sends nothing. See [Split work across agents](#split-work-across-agents). | read-only |
 
 In Desktop mode, `delegate_to_codex` and `start_codex_thread` accept [automatic project preparation](#visible-tasks-in-the-correct-desktop-project) and a creation `requestId`. Use `send_to_codex_thread` with the verified `threadId` for follow-ups. The legacy app-server route does not support creation IDs. On that route `delegate_to_codex` accepts `cwd`, `prompt`, optional `name`, `timeoutSec` (default 240), `model`, `effort`, `openInApp` and `releaseAfterTurn`. A timeout leaves the turn running. Use `read_codex_thread` to follow it or `interrupt_codex_turn` to stop it.
 
@@ -640,6 +657,7 @@ For creation, supply an optional `requestId` UUID and keep it with the original 
 | `read_claude_transcript` | Reads a Claude session's recent conversation without sending anything. | read-only |
 | `bind_codex_thread` | Sets the peer label and legacy reply destination. Desktop replies always return to their verified original sending task; binding neither authorizes nor redirects them. An empty string disables legacy forwarding. | writes |
 | `claude_bridge_status` | Reports the peer endpoint, how many Claude sessions are live, the relay thread and the inbox depth. | writes |
+| `plan_work` | Splits a job across the Claude, Codex and Antigravity accounts this conversation can use, by task kind, difficulty, quota and file overlap. It sends nothing. See [Split work across agents](#split-work-across-agents). | read-only |
 
 Every tool declares MCP annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), because a client decides whether a call needs a human in the loop from those hints and a missing one reads as "unknown". Two are worth naming: `read_claude_inbox` empties the inbox as it reads it, so it is **not** read-only despite the name, and `claude_bridge_status` registers the peer endpoint on first call, so it writes too.
 
@@ -747,7 +765,7 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 | `agent-bridge` | `read_agent_delivery` | Reads an owned outbound delivery receipt and correlated Codex rollout or Claude transcript reply (`waitSec` optional). | read-only |
 | `agent-bridge` | `list_agent_deliveries` | Lists recent owned outbound delivery receipts in the caller's project (`target`, `status`, `limit`). | read-only |
 | `agent-bridge` | `read_agent_task` | Reads an exact Codex task or Claude session state and bounded recent messages or turn output. | read-only |
-| `agent-bridge` | `plan_work` | Splits a job across signed-in Claude, Codex, and Antigravity accounts by task kind, difficulty, quota, and file overlap without dispatching work. | read-only |
+| `agent-bridge` | `plan_work` | Splits a job across the Claude, Codex and Antigravity accounts this conversation can use, by task kind, difficulty, quota and file overlap. It sends nothing. See [Split work across agents](#split-work-across-agents). | read-only |
 
 ### Listing result shape and partial availability
 

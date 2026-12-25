@@ -103,7 +103,7 @@ Confirm a reply on each route used. Saved configuration alone does not verify li
 
 - **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
 - **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
-- **Split a job:** “Split this work across Claude, Codex and Antigravity.” The agent calls [`plan_work`](REFERENCE.md#split-work-across-agents), shows who does what on which model, then sends each part.
+- **Split a job:** “Split this work across Claude, Codex and Antigravity.” In any of the three apps, the agent calls [`plan_work`](REFERENCE.md#split-work-across-agents), shows who does what on which model, then sends each part. Reviews go to a different agent than the author when one has quota, and tasks that change the same files run one after another.
 - **Background work:** “Send this task to a Claude worker in this project.”
 - **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send new work to a new Codex task in the mapped project, or pass `sessionId` to continue related work. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 

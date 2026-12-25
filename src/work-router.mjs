@@ -17,6 +17,11 @@ const PREFERENCES = Object.freeze({
 });
 const ACCOUNT_WINDOW = /^(?:session|weekly|gemini\w*)$/i;
 const STRICT_ORDER = new Set(["backend"]);
+const WRITING_KINDS = new Set(["backend", "frontend", "debugging", "tests", "docs", "visual"]);
+const REASONING_KINDS = new Set(["review", "architecture", "debugging"]);
+const ABSOLUTE = /^(?:\/|~\/|[a-z]:)/;
+const REASONING_TIER = "complex";
+const OMIT_MODEL = "No model could be chosen because the model list is unavailable. Omit the model and effort so the agent uses its default.";
 const FIT = [100, 70, 50];
 const LOW_REMAINING = 20;
 const LOW_PENALTY = 40;
@@ -30,13 +35,65 @@ function invalid(message) {
 }
 
 function normalizeFile(file) {
-  const normal = path.posix.normalize(file.replaceAll("\\", "/")).replace(/\/+$/, "").toLowerCase();
-  return normal === "." ? "" : normal;
+  const plain = file.trim().normalize("NFC").replaceAll("\\", "/").replace(/^file:\/\/(?=\/)/i, "");
+  const glob = plain.search(/[*?[{]/);
+  const fixed = glob < 0 ? plain : plain.slice(0, Math.max(0, plain.lastIndexOf("/", glob)));
+  const normal = path.posix.normalize(fixed).replace(/\/+$/, "").toLowerCase().replace(/^\/([a-z]):?(?=\/|$)/, "$1:");
+  return /^\.{1,2}(?:\/\.\.)*$/.test(normal) ? "" : normal;
 }
 
-function overlaps(left, right) {
-  return (left.files ?? []).map(normalizeFile).some((a) => (right.files ?? []).map(normalizeFile)
-    .some((b) => a === b || a === "" || b === "" || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)));
+function outermost(files) {
+  const kept = [];
+  for (const file of files.sort()) if (!kept.length || !file.startsWith(kept.at(-1))) kept.push(file);
+  return kept;
+}
+
+function markNested(entries, mark, mayMeet = () => true) {
+  entries.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+  const outer = [];
+  for (const entry of entries) {
+    while (outer.length && !entry.file.startsWith(outer.at(-1).file)) outer.pop();
+    for (const other of outer) if (mayMeet(entry, other)) mark(entry.id, other.id);
+    outer.push(entry);
+  }
+}
+
+const head = (file) => file.slice(0, file.indexOf("/") + 1);
+
+function pathTails(file, heads) {
+  const tails = [file];
+  for (let index = file.indexOf("/") + 1; index > 0 && index < file.length; index = file.indexOf("/", index) + 1) {
+    if (heads.has(file.slice(index, file.indexOf("/", index) + 1))) tails.push(file.slice(index));
+  }
+  return tails;
+}
+
+const unknownScope = (task) => task.files === undefined && WRITING_KINDS.has(task.kind);
+
+function fileConflicts(tasks) {
+  const conflicts = new Map(tasks.map(({ id }) => [id, new Set()]));
+  const mark = (left, right) => { conflicts.get(left).add(right); conflicts.get(right).add(left); };
+  const absolute = [];
+  const relative = [];
+  const inside = [];
+  const writers = [];
+  for (const task of tasks) {
+    const files = [...new Set((task.files ?? []).map(normalizeFile))].map((file) => file && `${file}/`);
+    const add = (list, own) => list.push(...outermost(own).map((file) => ({ id: task.id, file })));
+    add(absolute, files.filter((file) => ABSOLUTE.test(file)));
+    add(relative, files.filter((file) => !ABSOLUTE.test(file)));
+    add(inside, files.filter((file) => !ABSOLUTE.test(file)).map((file) => file.replace(/^(?:\.\.\/)+/, "")));
+    if (files.length || unknownScope(task)) writers.push(task);
+  }
+  markNested([...absolute], mark);
+  markNested(relative, mark);
+  if (absolute.length && inside.length) {
+    const heads = new Set(inside.map(({ file }) => head(file)));
+    const tails = tasks.flatMap((task) => outermost(absolute.filter(({ id }) => id === task.id).flatMap(({ file }) => pathTails(file, heads))).map((file) => ({ id: task.id, file, tail: true })));
+    markNested([...inside, ...tails], mark, (left, right) => left.tail !== right.tail);
+  }
+  for (const task of writers.filter(unknownScope)) for (const other of writers) mark(task.id, other.id);
+  return conflicts;
 }
 
 export function scheduleWaves(tasks) {
@@ -51,13 +108,14 @@ export function scheduleWaves(tasks) {
     }
     needs.set(task.id, required);
   }
+  const conflicts = fileConflicts(tasks);
   const done = new Set();
   const waves = [];
   while (done.size < tasks.length) {
     const wave = [];
     for (const task of tasks) {
       if (done.has(task.id) || [...needs.get(task.id)].some((id) => !done.has(id))) continue;
-      if (!wave.some((other) => overlaps(task, other))) wave.push(task);
+      if (!wave.some((other) => conflicts.get(task.id).has(other.id))) wave.push(task);
     }
     if (!wave.length) throw invalid("The task dependencies form a cycle");
     for (const task of wave) done.add(task.id);
@@ -66,26 +124,26 @@ export function scheduleWaves(tasks) {
   return waves;
 }
 
-export function chooseCodexModel(catalog, difficulty) {
+export function chooseCodexModel(catalog, difficulty, stated = difficulty) {
   const visible = (catalog ?? []).filter((model) => model.visibility === "list").sort((a, b) => a.priority - b.priority);
-  if (!visible.length) return { model: null, effort: EFFORT[difficulty] };
+  if (!visible.length) return { model: null, effort: EFFORT[stated] };
   const current = visible.filter((model) => !/\b(?:previous|legacy)\b/i.test(model.description));
   const strongest = current[0] ?? visible[0];
   const everyday = current.find((model) => /\b(?:everyday|go-to)\b/i.test(model.description)) ?? strongest;
   const light = current.find((model) => /\b(?:affordable|easier|simpler)\b/i.test(model.description)) ?? everyday;
   const selected = { critical: strongest, complex: strongest, routine: everyday, mechanical: light }[difficulty];
-  let index = EFFORT_ORDER.indexOf(EFFORT[difficulty]);
+  let index = EFFORT_ORDER.indexOf(EFFORT[stated]);
   while (index > 0 && !selected.efforts.includes(EFFORT_ORDER[index])) index -= 1;
   const effort = selected.efforts.includes(EFFORT_ORDER[index]) ? EFFORT_ORDER[index] : selected.efforts[0] ?? null;
   return { model: selected.slug, effort };
 }
 
-export function chooseClaudeModel(quota, difficulty) {
+export function chooseClaudeModel(quota, difficulty, stated = difficulty) {
   let model = CLAUDE_MODEL[difficulty];
   const windows = quota?.windows;
   if (model === "fable" && windows && !(windows.fable?.remaining > 0)) model = "opus";
   if (model !== "opus" && windows?.[model]?.remaining === 0) model = "opus";
-  return { model, effort: EFFORT[difficulty] };
+  return { model, effort: EFFORT[stated] };
 }
 
 export function chooseAntigravityModel(catalog, difficulty) {
@@ -98,57 +156,115 @@ export function chooseAntigravityModel(catalog, difficulty) {
   return { model: gemini[0], effort: null };
 }
 
-const CHOOSE = { claude: ({ quota }, difficulty) => chooseClaudeModel(quota, difficulty), codex: ({ catalog }, difficulty) => chooseCodexModel(catalog, difficulty), antigravity: ({ catalog }, difficulty) => chooseAntigravityModel(catalog, difficulty) };
+const CHOOSE = {
+  claude: ({ quota }, tier, stated) => chooseClaudeModel(quota, tier, stated),
+  codex: ({ catalog }, tier, stated) => chooseCodexModel(catalog, tier, stated),
+  antigravity: ({ catalog }, tier, stated) => chooseAntigravityModel(catalog, stated),
+};
 
-export function headroom(quota) {
+function chooseModel(worker, { kind, difficulty }) {
+  const tier = REASONING_KINDS.has(kind) && DIFFICULTIES.indexOf(difficulty) > DIFFICULTIES.indexOf(REASONING_TIER) ? REASONING_TIER : difficulty;
+  const chosen = CHOOSE[worker.agent](worker, tier, difficulty);
+  return { chosen, raised: chosen.model !== CHOOSE[worker.agent](worker, difficulty, difficulty).model };
+}
+
+export function headroom(quota, now = Date.now()) {
   const windows = Object.entries(quota?.windows ?? {}).filter(([name]) => ACCOUNT_WINDOW.test(name)).map(([, window]) => window);
   if (!windows.length) return { remaining: null, resetsAt: null };
-  if (quota.stale) return { remaining: null, resetsAt: null, lastKnown: Math.min(...windows.map((window) => window.remaining)) };
   const remaining = Math.min(...windows.map((window) => window.remaining));
   const blocking = windows.filter((window) => window.remaining <= 0).map((window) => window.resetsAt).filter(Boolean).sort();
+  if (quota.stale && !blocking.some((resetsAt) => Date.parse(resetsAt) > now)) return { remaining: null, resetsAt: null, lastKnown: remaining };
   return { remaining, resetsAt: remaining <= 0 ? blocking.at(-1) ?? null : null };
 }
 
-export function planWork({ tasks, workers }) {
+export function quotaStatus(workers, quotaAvailable) {
+  if (!quotaAvailable) return "unavailable: Quota Control is not running here, so accounts were ranked by fit only";
+  const unread = workers.filter((worker) => headroom(worker.quota).remaining === null).map(({ id }) => id);
+  if (!unread.length) return "live";
+  return unread.length < workers.length ? `partial: Quota Control is running but has no current reading for ${unread.join(", ")}`
+    : "unavailable: Quota Control is running but has no current reading for any account here";
+}
+
+const known = (room) => room.remaining ?? room.lastKnown ?? null;
+const isOut = (room) => room.remaining !== null && room.remaining <= 0;
+const percentLeft = (room) => `${known(room)}% quota left${room.lastKnown === undefined ? "" : " (last known)"}`;
+
+function skipReason(agent, { ranked, others, author, load }) {
+  const entries = ranked.filter(({ worker }) => worker.agent === agent);
+  if (!entries.length) return `${agent} is not available here`;
+  if (entries.every(({ room }) => isOut(room))) {
+    const until = entries.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0];
+    const subject = others.some((other) => other.agent === agent && !isOut(other.room)) ? `the ${agent} account this conversation can use` : agent;
+    return `${subject} is out of quota${until ? ` until ${until}` : ""}`;
+  }
+  if (author === agent) return `${agent} wrote the work under review`;
+  const { worker, room } = entries.find((entry) => !isOut(entry.room));
+  const count = load.get(worker.id);
+  return [known(room) !== null && known(room) < LOW_REMAINING ? `${agent} has only ${percentLeft(room)}` : null,
+    count ? `${agent} already has ${count} task${count === 1 ? "" : "s"} in this plan` : null].filter(Boolean).join(" and ");
+}
+
+function accountNotes(chosen, { ranked, others, author, order }) {
+  return others.filter(({ agent, room }) => {
+    if (isOut(room) || author === agent && chosen?.agent !== agent || chosen && order.indexOf(agent) > order.indexOf(chosen.agent)) return false;
+    const rooms = ranked.filter(({ worker }) => worker.agent === agent).map((entry) => known(entry.room));
+    const best = rooms.includes(null) ? null : Math.max(-1, ...rooms);
+    return known(room) === null ? best !== null && best <= 0 : best === null || known(room) > best;
+  }).map(({ id, room, why }) => `${id} has ${known(room) === null ? "an unknown amount of quota left" : percentLeft(room)}, but ${why}`);
+}
+
+function preferLive(ranked) {
+  const live = new Set(ranked.filter(({ room }) => room.remaining > 0).map(({ worker }) => worker.agent));
+  return ranked.filter(({ worker, room }) => room.lastKnown === undefined || !live.has(worker.agent));
+}
+
+function candidates(ranked, author, order, strict) {
+  const available = ranked.filter(({ room }) => !isOut(room));
+  const independent = available.filter(({ worker }) => worker.agent !== author);
+  const usable = independent.length ? independent : available;
+  const leader = order.find((agent) => usable.some(({ worker }) => worker.agent === agent));
+  return strict ? usable.filter(({ worker }) => worker.agent === leader) : usable;
+}
+
+export function planWork({ tasks, workers, others: unreachable = [] }) {
   const waves = scheduleWaves(tasks);
   if (!workers.length) throw Object.assign(new Error("No signed-in agent is available here"), { code: "WORK_PLAN_NO_AGENT", deliveryState: "not_sent" });
+  const others = unreachable.map((other) => ({ ...other, room: headroom(other.quota) }));
   const load = new Map(workers.map((worker) => [worker.id, 0]));
   const assigned = new Map();
   const assignments = [];
   for (const [index, wave] of waves.entries()) for (const task of wave) {
-    const author = task.reviewOf ? assigned.get(task.reviewOf)?.agent : null;
+    const author = task.reviewOf ? assigned.get(task.reviewOf)?.agent ?? null : null;
     const order = PREFERENCES[task.kind];
-    const ranked = workers.map((worker) => {
+    const ranked = preferLive(workers.map((worker) => {
       const room = headroom(worker.quota);
-      const score = FIT[order.indexOf(worker.agent)] - load.get(worker.id) * LOAD_PENALTY
-        - (room.remaining !== null && room.remaining < LOW_REMAINING ? LOW_PENALTY : 0) - (author === worker.agent ? 100 : 0);
+      const score = FIT[order.indexOf(worker.agent)] - load.get(worker.id) * LOAD_PENALTY - (known(room) !== null && known(room) < LOW_REMAINING ? LOW_PENALTY : 0);
       return { worker, room, score };
-    }).sort((a, b) => b.score - a.score || (b.room.remaining ?? -1) - (a.room.remaining ?? -1));
-    const available = ranked.filter(({ room }) => room.remaining === null || room.remaining > 0);
-    const leader = order.find((agent) => available.some(({ worker }) => worker.agent === agent));
-    const open = STRICT_ORDER.has(task.kind) ? available.filter(({ worker }) => worker.agent === leader) : available;
-    const base = { taskId: task.id, title: task.title, kind: task.kind, difficulty: task.difficulty, wave: index + 1 };
-    if (!open.length) {
+    }).sort((a, b) => b.score - a.score || (known(b.room) ?? -1) - (known(a.room) ?? -1)));
+    const context = { ranked, others, author, load, order };
+    const base = { taskId: task.id, title: task.title, kind: task.kind, difficulty: task.difficulty, wave: index + 1, ...(task.irreversible ? { needsApproval: true } : {}) };
+    const fileNotes = unknownScope(task) ? ["No files were listed, so this task runs apart from every other writing task. List its files to let it run in parallel."] : [];
+    const withNotes = (row, notes) => assignments.push(notes.length ? { ...row, notes } : row);
+    const [first] = candidates(ranked, author, order, STRICT_ORDER.has(task.kind));
+    if (!first) {
       const resetsAt = ranked.map(({ room }) => room.resetsAt).filter(Boolean).sort()[0] ?? null;
-      assignments.push({ ...base, action: "wait", agent: null, reason: "Every available account is out of quota", resetsAt });
+      const reason = others.some(({ room }) => !isOut(room)) ? "Every account this conversation can use is out of quota" : "Every available account is out of quota";
+      withNotes({ ...base, action: "wait", agent: null, reason: `${reason}${task.irreversible ? "; this task still needs the user's approval before it runs" : ""}`, resetsAt }, [...accountNotes(null, context), ...fileNotes]);
       continue;
     }
-    const { worker, room } = open[0];
-    const best = order[0];
-    const reasons = [worker.agent === best ? `${worker.agent} is the first choice for ${task.kind} work` : `${worker.agent} is choice ${order.indexOf(worker.agent) + 1} for ${task.kind} work`];
-    if (worker.agent !== best) {
-      const first = ranked.filter((entry) => entry.worker.agent === best);
-      if (!first.length) reasons.push(`${best} is not available here`);
-      else if (first.every((entry) => entry.room.remaining !== null && entry.room.remaining <= 0)) reasons.push(`${best} is out of quota${first[0].room.resetsAt ? ` until ${first.map((entry) => entry.room.resetsAt).filter(Boolean).sort()[0]}` : ""}`);
-      else if (author === best) reasons.push(`${best} wrote the work under review`);
-      else reasons.push(`${best} is low on quota or already has tasks in this plan`);
-    }
-    if (author === worker.agent) reasons.push(`${STRICT_ORDER.has(task.kind) ? `${task.kind} work stays on ${worker.agent}` : "no other agent is available"}, so the author reviews its own work`);
+    const { worker, room } = first;
+    const rank = order.indexOf(worker.agent);
+    const reasons = [rank === 0 ? `${worker.agent} is the first choice for ${task.kind} work` : `${worker.agent} is choice ${rank + 1} for ${task.kind} work`,
+      ...order.slice(0, rank).map((agent) => skipReason(agent, context))];
+    if (author === worker.agent) reasons.push("no other agent has usable quota here, so the author reviews its own work");
     reasons.push(room.lastKnown !== undefined ? `the quota reading is out of date (last known ${room.lastKnown}%)` : room.remaining === null ? "quota is unknown" : `${room.remaining}% quota left`);
+    const { chosen, raised } = chooseModel(worker, task);
+    const notes = [...accountNotes(worker, context), ...fileNotes,
+      ...(raised ? [`${task.kind} work uses at least the ${REASONING_TIER} model tier, so the model was raised to ${chosen.model}; effort still follows ${task.difficulty}.`] : [])];
     load.set(worker.id, load.get(worker.id) + 1);
     assigned.set(task.id, worker);
-    assignments.push({ ...base, action: task.irreversible ? "ask_user" : "dispatch", agent: worker.agent, account: worker.id,
-      ...CHOOSE[worker.agent](worker, task.difficulty), route: worker.route, remainingPercent: room.remaining, reason: reasons.join("; ") });
+    withNotes({ ...base, action: task.irreversible ? "ask_user" : "dispatch", agent: worker.agent, account: worker.id, ...chosen,
+      route: chosen.model === null ? { ...worker.route, modelApplied: false, how: OMIT_MODEL } : worker.route, remainingPercent: room.remaining, reason: reasons.join("; ") }, notes);
   }
   return assignments;
 }

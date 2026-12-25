@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.15.1] - 2026-12-25
+
+### Fixed
+
+- **A receipt for a new Antigravity conversation now says which model really answered.** The bridge checked the model only at creation, before Antigravity had recorded it, so `modelApplied` stayed `false` even when the requested model ran. It now reads the recorded model together with the reply, and `model` names the actual model when Antigravity used another one.
+
 ## [2.15.0] - 2026-12-25
 
 ### Added

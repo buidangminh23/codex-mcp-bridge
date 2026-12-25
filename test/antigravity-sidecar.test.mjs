@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { captureAntigravityObservation, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, runAgentApi } from "../src/antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, captureAntigravityObservation, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, runAgentApi } from "../src/antigravity-desktop.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "../src/antigravity-ipc.mjs";
 import { createAntigravityParentGuard, startAntigravitySidecar } from "../src/antigravity-sidecar.mjs";
 import { planWork } from "../src/work-router.mjs";
@@ -957,4 +957,58 @@ test("observeAntigravityDelivery enforces strict workspacePaths equality for sen
   });
   assert.equal(expanded.status, "accepted");
   assert.equal(expanded.replyObservation.code, "ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+});
+
+test("a created conversation's receipt reports the model Antigravity recorded for that reply", async (t) => {
+  const { options } = fixture(t);
+  const home = fs.realpathSync.native(options.directory);
+  const directory = path.join(home, ".gemini", "antigravity", "conversations");
+  fs.mkdirSync(directory, { recursive: true });
+  const sender = { provider: "claude", id: crypto.randomUUID(), accountFingerprint: "a".repeat(64) };
+  const prompt = "create prompt";
+  const createdMs = 1793706600000;
+  const generation = (executionId, { name, slug }) => Buffer.concat([
+    pbField(1, Buffer.concat([pbField(19, "backend-name"), ...(name ? [pbField(21, name)] : [])])),
+    ...(slug ? [pbField(3, Buffer.concat([pbField(28, slug)]))] : []),
+    pbField(4, executionId),
+  ]);
+  const receipt = async (requested, generations) => {
+    const conversationId = crypto.randomUUID();
+    const executionId = crypto.randomUUID();
+    const db = new DatabaseSync(path.join(directory, `${conversationId}.db`));
+    try {
+      db.exec("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT); CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB)");
+      db.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(crypto.randomUUID(), conversationId);
+      for (const step of [pbStep({ index: 0, type: 14, executionId, time: createdMs, userContent: prompt }), pbStep({ index: 1, type: 15, executionId, time: createdMs + 50, response: "reply" })]) {
+        db.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?)").run(step.idx, step.step_type, step.status, step.step_format, step.metadata, step.step_payload);
+      }
+      if (generations) {
+        db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER)");
+        generations.forEach((value, index) => {
+          const data = value instanceof Uint8Array ? value : generation(value.later ? crypto.randomUUID() : executionId, value);
+          db.prepare("INSERT INTO gen_metadata VALUES (?, ?, ?)").run(index, data, data.length);
+        });
+      }
+    } finally { db.close(); }
+    const record = {
+      requestId: crypto.randomUUID(), status: "accepted", operation: "create", surface: "desktop", conversationId, cwd: home, sender, ...(requested ? { model: requested } : {}),
+      digest: antigravityDesktopDeliveryDigest({ operation: "create", cwd: home, sender, prompt, model: requested }),
+      createdAt: new Date(createdMs).toISOString(), finishedAt: new Date(createdMs + 200).toISOString(),
+      result: { conversationId, status: "accepted", completed: false, ...(requested ? { modelRequested: requested, modelApplied: false } : {}) },
+    };
+    const observed = await observeAntigravityDelivery(record, { home, list: async () => [{ conversationId, cwd: home, workspacePaths: [home], projectId: "p", status: "CASCADE_RUN_STATUS_IDLE", surface: "desktop" }] });
+    assert.equal(observed.status, "reply_received", JSON.stringify(observed.replyObservation));
+    return [observed.result.modelApplied, observed.result.model];
+  };
+
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini Neon (Low)", slug: "gemini-4-neon-low" }]), [true, "gemini-4-neon-low"]);
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini 4 Neon (Low)" }]), [true, "gemini-4-neon-low"]);
+  assert.deepEqual(await receipt("gemini-4-hydrogen-high", [{ name: "Gemini Hydrogen (High)", slug: "gemini-4-hydrogen-tiered-high" }]), [true, "gemini-4-hydrogen-high"]);
+  assert.deepEqual(await receipt("claude-opus-5-5-medium", [{ name: "Claude Opus 5.5 (Medium)" }]), [true, "claude-opus-5-5-medium"]);
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini Neon (Low)" }, { name: "Gemini Carbon (Medium)", later: true }]), [true, "gemini-4-neon-low"]);
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini Carbon (Low)" }]), [false, "Gemini Carbon (Low)"]);
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini Neon (High)", slug: "gemini-4-neon-high" }]), [false, "gemini-4-neon-high"]);
+  assert.deepEqual(await receipt("gemini-4-neon-low", [{ name: "Gemini 3.8 Flash (High)" }, { name: "Gemini Neon (Low)" }]), [false, "Gemini 3.8 Flash (High)"]);
+  for (const unreadable of [undefined, [], [{}], [Buffer.from([255])], [{ name: "Gemini Neon (Low)", later: true }]]) assert.deepEqual(await receipt("gemini-4-neon-low", unreadable), [false, undefined]);
+  assert.deepEqual(await receipt(undefined, [{ name: "Gemini Neon (Low)" }]), [undefined, undefined]);
 });

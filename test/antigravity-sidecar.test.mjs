@@ -468,6 +468,8 @@ test("the idle parent watch outlives a transient failure and still notices paren
     if (outcome === "transient") throw Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" });
     return outcome === "alive" ? [{ pid: 100, processStart: "start-1" }] : [];
   } });
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
   const sidecar = await startAntigravitySidecar(options);
   t.after(() => sidecar.close());
   await parentLost;

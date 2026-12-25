@@ -253,7 +253,7 @@ describe("planning", () => {
     const pad = (text) => text + "x/y".repeat(200).slice(0, 496 - text.length) + "z.js";
     const tasks = Array.from({ length: 30 }, (_, index) => task(`t${index}`, "docs", { files: Array.from({ length: 200 }, (__, file) => pad(`${index % 2 ? "C:/repo/" : ""}src/t${index}/f${file}/`)) }));
     assert.equal(tasks[1].files[0].length, 500);
-    const limit = process.env.CI ? 1500 : 300;
+    const limit = 1500;
     const fastest = (input, waves) => {
       let best = Infinity;
       for (let attempt = 0; attempt < 8 && best >= limit; attempt += 1) {

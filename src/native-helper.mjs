@@ -64,7 +64,8 @@ export function installNativeHelper({ source = packagedHelper(process.arch), roo
   return target;
 }
 
-function nativeHelperPath(key = helperKey()) {
+function nativeHelperPath() {
+  const key = helperKey();
   if (blockedKeys.has(key) || process.platform !== "win32" || process.env.CODEX_BRIDGE_NATIVE === "0") return null;
   if (!located.has(key)) {
     let target = null;
@@ -86,18 +87,18 @@ const settings = ({ timeout = 10000, maxBuffer = 1024 * 1024 }) => ({ timeout, m
 
 export function nativeCallSync(args, { input, ...options } = {}) {
   const key = helperKey();
-  const helper = nativeHelperPath(key);
+  const helper = nativeHelperPath();
   if (!helper) return undefined;
+  let failedCall = false;
   try {
-    const parsed = JSON.parse(execFileSync(helper, args, { ...settings(options), input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] }));
-    verified.add(key);
-    return parsed;
-  } catch (error) { failed(error, key); return undefined; }
+    return JSON.parse(execFileSync(helper, args, { ...settings(options), input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"] }));
+  } catch (error) { failedCall = true; failed(error, key); return undefined; }
+  finally { if (!failedCall) verified.add(key); }
 }
 
 export function nativeCall(args, options = {}) {
   const key = helperKey();
-  const helper = nativeHelperPath(key);
+  const helper = nativeHelperPath();
   if (!helper) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     const unusable = (error) => { failed(error, key); resolve(undefined); };

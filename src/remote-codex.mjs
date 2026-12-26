@@ -39,11 +39,32 @@ export function remoteNativeAdapter(nativeTools, env = process.env) {
   } };
 }
 
+function parseRemoteResponse(output, request, uncertain) {
+  let response;
+  try { response = JSON.parse(output); }
+  catch { throw uncertain(); }
+  if (response?.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
+  if (response.ok === false && ownObject(response.error) && response.result == null) {
+    throw remoteFailure(response.error.code ?? "REMOTE_FAILED", response.error.message ?? "Remote Codex refused the request");
+  }
+  const { result } = response;
+  if (response.ok !== true || response.error != null || !ownObject(result)) throw uncertain();
+  if (request.action === "send") {
+    if (result.requestId !== request.requestId || result.threadId !== request.threadId) throw uncertain();
+    if (result.status === "unconfirmed" && result.result == null) return result;
+    if (result.status !== "submitted" || !isConfirmedDesktopSend(result.result, request.threadId)) throw uncertain();
+  } else if (request.action === "read" ? result.thread?.id !== request.threadId : !Array.isArray(result.threads)) {
+    throw uncertain();
+  }
+  return result;
+}
+
 export function forwardRemoteRequest(request, { env = process.env, timeoutMs = 30000, socketPath = remoteCodexSocketPath(env) } = {}) {
   validateRemoteRequest(request);
   return new Promise((resolve, reject) => {
     const socket = net.connect({ path: socketPath });
-    let output = Buffer.alloc(0), settled = false;
+    const chunks = [];
+    let size = 0, settled = false;
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
@@ -56,15 +77,16 @@ export function forwardRemoteRequest(request, { env = process.env, timeoutMs = 3
     socket.on("close", () => { if (!settled) finish(uncertain()); });
     socket.on("connect", () => socket.write(JSON.stringify(request) + "\n"));
     socket.on("data", (chunk) => {
-      output = Buffer.concat([output, chunk]);
-      if (output.length > 4 * 1024 * 1024) return finish(uncertain());
-      const end = output.indexOf(10);
+      if (settled) return;
+      const end = chunk.indexOf(10);
+      const part = end < 0 ? chunk : chunk.subarray(0, end);
+      size += part.length;
+      if (size > 4 * 1024 * 1024) return finish(uncertain());
+      chunks.push(part);
       if (end < 0) return;
       try {
-        const response = JSON.parse(output.subarray(0, end).toString("utf8"));
-        if (response.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
-        if (!response.ok) throw remoteFailure(response.error?.code ?? "REMOTE_FAILED", response.error?.message ?? "Remote Codex refused the request");
-        finish(null, response.result);
+        const output = chunks.length === 1 ? part : Buffer.concat(chunks, size);
+        finish(null, parseRemoteResponse(output.toString("utf8"), request, uncertain));
       } catch (error) { finish(error); }
     });
   });
@@ -186,12 +208,8 @@ export function exchangeRemoteRequest(profile, request, { spawnProcess = spawn, 
     child.stderr.resume();
     child.on("close", (code) => {
       if (code !== 0) return finish(uncertain());
-      try {
-        const response = JSON.parse(output);
-        if (response.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
-        if (!response.ok) return finish(remoteFailure(response.error?.code ?? "REMOTE_FAILED", response.error?.message ?? "Remote Codex refused the request"));
-        finish(null, response.result);
-      } catch (error) { finish(error); }
+      try { finish(null, parseRemoteResponse(output, request, uncertain)); }
+      catch (error) { finish(error); }
     });
     child.stdin.end(input + "\n");
   });

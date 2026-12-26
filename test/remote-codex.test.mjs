@@ -105,6 +105,32 @@ test("sequential and concurrent retries never dispatch a send twice", async () =
   assert.equal(f.sends().length, 1);
 });
 
+for (const [name, response] of [
+  ["unknown outcome", { threadId: TARGET, status: "outcome-unknown" }],
+  ["failed first turn", { threadId: TARGET, success: true, firstTurn: { status: "failed" } }],
+  ["different task", { threadId: randomUUID(), status: "accepted" }],
+  ["missing task", { success: true }],
+  ["declined", { threadId: TARGET, success: false }],
+]) {
+  test(`remote delivery with ${name} stays unconfirmed on retry`, async () => {
+    const f = fixture(), input = request();
+    const original = f.options.relay.requestDesktop;
+    f.options.relay.requestDesktop = async (operation, ...args) => {
+      const value = await original(operation, ...args);
+      return operation === "send_message_to_thread" ? { result: response } : value;
+    };
+    await assert.rejects(handleRemoteRequest(input, f.options), { code: "REMOTE_DELIVERY_UNCONFIRMED" });
+    const retry = await handleRemoteRequest(input, f.options);
+    assert.equal(retry.status, "unconfirmed");
+    const stored = f.rows.get(input.requestId);
+    f.rows.set(input.requestId, { ...stored, state: "completed", result: response });
+    const legacy = await handleRemoteRequest(input, f.options);
+    assert.equal(legacy.status, "unconfirmed");
+    assert.equal(legacy.result, null);
+    assert.equal(f.sends().length, 1);
+  });
+}
+
 test("a disconnected native send leaves a durable non-retryable outcome", async () => {
   const f = fixture(), input = request();
   const original = f.options.relay.requestDesktop;

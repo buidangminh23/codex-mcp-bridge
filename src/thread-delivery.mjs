@@ -11,6 +11,7 @@ import { repositoryBinding } from "./project-policy.mjs";
 import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 const UNCONFIRMED_CODES = new Set(["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED", "NATIVE_DELIVERY_UNCONFIRMED"]);
 const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_STOPPING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE", "BRIDGE_ACCOUNT_UNVERIFIED", "BRIDGE_ACCOUNT_CHANGED"]);
@@ -677,9 +678,7 @@ export class DesktopTaskDelivery {
       throw error;
     }
     const response = envelope.result;
-    if (response?.threadId !== threadId || response?.success === false || response?.isError === true ||
-        (response?.status !== undefined && !["accepted", "sent"].includes(response.status)) ||
-        (response?.firstTurn && response.firstTurn.status !== "accepted")) {
+    if (!isConfirmedDesktopSend(response, threadId)) {
       throw new Error(`Desktop send is not confirmed for ${threadId}. Do not resend: ${JSON.stringify(response)}`);
     }
     if ((envelope.executorThreadId ?? null) !== inspected.executorThreadId) throw new Error("Native executor changed during dispatch; inspect the existing task without resending");

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { scanRollout, memoizeCompressedScan } from "./rollout-reader.mjs";
-import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { findRolloutSegments, resolveCodexSessions, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
 import { homeDir } from "./platform.mjs";
 
 const METADATA_KEY = "x-codex-turn-metadata";
@@ -201,7 +201,7 @@ export function readCodexSenderContext(meta, { env = process.env, maxRolloutByte
     if (metadata.thread_source !== "user" && !agentCreated) throw new Error(`Unsupported calling task source (host thread_source: ${JSON.stringify(metadata.thread_source) ?? "missing"})`);
     const configuredHome = env.CODEX_HOME || path.join(homeDir(env), ".codex");
     if (!path.isAbsolute(configuredHome)) throw new Error("The configured Codex home must be absolute");
-    const sessions = path.join(configuredHome, "sessions");
+    const sessions = resolveCodexSessions(configuredHome, env);
     const matches = retryRolloutRead(() => {
       const found = [], snapshots = [];
       for (const file of findRolloutSegments(sessions, identity.threadId)) {

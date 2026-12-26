@@ -934,6 +934,44 @@ describe("native Codex response observation", () => {
     assert.equal(f.capture().status, "unavailable");
   });
 
+  function secondAccount(f, target = path.join(f.home, ".codex", "sessions")) {
+    const accountHome = path.join(f.home, ".codex-second");
+    fs.mkdirSync(accountHome);
+    fs.symlinkSync(target, path.join(accountHome, "sessions"), "junction");
+    f.env.CODEX_HOME = accountHome;
+  }
+
+  it("reads a reply through a second account's link to the default sessions directory", (t) => {
+    const f = fixture(t);
+    secondAccount(f);
+    const watermark = f.capture();
+    assert.equal(watermark.status, "available", watermark.reason);
+    f.append(f.turn());
+    const result = f.read(watermark);
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
+  it("rejects a second account's link to any other directory", (t) => {
+    const f = fixture(t);
+    const other = path.join(f.home, "other", "sessions");
+    fs.cpSync(path.join(f.home, ".codex", "sessions"), other, { recursive: true });
+    secondAccount(f, other);
+    const result = f.capture();
+    assert.equal(result.status, "unavailable");
+    assert.match(result.reason, /does not point to the default Codex sessions directory/);
+  });
+
+  it("rejects a shared sessions directory that is itself a link", (t) => {
+    const f = fixture(t);
+    const sessions = path.join(f.home, ".codex", "sessions");
+    const moved = path.join(f.home, "moved-sessions");
+    fs.renameSync(sessions, moved);
+    fs.symlinkSync(moved, sessions, "junction");
+    secondAccount(f);
+    assert.equal(f.capture().status, "unavailable");
+  });
+
   it("rejects a date ancestor replaced by a junction after capture", (t) => {
     const f = fixture(t);
     const watermark = f.capture();

@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.0.2] - 2026-12-26
+
+### Fixed
+
+- Replies from a second Codex account are read when its `sessions` directory is a link to the default account's `~/.codex/sessions`. Before, work was delivered but `delegate_to_codex` and `wait_codex_reply` reported `The Codex sessions path is not a regular directory`. Tasks in that account can also be verified as senders. Links to any other directory are still refused.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
 ## [3.0.1] - 2026-12-26
 
 ### Fixed

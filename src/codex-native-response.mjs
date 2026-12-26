@@ -5,7 +5,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { scanRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
 import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
-import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
+import { findRolloutSegments, resolveCodexSessions, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
 import { homeDir } from "./platform.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -57,7 +57,9 @@ function configuredSessions(env) {
   if (!path.isAbsolute(configuredHome)) throw new Error("The configured Codex home must be absolute");
   const homeStatus = fs.lstatSync(configuredHome);
   if (!homeStatus.isDirectory() || homeStatus.isSymbolicLink()) throw new Error("The configured Codex home is not a regular directory");
-  const sessions = path.join(configuredHome, "sessions");
+  const configured = path.join(configuredHome, "sessions");
+  const sessions = resolveCodexSessions(configuredHome, env);
+  if (sessions !== configured) return sessions;
   const status = fs.lstatSync(sessions);
   if (!status.isDirectory() || status.isSymbolicLink()) throw new Error("The Codex sessions path is not a regular directory");
   const canonicalHome = fs.realpathSync.native(configuredHome);

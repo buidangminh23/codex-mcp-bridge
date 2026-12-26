@@ -12,6 +12,8 @@ import { antigravityDesktopDeliveryDigest, captureAntigravityObservation, DESKTO
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
+const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
+const RESUME_NOTICE = "[Notice] All your background tasks have been stopped due to server restart. Interrupted subagents are being resumed automatically and may report back on their own. Please resume your work and restart tasks as needed.";
 
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-desktop-"));
@@ -204,7 +206,7 @@ test("native reply observation recovers exact legacy dispatch and exposes only t
   const f = transcriptFixture(t);
   f.insert(nativeStep({ index: 0, response: "old unrelated reply", time: 1793706500000 }));
   f.insert(nativeStep({ index: 1, type: 101 }));
-  f.insert(nativeStep({ index: 2, type: 101, hidden: true, prompt: "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed." }));
+  f.insert(nativeStep({ index: 2, type: 101, hidden: true, prompt: RESTART_NOTICE }));
   f.insert(nativeStep({ index: 3, tools: true, response: "still working" }));
   f.insert(nativeStep({ index: 4, response: "exact native reply", time: 1793706601000 }));
   const result = await f.observe();
@@ -215,6 +217,103 @@ test("native reply observation recovers exact legacy dispatch and exposes only t
   assert.equal(result.result.replyStepIndex, 4);
   assert.equal(result.result.source, "native-transcript");
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|old unrelated|still working/);
+});
+
+function interruptedDelivery(t) {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 79, type: 101 }));
+  f.insert(nativeStep({ index: 80, type: 101, hidden: true, prompt: RESTART_NOTICE }));
+  f.insert(nativeStep({ index: 81, tools: true }));
+  f.insert(nativeStep({ index: 82, type: 132 }));
+  f.insert(nativeStep({ index: 97, tools: true }));
+  f.insert(nativeStep({ index: 98, type: 132, status: 6 }));
+  const executionId = crypto.randomUUID();
+  const resume = { index: 99, type: 101, hidden: true, prompt: RESUME_NOTICE, executionId };
+  return { ...f, resume, executionId };
+}
+
+test("a restart resumes an interrupted delivery in a new execution", async (t) => {
+  const f = interruptedDelivery(t);
+  f.insert(nativeStep(f.resume));
+  f.insert(nativeStep({ index: 100, tools: true, executionId: f.executionId }));
+  f.insert(nativeStep({ index: 103, type: 132, status: 7, executionId: f.executionId }));
+  f.insert(nativeStep({ index: 104, executionId: f.executionId }));
+  const observed = await f.observe();
+  assert.equal(observed.status, "reply_received");
+  assert.equal(observed.result.rootStepIndex, 79);
+  assert.equal(observed.result.replyStepIndex, 104);
+  assert.equal(observed.result.executionId, OTHER_ID);
+  assert.equal(observed.result.response, "native reply");
+});
+
+test("successive restarts each require a new interruption", async (t) => {
+  const f = interruptedDelivery(t);
+  const executionId = crypto.randomUUID();
+  f.insert(nativeStep(f.resume));
+  f.insert(nativeStep({ index: 100, executionId: f.executionId, tools: true }));
+  f.insert(nativeStep({ ...f.resume, index: 101, executionId }));
+  f.insert(nativeStep({ index: 102, executionId }));
+  assert.equal((await f.observe()).result.response, undefined);
+  f.insert(nativeStep({ index: 100, type: 132, status: 6, executionId: f.executionId }));
+  assert.equal((await f.observe()).result.replyStepIndex, 102);
+});
+
+test("a restart without resumed work settles after the idle grace period from the notice", async (t) => {
+  const f = interruptedDelivery(t);
+  const time = 1793706610000;
+  f.insert(nativeStep({ ...f.resume, time }));
+  const observe = (now) => observeAntigravityDelivery(f.record, { home: f.home, list: async () => [f.row], now });
+  assert.equal((await observe(time + 4999)).replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  assert.equal((await observe(time + 5000)).replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+});
+
+test("only an exact hidden system restart for this conversation can resume a canceled execution", async (t) => {
+  const f = interruptedDelivery(t);
+  f.insert(nativeStep({ index: 100, executionId: f.executionId }));
+  for (const change of [{ sender: "another agent" }, { sender: `${ID}/task-82` }, { recipient: OTHER_ID }, { hidden: false }, { prompt: RESUME_NOTICE + " " }, { status: 2 }]) {
+    f.insert(nativeStep({ ...f.resume, ...change }));
+    assert.equal((await f.observe()).result.response, undefined, JSON.stringify(change));
+  }
+  f.insert(nativeStep(f.resume));
+  for (const change of [{ status: 3 }, { status: 7 }, { status: 6, executionId: crypto.randomUUID() }]) {
+    f.insert(nativeStep({ index: 98, type: 132, ...change }));
+    assert.equal((await f.observe()).result.response, undefined, JSON.stringify(change));
+  }
+});
+
+test("a restart after a finished reply cannot replace it", async (t) => {
+  const f = interruptedDelivery(t);
+  f.insert(nativeStep({ index: 98, response: "finished" }));
+  f.insert(nativeStep(f.resume));
+  f.insert(nativeStep({ index: 100, executionId: f.executionId }));
+  assert.equal((await f.observe()).result.response, "finished");
+  f.insert(nativeStep({ index: 97, response: "finished" }));
+  f.insert(nativeStep({ index: 98, type: 132, status: 6 }));
+  assert.equal((await f.observe()).result.replyStepIndex, 97);
+});
+
+test("a restart cannot claim replies or interruptions from an earlier execution", async (t) => {
+  const f = interruptedDelivery(t);
+  f.insert(nativeStep(f.resume));
+  f.insert(nativeStep({ index: 100 }));
+  assert.equal((await f.observe()).result.response, undefined);
+  const executionId = crypto.randomUUID();
+  f.insert(nativeStep({ index: 100, type: 132, status: 6 }));
+  f.insert(nativeStep({ ...f.resume, index: 101, executionId }));
+  f.insert(nativeStep({ index: 102, executionId }));
+  assert.equal((await f.observe()).result.response, undefined);
+});
+
+test("a different user or agent message on either side of a restart prevents attribution", async (t) => {
+  for (const type of [14, 101]) for (const before of [true, false]) {
+    const f = interruptedDelivery(t);
+    f.insert(nativeStep({ index: before ? 99 : 100, type, sender: "another agent", prompt: "other request", executionId: before ? OTHER_ID : f.executionId }));
+    f.insert(nativeStep({ ...f.resume, index: before ? 100 : 99 }));
+    f.insert(nativeStep({ index: 101, executionId: f.executionId }));
+    const result = await f.observe();
+    assert.equal(result.replyObservation.code, "ANTIGRAVITY_REPLY_INTERLEAVED");
+    assert.equal(result.result.response, undefined);
+  }
 });
 
 test("multi-root reply observation stays bound to the original ordered native folders", async (t) => {

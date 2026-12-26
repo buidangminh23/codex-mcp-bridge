@@ -50,6 +50,40 @@ it("retains late native creation results after the caller's socket timeout and a
   assert.equal(duplicate.ok, false);
   assert.equal(f.calls(), 1);
 });
+it("recovers a Codex-only native creation after restart without accepting a different account set", async t => {
+  const f = fixture(t);
+  const accountContext = { codex: accounts.codex };
+  const deps = { ...f.deps, assertAccount: value => assert.deepEqual(value, accountContext) };
+  const create = { ...f.create, accountContext };
+  const poll = { ...f.poll, accountContext };
+  assert.equal((await handleRelayRequest(poll, deps)).result.status, "missing");
+  assert.equal((await handleRelayRequest(create, deps)).ok, true);
+  const restarted = { ...deps, creationReceipts: new NativeCreationReceipts({ directory: f.store.directory }) };
+  const reply = await handleRelayRequest(poll, restarted);
+  assert.equal(reply.ok, true, JSON.stringify(reply.error));
+  assert.equal(reply.result.status, "completed");
+  assert.equal(reply.result.result.threadId, "new-thread");
+  for (const changed of [accounts, { codex: "c".repeat(64) }]) {
+    const invalid = await handleRelayRequest({ ...poll, accountContext: changed }, { ...restarted, assertAccount: () => {} });
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.error.message, /binding mismatch/);
+  }
+  assert.equal((await handleRelayRequest(create, restarted)).ok, false);
+  assert.equal((await handleRelayRequest(f.create, f.deps)).ok, false);
+  assert.equal(f.calls(), 1);
+});
+it("does not reserve a native creation outside an explicitly restricted provider set", t => {
+  const f = fixture(t);
+  for (const accountProviders of [["codex"], ["claude", "codex"]]) {
+    const store = new NativeCreationReceipts({ directory: f.store.directory, accountProviders });
+    const other = accountProviders.length === 1 ? accounts : { codex: accounts.codex };
+    assert.throws(() => store.reserve(f.id, args, other, "executor"), /binding mismatch/);
+    assert.equal(fs.existsSync(store.file(f.id)), false);
+  }
+  for (const invalid of [{}, { claude: accounts.claude }, { codex: "" }, { ...accounts, unexpected: "x" }]) {
+    assert.throws(() => f.store.reserve(f.id, args, invalid, "executor"), /binding mismatch/);
+  }
+});
 it("polls missing receipts without dispatch, and rejects wrong accounts, hash and executor", async t => {
   const f = fixture(t);
   assert.equal((await handleRelayRequest(f.poll, f.deps)).result.status, "missing");
@@ -57,6 +91,8 @@ it("polls missing receipts without dispatch, and rejects wrong accounts, hash an
   await handleRelayRequest(f.create, f.deps);
   const wrongAccount = { ...f.poll, accountContext: { ...accounts, codex: "c".repeat(64) } };
   assert.equal((await handleRelayRequest(wrongAccount, { ...f.deps, assertAccount: () => {} })).ok, false);
+  const missingClaude = { ...f.poll, accountContext: { codex: accounts.codex } };
+  assert.equal((await handleRelayRequest(missingClaude, { ...f.deps, assertAccount: () => {} })).ok, false);
   const wrongHash = { ...f.poll, arguments: { ...f.poll.arguments, requestHash: "0".repeat(64) } };
   assert.equal((await handleRelayRequest(wrongHash, f.deps)).ok, false);
   assert.equal((await handleRelayRequest(f.poll, { ...f.deps, resolveExecutor: () => ({ threadId: "other" }) })).ok, false);

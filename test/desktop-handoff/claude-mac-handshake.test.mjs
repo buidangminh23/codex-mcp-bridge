@@ -39,6 +39,10 @@ function simulate(modify = () => {}, input = [cwd, nonce], instance = ["457", ma
       NSRunningApplication: { runningApplicationWithProcessIdentifier: pid => ({ ...process, isNil: () => pid !== process.processIdentifier }) },
       NSWorkspace: { sharedWorkspace: { frontmostApplication: { get processIdentifier() { return state.frontmost ?? process.processIdentifier; } } } },
       AXUIElementCreateApplication: pid => pid === process.processIdentifier ? app : null,
+      NSString: { stringWithContentsOfFileEncodingError: (file, encoding) => {
+        assert.equal(encoding, 4);
+        return { js: state.promptFiles?.[file], isNil: () => state.promptFiles?.[file] === undefined };
+      } },
       NSArray: { arrayWithObject: row => [row] },
       NSFileManager: { defaultManager: { displayNameAtPath: path => ({ js: state.shownNames?.[path] ?? (path.split("/").pop() || "Macintosh HD") }) } },
       NSNumber: { numberWithBool: value => value },
@@ -936,4 +940,19 @@ it("waits with draft_scope_unverified loading true when the prompt pane has no S
       s.pane.AXChildren = [s.folder, s.local, s.prompt, s.send];
     };
   }, [cwd, nonce, "trust"]), { status: "submitted", reason: "handshake_invoked", actions: 1 });
+});
+
+it("submits only the exact brief stored in the private prompt file", () => {
+  const file = "/private/tmp/claude-first-message/prompt.txt";
+  const brief = "[From Codex · Project One · Fix]\n\n## Goal\n- Fix it.\n\n[Bridge request " + nonce + "]";
+  const direct = (shown, stored = brief) => simulate(s => {
+    s.prompt.AXValue = shown;
+    s.promptFiles = stored === null ? {} : { [file]: stored };
+  }, [cwd, nonce, "send"], ["457", mainApp, file]);
+  assert.equal(direct(brief + "\n").status, "submitted");
+  assert.equal(direct(brief.replaceAll("\n\n", "\n")).status, "submitted");
+  for (const shown of [handshake, brief.replace("Fix it", "Delete it"), brief + " extra"]) assert.equal(direct(shown).status, "blocked");
+  assert.equal(direct(brief, null).reason, "prompt_unverified");
+  assert.equal(direct(brief, brief + " extra").reason, "prompt_unverified");
+  assert.equal(simulate(s => { s.prompt.AXValue = brief; }).status, "blocked");
 });

@@ -43,14 +43,22 @@ target according to the work.
 | Start independent work | `target: "new"` without `expectedTaskId` | A new Code conversation starts even if another session is running there. |
 | Continue a specific task | `target: "auto"` with `expectedTaskId` | Only the selected task is eligible, including for queued delivery. |
 
-For a new conversation, the bridge automatically submits a one-time handshake
-asking Claude to reply `READY`. On macOS this requires Accessibility permission.
-The bridge verifies the reply, account, task, process and exact path before
-sending the work through the relay. The work message stays out of the URL
-and composer. A blocked handshake withholds the message.
+For a new conversation, a sender with full access has its brief submitted as
+the first message. On macOS this requires Accessibility permission. The bridge
+checks the sender, account and exact folder before it presses Send. The last
+line says the message came through the bridge and carries its request ID, which
+the bridge uses to find the session and its reply. Claude Desktop shows this
+message as typed input because it goes through the composer. A brief too long
+for one message is saved under `~/.claude/bridge-desktop-receipts/briefs` for
+30 days, and the first message points to that file.
+
+A sender with restricted permissions still starts with a one-time handshake
+asking Claude to reply `READY`. The bridge verifies the reply, account, task,
+permission class, process and exact path before sending the work through the
+relay. If the draft is blocked in either case, the work message is withheld.
 
 For session creation, supply a fresh UUID in the optional `requestId` field.
-If the handshake is pending or creation is uncertain, repeat the original
+If creation is pending or uncertain, repeat the original
 call from the same sending task with the same ID, target, message and directory.
 This checks the original creation and can finish delivery after verification.
 Once a `msgId` is available, use `read_claude_delivery` with that ID.

@@ -191,12 +191,16 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
     return false;
   }
 
+  function compact(value) {
+    return argv.length === 6 && typeof value === "string" ? value.replace(/\s+/g, "") : value;
+  }
+
   function draftText(element) {
     const value = readAttribute(element, "AXValue");
     if (typeof value === "string" && value.endsWith("\n") && readAttribute(element, "AXRole") === "AXTextArea" && label(element) === "Prompt") {
-      return value.slice(0, -1);
+      return compact(value.slice(0, -1));
     }
-    return value;
+    return compact(value);
   }
 
   function checkDraftText(controls, expected) {
@@ -537,15 +541,20 @@ function executeHandshake(argv, { ObjC, Ref, $, delay, Date }) {
   const result = (status, reason) => JSON.stringify({ status, reason });
   const blocked = reason => result("blocked", reason);
   const cwd = composed(argv[0]), nonce = argv[1], mode = argv[2], pid = Number(argv[3]), appPath = argv[4];
-  if (argv.length !== 5 || !["send", "trust", "preflight", "resume", "select"].includes(mode)
+  if (![5, 6].includes(argv.length) || argv.length === 6 && !/^\/[^\x00-\x1f]+$/.test(argv[5]) || !["send", "trust", "preflight", "resume", "select"].includes(mode)
       || !/^\d{1,10}$/.test(argv[3]) || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+\.app$/.test(appPath)
       || !/^\/(?:[^/\x00-\x1f]+\/)*[^/\x00-\x1f]+$/.test(cwd) || /\/\.{1,2}(?:\/|$)/.test(cwd)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(nonce)) return blocked("invalid_arguments");
-  const expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
+  let expected = "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
   let attempted;
   try {
     ObjC.import("Cocoa");
     ObjC.import("CoreGraphics");
+    if (argv.length === 6) {
+      const prompt = $.NSString.stringWithContentsOfFileEncodingError(argv[5], 4, null);
+      if (prompt.isNil() || !prompt.js.endsWith("Bridge request " + nonce + "]")) return blocked("prompt_unverified");
+      expected = compact(prompt.js);
+    }
     ObjC.bindFunction("AXIsProcessTrusted", ["unsigned char", []]);
     ObjC.bindFunction("AXUIElementCreateApplication", ["id", ["int"]]);
     ObjC.bindFunction("AXUIElementCreateSystemWide", ["id", []]);

@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeConfigDir } from "./platform.mjs";
 import { DesktopReceiptStore } from "./desktop-task-receipts.mjs";
 import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
-import { assertClaudeSessionCwd, assertClaudeSessionProcess, listClaudeSessions, readTranscript } from "./peer-protocol.mjs";
+import { assertClaudeSessionCwd, assertClaudeSessionProcess, directMessageTrailer, hasTranscriptDeliveryRoot, listClaudeSessions, readTranscript } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
 import { matchClaudeAccount, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, preflightFailure } from "./recipient-preflight.mjs";
-import { handshakeText, openClaudeDesktop } from "./claude-desktop-open.mjs";
+import { fitsClaudeLink, handshakeText, openClaudeDesktop } from "./claude-desktop-open.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const draftLock = digest("claude-desktop-draft");
@@ -22,7 +23,7 @@ function validate(key, value) {
   if (value?.version !== 1 || value.key !== key || !/^[a-f0-9]{64}$/.test(value.binding) ||
       !string(value.cwd) || !path.isAbsolute(value.cwd) || !string(value.identity) ||
       !Number.isSafeInteger(value.startedAt) || value.startedAt < 0 || !uuid.test(value.nonce) ||
-      typeof value.created !== "boolean" || typeof value.trusted !== "boolean" ||
+      typeof value.created !== "boolean" || typeof value.trusted !== "boolean" || ![undefined, true].includes(value.direct) ||
       !["pending", "blocked", "reserved"].includes(value.state) ||
       (value.state === "reserved" && (!uuid.test(value.msgId) || !string(value.sessionId) || !string(value.taskId))) ||
       (value.state !== "reserved" && (value.msgId || value.sessionId || value.taskId))) {
@@ -68,14 +69,39 @@ function receiptInfo(record, requestId) {
   return { createdSession: true, createdDirectory: record.created, workspaceTrustUpdated: record.trusted, ...(requestId ? { requestId } : {}) };
 }
 
+const BRIEF_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+function saveBrief(directory, nonce, text) {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const name of fs.readdirSync(directory)) {
+    const file = path.join(directory, name);
+    try { if (/^[a-f0-9-]{36}\.md$/.test(name) && Date.now() - fs.lstatSync(file).mtimeMs > BRIEF_RETENTION_MS) fs.unlinkSync(file); } catch {}
+  }
+  const file = path.join(directory, nonce + ".md");
+  fs.writeFileSync(file, text, { mode: 0o600 });
+  return file;
+}
+
+export function firstMessage({ text, nonce, source, saveLong }) {
+  const trailer = `\n\n[Sent through Codex Bridge by ${source}. The user did not type this message. ${directMessageTrailer(nonce)}`;
+  const whole = text.trim() + trailer;
+  if (fitsClaudeLink(whole)) return whole;
+  const heading = text.trim().split(/\r?\n/, 1)[0].slice(0, 300);
+  return `${heading}\n\nThe full brief is too long for one message. Read all of this file first, then carry it out:\n${saveLong(text)}${trailer}`;
+}
+
+const unconfirmedStart = (reason, nonce) => Object.assign(new Error(reason + " Retry the same requestId to check the same session without sending the brief again."), {
+  code: "CLAUDE_DESKTOP_START_UNCONFIRMED", deliveryState: "unknown", deliveryUncertain: true, msgId: nonce,
+});
+
 export async function prepareClaudeDesktopStart({
-  target, cwd, message, requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender, signal,
+  target, cwd, message, directMessage, source = "another agent", requestId, sender, account, accounts, rootPolicy, verifyCurrent, verifySender, signal,
 }, {
   receipts = claudeStartReceipts(), platform = process.platform, open = openClaudeDesktop, trust = trustDesktopWorkspace,
   sessions = () => listClaudeSessions({ includeActivity: true }), tasks = () => readClaudeDesktopTasks({ account }),
   context = session => readClaudeDesktopContext(session, { account }), transcript = readTranscript, readAccounts = readBridgeAccounts,
-  checkProcess = assertClaudeSessionProcess, inbound = readClaudeInboundPolicy, now = Date.now,
-  pause = sleep, timeoutMs = platform === "darwin" ? 120000 : 35000,
+  delivered = hasTranscriptDeliveryRoot, checkProcess = assertClaudeSessionProcess, inbound = readClaudeInboundPolicy, now = Date.now,
+  pause = sleep, timeoutMs,
 } = {}) {
   if (!["auto", "new"].includes(target) || !string(cwd) || !path.isAbsolute(cwd) || !message?.trim() ||
       (requestId !== undefined && !uuid.test(requestId))) {
@@ -135,10 +161,13 @@ export async function prepareClaudeDesktopStart({
       recheck();
       const result = trust(workspace.cwd, { app: "claude", recheck });
       record = { version: 1, key, binding, cwd: workspace.cwd, identity: workspace.identity, nonce: prior?.nonce ?? randomUUID(),
+        ...((prior ? prior.direct : directMessage && sender.mode === "bypass") ? { direct: true } : {}),
         state: "pending", startedAt: now(), created: Boolean(workspace.created || prior?.created), trusted: Boolean(result.changed || prior?.trusted) };
       await receipts.write(key, record);
+      const prompt = record.direct ? firstMessage({ text: directMessage, nonce: record.nonce, source,
+        saveLong: text => saveBrief(path.join(receipts.directory, "briefs"), record.nonce, text) }) : undefined;
       let launch, openingError;
-      try { launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(account?.root ? { root: account.root } : {}), ...(prior ? { resume: true } : {}) }); }
+      try { launch = await open({ cwd: workspace.cwd, nonce: record.nonce, verify, ...(prompt ? { prompt } : {}), ...(account?.root ? { root: account.root } : {}), ...(prior ? { resume: true } : {}) }); }
       catch (error) { openingError = error; launch = { status: "blocked" }; }
       const blocked = launch.status === "blocked";
       if (blocked || (!record.trusted && launch.trustConfirmed === true)) {
@@ -153,22 +182,41 @@ export async function prepareClaudeDesktopStart({
       }
       if (openingError) throw openingError;
       if (blocked) {
-        throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_BLOCKED", "Claude Desktop could not submit the new project handshake (" + launch.reason + "). The work message was withheld.");
+        throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_BLOCKED", "Claude Desktop could not open the new session (" + launch.reason + "). The work message was withheld.");
       }
       return true;
     });
     if (!prepared) return null;
   }
 
+  const reserve = async (session) => {
+    await lockReceipt(receipts, key, async () => {
+      const current = await receipts.read(key);
+      if (current?.nonce !== record.nonce || current.binding !== binding || current.identity !== workspace.identity || current.state === "blocked") {
+        throw unconfirmedStart("The Claude Desktop request changed after its brief was submitted.", record.nonce);
+      }
+      if (current.state === "pending") await receipts.write(key, { ...record, trusted: record.trusted || current.trusted, state: "reserved", msgId: record.nonce, sessionId: session.sessionId, taskId: session.desktop.taskId });
+    });
+    return { session, submittedMsgId: record.nonce, info: receiptInfo(record, id), assertReady() {} };
+  };
   const handshake = session => transcript(session.sessionId, workspace.cwd, 3).messages;
   const ready = session => handshakeReady(handshake(session), record.nonce);
-  const deadline = now() + timeoutMs;
+  const deadline = now() + (timeoutMs ?? (platform === "darwin" ? 120000 : record.direct ? 90000 : 35000));
   do {
-    recheck();
+    if (record.direct) signal?.throwIfAborted();
+    else recheck();
     const candidates = [];
     for (const session of projectSessions(sessions(), workspace.cwd)) {
       if (previous.has(session.sessionId) || !Number.isSafeInteger(session.startedAt) || session.startedAt < record.startedAt ||
-          session.activity === "busy") continue;
+          (!record.direct && session.activity === "busy")) continue;
+      if (record.direct) {
+        if (!delivered(session.sessionId, session.cwd, record.nonce)) continue;
+        const desktop = context(session);
+        if (desktop.status !== "matched" || desktop.accountFingerprint !== accounts.claude) continue;
+        checkProcess(session);
+        candidates.push({ ...session, desktop });
+        continue;
+      }
       const messages = handshake(session);
       const failed = handshakeError(messages, record.nonce);
       if (failed) throw preflightFailure("CLAUDE_DESKTOP_RECIPIENT_API_ERROR", `The new Claude Desktop session opened, but Claude answered with an API error: ${JSON.stringify(failed.slice(0, 300))}. The work message was withheld. Resolve that error first, for example by waiting until the stated limit resets, then send again with a new requestId; repeating this requestId reads the same failed session.`);
@@ -178,7 +226,9 @@ export async function prepareClaudeDesktopStart({
       checkProcess(session);
       candidates.push({ ...session, desktop });
     }
+    if (candidates.length > 1 && record.direct) throw unconfirmedStart("More than one new session matched this brief.", record.nonce);
     if (candidates.length > 1) throw preflightFailure("CLAUDE_SESSION_AMBIGUOUS", "More than one new session matched this handshake.");
+    if (candidates.length === 1 && record.direct) return reserve(candidates[0]);
     if (candidates.length === 1) {
       const session = candidates[0];
       await verify();
@@ -214,5 +264,6 @@ export async function prepareClaudeDesktopStart({
     if (now() >= deadline) break;
     await pause(Math.min(now() - record.startedAt > 35000 ? 1500 : 650, deadline - now()));
   } while (now() <= deadline);
+  if (record.direct) throw unconfirmedStart("Claude Desktop received the brief, but its new session has not been confirmed yet.", record.nonce);
   throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_PENDING", "Claude Desktop has not confirmed the new account, project, session and READY acknowledgement. Retry the same requestId to recheck the existing handshake without starting another session.");
 }

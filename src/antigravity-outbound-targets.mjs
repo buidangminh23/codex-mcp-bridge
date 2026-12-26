@@ -683,6 +683,8 @@ export function createAntigravityOutboundTargets(options = {}) {
         target: "new",
         cwd: context.cwd,
         message: text,
+        directMessage: text,
+        source: `Antigravity conversation ${context.identity.id}`,
         requestId,
         sender: { threadId: context.identity.id, turnId: requestId, cwd: context.cwd, mode: context.identity.mode },
         account: context.accounts.claude,
@@ -695,12 +697,16 @@ export function createAntigravityOutboundTargets(options = {}) {
         return { target: "claude", sessionId: started.duplicate.sessionId, conversationId: started.duplicate.sessionId, taskId: started.duplicate.taskId, cwd: context.cwd, msgId: started.duplicate.msgId, status: "sent_unconfirmed", completed: false, newTask: true, accountContext: context.accountContext };
       }
       const recipient = { ...started.session, inbound: readInbound(started.session.cwd) };
-      assertRecipientClass(recipient, context.identity);
+      if (!started.submittedMsgId) assertRecipientClass(recipient, context.identity);
       if (!peer) {
         peerCwd = context.cwd;
         peer = peerFactory({ name: `antigravity-${process.pid}`, cwd: peerCwd, signalExit: false, env, protectSocket: protectCurrentUserPipe });
       }
-      await peer.start();
+      try { await peer.start(); }
+      catch (error) {
+        if (started.submittedMsgId) Object.assign(error, { msgId: started.submittedMsgId, deliveryState: "unknown" });
+        throw error;
+      }
       let msgId;
       let preparedId;
       let reserved = false;
@@ -710,13 +716,13 @@ export function createAntigravityOutboundTargets(options = {}) {
           permissionMode: context.identity.mode,
           transcriptSession: recipient,
           accountContext: context.accountContext,
-          onPrepared: async (id) => {
+          ...(started.submittedMsgId ? { submittedMsgId: started.submittedMsgId } : { onPrepared: async (id) => {
             preparedId = id;
             await started.onPrepared(id);
             reserved = true;
-          },
+          } }),
           recipient: { permissionMode: recipient.desktop.permissionMode ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null },
-          beforeSend: async () => {
+          beforeSend: started.submittedMsgId ? undefined : async () => {
             await context.check();
             started.assertReady();
             assertRecipientClass(recipient, context.identity);

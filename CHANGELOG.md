@@ -2,6 +2,19 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.15.6] - 2026-12-26
+
+### Changed
+
+- A new Claude Desktop session started from a full-access Codex task or Antigravity conversation now receives the brief as its first message. The bridge no longer sends a `Reply only READY` message first. The message says it came through the bridge and carries a request ID, which the bridge uses to track the reply and to avoid sending the brief twice. A brief too long for one message is saved in `~/.claude/bridge-desktop-receipts/briefs`, and the first message points to that file. Senders with restricted permissions still use the handshake, so the bridge can check the new session's permissions before it sends work.
+
+### Fixed
+
+- On Windows, new sessions no longer show "Trust this workspace?" for a directory Claude already trusts, including when a parent directory is trusted. The bridge chooses the project folder inside Claude Desktop instead of passing it in the session link, which made the app ask every time.
+- On Windows, opening a session on a busy computer no longer stops while Claude Desktop is still showing the draft, or when another program's window appears briefly in front. The Codex installer now sets a 360-second tool timeout for the Claude bridge when none is configured, as it already did on macOS.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
 ## [2.15.5] - 2026-12-26
 
 ### Fixed

@@ -613,7 +613,8 @@ describe("Claude Desktop first contact", () => {
     assert.match(send.description, /target new/);
     assert.equal(send.inputSchema.properties.prepareProject.type, "boolean");
     assert.equal(send.inputSchema.properties.requestId.type, "string");
-    assert.match(instructions, /submit only a random handshake/);
+    assert.match(instructions, /brief is submitted there as the first message/);
+    assert.match(instructions, /restricted permissions the bridge submits only a random handshake/);
     const platform = await import("../src/platform.mjs");
     assert.equal(platform.openClaudeCodeComposer, undefined);
     assert.doesNotMatch(fs.readFileSync(path.join(root, "src", "claude-bridge.mjs"), "utf8"), /claude:\/\/|execFile|node:child_process/);

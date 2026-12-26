@@ -302,3 +302,71 @@ describe("Claude Desktop handshake", () => {
     assert.equal(state.opened[0].nonce, state.opened[1].nonce);
   });
 });
+
+describe("Claude Desktop direct first message", () => {
+  function direct(t) {
+    const value = fixture(t);
+    const { state, args, dependencies } = value;
+    const prompts = [];
+    args.sender = { ...args.sender, mode: "bypass" };
+    args.directMessage = args.message;
+    args.source = "Codex task example";
+    dependencies.delivered = (sessionId, _cwd, nonce) => state.recorded?.[sessionId] === nonce;
+    dependencies.transcript = () => assert.fail("no READY reply may be required");
+    dependencies.open = async input => {
+      await input.verify();
+      prompts.push(input);
+      if (state.launch) return state.launch(input);
+      value.connect(input, { activity: "busy" });
+      state.recorded = { [state.live.at(-1).sessionId]: input.nonce };
+      return { status: "submitted" };
+    };
+    return { ...value, prompts };
+  }
+
+  it("submits the brief itself once and reserves the same message for every retry", async t => {
+    const { start, prompts, args, dependencies } = direct(t);
+    const started = await start();
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].prompt.startsWith(args.message + "\n\n[Sent through Codex Bridge by Codex task example. The user did not type this message."));
+    assert.ok(prompts[0].prompt.endsWith("Bridge request " + prompts[0].nonce + "]"));
+    assert.equal(prompts[0].prompt.includes("READY"), false);
+    assert.equal(started.submittedMsgId, prompts[0].nonce);
+    const retry = await start();
+    assert.equal(retry.duplicate.msgId, started.submittedMsgId);
+    assert.equal(retry.duplicate.sessionId, started.session.sessionId);
+    assert.equal(prompts.length, 1);
+    const file = fs.readdirSync(dependencies.receipts.directory).find(name => name.endsWith(".json"));
+    assert.equal(fs.readFileSync(path.join(dependencies.receipts.directory, file), "utf8").includes(args.message), false);
+  });
+
+  it("reports an unrecorded brief as uncertain and finds it later without sending again", async t => {
+    const { start, prompts, state, connect } = direct(t);
+    state.launch = () => ({ status: "uncertain", reason: "handshake_result_unavailable" });
+    const error = await start().catch(value => value);
+    assert.equal(error.code, "CLAUDE_DESKTOP_START_UNCONFIRMED");
+    assert.equal(error.deliveryState, "unknown");
+    assert.equal(error.msgId, prompts[0].nonce);
+    connect(prompts[0]);
+    state.recorded = { [state.live.at(-1).sessionId]: prompts[0].nonce };
+    assert.equal((await start()).submittedMsgId, prompts[0].nonce);
+    assert.equal(prompts.length, 1);
+  });
+
+  it("keeps the permission check for a restricted sender", async t => {
+    const { start, prompts, args } = direct(t);
+    await start({ sender: { ...args.sender, mode: "prompting" } }, { transcript: () => ({ messages: [{ role: "user", text: handshakeText(prompts[0].nonce) }, { role: "assistant", text: "READY" }] }),
+      open: async input => { prompts.push(input); return { status: "blocked", reason: "existing_unsent_draft" }; } }).catch(() => {});
+    assert.equal(prompts[0].prompt, undefined);
+  });
+
+  it("points to a private file when the brief is too long for the link", async t => {
+    const { start, prompts, args, dependencies } = direct(t);
+    const long = "[From Codex · Project · Long]\n\n" + "Đọc kỹ. ".repeat(3000);
+    await start({ message: long, directMessage: long });
+    const { prompt, nonce } = prompts[0];
+    const file = path.join(dependencies.receipts.directory, "briefs", nonce + ".md");
+    assert.ok(prompt.length < 1500 && prompt.startsWith("[From Codex · Project · Long]") && prompt.includes(file));
+    assert.equal(fs.readFileSync(file, "utf8"), long);
+  });
+});

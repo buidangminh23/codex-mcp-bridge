@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -15,8 +17,25 @@ export function handshakeText(nonce) {
   return "[Codex Bridge " + nonce + "] Reply only READY. Do not use tools or change files.";
 }
 
-export async function openClaudeDesktop({ cwd, nonce, verify, root, resume = false }, { platform = process.platform, run = runFile, locate = locateClaudeDesktop, pause = sleep } = {}) {
-  const marker = handshakeText(nonce);
+// Claude Desktop keeps at most 14,336 characters of a linked prompt, and Windows
+// limits a whole command line to 32,767. Longer briefs travel in a file.
+export const fitsClaudeLink = text => text.length <= 14000 && encodeURIComponent(text).length <= 30000;
+
+export async function openClaudeDesktop({ prompt, ...input }, dependencies = {}) {
+  if (prompt === undefined) return submitClaudeDesktop(input, dependencies);
+  if (typeof prompt !== "string" || !fitsClaudeLink(prompt) || !prompt.endsWith(`Bridge request ${input.nonce}]`)) throw new Error("Invalid first message for Claude Desktop.");
+  const directory = await mkdtemp(path.join(dependencies.temporary ?? os.tmpdir(), "claude-first-message-"));
+  try {
+    const promptFile = path.join(directory, "prompt.txt");
+    await writeFile(promptFile, prompt, { mode: 0o600, flag: "wx" });
+    return await submitClaudeDesktop({ ...input, prompt, promptFile }, dependencies);
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+async function submitClaudeDesktop({ cwd, nonce, verify, root, resume = false, prompt, promptFile }, { platform = process.platform, run = runFile, locate = locateClaudeDesktop, pause = sleep } = {}) {
+  const marker = prompt ?? handshakeText(nonce);
   const windows = platform === "win32";
   if (!windows && platform !== "darwin") return { status: "blocked", reason: "desktop_platform_unsupported" };
   if (!(windows ? path.win32 : path.posix).isAbsolute(cwd) || /[\x00-\x1f]/.test(cwd)) throw new Error("Invalid Claude project directory.");
@@ -34,19 +53,19 @@ export async function openClaudeDesktop({ cwd, nonce, verify, root, resume = fal
       throw new Error("Invalid Claude data directory.");
     }
     const rootArgs = root !== undefined ? ["-UserDataRoot64", Buffer.from(root, "utf8").toString("base64")] : [];
-    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), ...rootArgs, "-Action"];
+    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), ...rootArgs, ...(promptFile ? ["-PromptFile64", Buffer.from(promptFile, "utf8").toString("base64")] : []), "-Action"];
     const shell = windowsPowerShell();
     await verify();
     const opened = await call(shell, [...args, "Open", ...(resume ? ["-ResumeDraft"] : [])]);
     if (opened.status === "blocked") return opened;
     if (opened.status !== "opened" || !Number.isSafeInteger(opened.windowId) || opened.windowId <= 0) throw new Error("Claude Desktop window could not be verified.");
     windowId = opened.windowId;
-    submit = () => call(shell, [...args, "Submit", "-WindowId", String(opened.windowId), "-TrustWorkspace"]);
+    submit = () => call(shell, [...args, "Submit", "-WindowId", String(opened.windowId), "-TrustWorkspace"], 110000);
   } else {
     await verify();
     let target = await locate(root);
     if (target.status === "blocked") return { status: "blocked", reason: target.reason };
-    const script = (mode) => ["-l", "JavaScript", helper("cjs"), cwd, nonce, mode, String(target.pid), target.app];
+    const script = (mode) => ["-l", "JavaScript", helper("cjs"), cwd, nonce, mode, String(target.pid), target.app, ...(promptFile ? [promptFile] : [])];
     const ready = await call("/usr/bin/osascript", script(resume ? "resume" : "preflight"));
     if (ready.status === "blocked") return ready;
     if (ready.status === "ready") {

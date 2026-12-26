@@ -7,23 +7,25 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 ### Delivery and recovery
 
 - Fleet now pins each request to its original host, checkout, session and UUID. Retries, overlapping reads and restarts honor the same receipt. A stopped creator can be resumed explicitly when its receipt allows it. Unconfirmed sends stay uncertain and are never replayed automatically.
-- Workers recheck enablement, project permissions and pinned Git revisions immediately before launch. Fleet counts each active job once and limits history cleanup to the visible jobs confirmed under the same filters.
-- Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.
-- SSH, companion and VS Code handoffs verify that an acknowledgement belongs to the original task and delivery. Late socket events cannot invalidate a newer connection.
-- Sites connectors coordinate journal recovery across processes and retain conflicting results for inspection while polling continues. Queue admission enforces the ten-job limit under concurrent requests and recognizes UUIDs regardless of letter case.
+- Workers recheck enablement, project permissions and pinned Git revisions immediately before launch. Removing a worker's output now leaves a compact receipt without the prompt or reply, so a restart cannot replay that request. Receipts already deleted by earlier versions cannot be reconstructed.
+- Fleet keeps running and queued workers visible even when more than 50 newer jobs have finished. It counts each active job once and limits history cleanup to the visible jobs confirmed under the same filters.
+- Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Duplicate requests verify both accounts and directories before returning the stored outcome. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.
+- Codex keeps a pending turn protected across disconnects and ignores unrelated completions. Both ends of the native relay check the recipient and reject conflicting acknowledgements. VS Code keeps pending Claude replies bound to their original caller. Late socket events cannot invalidate a newer connection.
+- Sites connectors coordinate journal recovery across processes and retry an upload until the server confirms persistence. Conflicting results remain available for inspection. The Sites worker enforces the ten-job limit under concurrent requests and recognizes UUIDs regardless of letter case.
 
 ### Antigravity and agent tasks
 
 - Fleet can dispatch to CLI workers that report `canAcceptWork`. It lists idle Desktop and CLI sessions separately, reports omitted rows above 20 per group, and marks entries that cannot be targeted. Fleet also recognizes `agy` processes.
 - Desktop stop codes release the conversation slot. Permanent reply ambiguity, interleaving and transcript replacement settle as uncertain. Reads verify project, conversation and sender across sidecar restarts, including older target fingerprints. Adapter calls share the receiver's deadline.
 - Outbound tasks use the correct destination account. A newly created Codex task can recover a late turn ID from its rollout. Claude tasks can resolve a missing task ID from the live session. Generated Codex titles omit source metadata. Delivery listings label accounts and accept all stored statuses.
-- Receipt storage keeps rejection outcomes, normalizes UUIDs and preserves compact records after pruning. Active deliveries and the latest receipt needed to resume each CLI conversation remain available.
+- Receipt storage keeps rejection outcomes, normalizes UUIDs and preserves compact records after pruning. Active deliveries and the latest receipt needed to resume each CLI conversation remain available. A new client checks existing receipts before sending to an older sidecar and verifies the account before showing previews.
 - Desktop reply tracking handles empty turns, large replies, oversized non-message steps and 64-bit values. A turn that ends without a reply settles after a short grace period. Fleet checks the 30,000-character limit including the handoff header, and outbound schemas document the 65,536-byte limit.
 - Setup preserves shared opt-in project policies, honors disabled TOML entries, removes owned outbound registrations and falls back from stale CLI paths. The updater detects outdated sidecars and reports when Antigravity needs a restart.
 
 ### Performance and compatibility
 
-- The bridge assembles fragmented IPC messages in one pass, reuses verified Claude task listings and avoids hashing unchanged source files on every idle poll. It still checks all source bytes every 30 seconds and whenever metadata changes.
+- The bridge assembles fragmented IPC messages in one pass and applies the MCP size limit to each message in a batch. Antigravity listings retain only the requested previews. Full replies remain available through individual reads.
+- The bridge reuses verified Claude task listings and avoids hashing unchanged source files on every idle poll. It still checks all source bytes every 30 seconds and whenever metadata changes.
 - Concurrent starts share a verified runtime. Dependency hashing reuses one buffer. Windows snapshots use bounded, exclusive writes.
 - Windows file checks work when Node.js 22.13 omits volume identifiers. Linux process discovery also recognizes Node.js 26 servers launched from paths containing spaces.
 

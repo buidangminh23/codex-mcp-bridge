@@ -116,7 +116,10 @@ export function createFleetServer({ hosts, queue, client, token, desktopConnect,
       }
       if (pathname === "/api/settings/memory") return json(200, queue.setMemoryFloor(body.minFreeGiB));
       if (pathname === "/api/jobs") return json(201, queue.submit(body));
-      if (pathname === "/api/jobs/prune") return json(200, queue.prune());
+      if (pathname === "/api/jobs/prune") {
+        if (!Array.isArray(body.ids) || !body.ids.length) throw fail("Confirm the jobs to remove", 400);
+        return json(200, queue.prune(body.ids));
+      }
       const job = /^\/api\/jobs\/([\da-f-]+)\/(cancel|target|delete)$/.exec(pathname);
       if (job) {
         if (job[2] === "cancel") return json(200, queue.cancel(job[1]));

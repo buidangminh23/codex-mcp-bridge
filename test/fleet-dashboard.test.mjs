@@ -113,7 +113,8 @@ test("dashboard creates, retargets and cancels a job and reads windows from the 
   assert.equal((await box.post(`/api/jobs/${activeJob.id}/delete`)).status, 409);
   assert.deepEqual(await (await box.post(`/api/jobs/${job.id}/delete`)).json(), { removed: job.id });
   assert.equal((await box.post(`/api/jobs/${activeJob.id}/cancel`)).status, 200);
-  assert.deepEqual(await (await box.post("/api/jobs/prune")).json(), { removed: 1 });
+  assert.equal((await box.post("/api/jobs/prune")).status, 400);
+  assert.deepEqual(await (await box.post("/api/jobs/prune", { ids: [activeJob.id] })).json(), { removed: 1 });
   assert.deepEqual((await (await box.api("/api/state")).json()).jobs, []);
   const refreshed = await box.post("/api/refresh");
   assert.equal(refreshed.status, 200);

@@ -70,6 +70,8 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
   const telemetry = new Map();
   const iso = () => new Date(now()).toISOString();
   const binding = host => JSON.stringify([host.sshHost ?? null, host.cwd, host.platform ?? null]);
+  const targetBinding = target => target === "auto" ? null : binding(byId.get(target));
+  const needsConfirmation = job => job.target !== "auto" && (!byId.has(job.target) || job.targetBinding !== targetBinding(job.target));
   let pending;
 
   function store(next) {
@@ -95,7 +97,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
     if (!BACKGROUND_AGENTS.includes(agent)) throw invalid("Unknown worker agent");
     if (!validSteps(steps)) throw invalid("Supply 1–16 nonempty steps, each at most 32 KiB");
     const createdAt = iso();
-    const job = { id: randomUUID(), title: title.trim(), agent, steps: steps.slice(), target, status: "queued",
+    const job = { id: randomUUID(), title: title.trim(), agent, steps: steps.slice(), target, targetBinding: targetBinding(target), status: "queued",
       hostId: null, stepIndex: 0, history: [], error: null, createdAt, updatedAt: createdAt };
     store([...jobs, job]);
     return structuredClone(job);
@@ -116,8 +118,10 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
     return { removed: id };
   }
 
-  function prune() {
-    const kept = jobs.filter(item => !terminal.has(item.status));
+  function prune(ids = jobs.filter(job => terminal.has(job.status)).map(job => job.id)) {
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !RELAY_UUID.test(id))) throw invalid("Invalid list of confirmed jobs");
+    const selected = new Set(ids);
+    const kept = jobs.filter(item => !terminal.has(item.status) || !selected.has(item.id));
     const removed = jobs.length - kept.length;
     if (removed > 0) store(kept);
     return { removed };
@@ -182,6 +186,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
   }
 
   function selectHost(job, busy) {
+    if (needsConfirmation(job)) return { error: "The selected machine configuration is missing or has changed. Confirm the destination before sending.", needsTargetConfirmation: true };
     const eligible = hosts.map(hostView).filter(host => host.online && host.freeBytes >= minFreeBytes && !busy.has(host.id)
       && host.agents.includes(job.agent) && (job.target === "auto" || host.id === job.target));
     const last = job.history.at(-1);
@@ -219,8 +224,12 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
 
   function snapshot() {
     const busy = new Set(jobs.filter(job => active.has(job.status) && !job.history.at(-1).terminalUnknown).map(job => job.hostId));
-    return structuredClone({ hosts: hosts.map(hostView), jobs: jobs.map(job =>
-      job.status === "queued" ? { ...job, error: selectHost(job, busy).error ?? null } : job).reverse(), minFreeBytes });
+    const views = jobs.map(job => {
+      if (job.status !== "queued") return job;
+      const selection = selectHost(job, busy);
+      return { ...job, error: selection.error ?? null, ...(selection.needsTargetConfirmation ? { needsTargetConfirmation: true } : {}) };
+    });
+    return structuredClone({ hosts: hosts.map(hostView), jobs: views.reverse(), minFreeBytes });
   }
 
   return {
@@ -237,7 +246,7 @@ export function createFleetQueue({ hosts, client, load, save, minFreeBytes = 2 *
       return { minFreeBytes };
     },
     cancel: id => editQueued(id, { status: "cancelled" }),
-    retarget(id, target) { targetCheck(target); return editQueued(id, { target }); },
+    retarget(id, target) { targetCheck(target); return editQueued(id, { target, targetBinding: targetBinding(target) }); },
     remove,
     prune,
   };

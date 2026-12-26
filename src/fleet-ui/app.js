@@ -88,7 +88,8 @@ let pollError = "";
 let actionError = "";
 let toastTimer;
 let pruneTimer;
-let pruneArmed = false;
+let pruneCandidates = [];
+let confirmedPruneIds = null;
 let hasBaseline = false;
 let lastSyncedAt = null;
 let previousStatuses = new Map();
@@ -1107,6 +1108,16 @@ function renderFilterPills(jobs, activeFilter) {
   }));
 }
 
+function activeQueueReceipts(jobs) {
+  const ids = new Set();
+  for (const job of jobs) {
+    if (job.status !== "running" && job.status !== "uncertain") continue;
+    const entry = job.history.at(-1);
+    if (entry?.requestId) ids.add(entry.hostId + "/" + entry.requestId);
+  }
+  return ids;
+}
+
 function renderOverview(hosts, jobs) {
   const onlineHosts = hosts.filter(host => host.online);
   const lowHosts = onlineHosts.filter(host => host.freeBytes < state.minFreeBytes);
@@ -1129,11 +1140,16 @@ function renderOverview(hosts, jobs) {
   const uncertainCount = jobs.filter(job => job.status === "uncertain").length;
   let liveAiCount = 0;
   let bgActiveCount = 0;
+  const counted = activeQueueReceipts(jobs);
   for (const host of onlineHosts) {
     const sess = hostSessions.get(host.id)?.value?.sessions || [];
     liveAiCount += sess.filter(item => item.status === "running" || item.status === "waiting").length;
     const act = hostActivity.get(host.id)?.value;
-    if (act?.relay) bgActiveCount += (act.relay.active || 0) + (act.relay.queued || 0);
+    if (act?.relay) {
+      const shared = (act.tasks || []).filter(task => (task.status === "running" || task.status === "queued")
+        && counted.has(host.id + "/" + task.requestId)).length;
+      bgActiveCount += Math.max(0, (act.relay.active || 0) + (act.relay.queued || 0) - shared);
+    }
   }
   const activeCount = runningCount + queuedCount + uncertainCount + bgActiveCount;
   setText(el("stat-active"), String(activeCount));
@@ -1311,14 +1327,14 @@ function renderDetail(job) {
   if (detailId !== job.id || targetKey !== key) targets(el("new-target"), job.target);
   targetKey = key;
   detailId = job.id;
-  el("move-job").disabled = changing || !online || job.target === el("new-target").value;
+  el("move-job").disabled = changing || !online || (!job.needsTargetConfirmation && job.target === el("new-target").value);
   el("cancel-job").disabled = changing || !online;
   stepRows(job);
 }
 
 function disarmPrune() {
   clearTimeout(pruneTimer);
-  pruneArmed = false;
+  confirmedPruneIds = null;
   el("prune-jobs").dataset.armed = "false";
   setText(el("prune-jobs-label"), "Dọn lịch sử");
 }
@@ -1414,6 +1430,7 @@ function renderActivity() {
   }
 
   const activeItems = [];
+  const counted = activeQueueReceipts(state.jobs);
   const passiveItems = [];
   const allBgTasks = [];
   const allProcs = [];
@@ -1471,7 +1488,7 @@ function renderActivity() {
     for (const task of act.tasks || []) {
       const enrichedTask = { ...task, host };
       allBgTasks.push(enrichedTask);
-      if (task.status === "running" || task.status === "queued") {
+      if ((task.status === "running" || task.status === "queued") && !counted.has(host.id + "/" + task.requestId)) {
         activeItems.push({
           agent: task.agent,
           title: task.outputPreview ? task.outputPreview.split(/\r?\n/)[0].slice(0, 120) : "Tác vụ chạy ngầm #" + task.requestId.slice(0, 8),
@@ -1879,11 +1896,12 @@ function render() {
   setText(el("threshold"), "RAM tối thiểu " + floorGiB + " GiB");
   el("setup-hint").hidden = Boolean(hostFilter) || state.hosts.some(host => !host.local);
 
-  const terminalCount = scopedJobs.filter(job => terminalStatuses.has(job.status)).length;
+  pruneCandidates = scopedJobs.filter(job => terminalStatuses.has(job.status)).map(job => job.id);
+  const terminalCount = pruneCandidates.length;
   const pruneBtn = el("prune-jobs");
   pruneBtn.hidden = terminalCount === 0;
   pruneBtn.disabled = changing || !online;
-  if (terminalCount === 0 && pruneArmed) disarmPrune();
+  if (terminalCount === 0 && confirmedPruneIds) disarmPrune();
 
   el("queue-toolbar").hidden = scopedJobs.length === 0;
   el("clear-search").hidden = el("job-search").value.length === 0;
@@ -2143,12 +2161,13 @@ async function changeJob(action, data, successMessage) {
 }
 
 async function pruneJobs() {
-  if (changing || !online) return;
+  if (changing || !online || !confirmedPruneIds) return;
+  const ids = confirmedPruneIds;
   changing = true;
   disarmPrune();
   render();
   try {
-    const result = await api("/api/jobs/prune", {});
+    const result = await api("/api/jobs/prune", { ids });
     actionError = "";
     showToast("Đã dọn " + result.removed + " công việc đã kết thúc.");
   } catch (error) {
@@ -2213,10 +2232,10 @@ el("clear-search").addEventListener("click", () => {
 
 el("prune-jobs").addEventListener("click", () => {
   if (!online || changing) return;
-  if (!pruneArmed) {
-    const count = state.jobs.filter(job => terminalStatuses.has(job.status)).length;
+  if (!confirmedPruneIds) {
+    const count = pruneCandidates.length;
     if (!count) return;
-    pruneArmed = true;
+    confirmedPruneIds = pruneCandidates;
     el("prune-jobs").dataset.armed = "true";
     setText(el("prune-jobs-label"), "Xác nhận xóa " + count + " việc?");
     clearTimeout(pruneTimer);

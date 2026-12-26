@@ -47,6 +47,7 @@ async function dashboard(t, load) {
   const failed = new Set();
   for (const id of ["bg-agent-filter", "bg-status-filter"]) el(id).value = "all";
   const state = { hosts: [{ ...host }], jobs: [] };
+  const pruned = [];
   let poll;
   const globals = {
     location: new URL("http://localhost/"),
@@ -58,11 +59,15 @@ async function dashboard(t, load) {
     window: { addEventListener() {} }, setInterval() {}, clearTimeout() {},
     setTimeout(callback, ms) { if (ms === 4000) poll = callback; },
     Option: class { constructor(_title, value) { this.value = value; } },
-    fetch: async url => {
+    fetch: async (url, options) => {
       if (url === "/api/state") return { ok: true, json: async () => state };
+      if (url === "/api/jobs/prune") {
+        pruned.push(JSON.parse(options.body));
+        return { ok: true, json: async () => ({ removed: 1 }) };
+      }
       const part = url.split("/").at(-1);
       const ok = !failed.has(part);
-      const data = part === "activity" ? { tasks: [task], processes: [] }
+      const data = part === "activity" ? { tasks: [task], processes: [], relay: { active: 1, queued: 0 } }
         : { sessions: [{ id: "local-ai", agent: "codex", status: "running" }] };
       return { ok, status: ok ? 200 : 503, json: async () => ok ? data : { error: "Unavailable" } };
     },
@@ -75,8 +80,34 @@ async function dashboard(t, load) {
   await load();
   await settle();
   assert.equal(el("connection").dataset.online, "true", el("page-error").textContent);
-  return { el, failed, state, poll: () => poll(), scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
+  return { el, failed, state, pruned, poll: () => poll(), scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
 }
+
+const job = { id: "one", title: "Fixture", agent: task.agent, steps: ["step"], stepIndex: 0, status: "running", hostId: host.id,
+  target: "auto", history: [{ hostId: host.id, requestId: task.requestId, status: "running" }], updatedAt: "2026-01-01T00:00:00Z" };
+
+test("the dashboard counts the same queue and relay receipt once without hiding worker details", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?counts"));
+  box.state.jobs.push({ ...job });
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "1");
+  assert.equal(box.el("tab-count-live").textContent, "2");
+  assert.equal(box.el("bg-task-list").children.length, 1);
+  box.state.jobs[0].history = [{ hostId: host.id, requestId: "different" }];
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "2");
+});
+
+test("the dashboard submits only the IDs shown at the first prune click", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?confirm"));
+  box.state.jobs.push({ ...job, status: "completed" });
+  await box.scan();
+  box.el("prune-jobs").listeners.click();
+  box.state.jobs.push({ ...job, id: "two", status: "completed" });
+  box.el("prune-jobs").listeners.click();
+  await settle();
+  assert.deepEqual(box.pruned, [{ ids: ["one"] }]);
+});
 
 test("failed activity scans discard only unavailable live data and offline hosts discard all snapshots", async t => {
   const box = await dashboard(t, () => import("../src/fleet-ui/app.js?scans"));

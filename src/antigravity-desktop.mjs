@@ -334,8 +334,20 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
               }
               if (header.step_type === LAUNCH_STEP_TYPE) {
                 if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-                step = decodeNativeStepMetadata(metaStmt.get(header.idx));
+                const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
+                if (!executions.has(meta.executionId)) {
+                  ended = true;
+                  if (!launches.size) break;
+                  continue;
+                }
+                if (meta.status === 3) return { ambiguous: true };
+                step = meta;
               } else {
+                if (reply) {
+                  if (launches.size) return { ambiguous: true };
+                  ended = true;
+                  break;
+                }
                 throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
               }
             } else {
@@ -567,18 +579,16 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
         const current = await lookup();
         if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
         const referenceTime = Math.max(lastStepAt ?? 0, createdAt, Number.isFinite(finishedAt) ? finishedAt : 0);
-        if (oversizedReply) {
-          if (current.status === "CASCADE_RUN_STATUS_IDLE" && (!hasUnfinishedStep || now - referenceTime >= STALE_IN_PROGRESS_STEP_GRACE_MS)) {
-            throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-          }
-          return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
-        }
         const requiredGrace = hasUnfinishedStep ? STALE_IN_PROGRESS_STEP_GRACE_MS : IDLE_WITHOUT_REPLY_GRACE_MS;
         if (current.status === "CASCADE_RUN_STATUS_IDLE" && now - referenceTime >= requiredGrace) {
           const recheck = await readNativeSteps({ home, conversationId: record.conversationId, afterStepIndex: boundary?.status === "ready" ? boundary.beforeStepIndex : -1, findRoot: matchesRoot, rootStepType });
           if (recheck.trajectoryId !== snapshot.trajectoryId) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
+          if (recheck.delivery?.ambiguous) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
+          if (recheck.delivery?.interleaved) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
+          const recheckReference = Math.max(recheck.delivery?.lastStepAt ?? 0, createdAt, Number.isFinite(finishedAt) ? finishedAt : 0);
           const recheckGrace = recheck.delivery?.hasUnfinishedStep ? STALE_IN_PROGRESS_STEP_GRACE_MS : IDLE_WITHOUT_REPLY_GRACE_MS;
-          if (recheck.lastStepIndex === snapshot.lastStepIndex && !recheck.delivery?.reply && now - referenceTime >= recheckGrace) {
+          if (recheck.lastStepIndex === snapshot.lastStepIndex && !recheck.delivery?.reply && now - recheckReference >= recheckGrace) {
+            if (recheck.delivery?.oversizedReply) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
             return observation("unavailable", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
           }
         }

@@ -33,6 +33,7 @@ const SIDECAR_STATUS_TIMEOUT_MS = 5000;
 const PERMANENT_ANTIGRAVITY_STOP_CODES = new Set(["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]);
 const unavailable = message => Object.assign(new Error(message), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
 const neverSent = error => Object.assign(new Error(String(error?.message ?? error)), { code: error?.code ?? "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent", nativeWriteStarted: false });
+const budgetExceeded = message => Object.assign(unavailable(message), { code: "FLEET_SESSION_BUDGET_EXCEEDED", nativeWriteStarted: false });
 
 function sameProject(directory, cwd) {
   try { return typeof directory === "string" && path.isAbsolute(directory) && path.relative(fs.realpathSync.native(directory), cwd) === ""; }
@@ -82,16 +83,29 @@ function codexAdapter(cwd, deps, check) {
   const { accounts, codex, watermark, observe } = deps;
   const identity = requireBridgeAccounts(accounts());
   const guard = async () => { await check(); assertAccountIdentity(identity, accounts()); };
+  function remaining(deadline, cap = 8000) {
+    if (deadline === undefined) return cap;
+    const left = deadline - deps.now();
+    if (left < 1) throw budgetExceeded("Codex Desktop timed out before completing the request");
+    return Math.min(cap, left);
+  }
   async function call(name, args, beforeSend = guard, options = {}) {
+    const { deadline, timeoutMs = 8000, ...rest } = options;
+    const readOnly = ["list_projects", "list_threads", "read_thread"].includes(name);
     await guard();
-    const envelope = await codex.requestDesktop(name, args, { accountContext: identity, beforeSend, timeoutMs: 8000, ...options });
+    let envelope;
+    try {
+      envelope = await codex.requestDesktop(name, args, { accountContext: identity, beforeSend, timeoutMs: remaining(deadline, timeoutMs), ...rest });
+    } catch (error) {
+      throw readOnly ? neverSent(error) : error;
+    }
     await guard();
     return envelope;
   }
-  async function list(sender) {
+  async function list(sender, { deadline } = {}) {
     if (sender && sender.mode !== "bypass") return [];
-    const { result } = await call("list_projects", {});
-    const { result: snapshot, executorThreadId } = await call("list_threads", { limit: 50 });
+    const { result } = await call("list_projects", {}, guard, { deadline });
+    const { result: snapshot, executorThreadId } = await call("list_threads", { limit: 50 }, guard, { deadline });
     if (!uuid.test(executorThreadId) || !Array.isArray(snapshot.threads) || !Array.isArray(snapshot.pinnedThreads)
         || snapshot.unavailableHosts?.some(host => (host?.hostId ?? host) === "local")) throw unavailable("Codex Desktop did not confirm the local host");
     const rows = new Map();
@@ -107,9 +121,9 @@ function codexAdapter(cwd, deps, check) {
     }
     return [...rows.values()];
   }
-  async function inspect(target, idle) {
-    matchTarget(await list(), target, idle);
-    const { result, executorThreadId } = await call("read_thread", { threadId: target.id, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 });
+  async function inspect(target, idle, { deadline } = {}) {
+    matchTarget(await list(undefined, { deadline }), target, idle);
+    const { result, executorThreadId } = await call("read_thread", { threadId: target.id, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, guard, { deadline });
     const thread = result.thread;
     if (!uuid.test(executorThreadId) || executorThreadId === target.id || thread?.id !== target.id || thread.kind !== "codex"
         || thread.hostId !== "local" || thread.projectId !== undefined && thread.projectId !== target.taskId || !sameProject(thread.cwd, cwd)
@@ -185,7 +199,8 @@ function codexAdapter(cwd, deps, check) {
     create,
     async send(input, text, prepare) {
       if (input.sender.mode !== "bypass") throw unavailable("Remote Codex dispatch requires a verified full-access sender");
-      const evidence = await inspect(input.target, true);
+      const deadline = input.deadline;
+      const evidence = await inspect(input.target, true, { deadline });
       const binding = { threadId: input.target.id, previousTurnId: evidence.latestTurnId, expectedCwd: cwd, executorThreadId: evidence.executorThreadId, prompt: text,
         watermark: watermark({ threadId: input.target.id, expectedCwd: cwd, desktopEvidence: evidence }), accountContext: identity };
       if (binding.watermark?.status !== "available") throw unavailable("The exact Codex session has no verifiable reply watermark");
@@ -194,10 +209,12 @@ function codexAdapter(cwd, deps, check) {
       let envelope;
       try {
         await guard();
-        envelope = await codex.requestDesktop("send_message_to_thread", { threadId: input.target.id, prompt: text }, { accountContext: identity, timeoutMs: 8000, beforeSend: async () => {
-          const now = await inspect(input.target, true);
+        const sendTimeout = remaining(deadline, 8000);
+        envelope = await codex.requestDesktop("send_message_to_thread", { threadId: input.target.id, prompt: text }, { accountContext: identity, timeoutMs: sendTimeout, beforeSend: async () => {
+          const now = await inspect(input.target, true, { deadline });
           if (now.executorThreadId !== evidence.executorThreadId || now.latestTurnId !== evidence.latestTurnId) throw unavailable("Codex session changed before delivery");
           await guard();
+          remaining(deadline);
           cleared = true;
         } });
       } catch (error) { throw !cleared || error.sent === false ? neverSent(error) : error; }
@@ -209,12 +226,13 @@ function codexAdapter(cwd, deps, check) {
     },
     async read(input, binding) {
       if (!isDeepStrictEqual(binding.accountContext, identity) || binding.threadId !== input.target.id || binding.expectedCwd !== cwd) throw unavailable("The receiving Codex account or task changed");
-      const initial = await inspect(input.target, false);
+      const deadline = input.deadline;
+      const initial = await inspect(input.target, false, { deadline });
       if (initial.executorThreadId !== binding.executorThreadId) throw unavailable("Codex relay executor changed");
       const creation = binding.operation === "create_thread";
       if (creation && initial.latestTurnId === binding.turnId && initial.thread.status !== undefined && codexStatus(initial.thread) !== "idle") return { status: "running" };
       const seen = (creation ? deps.observeCreation : observe)({ ...binding, desktopEvidence: initial });
-      const final = await inspect(input.target, false);
+      const final = await inspect(input.target, false, { deadline });
       if (final.executorThreadId !== initial.executorThreadId || final.latestTurnId !== initial.latestTurnId) return { status: "running" };
       if (seen.status === "completed" && seen.threadId === input.target.id && uuid.test(seen.turnId) && typeof seen.text === "string"
           && replyHash(seen.text) === seen.replySha256) return { status: "completed", output: seen.text };
@@ -315,12 +333,14 @@ function claudeAdapter(cwd, deps, check) {
 function antigravityAdapter(cwd, { antigravity, now }, check) {
   function remaining(deadline, cap = ANTIGRAVITY_IPC_TIMEOUT_MS) {
     const left = deadline - now();
-    if (left < 1) throw unavailable("The Antigravity sidecar timed out before completing the request");
+    if (left < 1) throw budgetExceeded("The Antigravity sidecar timed out before completing the request");
     return Math.min(cap, left);
   }
   async function call(request, deadline, cap = ANTIGRAVITY_IPC_TIMEOUT_MS) {
     await check();
-    const result = await antigravity(request, { timeoutMs: remaining(deadline, cap) });
+    let result;
+    try { result = await antigravity(request, { timeoutMs: remaining(deadline, cap) }); }
+    catch (error) { throw neverSent(error); }
     await check();
     return result;
   }
@@ -359,7 +379,9 @@ function antigravityAdapter(cwd, { antigravity, now }, check) {
       await prepare({ sender });
       try { await check(); } catch (error) { throw neverSent(error); }
       let receipt;
-      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: remaining(deadline) }); }
+      let sendTimeout;
+      try { sendTimeout = remaining(deadline); } catch (error) { throw neverSent(error); }
+      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: sendTimeout }); }
       catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
       await check();
       if (!sameRequestId(receipt?.requestId, input.requestId) || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };

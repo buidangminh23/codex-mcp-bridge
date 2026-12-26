@@ -997,7 +997,7 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
       }
       await req.beforeSend();
       normalAttempts += 1;
-      if (normalAttempts >= 2) return { msgId, status: "reply_received", reply: "polled reply" };
+      if (normalAttempts >= 3) return { msgId, status: "reply_received", reply: "polled reply" };
       return { msgId, status: "sent_unconfirmed" };
     },
     close: async () => {},
@@ -1024,6 +1024,7 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
   const normalReply = await client2.callTool({ name: "read_agent_delivery", arguments: { requestId: normalReqId, waitSec: 5 } });
   assert.equal(normalReply.isError, undefined, JSON.stringify(normalReply));
   assert.equal(JSON.parse(normalReply.content[0].text).reply, "polled reply");
+  assert.ok(normalAttempts >= 3);
 
   const claudeCatchId = crypto.randomUUID();
   await client2.callTool({ name: "send_to_agent_task", arguments: { target: "claude", conversationId: crypto.randomUUID(), requestId: claudeCatchId, cwd: dir, prompt: "claude catch recheck" } });

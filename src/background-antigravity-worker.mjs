@@ -16,7 +16,12 @@ export async function inspectAntigravityWorker({ env = process.env, executable, 
   const state = { agent: "antigravity", available: false, authenticated: null, ready: false };
   let binary;
   try { binary = resolveAntigravityCliBinary({ binary: executable, env, platform }); }
-  catch { return { ...state, code: "ANTIGRAVITY_CLI_UNAVAILABLE", reason: "The dedicated Antigravity CLI executable is unavailable." }; }
+  catch {
+    const unavailable = { ...state, code: "ANTIGRAVITY_CLI_UNAVAILABLE", reason: "The dedicated Antigravity CLI executable is unavailable." };
+    if (executable !== undefined || !env.ANTIGRAVITY_CLI_BIN) return unavailable;
+    try { binary = resolveAntigravityCliBinary({ env: { ...env, ANTIGRAVITY_CLI_BIN: undefined }, platform }); }
+    catch { return unavailable; }
+  }
   try {
     const result = await run(binary, ["--version"], { env: { ...env }, windowsHide: true, shell: false, timeout: 5000, maxBuffer: 4096, encoding: "utf8" });
     const status = result?.exitCode ?? result?.status ?? result?.code ?? 0;

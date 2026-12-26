@@ -956,8 +956,18 @@ test("per-request tombstones survive concurrent pruning and migrate legacy prune
   fs.utimesSync(storeA.file(idA), oldDate, oldDate);
   fs.utimesSync(storeB.file(idB), oldDate, oldDate);
 
+  const write = fs.writeFileSync;
+  let interleaved = false;
+  t.mock.method(fs, "writeFileSync", (file, ...args) => {
+    const result = write(file, ...args);
+    if (!interleaved && (file === storeA.tombstoneFile(idA) || file === storeA.tombstoneFile(idB))) {
+      interleaved = true;
+      storeB.prune(nowMs, { force: true });
+    }
+    return result;
+  });
   storeA.prune(nowMs, { force: true });
-  storeB.prune(nowMs, { force: true });
+  assert.equal(interleaved, true);
 
   assert.equal(fs.existsSync(legacyIndexFile), false);
   assert.equal(fs.existsSync(storeA.tombstoneFile(legacyId)), true);
@@ -966,4 +976,7 @@ test("per-request tombstones survive concurrent pruning and migrate legacy prune
   assert.equal(storeA.read(idA)?.taskId, "local_task_a");
   assert.equal(storeA.read(idB)?.taskId, "local_task_b");
   assert.equal(storeA.read(legacyId)?.status, "reply_received");
+  for (const request of [reqA, reqB]) {
+    assert.equal((await storeB.dispatch(request, async () => assert.fail("Already pruned"))).pruned, true);
+  }
 });

@@ -1685,10 +1685,10 @@ test("late Codex create_thread resolution correlates the creation turn despite c
   assert.equal(finalRead.turnId, creationTurnId);
   assert.equal(finalRead.reply, "Original creation reply");
 
-  const rescanFollowUp = async () => {
+  const rescanFollowUp = async (turnId = completedFollowUpTurnId) => {
     const requestId = crypto.randomUUID();
     const receiptFile = path.join(obsDir, `${requestId}.json`);
-    fs.writeFileSync(receiptFile, JSON.stringify({ ...savedAfterAborted, turnId: completedFollowUpTurnId }), { mode: 0o600 });
+    fs.writeFileSync(receiptFile, JSON.stringify({ ...savedAfterAborted, turnId }), { mode: 0o600 });
     const result = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
     assert.equal(result.turnId, creationTurnId);
     assert.deepEqual(result.accountContext, { codex: f.accounts.codex.fingerprint });
@@ -1698,6 +1698,15 @@ test("late Codex create_thread resolution correlates the creation turn despite c
   const rescannedRead = await rescanFollowUp();
   assert.equal(rescannedRead.status, "reply_received");
   assert.equal(rescannedRead.reply, "Original creation reply");
+  const runningId = crypto.randomUUID();
+  const runningEvents = [
+    { type: "event_msg", payload: { type: "task_started", turn_id: runningId } },
+    { type: "turn_context", payload: { turn_id: runningId, cwd: f.cwd } },
+  ];
+  fs.appendFileSync(rolloutFile, runningEvents.map(record => JSON.stringify(record) + "\n").join(""));
+  const runningRead = await rescanFollowUp(runningId);
+  assert.equal(runningRead.status, "reply_received");
+  assert.equal(runningRead.reply, "Original creation reply");
   const noReplyLines = [...lines, ...moreLines].filter(({ payload }) => payload.id !== "msg-create-1");
   fs.writeFileSync(rolloutFile, noReplyLines.map((record) => `${JSON.stringify(record)}\n`).join(""));
   const empty = await rescanFollowUp();

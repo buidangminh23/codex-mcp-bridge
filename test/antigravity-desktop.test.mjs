@@ -653,6 +653,25 @@ test("idle turn ended without a final reply settles after the grace period with 
     },
   });
   assert.equal(raced.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+
+  const fFinishedBetweenReads = transcriptFixture(t);
+  const start5m = stepTime;
+  const finishNow = start5m + 5 * 60 * 1000 + 2000;
+  fFinishedBetweenReads.insert(nativeStep({ index: 1, type: 101 }));
+  fFinishedBetweenReads.insert(nativeStep({ index: 2, type: 25, status: 2, time: start5m }));
+  let finishLookups = 0;
+  const finishedBetween = await observeAntigravityDelivery(fFinishedBetweenReads.record, {
+    home: fFinishedBetweenReads.home,
+    now: finishNow + 500,
+    list: async () => {
+      finishLookups += 1;
+      if (finishLookups === 2) {
+        fFinishedBetweenReads.insert(nativeStep({ index: 2, type: 25, status: 3, time: finishNow }));
+      }
+      return [fFinishedBetweenReads.row];
+    },
+  });
+  assert.equal(finishedBetween.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
 });
 
 test("oversized non-message steps and oversized later turns do not break reply observation", async (t) => {
@@ -707,8 +726,34 @@ test("oversized non-message steps and oversized later turns do not break reply o
   const whileUnfinished = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
   assert.equal(whileUnfinished.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
   fRunningOversized.db.prepare("UPDATE steps SET status = 3 WHERE idx = 3").run();
-  const onceIdle = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  const idleWithinGrace = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(idleWithinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  let raceLookups = 0;
+  const idleRacedReply = await observeAntigravityDelivery(fRunningOversized.record, {
+    home: fRunningOversized.home,
+    now: runTime + 10000,
+    list: async () => {
+      raceLookups += 1;
+      if (raceLookups === 2) fRunningOversized.insert(nativeStep({ index: 4, time: runTime + 9000, response: "reply written before recheck" }));
+      return [fRunningOversized.row];
+    },
+  });
+  assert.equal(idleRacedReply.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.db.prepare("DELETE FROM steps WHERE idx = 4").run();
+  const onceIdle = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 10000 });
   assert.equal(onceIdle.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_LIMIT");
+
+  const fOversizedLaunch = transcriptFixture(t);
+  fOversizedLaunch.insert(nativeStep({ index: 1, type: 101 }));
+  fOversizedLaunch.insert({ ...nativeStep({ index: 2, type: 132, status: 3 }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 3) });
+  fOversizedLaunch.insert(nativeStep({ index: 3, response: "interim text before unknown subagent" }));
+  assert.equal((await fOversizedLaunch.observe()).replyObservation.code, "ANTIGRAVITY_REPLY_AMBIGUOUS");
+
+  const fDirectHuge101AfterReply = transcriptFixture(t);
+  fDirectHuge101AfterReply.insert(nativeStep({ index: 1, type: 101 }));
+  fDirectHuge101AfterReply.insert(nativeStep({ index: 2, response: "finished reply before direct huge 101" }));
+  fDirectHuge101AfterReply.insert({ ...nativeStep({ index: 3, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fDirectHuge101AfterReply.observe()).result.response, "finished reply before direct huge 101");
 
   for (const heavyType of [132, 15]) {
     const fHeavy = transcriptFixture(t);

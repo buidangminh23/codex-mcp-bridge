@@ -3,6 +3,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsFd as OutputHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle as OutputHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -172,8 +176,7 @@ impl Release {
 
 pub struct Process {
     child: Child,
-    tx: Option<SyncSender<Vec<u8>>>,
-    queue: Arc<PendingWrites>,
+    writer: Option<Writer>,
     stopped: bool,
 }
 
@@ -186,57 +189,158 @@ struct PendingWrites {
 impl PendingWrites {
     fn complete(&self, n: usize) {
         self.bytes.fetch_sub(n, Ordering::Relaxed);
-        self.items.fetch_sub(1, Ordering::Relaxed);
+        self.items.fetch_sub(1, Ordering::Release);
     }
 }
 
 const WRITE_LIMIT: usize = 4 * QUEUE_LIMIT + 8;
 
+#[cfg(unix)]
+struct Direct {
+    file: std::fs::File,
+    socket: bool,
+}
+
+#[cfg(unix)]
+impl Direct {
+    fn new(output: &impl OutputHandle, source: Source) -> Option<Self> {
+        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+        use std::os::unix::fs::FileTypeExt;
+        let file = std::fs::File::from(output.as_fd().try_clone_to_owned().ok()?);
+        let socket = file.metadata().ok()?.file_type().is_socket();
+        if !socket {
+            if !matches!(source, Source::Worker(_)) {
+                return None;
+            }
+            let flags = fcntl_getfl(&file).ok()?;
+            fcntl_setfl(&file, flags | OFlags::NONBLOCK).ok()?;
+        }
+        Some(Self { file, socket })
+    }
+
+    fn write(&self, data: &[u8]) -> usize {
+        if self.socket {
+            rustix::net::send(&self.file, data, rustix::net::SendFlags::DONTWAIT).unwrap_or(0)
+        } else {
+            rustix::io::write(&self.file, data).unwrap_or(0)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_all(output: &mut (impl OutputHandle + Write), mut data: &[u8]) -> io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags};
+    while !data.is_empty() {
+        match output.write(data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut fds = [PollFd::new(output, PollFlags::OUT)];
+                if let Err(error) = poll(&mut fds, None) {
+                    if error != rustix::io::Errno::INTR {
+                        return Err(error.into());
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_all(output: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    output.write_all(data)
+}
+
+struct Writer {
+    tx: std::sync::mpsc::Sender<(Vec<u8>, usize)>,
+    source: Source,
+    queue: Arc<PendingWrites>,
+    #[cfg(unix)]
+    direct: Option<Direct>,
+}
+
+impl Writer {
+    fn start(
+        name: &str,
+        mut output: impl Write + OutputHandle + Send + 'static,
+        source: Source,
+        bus: Bus,
+    ) -> Result<(Self, Receiver<()>)> {
+        #[cfg(unix)]
+        let direct = Direct::new(&output, source);
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, usize)>();
+        let (complete, finished) = sync_channel(1);
+        let queue = Arc::<PendingWrites>::default();
+        let pending = queue.clone();
+        thread(name, move || {
+            for (data, offset) in rx {
+                let sent = write_all(&mut output, &data[offset..]);
+                pending.complete(data.len());
+                if let Err(error) = sent {
+                    let _ = bus.send(Event::Closed(source, error.to_string()));
+                    break;
+                }
+            }
+            let _ = complete.send(());
+        })?;
+        Ok((
+            Self {
+                tx,
+                queue,
+                source,
+                #[cfg(unix)]
+                direct,
+            },
+            finished,
+        ))
+    }
+
+    fn enqueue(&self, data: Vec<u8>, items: usize, bytes: usize) -> Result<()> {
+        let n = data.len();
+        #[cfg(unix)]
+        let offset = if items > 0 && n <= bytes && self.queue.items.load(Ordering::Acquire) == 0 {
+            self.direct.as_ref().map_or(0, |out| out.write(&data))
+        } else {
+            0
+        };
+        #[cfg(windows)]
+        let offset = 0;
+        if offset == n {
+            return Ok(());
+        }
+        let pending = self.queue.bytes.fetch_add(n, Ordering::Relaxed);
+        let count = self.queue.items.fetch_add(1, Ordering::Relaxed);
+        if count >= items.min(WRITE_LIMIT) || pending + n > bytes || self.tx.send((data, offset)).is_err() {
+            self.queue.complete(n);
+            let target = if self.source == Source::Client { "MCP client output" } else { "Worker write" };
+            bail!("{target} queue is full or closed");
+        }
+        Ok(())
+    }
+}
+
 pub struct ClientOutput {
-    tx: Option<SyncSender<Vec<u8>>>,
-    pending: Arc<PendingWrites>,
+    writer: Option<Writer>,
     finished: Receiver<()>,
 }
 
 impl ClientOutput {
     pub fn start(bus: Bus) -> Result<Self> {
         #[cfg(unix)]
-        use std::os::fd::AsFd;
-        #[cfg(windows)]
-        use std::os::windows::io::AsHandle;
-        #[cfg(unix)]
         let handle = io::stdout().as_fd().try_clone_to_owned()?;
         #[cfg(windows)]
         let handle = io::stdout().as_handle().try_clone_to_owned()?;
-        let mut stdout = std::fs::File::from(handle);
-        let (tx, rx) = sync_channel::<Vec<u8>>(WRITE_LIMIT);
-        let (complete, finished) = sync_channel(1);
-        let pending = Arc::<PendingWrites>::default();
-        let queue = pending.clone();
-        thread("mcp-client-output", move || {
-            for data in rx {
-                let sent = stdout.write_all(&data);
-                queue.complete(data.len());
-                if let Err(error) = sent {
-                    let _ = bus.send(Event::Closed(Source::Client, error.to_string()));
-                    break;
-                }
-            }
-            let _ = complete.send(());
-        })?;
-        Ok(Self { tx: Some(tx), pending, finished })
+        let stdout = std::fs::File::from(handle);
+        let (writer, finished) = Writer::start("mcp-client-output", stdout, Source::Client, bus)?;
+        Ok(Self { writer: Some(writer), finished })
     }
 
     pub fn line(&self, data: Vec<u8>) -> Result<()> {
-        let tx = self.tx.as_ref().context("MCP client output closed")?;
-        let n = data.len();
-        let pending = self.pending.bytes.fetch_add(n, Ordering::Relaxed);
-        self.pending.items.fetch_add(1, Ordering::Relaxed);
-        if pending + n > CONTROL_LIMIT * 2 || tx.try_send(data).is_err() {
-            self.pending.complete(n);
-            bail!("MCP client output queue is full or closed");
-        }
-        Ok(())
+        let writer = self.writer.as_ref().context("MCP client output closed")?;
+        writer.enqueue(data, WRITE_LIMIT, CONTROL_LIMIT * 2)
     }
 
     pub fn send(&self, value: &impl Serialize) -> Result<()> {
@@ -254,7 +358,7 @@ impl ClientOutput {
     }
 
     pub fn close(&mut self) {
-        self.tx.take();
+        self.writer.take();
         let _ = self.finished.recv_timeout(Duration::from_millis(600));
     }
 }
@@ -262,24 +366,12 @@ impl ClientOutput {
 impl Process {
     fn start(cmd: &mut Command, src: Source, bus: Bus) -> Result<Self> {
         let child = cmd.spawn().context("Unable to launch Node.js")?;
-        let mut p = Self { child, tx: None, queue: Arc::default(), stopped: false };
+        let mut p = Self { child, writer: None, stopped: false };
         let stdout = p.child.stdout.take().context("Missing stdout")?;
         read_stream(stdout, bus.clone(), src)?;
         if matches!(src, Source::Worker(_)) {
-            let mut input = p.child.stdin.take().context("Missing stdin")?;
-            let (tx, rx) = sync_channel::<Vec<u8>>(WRITE_LIMIT);
-            p.tx = Some(tx);
-            let queue = p.queue.clone();
-            thread("mcp-output", move || {
-                for data in rx {
-                    let sent = input.write_all(&data);
-                    queue.complete(data.len());
-                    if let Err(error) = sent {
-                        let _ = bus.send(Event::Closed(src, error.to_string()));
-                        break;
-                    }
-                }
-            })?;
+            let input = p.child.stdin.take().context("Missing stdin")?;
+            p.writer = Some(Writer::start("mcp-output", input, src, bus)?.0);
         }
         Ok(p)
     }
@@ -301,15 +393,7 @@ impl Process {
     }
 
     fn enqueue(&self, data: Vec<u8>, items: usize, bytes: usize) -> Result<()> {
-        let tx = self.tx.as_ref().context("Worker is closed")?;
-        let n = data.len();
-        let pending = self.queue.bytes.fetch_add(n, Ordering::Relaxed);
-        let count = self.queue.items.fetch_add(1, Ordering::Relaxed);
-        if count >= items || pending + n > bytes || tx.try_send(data).is_err() {
-            self.queue.complete(n);
-            bail!("Worker write queue is full or closed");
-        }
-        Ok(())
+        self.writer.as_ref().context("Worker is closed")?.enqueue(data, items, bytes)
     }
 
     pub fn finished(&mut self) -> Result<bool> {
@@ -320,7 +404,7 @@ impl Process {
     }
 
     pub fn retire(mut self, grace: Duration) -> Retired {
-        self.tx.take();
+        self.writer.take();
         self.child.stdin.take();
         Retired { process: self, deadline: Instant::now() + grace }
     }
@@ -356,5 +440,62 @@ impl Retired {
             self.process.terminate()?;
         }
         self.process.finished()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn socket_writes_preserve_flags_and_queue_the_unsent_tail_in_order() {
+        let (output, mut input) = UnixStream::pair().unwrap();
+        input.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (bus, _) = sync_channel(4);
+        let expected = rustix::fs::fcntl_getfl(&output).unwrap();
+        let witness = output.try_clone().unwrap();
+        let (writer, finished) = Writer::start("test-output", output, Source::Client, bus).unwrap();
+        assert!(writer.direct.is_some());
+        assert_eq!(rustix::fs::fcntl_getfl(&witness).unwrap(), expected);
+        writer.enqueue(b"start".to_vec(), 3, 1 << 24).unwrap();
+        assert_eq!(writer.queue.items.load(Ordering::Acquire), 0);
+        let body: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+        writer.enqueue(body.clone(), 3, 1 << 24).unwrap();
+        assert_eq!(writer.queue.items.load(Ordering::Acquire), 1);
+        writer.enqueue(b"end".to_vec(), 3, 1 << 24).unwrap();
+        assert!(writer.enqueue(b"overflow".to_vec(), 2, 1 << 24).is_err());
+        drop(witness);
+        drop(writer);
+        let mut received = Vec::new();
+        input.read_to_end(&mut received).unwrap();
+        finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(received.len(), body.len() + 8);
+        assert!(received.starts_with(b"start"));
+        assert!(received.ends_with(b"end"));
+        assert!(received[5..5 + body.len()] == body);
+    }
+
+    #[test]
+    fn worker_pipe_resumes_after_backpressure_and_delivers_eof() {
+        let (mut reader, input) = io::pipe().unwrap();
+        let (bus, _) = sync_channel(4);
+        let (writer, finished) = Writer::start("test-worker", input, Source::Worker(1), bus).unwrap();
+        assert!(writer.direct.is_some());
+        writer.enqueue(b"hello".to_vec(), 4, 1 << 24).unwrap();
+        assert_eq!(writer.queue.items.load(Ordering::Acquire), 0);
+        writer.enqueue(vec![b'x'; 4 << 20], 4, 1 << 24).unwrap();
+        writer.enqueue(b"done".to_vec(), 4, 1 << 24).unwrap();
+        drop(writer);
+        let drain = thread::spawn(move || {
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).unwrap();
+            data
+        });
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        let data = drain.join().unwrap();
+        assert_eq!(data.len(), (4 << 20) + 9);
+        assert!(data.starts_with(b"hello") && data.ends_with(b"done"));
+        assert!(data[5..5 + (4 << 20)].iter().all(|b| *b == b'x'));
     }
 }

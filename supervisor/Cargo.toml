@@ -14,7 +14,7 @@ time = { version = "0.3", features = ["formatting"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["event", "fs", "net"] }
 signal-hook = "0.4"
 
 [profile.release]

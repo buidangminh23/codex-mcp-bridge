@@ -33,7 +33,15 @@ class Element {
     }
     return null;
   }
-  insertBefore(item, next) { this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, item); }
+  insertBefore(item, next) {
+    item.remove();
+    item.parent = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, item);
+  }
+  remove() {
+    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
   querySelectorAll() { return []; }
   focus() { this.focused = true; }
 }
@@ -45,7 +53,7 @@ async function dashboard(t, load) {
     return elements.get(id);
   };
   const failed = new Set();
-  for (const id of ["bg-agent-filter", "bg-status-filter"]) el(id).value = "all";
+  for (const id of ["agent-filter", "status-filter", "bg-agent-filter", "bg-status-filter"]) el(id).value = "all";
   const state = { hosts: [{ ...host }], jobs: [] };
   const activity = { tasks: [task], processes: [], relay: { active: 1, queued: 0 } };
   const pruned = [];
@@ -58,7 +66,7 @@ async function dashboard(t, load) {
       createElementNS: (_ns, tag) => new Element(tag), addEventListener() {}, querySelectorAll() { return []; },
     },
     window: { addEventListener() {} }, setInterval() {}, clearTimeout() {},
-    setTimeout(callback, ms) { if (ms === 4000) poll = callback; },
+    setTimeout(callback, ms) { if (ms === 4000 && !poll) poll = callback; },
     Option: class { constructor(_title, value) { this.value = value; } },
     fetch: async (url, options) => {
       if (url === "/api/state") return { ok: true, json: async () => state };
@@ -81,10 +89,13 @@ async function dashboard(t, load) {
   await load();
   await settle();
   assert.equal(el("connection").dataset.online, "true", el("page-error").textContent);
-  return { el, failed, state, activity, pruned, poll: () => poll(), scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
+  return { el, failed, state, activity, pruned, poll: async () => {
+    await poll();
+    assert.equal(el("connection").dataset.online, "true", el("page-error").textContent);
+  }, scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
 }
 
-const job = { id: "one", title: "Fixture", agent: task.agent, steps: ["step"], stepIndex: 0, status: "running", hostId: host.id,
+const job = { id: "one", title: "Fixture", agent: task.agent, createdAt: "2026-01-01T00:00:00Z", steps: ["step"], stepIndex: 0, status: "running", hostId: host.id,
   target: "auto", history: [{ hostId: host.id, requestId: task.requestId, status: "running" }], updatedAt: "2026-01-01T00:00:00Z" };
 
 test("the dashboard counts the same queue and relay receipt once without hiding worker details", async t => {
@@ -118,9 +129,53 @@ test("the dashboard submits only the IDs shown at the first prune click", async 
   await box.scan();
   box.el("prune-jobs").listeners.click();
   box.state.jobs.push({ ...job, id: "two", status: "completed" });
+  await box.poll();
   box.el("prune-jobs").listeners.click();
   await settle();
   assert.deepEqual(box.pruned, [{ ids: ["one"] }]);
+});
+
+test("pruning honors every active job filter and disarms when the filter changes", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?filtered-prune"));
+  box.state.jobs.push({ ...job, status: "completed" },
+    { ...job, id: "other", title: "Another", status: "completed" },
+    { ...job, id: "hidden-agent", agent: "claude", status: "completed" },
+    { ...job, id: "hidden-status", status: "failed" },
+    { ...job, id: "active" });
+  await box.poll();
+  const button = box.el("prune-jobs");
+  button.listeners.click();
+  box.el("job-search").value = "fixture";
+  box.el("job-search").listeners.input();
+  assert.equal(button.dataset.armed, "false");
+  box.el("agent-filter").value = "codex";
+  box.el("agent-filter").listeners.change();
+  box.el("status-filter").value = "running";
+  box.el("status-filter").listeners.change();
+  assert.equal(button.hidden, true);
+  box.el("status-filter").value = "completed";
+  box.el("status-filter").listeners.change();
+  assert.equal(box.el("job-list").children.length, 1);
+  button.listeners.click();
+  button.listeners.click();
+  await settle();
+  assert.deepEqual(box.pruned, [{ ids: ["one"] }]);
+});
+
+test("a poll that replaces a confirmed job with another one requires a fresh confirmation", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?replaced-prune"));
+  box.state.jobs.push({ ...job, status: "completed" });
+  await box.poll();
+  const button = box.el("prune-jobs");
+  button.listeners.click();
+  box.state.jobs[0] = { ...job, id: "replacement", status: "completed" };
+  await box.poll();
+  assert.equal(button.dataset.armed, "false");
+  button.listeners.click();
+  assert.deepEqual(box.pruned, []);
+  button.listeners.click();
+  await settle();
+  assert.deepEqual(box.pruned, [{ ids: ["replacement"] }]);
 });
 
 test("failed activity scans discard only unavailable live data and offline hosts discard all snapshots", async t => {

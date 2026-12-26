@@ -90,6 +90,7 @@ let toastTimer;
 let pruneTimer;
 let pruneCandidates = [];
 let confirmedPruneIds = null;
+let pruneFilter = "";
 let hasBaseline = false;
 let lastSyncedAt = null;
 let previousStatuses = new Map();
@@ -1897,12 +1898,16 @@ function render() {
   setText(el("threshold"), "RAM tối thiểu " + floorGiB + " GiB");
   el("setup-hint").hidden = Boolean(hostFilter) || state.hosts.some(host => !host.local);
 
-  pruneCandidates = scopedJobs.filter(job => terminalStatuses.has(job.status)).map(job => job.id);
-  const terminalCount = pruneCandidates.length;
+  const filter = JSON.stringify([query, agentFilter, statusFilter]);
+  pruneCandidates = shown.filter(job => terminalStatuses.has(job.status)).map(job => job.id);
+  if (confirmedPruneIds) {
+    const eligible = new Set(pruneCandidates);
+    if (filter !== pruneFilter || confirmedPruneIds.some(id => !eligible.has(id))) disarmPrune();
+  }
+  pruneFilter = filter;
   const pruneBtn = el("prune-jobs");
-  pruneBtn.hidden = terminalCount === 0;
+  pruneBtn.hidden = pruneCandidates.length === 0;
   pruneBtn.disabled = changing || !online;
-  if (terminalCount === 0 && confirmedPruneIds) disarmPrune();
 
   el("queue-toolbar").hidden = scopedJobs.length === 0;
   el("clear-search").hidden = el("job-search").value.length === 0;

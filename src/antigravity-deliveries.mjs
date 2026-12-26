@@ -518,7 +518,9 @@ export class AntigravityDeliveries {
         if (sameRequest && (unsent || samePayload && matchesCodexReceiptAccount(existing, identity))) return existing;
         throw Object.assign(new Error("Cannot verify that requestId belongs to this sender and Codex account. Inspect the original receipt before further action."), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
-      if (existing.digest !== digest) {
+      if (existing.digest !== digest || identity.surface === "cli" && (existing.surface !== "cli" || existing.cwd !== identity.cwd
+          || !isDeepStrictEqual(existing.sender, identity.sender)
+          || identity.conversationId !== undefined && existing.conversationId?.toLowerCase() !== identity.conversationId.toLowerCase())) {
         throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
       if (!this.#canRetry(existing, retryCodes)) return existing;
@@ -553,8 +555,7 @@ export class AntigravityDeliveries {
       }
       throw Object.assign(new Error("Delivery is owned by another process. Inspect requestId; do not resend."), { code: "ANTIGRAVITY_DELIVERY_IN_PROGRESS", phase: "receipt", deliveryState: "unknown" });
     }
-    this.active.add(requestId);
-    void Promise.resolve().then(operation).then((result) => {
+    const complete = (record, result) => {
       record.status = PRESERVED_STATUSES.has(result?.status) ? result.status : result?.status && result.status !== "SUCCESS" ? "failed" : "completed";
       record.result = result;
       record.conversationId = result?.conversationId ?? result?.conversation_id ?? record.conversationId;
@@ -567,7 +568,25 @@ export class AntigravityDeliveries {
         record.diagnostic = diagnose(Object.assign(new Error(reason), { code, deliveryState: result.deliveryState ?? "unknown", sent: result.sent, msgId: result.msgId }));
         record.reason = record.diagnostic.reason;
       }
-    }, (error) => {
+    };
+    let timeout;
+    const reportWriteError = (error) => process.stderr.write(`Could not persist Antigravity delivery outcome: ${error.code ?? "WRITE_FAILED"}\n`);
+    const onLateResult = (result) => {
+      void finalized.then(() => {
+        if (!timeout || this.active.has(requestId) || !UUID.test(timeout.conversationId)
+            || result?.conversation_id !== timeout.conversationId || typeof result.response !== "string"
+            || typeof result.status !== "string" || !/^[A-Z][A-Z_]{0,127}$/.test(result.status)) return;
+        const current = this.#readRaw(requestId);
+        if (!isDeepStrictEqual(current, timeout)) return;
+        timeout = null;
+        const { diagnostic, reason, ...updated } = current;
+        complete(updated, result);
+        updated.finishedAt = new Date().toISOString();
+        this.write(updated);
+      }).catch(reportWriteError);
+    };
+    this.active.add(requestId);
+    const finalized = Promise.resolve().then(() => operation(record.surface === "cli" ? { onLateResult } : undefined)).then((result) => complete(record, result), (error) => {
       record.diagnostic = diagnose(error);
       record.status = record.diagnostic.deliveryState === "not_sent" ? "failed" : "unknown";
       record.reason = record.diagnostic.reason;
@@ -578,11 +597,19 @@ export class AntigravityDeliveries {
       record.finishedAt = new Date().toISOString();
       try {
         const previous = this.read(requestId);
+        const timedOut = record.surface === "cli" && record.status === "unknown" && record.diagnostic?.code === "TURN_TIMEOUT";
+        if (timedOut) {
+          if (previous?.status !== "pending" || previous.surface !== "cli" || previous.digest !== digest || previous.cwd !== record.cwd
+              || previous.createdAt !== record.createdAt || previous.operation !== record.operation || !isDeepStrictEqual(previous.sender, record.sender)
+              || record.conversationId && previous.conversationId?.toLowerCase() !== record.conversationId.toLowerCase()) return;
+          record.conversationId = previous.conversationId;
+        }
         record.conversationId ??= previous?.conversationId;
         record.nativeObservation ??= previous?.nativeObservation;
         this.write(record);
-      } catch (error) { process.stderr.write(`Could not persist Antigravity delivery outcome: ${error.code ?? "WRITE_FAILED"}\n`); }
-      this.active.delete(requestId);
+        if (timedOut) timeout = JSON.parse(JSON.stringify(record));
+      } catch (error) { reportWriteError(error); }
+      finally { this.active.delete(requestId); }
     });
     return record;
   }

@@ -223,6 +223,13 @@ function desktopDeliverySummary(record) {
   return inboundDeliverySummary(Object.hasOwn(record.sender, "accountFingerprint") ? record : accountUnboundReceipt(record));
 }
 
+function sendCliTurn(session, prompt, identity, onLateResult) {
+  return session.send(prompt, { onLateResult: (result) => {
+    const current = sessions.get(result.conversation_id);
+    if (!session.exited && current?.session === session && sameSender(current.sender, identity)) onLateResult(result);
+  } });
+}
+
 function handoff(prompt, identity) {
   return `[Agent handoff from ${identity.provider} conversation ${identity.id}. Native Antigravity permissions remain in effect.]\n\n${prompt}`;
 }
@@ -727,13 +734,13 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
   const owned = entry && sameSender(entry.sender, identity);
   if (!owned && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender and bridge process");
   if (owned) exactCwd(cwd, entry.session.read().cwd);
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async () => {
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async ({ onLateResult }) => {
     const current = await sender(extra);
     if (!owned || !sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
     exactCwd(identity.cwd, current.cwd);
     exactCwd(cwd, entry.session.read().cwd);
     recheckScope(scope);
-    return entry.session.send(prompt);
+    return sendCliTurn(entry.session, prompt, identity, onLateResult);
   }, { component: "antigravity-bridge", operation: "send_to_antigravity_conversation" });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
@@ -770,7 +777,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
     assertValidCliResume();
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
   }
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async () => {
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async ({ onLateResult }) => {
     assertValidCliResume();
     recheckScope(scope);
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "CLI session capacity reached");
@@ -800,7 +807,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
       exactCwd(identity.cwd, current.cwd);
       recheckScope(scope);
       sending = true;
-      return await session.send(handoff(args.prompt, identity));
+      return await sendCliTurn(session, handoff(args.prompt, identity), identity, onLateResult);
     } catch (error) {
       if (!sending) {
         error.code ??= "ANTIGRAVITY_CLI_START_FAILED";

@@ -44,7 +44,7 @@ function teardown(t, step) {
   teardowns.get(t).push(step);
 }
 
-async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript, cwd: customCwd, extraEnv } = {}) {
+async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript, cliTurnTimeoutMs, cwd: customCwd, extraEnv } = {}) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "antigravity-mcp-")));
   const cwd = customCwd ?? path.join(home, "project");
   const otherCwd = path.join(home, "other-project");
@@ -107,6 +107,16 @@ const spawn = childProcess.spawn;
 childProcess.spawn = (binary, args, options) => args?.[0] === "--input-format" ? spawn(process.execPath, [${JSON.stringify(script)}, ...args], options) : spawn(binary, args, options);
 syncBuiltinESMExports();
 `);
+    if (cliTurnTimeoutMs) {
+      const cli = pathToFileURL(path.join(path.dirname(entry), "antigravity-cli.mjs")).href;
+      fs.appendFileSync(preload, `const { AntigravityCliSession } = await import(${JSON.stringify(cli)});
+const send = AntigravityCliSession.prototype.send;
+AntigravityCliSession.prototype.send = function(...args) {
+  this.turnTimeoutMs = ${cliTurnTimeoutMs};
+  return send.apply(this, args);
+};
+`);
+    }
     env.ANTIGRAVITY_CLI_BIN = process.execPath;
     nodeArgs.push("--import", pathToFileURL(preload).href);
   }
@@ -809,6 +819,59 @@ test("a transient sidecar parent check does not discard an accepted Desktop send
   const persistent = await send(1);
   assert.equal(persistent.isError, undefined, JSON.stringify(persistent));
   assert.equal(payload(persistent).status, "accepted");
+});
+
+test("CLI start and follow-up receipts persist late answers only for the original account", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, cliTurnTimeoutMs: 250, cliScript: `import crypto from "node:crypto";
+import fs from "node:fs";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  fs.appendFileSync("writes.txt", "1");
+  const result = (response) => emit({ event: "result", result: { conversation_id, status: "SUCCESS", response } });
+  if (JSON.parse(line).message.content.endsWith("initial")) return result("initial answer");
+  const timer = setInterval(() => {
+    if (!fs.existsSync(conversation_id + ".ready")) return;
+    clearInterval(timer);
+    result("PRIVATE_LATE_" + conversation_id);
+  }, 10);
+});
+` });
+  const start = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "initial", waitSec: 3 };
+  const initial = payload(await f.call("start_antigravity_cli_session", start, f.metadata));
+  assert.equal(initial.status, "completed");
+  const peer = await f.connect();
+  for (const tool of ["start_antigravity_cli_session", "send_to_antigravity_conversation"]) {
+    const args = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "delayed", waitSec: 3,
+      ...(tool === "send_to_antigravity_conversation" ? { surface: "cli", conversationId: initial.conversationId } : {}) };
+    const timedOut = await f.call(tool, args, f.metadata);
+    assert.equal(payload(timedOut).status, "unknown");
+    assert.equal(timedOut.structuredContent.diagnostic.code, "TURN_TIMEOUT");
+    assert.equal(timedOut.structuredContent.diagnostic.retrySafe, false);
+    assert.equal(payload(await f.call(tool, args, f.metadata)).status, "unknown");
+    const conversationId = payload(timedOut).conversationId;
+    const read = () => peer.call("read_antigravity_delivery", { surface: "cli", requestId: args.requestId }, f.metadata);
+    f.writeAccount("other-account");
+    fs.writeFileSync(path.join(f.cwd, conversationId + ".ready"), "release");
+    const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "cli-deliveries"));
+    const deadline = Date.now() + 5000;
+    while (store.read(args.requestId).status === "unknown" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(store.read(args.requestId).status, "completed");
+    const denied = await read();
+    assert.equal(payload(denied).code, "ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH");
+    assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_LATE_/);
+    f.writeAccount();
+    const recovered = payload(await read());
+    assert.equal(recovered.status, "completed");
+    assert.equal(recovered.result.response, "PRIVATE_LATE_" + conversationId);
+    assert.equal(recovered.diagnostic, undefined);
+    assert.equal(payload(await peer.call(tool, args, f.metadata)).result.response, recovered.result.response);
+  }
+  const original = payload(await peer.call("read_antigravity_delivery", { surface: "cli", requestId: start.requestId }, f.metadata));
+  assert.equal(original.result.response, "initial answer");
+  assert.equal(fs.readFileSync(path.join(f.cwd, "writes.txt"), "utf8"), "111");
 });
 
 test("exited CLI sessions release their capacity while live sessions keep the limit", { timeout: 60000 }, async (t) => {

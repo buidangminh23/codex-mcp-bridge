@@ -20,6 +20,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Outbound tasks use the correct destination account. A newly created Codex task can recover a late turn ID from its rollout. Claude tasks can resolve a missing task ID from the live session. Generated Codex titles omit source metadata. Delivery listings label accounts and accept all stored statuses.
 - Receipt storage keeps rejection outcomes, normalizes UUIDs and preserves compact records after pruning. Active deliveries and the latest receipt needed to resume each CLI conversation remain available. A new client checks existing receipts before sending to an older sidecar and verifies the account before showing previews.
 - Desktop reply tracking handles empty turns, large replies, oversized non-message steps and 64-bit values. A turn that ends without a reply settles after a short grace period. Fleet checks the 30,000-character limit including the handoff header, and outbound schemas document the 65,536-byte limit.
+- A CLI answer arriving after a timeout can update the original receipt while that session is still running. The bridge verifies the session and receipt before saving the answer. A session that exits without a result leaves the outcome unknown.
 - Setup preserves shared opt-in project policies, honors disabled TOML entries, removes owned outbound registrations and falls back from stale CLI paths. The updater detects outdated sidecars and reports when Antigravity needs a restart.
 
 ### Performance and compatibility

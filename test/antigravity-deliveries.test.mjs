@@ -53,6 +53,87 @@ test("restart with pending receipt stays unknown and never resends", async (t) =
   await delay(10);
 });
 
+test("late CLI results settle only the matching timeout, including before the rejection is persisted", async (t) => {
+  const { store, request, directory } = fixture(t);
+  for (const timing of ["immediate", "later", "failure"]) {
+    const conversationId = crypto.randomUUID();
+    const turn = { ...request, requestId: crypto.randomUUID(), conversationId };
+    const result = { conversation_id: conversationId, status: timing === "failure" ? "ERROR" : "SUCCESS", response: "late answer" };
+    let recover;
+    await store.dispatch(turn, async (options) => {
+      recover = options?.onLateResult;
+      if (timing === "immediate") recover?.(result);
+      throw Object.assign(new Error("Timeout"), { code: "TURN_TIMEOUT", deliveryState: "unknown" });
+    });
+    await new Promise(setImmediate);
+    if (timing !== "immediate") {
+      const unknown = store.read(turn.requestId);
+      assert.equal(unknown.status, "unknown");
+      assert.equal(unknown.diagnostic.retrySafe, false);
+      recover?.(result);
+      await new Promise(setImmediate);
+    }
+    const saved = new AntigravityDeliveries(directory).read(turn.requestId);
+    assert.equal(saved.status, timing === "failure" ? "failed" : "completed");
+    assert.deepEqual(saved.result, result);
+    if (timing !== "failure") {
+      assert.equal(saved.reason, undefined);
+      assert.equal(saved.diagnostic, undefined);
+    } else {
+      assert.equal(saved.diagnostic.code, "ERROR");
+      assert.equal(saved.diagnostic.retrySafe, false);
+    }
+    recover({ ...result, response: "second reply" });
+    await new Promise(setImmediate);
+    assert.deepEqual(await store.dispatch(turn, () => assert.fail("Replayed a completed turn")), saved);
+  }
+});
+
+test("late CLI results never overwrite a replacement receipt or unrelated delivery", async (t) => {
+  const { store, request } = fixture(t);
+  for (const change of ["sender", "digest", "session", "result", "other-error", "removed", "mismatched-result"]) {
+    const conversationId = crypto.randomUUID();
+    const turn = { ...request, requestId: crypto.randomUUID(), conversationId };
+    let recover;
+    await store.dispatch(turn, async (options) => {
+      recover = options?.onLateResult;
+      throw Object.assign(new Error("Timeout"), { code: change === "other-error" ? "PROCESS_EXIT" : "TURN_TIMEOUT", deliveryState: "unknown" });
+    });
+    await new Promise(setImmediate);
+    assert.equal(typeof recover, "function");
+    const saved = store.read(turn.requestId);
+    if (change === "sender") store.write({ ...saved, sender: { ...saved.sender, id: "different" } });
+    if (change === "digest") store.write({ ...saved, digest: "a".repeat(64) });
+    if (change === "session") store.write({ ...saved, conversationId: crypto.randomUUID() });
+    if (change === "result") store.write({ ...saved, status: "completed", result: { response: "already final" } });
+    if (change === "removed") fs.unlinkSync(store.file(turn.requestId));
+    const before = store.read(turn.requestId);
+    recover({ conversation_id: change === "mismatched-result" ? crypto.randomUUID() : conversationId, status: "SUCCESS", response: "private" });
+    await new Promise(setImmediate);
+    assert.deepEqual(store.read(turn.requestId), before);
+  }
+});
+
+test("a CLI timeout and an immediate late answer cannot reclaim another sender's pending receipt", async (t) => {
+  const { store, request } = fixture(t);
+  const conversationId = crypto.randomUUID();
+  const turn = { ...request, conversationId };
+  let replacement;
+  await store.dispatch(turn, async ({ onLateResult }) => {
+    replacement = { ...store.read(turn.requestId), sender: { ...turn.sender, id: "another-owner" } };
+    store.write(replacement);
+    onLateResult({ conversation_id: conversationId, status: "SUCCESS", response: "private" });
+    throw Object.assign(new Error("Timeout"), { code: "TURN_TIMEOUT", deliveryState: "unknown" });
+  });
+  await new Promise(setImmediate);
+  assert.equal(store.active.size, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(store.file(turn.requestId), "utf8")), replacement);
+  store.write({ ...replacement, status: "completed", result: { response: "other owner's answer" } });
+  await assert.rejects(store.dispatch(turn, () => assert.fail("Replayed a different sender's turn")), {
+    code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", deliveryState: "unknown",
+  });
+});
+
 test("native acceptance is distinct from completion and timeout remains unknown", async (t) => {
   const { store, request } = fixture(t);
   await store.dispatch(request, async () => ({ status: "accepted", completed: false }));

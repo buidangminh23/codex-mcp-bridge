@@ -577,6 +577,37 @@ test("oversized non-message steps and oversized later turns do not break reply o
   const observed = await f.observe();
   assert.equal(observed.status, "reply_received");
   assert.equal(observed.result.response, "reply after huge tool");
+
+  const fDeferred = transcriptFixture(t);
+  fDeferred.insert(nativeStep({ index: 1, type: 101 }));
+  fDeferred.insert({ ...nativeStep({ index: 2, type: 15 }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 5) });
+  fDeferred.insert(nativeStep({ index: 3, response: "reply after oversized intermediate type-15" }));
+  assert.equal((await fDeferred.observe()).result.response, "reply after oversized intermediate type-15");
+
+  const fAfterTurn101 = transcriptFixture(t);
+  fAfterTurn101.insert(nativeStep({ index: 1, type: 101 }));
+  fAfterTurn101.insert(nativeStep({ index: 2, type: 132 }));
+  fAfterTurn101.insert(nativeStep({ index: 3, response: "reply before later huge 101" }));
+  fAfterTurn101.insert(nativeStep({ index: 4, type: 14, executionId: laterExecution }));
+  fAfterTurn101.insert({ ...nativeStep({ index: 5, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fAfterTurn101.observe()).result.response, "reply before later huge 101");
+
+  const fCreateLater = transcriptFixture(t);
+  const createIdentity = { surface: "desktop", cwd: fCreateLater.cwd, sender: { provider: "codex", id: OTHER_ID }, prompt: "another user message" };
+  const createRecord = { ...fCreateLater.record, operation: "create", digest: crypto.createHash("sha256").update(JSON.stringify(createIdentity)).digest("hex") };
+  fCreateLater.insert(nativeStep({ index: 0, type: 14 }));
+  fCreateLater.insert(nativeStep({ index: 1, response: "created conversation reply" }));
+  fCreateLater.insert({ ...nativeStep({ index: 2, type: 14, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 8) });
+  assert.equal((await fCreateLater.observe(createRecord)).result.response, "created conversation reply");
+
+  const fManyTools = transcriptFixture(t);
+  fManyTools.insert(nativeStep({ index: 1, type: 101 }));
+  const payload19 = Buffer.alloc(1900 * 1024, 3);
+  for (let i = 2; i < 20; i++) {
+    fManyTools.insert({ ...nativeStep({ index: i, type: 25 }), step_payload: payload19 });
+  }
+  fManyTools.insert(nativeStep({ index: 20, response: "reply after 18 large tool steps" }));
+  assert.equal((await fManyTools.observe()).result.response, "reply after 18 large tool steps");
 });
 
 test("varints above MAX_SAFE_INTEGER are tolerated in unconsumed fields and rejected in consumed integer fields", async (t) => {

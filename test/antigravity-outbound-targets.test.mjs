@@ -1491,6 +1491,56 @@ test("late Codex create_thread resolution correlates the creation turn despite c
   assert.equal(finalRead.reply, "Original creation reply");
 });
 
+test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-case-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const upperFile = path.join(obsDir, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    operation: "create_thread",
+    threadId: f.thread.id,
+    turnId: crypto.randomUUID(),
+    expectedCwd: f.cwd,
+    executorThreadId: crypto.randomUUID(),
+    prompt: "Uppercase legacy observation",
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === obsDir) {
+      const exact = fs.readdirSync(obsDir).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    observeCreation: (binding) => ({ status: "completed", text: "uppercase receipt answer", turnId: binding.turnId, source: "codex_desktop_rollout", replySha256: "f".repeat(64), assistantItems: [] }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: null, result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [] } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const read = await backend.read({ target: "codex", threadId: f.thread.id, requestId: lowerId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(read.status, "reply_received");
+  assert.equal(read.reply, "uppercase receipt answer");
+});
+
 test("Claude send and read derive taskId from the live session when omitted", async (t) => {
   const f = fixture(t);
   const read = await f.backend.read({ target: "claude", sessionId: f.session.sessionId, sender: f.sender });

@@ -124,4 +124,8 @@ test("send_to_fleet_session checks prompt length including handoff header at sen
   assert.equal(retried.isError, undefined);
   assert.equal(retried.structuredContent.output, "pre-upgrade answer");
   assert.equal(readCalls, 1);
+
+  const upperId = randomUUID().toUpperCase();
+  assert.equal(definitions.get("send_to_fleet_session").inputSchema.requestId.parse(upperId), upperId.toLowerCase());
+  assert.equal(definitions.get("read_fleet_session_delivery").inputSchema.requestId.parse(upperId), upperId.toLowerCase());
 });

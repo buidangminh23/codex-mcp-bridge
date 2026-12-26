@@ -865,4 +865,20 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   const claudeRead = await call("read_agent_delivery", { requestId: legacyClaudeId });
   assert.equal(claudeRead.isError, undefined, JSON.stringify(claudeRead));
   assert.equal(claudeRead.body.reply, "legacy claude reply");
+
+  const prunedId = crypto.randomUUID();
+  deliveries.write({
+    requestId: prunedId, digest: "d".repeat(64), status: "reply_received", operation: "send_to_agent_task",
+    cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: convId, surface: "codex",
+    createdAt: new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString(),
+    result: { status: "reply_received", completed: true, reply: "old reply" },
+  });
+  const aged = new Date(Date.now() - 35 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(deliveries.file(prunedId), aged, aged);
+  deliveries.prune(Date.now(), { force: true });
+  assert.equal(fs.existsSync(deliveries.file(prunedId)), false);
+  const prunedRead = await call("read_agent_delivery", { requestId: prunedId });
+  assert.equal(prunedRead.isError, undefined, JSON.stringify(prunedRead));
+  assert.equal(prunedRead.body.status, "reply_received");
+  assert.equal(prunedRead.body.pruned, true);
 });

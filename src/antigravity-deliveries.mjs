@@ -13,6 +13,8 @@ const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "ref
 const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 
+const PRUNED_INDEX_FILE = "pruned-index.json";
+
 function normalizeRequestId(requestId) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
   return requestId.toLowerCase();
@@ -42,12 +44,80 @@ export class AntigravityDeliveries {
     return path.join(this.directory, `${normalizeRequestId(requestId)}.json`);
   }
 
-  #readRaw(requestId) {
-    const normalized = normalizeRequestId(requestId);
-    const file = this.file(normalized);
+  #prunedIndexPath() {
+    return path.join(this.directory, PRUNED_INDEX_FILE);
+  }
+
+  #readPrunedIndex() {
+    const file = this.#prunedIndexPath();
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
-    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+    try {
+      const stat = fs.lstatSync(file, { bigint: true });
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > 16n * 1024n * 1024n) return {};
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) return {};
+      const buffer = Buffer.alloc(Number(opened.size) + 1);
+      let bytes = 0;
+      while (bytes < buffer.length) {
+        const count = fs.readSync(descriptor, buffer, bytes, buffer.length - bytes, bytes);
+        if (!count) break;
+        bytes += count;
+      }
+      const after = fs.fstatSync(descriptor, { bigint: true });
+      if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) return {};
+      const parsed = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch { return {}; }
+    finally { fs.closeSync(descriptor); }
+  }
+
+  #writePrunedIndex(index) {
+    const file = this.#prunedIndexPath();
+    const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(index), { flag: "wx", mode: 0o600 });
+      replaceFileSync(temporary, file);
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
+  #readTombstone(normalized) {
+    const index = this.#readPrunedIndex();
+    const entry = index[normalized];
+    if (!entry || typeof entry !== "object" || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== normalized) return null;
+    return entry;
+  }
+
+  #resolveExistingPath(normalized) {
+    const lower = this.file(normalized);
+    try {
+      const descriptor = fs.openSync(lower, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      return { file: lower, descriptor };
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    let names;
+    try { names = fs.readdirSync(this.directory); }
+    catch { return null; }
+    const target = `${normalized}.json`;
+    const match = names.find((name) => name.toLowerCase() === target);
+    if (!match) return null;
+    const matched = path.join(this.directory, match);
+    try {
+      const descriptor = fs.openSync(matched, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      return { file: matched, descriptor };
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  #readRaw(requestId, { includePruned = true } = {}) {
+    const normalized = normalizeRequestId(requestId);
+    const openedEntry = this.#resolveExistingPath(normalized);
+    if (!openedEntry) return includePruned ? this.#readTombstone(normalized) : null;
+    const { file, descriptor } = openedEntry;
     let record;
     try {
       const stat = fs.lstatSync(file, { bigint: true });
@@ -108,7 +178,7 @@ export class AntigravityDeliveries {
   async refresh(requestId, observe) {
     const normalized = normalizeRequestId(requestId);
     const beforeRaw = this.#readRaw(normalized);
-    if (!beforeRaw || this.active.has(normalized)) return this.#materialize(beforeRaw);
+    if (!beforeRaw || beforeRaw.pruned === true || this.active.has(normalized)) return this.#materialize(beforeRaw);
     const record = this.#materialize(beforeRaw);
     const observed = await observe(record);
     if (!observed || observed.requestId !== record.requestId || observed.digest !== record.digest || observed.cwd !== record.cwd
@@ -166,7 +236,7 @@ export class AntigravityDeliveries {
     let hasCliExpired = false;
     for (const entry of expired) {
       let record;
-      try { record = this.#readRaw(entry.id); }
+      try { record = this.#readRaw(entry.id, { includePruned: false }); }
       catch { continue; }
       if (!record || !TERMINAL_PRUNABLE.has(record.status)) continue;
       if (record.surface === "cli" && record.conversationId) hasCliExpired = true;
@@ -184,13 +254,38 @@ export class AntigravityDeliveries {
       }
       for (const entry of recent) {
         let record;
-        try { record = this.#readRaw(entry.id); }
+        try { record = this.#readRaw(entry.id, { includePruned: false }); }
         catch { continue; }
         if (record?.surface === "cli" && record.conversationId) recordCli(record.conversationId, entry.id, timestamp(record, entry.mtimeMs));
       }
     }
-    for (const entry of prunable) {
-      if (entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id) continue;
+    const toRemove = prunable.filter((entry) => !(entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id));
+    if (!toRemove.length) return;
+    const index = this.#readPrunedIndex();
+    const prunedAt = new Date(currentMs).toISOString();
+    for (const entry of toRemove) {
+      const { record } = entry;
+      index[entry.id] = {
+        requestId: entry.id,
+        digest: record.digest,
+        ...(record.baseDigest ? { baseDigest: record.baseDigest } : {}),
+        ...(record.account !== undefined ? { account: record.account } : {}),
+        ...(record.accountFingerprint !== undefined ? { accountFingerprint: record.accountFingerprint } : {}),
+        status: record.status,
+        surface: record.surface,
+        cwd: record.cwd,
+        sender: record.sender,
+        ...(record.conversationId ? { conversationId: record.conversationId } : {}),
+        ...(record.createdAt ? { createdAt: record.createdAt } : {}),
+        ...(record.diagnostic?.deliveryState === "not_sent" ? { diagnostic: { deliveryState: "not_sent" } } : {}),
+        ...(record.result?.accountContext ? { result: { accountContext: record.result.accountContext } } : {}),
+        pruned: true,
+        prunedAt,
+      };
+    }
+    try { this.#writePrunedIndex(index); }
+    catch { return; }
+    for (const entry of toRemove) {
       try { fs.rmSync(entry.candidate, { force: true }); } catch {}
     }
   }
@@ -202,6 +297,18 @@ export class AntigravityDeliveries {
       fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
       replaceFileSync(temporary, file);
     } finally { fs.rmSync(temporary, { force: true }); }
+    try {
+      const target = path.basename(file);
+      const current = fs.lstatSync(file, { bigint: true });
+      for (const name of fs.readdirSync(this.directory)) {
+        if (name === target || name.toLowerCase() !== target) continue;
+        const legacy = path.join(this.directory, name);
+        try {
+          const legacyStat = fs.lstatSync(legacy, { bigint: true });
+          if (legacyStat.dev !== current.dev || legacyStat.ino !== current.ino) fs.rmSync(legacy, { force: true });
+        } catch {}
+      }
+    } catch {}
     this.prune();
   }
 

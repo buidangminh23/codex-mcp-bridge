@@ -191,9 +191,10 @@ export function createAntigravityOutboundTargets(options = {}) {
 
   function persistCodexReceipt(requestId, record, { requireDurable = false } = {}) {
     if (!UUID.test(requestId ?? "")) return { tracked: false, durable: false };
-    codexReceipts.set(requestId, record);
+    const normalized = requestId.toLowerCase();
+    codexReceipts.set(normalized, record);
     if (!observationDirectory) return { tracked: true, durable: false };
-    const targetFile = path.join(observationDirectory, `${requestId}.json`);
+    const targetFile = path.join(observationDirectory, `${normalized}.json`);
     const temporary = `${targetFile}.${crypto.randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
@@ -205,33 +206,65 @@ export function createAntigravityOutboundTargets(options = {}) {
         cause,
       });
       if (requireDurable) {
-        codexReceipts.delete(requestId);
+        codexReceipts.delete(normalized);
         throw persistError;
       }
       return { tracked: true, durable: false, code: persistError.code, reason: persistError.message };
     } finally {
       fs.rmSync(temporary, { force: true });
     }
+    try {
+      const targetName = path.basename(targetFile);
+      const current = fs.lstatSync(targetFile, { bigint: true });
+      for (const name of fs.readdirSync(observationDirectory)) {
+        if (name === targetName || name.toLowerCase() !== targetName) continue;
+        const legacy = path.join(observationDirectory, name);
+        try {
+          const legacyStat = fs.lstatSync(legacy, { bigint: true });
+          if (legacyStat.dev !== current.dev || legacyStat.ino !== current.ino) fs.rmSync(legacy, { force: true });
+        } catch {}
+      }
+    } catch {}
     pruneCodexObservations();
     return { tracked: true, durable: true };
   }
 
   function removeCodexReceipt(requestId) {
     if (!UUID.test(requestId ?? "")) return;
-    codexReceipts.delete(requestId);
+    const normalized = requestId.toLowerCase();
+    codexReceipts.delete(normalized);
     if (!observationDirectory) return;
-    try { fs.rmSync(path.join(observationDirectory, `${requestId}.json`), { force: true }); }
+    try { fs.rmSync(path.join(observationDirectory, `${normalized}.json`), { force: true }); }
     catch {}
+    try {
+      const targetName = `${normalized}.json`;
+      for (const name of fs.readdirSync(observationDirectory)) {
+        if (name.toLowerCase() === targetName) {
+          try { fs.rmSync(path.join(observationDirectory, name), { force: true }); } catch {}
+        }
+      }
+    } catch {}
   }
 
   function loadCodexReceipt(requestId) {
-    const cached = codexReceipts.get(requestId);
+    if (!UUID.test(requestId ?? "")) return null;
+    const normalizedId = requestId.toLowerCase();
+    const cached = codexReceipts.get(normalizedId);
     if (cached) return cached;
-    if (!observationDirectory || !UUID.test(requestId)) return null;
-    const file = path.join(observationDirectory, `${requestId}.json`);
+    if (!observationDirectory) return null;
+    let file = path.join(observationDirectory, `${normalizedId}.json`);
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
-    catch { return null; }
+    catch (error) {
+      if (error.code !== "ENOENT") return null;
+      let match;
+      try { match = fs.readdirSync(observationDirectory).find((name) => name.toLowerCase() === `${normalizedId}.json`); }
+      catch { return null; }
+      if (!match) return null;
+      file = path.join(observationDirectory, match);
+      try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
+      catch { return null; }
+    }
     try {
       const stat = fs.lstatSync(file, { bigint: true });
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > 2n * 1024n * 1024n) return null;
@@ -252,7 +285,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       const identity = senderIdentity(parsed.sender);
       if (!hasValidStoredScope(identity.cwd, parsed.cwd)) return null;
       const normalized = { ...parsed, sender: identity };
-      codexReceipts.set(requestId, normalized);
+      codexReceipts.set(normalizedId, normalized);
       return normalized;
     } catch { return null; }
     finally { fs.closeSync(descriptor); }

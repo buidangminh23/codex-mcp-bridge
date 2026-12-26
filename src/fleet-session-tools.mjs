@@ -7,7 +7,7 @@ import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS } from "./fleet-session-prot
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 
 const uuid = z.string().uuid();
-const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).describe("A fresh v4 UUID for independent work. Keep it unchanged after any uncertain delivery.");
+const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).transform((value) => value.toLowerCase()).describe("A fresh v4 UUID for independent work. Keep it unchanged after any uncertain delivery.");
 const waitSec = z.number().int().min(0).max(45).optional().describe("Seconds to observe the delivery, up to 45. Set to zero to return its current status immediately.");
 export const FLEET_SESSION_TOOLS = ["send_to_fleet_session", "read_fleet_session_delivery"];
 

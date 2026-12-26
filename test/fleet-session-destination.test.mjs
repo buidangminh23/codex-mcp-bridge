@@ -176,6 +176,41 @@ test("an Antigravity reply the bridge stops observing ends as a final uncertain 
   assert.deepEqual(await api.readSessionReply(read), { status: "running" });
 });
 
+test("Antigravity replies stay readable after a sidecar restart and use the default IPC timeout", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-ag-restart-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const conversationId = randomUUID();
+  let currentInstance = randomUUID();
+  let savedReceipt;
+  const timeouts = new Map();
+  const row = () => ({ conversationId, projectId: "project", cwd, surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", title: "Existing task" });
+  const api = createSessionDestinations({
+    antigravity: async (request, options) => {
+      timeouts.set(request.operation, options?.timeoutMs);
+      if (request.operation === "fleet-status") return { instanceId: currentInstance };
+      assert.equal(request.instanceId, currentInstance);
+      if (request.operation === "list") return [row()];
+      if (request.operation === "read") return row();
+      if (request.operation === "send") {
+        savedReceipt = { requestId: request.requestId, conversationId, cwd, sender: request.sender, status: "accepted" };
+        return savedReceipt;
+      }
+      return { ...savedReceipt, status: "reply_received", result: { reply: "after restart" }, replyObservation: { status: "reply_received", replySha256: digest("after restart") } };
+    },
+  });
+  const { sessions } = await api.listSessionTargets(cwd);
+  const target = sessions.find(item => item.agent === "antigravity");
+  const input = { cwd, target, requestId: randomUUID(), prompt: "Check restart.", sender: { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source") }, check() {}, onPrepared() {} };
+  const sent = await api.dispatchSession(input);
+  currentInstance = randomUUID();
+  const after = (await api.listSessionTargets(cwd)).sessions.find(item => item.agent === "antigravity");
+  assert.equal(after.accountFingerprint, target.accountFingerprint);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "completed", output: "after restart" });
+  assert.equal(timeouts.get("read"), 30000);
+  assert.equal(timeouts.get("send"), 30000);
+  assert.equal(timeouts.get("receipt"), 30000);
+});
+
 for (const source of providers) {
   for (const destination of providers) {
     test(source + " sends to the exact " + destination + " session and observes its own native reply", async t => {

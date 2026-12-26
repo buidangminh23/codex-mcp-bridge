@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { DESKTOP_STOP_CODES } from "./antigravity-desktop.mjs";
-import { callAntigravityDesktop } from "./antigravity-ipc.mjs";
+import { ANTIGRAVITY_IPC_TIMEOUT_MS, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
@@ -310,7 +310,7 @@ function claudeAdapter(cwd, deps, check) {
 function antigravityAdapter(cwd, { antigravity }, check) {
   async function call(request) {
     await check();
-    const result = await antigravity(request, { timeoutMs: 5000 });
+    const result = await antigravity(request, { timeoutMs: ANTIGRAVITY_IPC_TIMEOUT_MS });
     await check();
     return result;
   }
@@ -319,18 +319,18 @@ function antigravityAdapter(cwd, { antigravity }, check) {
     if (!uuid.test(instanceId)) throw unavailable("The Antigravity sidecar needs fleet session support");
     return instanceId;
   }
-  function rowFor(row, instanceId) {
+  function rowFor(row) {
     if (row.surface !== "desktop" || !uuid.test(row.conversationId) || typeof row.projectId !== "string" || !row.projectId) return null;
     const scope = checkoutScope(cwd, row.cwd);
     if (!scope) return null;
     const status = row.status === "CASCADE_RUN_STATUS_IDLE" ? "idle" : "running";
-    const binding = createHash("sha256").update(JSON.stringify([instanceId, row.projectId])).digest("hex");
+    const binding = createHash("sha256").update(JSON.stringify(["antigravity", row.projectId])).digest("hex");
     return sessionRow("antigravity", row.conversationId, row.title, status, binding, row.projectId, scope);
   }
   async function inspect(target, idle) {
     const instanceId = await instance();
     const native = await call({ operation: "read", instanceId, conversationId: target.id });
-    const row = rowFor(native, instanceId);
+    const row = rowFor(native);
     matchTarget(row ? [row] : [], target, idle);
     return instanceId;
   }
@@ -338,16 +338,16 @@ function antigravityAdapter(cwd, { antigravity }, check) {
     async list() {
       const instanceId = await instance();
       const rows = await call({ operation: "list", instanceId });
-      return rows.map(row => rowFor(row, instanceId)).filter(Boolean);
+      return rows.map(row => rowFor(row)).filter(Boolean);
     },
     async send(input, text, prepare) {
       if (text.length > 30000) throw unavailable("The prompt exceeds the Antigravity Desktop limit");
       const instanceId = await inspect(input.target, true);
       const sender = { provider: input.sender.agent, id: input.sender.id, host: input.sender.host, accountFingerprint: input.sender.account };
-      await prepare({ instanceId, sender });
+      await prepare({ sender });
       try { await check(); } catch (error) { throw neverSent(error); }
       let receipt;
-      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: 20000 }); }
+      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: ANTIGRAVITY_IPC_TIMEOUT_MS }); }
       catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
       await check();
       if (receipt?.requestId !== input.requestId || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
@@ -355,10 +355,9 @@ function antigravityAdapter(cwd, { antigravity }, check) {
     },
     async read(input, binding) {
       const instanceId = await inspect(input.target, false);
-      if (binding.instanceId !== instanceId) throw unavailable("The original Antigravity sidecar changed");
       const record = await call({ operation: "receipt", requestId: input.requestId, instanceId });
       if (record?.requestId !== input.requestId || record.conversationId !== input.target.id || !sameProject(record.cwd, cwd)
-          || !isDeepStrictEqual(record.sender, binding.sender) || await instance() !== instanceId) throw unavailable("The Antigravity reply belongs to another delivery");
+          || !isDeepStrictEqual(record.sender, binding.sender)) throw unavailable("The Antigravity reply belongs to another delivery");
       if (record.status === "reply_received" && record.replyObservation?.status === "reply_received" && typeof record.result?.reply === "string"
           && createHash("sha256").update(record.result.reply).digest("hex") === record.replyObservation.replySha256) return { status: "completed", output: record.result.reply };
       if (["failed", "refused"].includes(record.status)) return ended(record.reason, ANTIGRAVITY_FAILED);

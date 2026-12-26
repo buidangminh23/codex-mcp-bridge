@@ -5,7 +5,7 @@ import path from "node:path";
 import { codexHome, homeDir } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
-import { isBridgePackage } from "./install-paths.mjs";
+import { bridgeSourceVersion } from "./install-paths.mjs";
 
 const MANAGED_INSTALL = /[\\/]node_modules[\\/]@(?:minhspark|buidangminh23)[\\/]codex-mcp-bridge[\\/]?$/i;
 
@@ -44,13 +44,7 @@ export function currentInstallFiles(env = process.env) {
 }
 
 export function installedBridgeVersion(root) {
-  try {
-    const value = JSON.parse(readRegularConfigFile(path.join(root, "package.json"), { maxBytes: 128 * 1024 }));
-    if (!isBridgePackage(value?.name) || typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(value.version)) return null;
-    return fs.statSync(path.join(root, "src", "mcp-supervisor.mjs")).isFile() ? value.version : null;
-  } catch {
-    return null;
-  }
+  return bridgeSourceVersion(root, ["mcp-supervisor.mjs"]);
 }
 
 export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = null, now = () => new Date() }) {

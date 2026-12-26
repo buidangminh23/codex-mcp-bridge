@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { activeClaudeDataRoot, claudeDataPinUsable, relayClaudeDataPin, repairClaudeDataPin } from "../src/claude-data-pin.mjs";
-import { currentInstallFiles, isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
+import { currentInstallFiles, installedBridgeVersion, isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
 import { isBridgeSource } from "../src/install-paths.mjs";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
@@ -44,6 +44,38 @@ test("running supervisors follow the recorded installation only when it is at le
   assert.deepEqual(readCurrentInstall({ env, ownRoot: own }), { packageRoot: newer, version: "2.3.0", claudeDataRoot: path.join(directory, "Claude") });
   fs.writeFileSync(path.join(own, "package.json"), JSON.stringify({ name: "@minhspark/codex-mcp-bridge", version: "2.4.0" }));
   assert.equal(readCurrentInstall({ env, ownRoot: own }), null);
+});
+
+test("supervisor version checks require an absolute package root without parent traversal", t => {
+  const { directory } = sandbox(t);
+  const root = install(directory, "user", "2.3.0");
+  const ambiguous = [root, "src", ".."].join(path.sep);
+  assert.equal(installedBridgeVersion(root), "2.3.0");
+  assert.equal(installedBridgeVersion(ambiguous), null);
+  assert.equal(installedBridgeVersion("."), null);
+});
+
+test("a current installation cannot redirect the supervisor source directory", t => {
+  const { directory, env } = sandbox(t);
+  const own = install(directory, "original", "2.2.0");
+  const root = install(directory, "user", "2.3.0");
+  assert.equal(writeCurrentInstall({ env, root }), true);
+  const source = path.join(root, "src");
+  const moved = path.join(directory, "moved");
+  fs.renameSync(source, moved);
+  fs.symlinkSync(moved, source, process.platform === "win32" ? "junction" : "dir");
+  assert.equal(readCurrentInstall({ env, ownRoot: own }), null);
+  assert.equal(writeCurrentInstall({ env, root }), false);
+});
+
+test("a linked supervisor file is rejected until the extra link is removed", t => {
+  const { directory, env } = sandbox(t);
+  const root = install(directory, "user", "2.3.0");
+  const extra = path.join(directory, "copy.mjs");
+  fs.linkSync(path.join(root, "src", "mcp-supervisor.mjs"), extra);
+  assert.equal(writeCurrentInstall({ env, root }), false);
+  fs.unlinkSync(extra);
+  assert.equal(writeCurrentInstall({ env, root }), true);
 });
 
 test("GitHub Packages and npm recognize each other's managed supervisor source", (t) => {

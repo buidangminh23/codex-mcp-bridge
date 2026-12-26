@@ -64,7 +64,7 @@ async function identifySender(extra) {
   if (caller === "codex") {
     const account = readCodexAccountContext();
     const context = await resolveCodexSenderContext(extra?._meta, { inspectDesktopTask: async (threadId) => {
-      const accounts = requireBridgeAccounts(readBridgeAccounts());
+      const accounts = requireBridgeAccounts({ codex: account }, { providers: ["codex"] });
       const { result } = await senderRelay.requestDesktop("read_thread", { threadId, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, { accountContext: accounts, beforeSend: () => assertAccountIdentity(accounts) });
       assertAccountIdentity(accounts);
       return { thread: result?.thread, latestTurnId: result?.turns?.[0]?.id ?? null };

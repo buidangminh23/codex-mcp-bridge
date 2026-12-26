@@ -14,6 +14,8 @@ import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryDigest } from "../src/antigravity-desktop.mjs";
 import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 import { readCodexAccountContext } from "../src/codex-account-context.mjs";
+import { accountRelaySocketPath } from "../src/native-relay.mjs";
+import { RelaySocketServer } from "../src/native-relay-companion.mjs";
 
 const entry = fileURLToPath(new URL("../src/antigravity-bridge.mjs", import.meta.url));
 const TOOLS = [
@@ -334,6 +336,50 @@ test("native sends bind the verified Codex account without requiring another pro
   assert.equal(payload(response).sender.accountFingerprint, f.accountFingerprint);
   assert.doesNotMatch(JSON.stringify(response), /fixture-account|fixture-user|id_token|tokens/);
   assert.equal(fs.existsSync(path.join(f.home, "AppData", "Roaming", "Claude")), false);
+});
+
+test("agent-created Codex tasks prove ownership with Codex alone and reject stale turns or account switches", { timeout: 20000 }, async (t) => {
+  const extraEnv = { CODEX_NATIVE_RELAY_SOCKET: process.platform === "win32"
+    ? "\\\\.\\pipe\\LOCAL\\antigravity-test-" + crypto.randomUUID()
+    : path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "ag-" + crypto.randomUUID()) };
+  const f = await fixture(t, { caller: "codex", verified: true, extraEnv, sidecarResponse: request => ({ result: { ...request, status: "pending" } }) });
+  const metadata = f.metadata["x-codex-turn-metadata"];
+  metadata.thread_source = "agent_created_thread";
+  const thread = { id: f.threadId, kind: "codex", hostId: "local", cwd: f.cwd };
+  let turnId = metadata.turn_id;
+  let switchAccount = false;
+  const proofs = [];
+  const relay = new RelaySocketServer({
+    socketPath: accountRelaySocketPath(extraEnv),
+    requireAccountContext: true,
+    resolveExecutor: () => ({ threadId: "relay-thread" }),
+    assertAccount: identity => assert.deepEqual(identity, { codex: f.accountFingerprint }),
+    dispatchDesktop({ operation, arguments: args }) {
+      proofs.push({ operation, args });
+      if (switchAccount) f.writeAccount("other-account");
+      return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ thread, turns: [{ id: turnId }] }) }] };
+    },
+  });
+  teardown(t, () => relay.stop());
+  await relay.start();
+  const send = () => f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture account binding", surface: "desktop", conversationId: crypto.randomUUID(),
+  }, f.metadata);
+  const accepted = await send();
+  assert.equal(accepted.isError, undefined, payload(accepted).error);
+  assert.equal(payload(accepted).sender.accountFingerprint, f.accountFingerprint);
+  assert.ok(proofs.length > 0);
+  assert.deepEqual(proofs[0], { operation: "read_thread", args: { threadId: f.threadId, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 } });
+  turnId = crypto.randomUUID();
+  const stale = payload(await send());
+  assert.equal(stale.code, "ANTIGRAVITY_SENDER_UNVERIFIED");
+  assert.match(stale.error, /active-turn confirmation/);
+  turnId = metadata.turn_id;
+  switchAccount = true;
+  const changed = payload(await send());
+  assert.equal(changed.code, "ANTIGRAVITY_SENDER_UNVERIFIED");
+  assert.match(changed.error, /Codex account changed/);
+  assert.equal(f.sidecarRequests.length, 1);
 });
 
 test("a signed-out Codex sender cannot send or inspect a receipt using an active local rollout", { timeout: 20000 }, async (t) => {

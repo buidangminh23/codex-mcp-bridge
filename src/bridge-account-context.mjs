@@ -8,8 +8,12 @@ import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 const unsolicitedAccountInspections = new WeakSet();
 const MAX_SESSION_CANDIDATES = 8192;
 
-export function readBridgeAccounts({ env = process.env } = {}) {
-  return { claude: readClaudeAccountContext({ env }), codex: readCodexAccountContext({ env }), claudeProfiles: readClaudeAccountProfiles({ env }) };
+export function readBridgeAccounts({ env = process.env, identity } = {}) {
+  const providers = identityProviders(identity) ?? PROVIDERS;
+  return {
+    ...(providers.includes("claude") ? { claude: readClaudeAccountContext({ env }), claudeProfiles: readClaudeAccountProfiles({ env }) } : {}),
+    ...(providers.includes("codex") ? { codex: readCodexAccountContext({ env }) } : {}),
+  };
 }
 
 export function claudeAccounts(accounts) {
@@ -92,7 +96,7 @@ export function requireBridgeAccounts(accounts, { providers = PROVIDERS } = {}) 
   return accountIdentity(accounts, providers);
 }
 
-export function assertAccountIdentity(expected, accounts = readBridgeAccounts()) {
+export function assertAccountIdentity(expected, accounts = readBridgeAccounts({ identity: expected })) {
   if (!sameAccountIdentity(expected, accounts)) {
     const providers = identityProviders(expected) ?? PROVIDERS;
     const unverified = providers.filter((provider) => accounts?.[provider]?.status !== "verified")

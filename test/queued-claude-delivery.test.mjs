@@ -367,6 +367,37 @@ test("a changed Codex account leaves the entry queued", async (t) => {
   assert.equal(store.read(entry.id).state, QUEUE_STATES.queued);
 });
 
+for (const provider of ["codex", "claude"]) {
+  test(`a ${provider} account change during final sender verification prevents the queued write`, async t => {
+    const fingerprints = { codex: CODEX_ACCOUNT, claude: ACCOUNT };
+    const original = fingerprints[provider];
+    let switched = false;
+    const { state, root, store, drain, enqueue } = harness(t, {
+      readAccounts: () => ({
+        codex: { status: "verified", fingerprint: fingerprints.codex },
+        claude: { status: "verified", fingerprint: fingerprints.claude },
+      }),
+      readSender: async ({ account }) => {
+        if (state.peers && !switched) {
+          await Promise.resolve();
+          fingerprints[provider] = "e".repeat(64);
+          switched = true;
+        }
+        return { status: "verified", pid: 42, sessionId: SESSION, taskId: TASK, cwd: root, accountFingerprint: account.fingerprint };
+      },
+    });
+    const { entry } = enqueue();
+    await drain.tick();
+    assert.equal(switched, true);
+    assert.equal(state.sends.length, 0);
+    assert.equal(store.read(entry.id).state, QUEUE_STATES.queued);
+    fingerprints[provider] = original;
+    await drain.tick();
+    assert.equal(state.sends.length, 1);
+    assert.equal(store.read(entry.id).state, QUEUE_STATES.sentUnconfirmed);
+  });
+}
+
 test("the next entry waits for a reply to the previous one, then for the timeout", async (t) => {
   const { state, drain, enqueue, clock } = harness(t);
   enqueue("first");

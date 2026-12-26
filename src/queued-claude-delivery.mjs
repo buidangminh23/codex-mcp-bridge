@@ -335,8 +335,8 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     const accounts = readAccounts();
     const context = await readSender({ account: accounts.claude, profiles: accounts.claudeProfiles });
     if (context?.status !== "verified") return null;
-    const identity = accountIdentity(selectClaudeAccount(accounts, context.accountFingerprint));
-    return identity ? { context, identity } : null;
+    const identity = accountIdentity(selectClaudeAccount(readAccounts(), context.accountFingerprint));
+    return identity && identity.claude === context.accountFingerprint ? { context, identity } : null;
   };
 
   const sameRecipient = (entry, { context, identity }) => entry.recipient.taskId === context.taskId

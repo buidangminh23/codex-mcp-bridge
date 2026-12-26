@@ -300,6 +300,48 @@ test("requestId case is normalized to lowercase across file, read and dispatch",
   assert.equal(calls, 1);
 });
 
+test("legacy uppercase filenames retain one owner during retries and refresh", async (t) => {
+  const { directory, request, store } = fixture(t);
+  const { requestId, ...identity } = request;
+  const uppercase = requestId.toUpperCase();
+  const file = path.join(directory, `${uppercase}.json`);
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  fs.writeFileSync(file, JSON.stringify({ ...identity, digest, requestId: uppercase, status: "accepted" }));
+  assert.equal(store.file(requestId), file);
+  const retried = await store.dispatch(request, () => assert.fail("Legacy delivery was resent"));
+  assert.equal(retried.requestId, requestId);
+  assert.equal(retried.status, "accepted");
+  await store.refresh(requestId, (record) => ({ ...record, status: "completed" }));
+  assert.equal(store.read(uppercase).status, "completed");
+  assert.equal(store.list().length, 1);
+  assert.equal(store.some((record) => record.requestId === requestId), true);
+  assert.deepEqual(fs.readdirSync(directory), [`${uppercase}.json`]);
+  fs.linkSync(file, path.join(directory, "linked.json"));
+  await assert.rejects(store.dispatch(request, () => assert.fail("Linked delivery was resent")), /Invalid delivery record/);
+});
+
+test("ambiguous case variants cannot dispatch or expose a receipt", async (t) => {
+  const { directory, request, store } = fixture(t);
+  const original = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (dir, options) => {
+    if (dir !== directory || !options?.withFileTypes) return original(dir, options);
+    return [request.requestId, request.requestId.toUpperCase()].map((id) => ({ name: `${id}.json`, isFile: () => true }));
+  });
+  await assert.rejects(store.dispatch(request, () => assert.fail("Ambiguous delivery was resent")), /ambiguous delivery/);
+  assert.throws(() => store.read(request.requestId), /ambiguous delivery/);
+  assert.deepEqual(store.list(), []);
+});
+
+test("large escaped replies retain every alias and oversized writes preserve the previous receipt", async (t) => {
+  const { directory, request, store } = fixture(t);
+  const reply = "\u0001".repeat(1024 * 1024);
+  const record = { requestId: request.requestId, status: "reply_received", surface: "claude", reply, response: reply, result: { reply, response: reply } };
+  store.write(record);
+  assert.deepEqual(new AntigravityDeliveries(directory).read(request.requestId), record);
+  assert.throws(() => store.write({ ...record, large: "x".repeat(9 * 1024 * 1024) }), /storage limit/);
+  assert.deepEqual(store.read(request.requestId), record);
+});
+
 test("denied, expired, dropped and interrupted outcomes retain their status, code and reason", async (t) => {
   const { store, request } = fixture(t);
   for (const status of ["denied", "expired", "dropped", "interrupted"]) {

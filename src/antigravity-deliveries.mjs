@@ -9,6 +9,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DELIVERY_TMP_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DELIVERY_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const MAX_DELIVERY_BYTES = 8 * 1024 * 1024;
 const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "refused", "denied", "expired", "dropped", "interrupted", "reply_received"]);
 const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
@@ -16,6 +17,70 @@ const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "ref
 function normalizeRequestId(requestId) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
   return requestId.toLowerCase();
+}
+
+function receiptEntries(directory) {
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Invalid delivery directory");
+  return fs.readdirSync(directory, { withFileTypes: true });
+}
+
+function receiptIndex(entries) {
+  const names = new Map();
+  for (const entry of entries) {
+    if (entry.name.slice(-5).toLowerCase() !== ".json") continue;
+    const id = entry.name.slice(0, -5);
+    if (!UUID.test(id)) continue;
+    const key = id.toLowerCase();
+    names.set(key, names.has(key) || !entry.isFile() ? null : entry.name);
+  }
+  return names;
+}
+
+function indexedReceiptFile(directory, id, names) {
+  const filename = names.get(id);
+  if (filename === null) throw new Error("Invalid or ambiguous delivery record");
+  return path.join(directory, filename ?? `${id}.json`);
+}
+
+export function antigravityReceiptFile(directory, requestId) {
+  return indexedReceiptFile(directory, normalizeRequestId(requestId), receiptIndex(receiptEntries(directory)));
+}
+
+function assistantReply(items) {
+  if (!Array.isArray(items) || !items.every((item) => typeof item?.text === "string")) return null;
+  return items.map((item) => item.text).join("\n\n");
+}
+
+function serializeDelivery(record) {
+  const { reply, result } = record;
+  let stored = record;
+  if (record.status === "reply_received" && typeof reply === "string" && reply === record.response && reply === result?.response && reply === result.reply) {
+    const inItems = assistantReply(result.assistantItems) === reply;
+    stored = {
+      ...record, replySource: inItems ? "assistantItems" : "reply", reply: inItems ? undefined : reply, response: undefined,
+      result: { ...result, reply: undefined, response: undefined },
+    };
+  }
+  const serialized = JSON.stringify(stored);
+  if (Buffer.byteLength(serialized) > MAX_DELIVERY_BYTES) throw new Error("Delivery record exceeds the storage limit");
+  return serialized;
+}
+
+function restoreReply(record) {
+  if (record.replySource === undefined) return record;
+  const { replySource, ...rest } = record;
+  const reply = replySource === "assistantItems" ? assistantReply(record.result?.assistantItems) : replySource === "reply" ? record.reply : null;
+  if (record.status !== "reply_received" || !record.result || typeof reply !== "string") throw new Error("Invalid stored delivery reply");
+  return { ...rest, reply, response: reply, result: { ...record.result, reply, response: reply } };
+}
+
+export function matchesCodexReceiptAccount(record, { account, accountFingerprint }) {
+  const native = record.result?.accountContext?.codex;
+  return typeof accountFingerprint === "string" && accountFingerprint.length > 0
+    && (record.account === undefined || record.account === account)
+    && (record.accountFingerprint ?? native) === accountFingerprint
+    && (native === undefined || native === accountFingerprint);
 }
 
 export function antigravityDeliveryError(record) {
@@ -39,19 +104,19 @@ export class AntigravityDeliveries {
   }
 
   file(requestId) {
-    return path.join(this.directory, `${normalizeRequestId(requestId)}.json`);
+    return antigravityReceiptFile(this.directory, requestId);
   }
 
-  #readRaw(requestId) {
+  #readRaw(requestId, names) {
     const normalized = normalizeRequestId(requestId);
-    const file = this.file(normalized);
-    let descriptor;
-    try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
-    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+    const index = names ?? receiptIndex(receiptEntries(this.directory));
+    if (!index.has(normalized)) return null;
+    const file = indexedReceiptFile(this.directory, normalized, index);
+    const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     let record;
     try {
       const stat = fs.lstatSync(file, { bigint: true });
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > 4n * 1024n * 1024n) throw new Error("Invalid delivery record");
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > BigInt(MAX_DELIVERY_BYTES)) throw new Error("Invalid delivery record");
       const opened = fs.fstatSync(descriptor, { bigint: true });
       if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) throw new Error("Delivery record changed before reading");
       const buffer = Buffer.alloc(Number(opened.size) + 1);
@@ -66,7 +131,8 @@ export class AntigravityDeliveries {
       record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
     } finally { fs.closeSync(descriptor); }
     if (typeof record.requestId !== "string" || record.requestId.toLowerCase() !== normalized) throw new Error("Delivery identity mismatch");
-    return record;
+    record.requestId = normalized;
+    return restoreReply(record);
   }
 
   #materialize(record) {
@@ -132,12 +198,13 @@ export class AntigravityDeliveries {
   prune(currentMs = this.now(), { force = false } = {}) {
     if (!force && currentMs - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = currentMs;
-    let names;
-    try { names = fs.readdirSync(this.directory); }
+    let entries;
+    try { entries = receiptEntries(this.directory); }
     catch { return; }
+    const names = receiptIndex(entries);
     const expired = [];
     const recent = [];
-    for (const name of names) {
+    for (const { name } of entries) {
       const candidate = path.join(this.directory, name);
       let stat;
       try { stat = fs.lstatSync(candidate); }
@@ -149,7 +216,7 @@ export class AntigravityDeliveries {
         }
         continue;
       }
-      if (!name.endsWith(".json")) continue;
+      if (name.slice(-5).toLowerCase() !== ".json") continue;
       const id = name.slice(0, -5);
       if (!UUID.test(id)) continue;
       const normalized = id.toLowerCase();
@@ -166,7 +233,7 @@ export class AntigravityDeliveries {
     let hasCliExpired = false;
     for (const entry of expired) {
       let record;
-      try { record = this.#readRaw(entry.id); }
+      try { record = this.#readRaw(entry.id, names); }
       catch { continue; }
       if (!record || !TERMINAL_PRUNABLE.has(record.status)) continue;
       if (record.surface === "cli" && record.conversationId) hasCliExpired = true;
@@ -184,7 +251,7 @@ export class AntigravityDeliveries {
       }
       for (const entry of recent) {
         let record;
-        try { record = this.#readRaw(entry.id); }
+        try { record = this.#readRaw(entry.id, names); }
         catch { continue; }
         if (record?.surface === "cli" && record.conversationId) recordCli(record.conversationId, entry.id, timestamp(record, entry.mtimeMs));
       }
@@ -199,31 +266,31 @@ export class AntigravityDeliveries {
     const file = this.file(record.requestId);
     const temporary = `${file}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(temporary, serializeDelivery(record), { flag: "wx", mode: 0o600 });
       replaceFileSync(temporary, file);
     } finally { fs.rmSync(temporary, { force: true }); }
     this.prune();
   }
 
-  list({ filter, limit = 20 } = {}) {
-    const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
-    let dirStat;
-    try { dirStat = fs.lstatSync(this.directory); }
+  *#records() {
+    let names;
+    try { names = receiptIndex(receiptEntries(this.directory)); }
     catch (error) {
-      if (error.code === "ENOENT") return [];
+      if (error.code === "ENOENT") return;
       throw error;
     }
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
-    const entries = fs.readdirSync(this.directory);
-    const records = [];
-    for (const name of entries) {
-      if (!name.endsWith(".json")) continue;
-      const id = name.slice(0, -5);
-      if (!UUID.test(id)) continue;
+    for (const id of names.keys()) {
       let record;
-      try { record = this.read(id); }
+      try { record = this.#materialize(this.#readRaw(id, names)); }
       catch { continue; }
-      if (!record) continue;
+      if (record) yield record;
+    }
+  }
+
+  list({ filter, limit = 20 } = {}) {
+    const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
+    const records = [];
+    for (const record of this.#records()) {
       if (filter && !filter(record)) continue;
       records.push(record);
     }
@@ -232,22 +299,7 @@ export class AntigravityDeliveries {
   }
 
   some(predicate) {
-    let dirStat;
-    try { dirStat = fs.lstatSync(this.directory); }
-    catch (error) {
-      if (error.code === "ENOENT") return false;
-      throw error;
-    }
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
-    for (const name of fs.readdirSync(this.directory)) {
-      if (!name.endsWith(".json")) continue;
-      const id = name.slice(0, -5);
-      if (!UUID.test(id)) continue;
-      let record;
-      try { record = this.read(id); }
-      catch { continue; }
-      if (record && predicate(record)) return true;
-    }
+    for (const record of this.#records()) if (predicate(record)) return true;
     return false;
   }
 
@@ -255,27 +307,27 @@ export class AntigravityDeliveries {
     const { requestId: rawRequestId, ...identity } = request;
     const requestId = normalizeRequestId(rawRequestId);
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-    const hasAccount = Object.hasOwn(identity, "account") || Object.hasOwn(identity, "accountFingerprint");
-    const baseDigest = hasAccount
-      ? crypto.createHash("sha256").update(JSON.stringify(Object.fromEntries(Object.entries(identity).filter(([key]) => key !== "account" && key !== "accountFingerprint")))).digest("hex")
-      : digest;
+    const { account, accountFingerprint, ...unbound } = identity;
+    const outboundCodex = identity.target === "codex" && identity.surface === "codex" && identity.sender?.provider === "antigravity";
+    const baseDigest = outboundCodex ? crypto.createHash("sha256").update(JSON.stringify(unbound)).digest("hex") : digest;
     const existing = this.read(requestId);
     if (existing) {
-      if (existing.digest === digest) return existing;
-      const existingHasAccount = existing.account !== undefined || existing.accountFingerprint !== undefined;
-      if (!existingHasAccount && existing.digest === baseDigest) return existing;
-      if (existingHasAccount && (existing.baseDigest === baseDigest || existing.digest === baseDigest)) {
-        if (existing.account === identity.account && (!identity.accountFingerprint || !existing.accountFingerprint)) return existing;
-        throw Object.assign(new Error("requestId was already used for a different Codex account; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
+      if (outboundCodex && (existing.digest === digest || existing.digest === baseDigest || existing.baseDigest === baseDigest)) {
+        const sameRequest = existing.surface === "codex" && existing.operation === diagnosticOptions.operation
+          && existing.sender?.provider === identity.sender.provider && existing.sender.id === identity.sender.id
+          && existing.cwd === identity.cwd && (identity.conversationId === undefined || existing.conversationId === identity.conversationId);
+        const unsent = existing.digest === digest && existing.status === "failed" && existing.diagnostic?.deliveryState === "not_sent";
+        const samePayload = existing.digest === digest || existing.digest === baseDigest;
+        if (sameRequest && (unsent || samePayload && matchesCodexReceiptAccount(existing, identity))) return existing;
+        throw Object.assign(new Error("Cannot verify that requestId belongs to this sender and Codex account. Inspect the original receipt before further action."), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
+      if (existing.digest === digest) return existing;
       throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
     }
-    const account = request.account ?? diagnosticOptions.account;
-    const accountFingerprint = request.accountFingerprint ?? diagnosticOptions.accountFingerprint;
     const record = {
       requestId,
       digest,
-      ...(hasAccount ? { baseDigest } : {}),
+      ...(outboundCodex ? { baseDigest } : {}),
       status: "pending",
       operation: diagnosticOptions.operation ?? "send",
       cwd: request.cwd,
@@ -291,7 +343,7 @@ export class AntigravityDeliveries {
       createdAt: new Date().toISOString(),
     };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
-    try { fs.writeFileSync(this.file(requestId), JSON.stringify(record), { flag: "wx", mode: 0o600 }); }
+    try { fs.writeFileSync(this.file(requestId), serializeDelivery(record), { flag: "wx", mode: 0o600 }); }
     catch (error) {
       if (error.code !== "EEXIST") {
         error.deliveryState = "not_sent";

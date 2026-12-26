@@ -10,6 +10,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAntigravityOutboundBridge } from "../src/antigravity-outbound-bridge.mjs";
 import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
 
+const fixtureAccounts = () => ({ codex: { status: "verified", fingerprint: "a".repeat(64) } });
+
 async function fixture(t, outcomes = {}) {
   const directory = outcomes.directory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
   const identity = outcomes.identity ?? { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: directory, mode: "bypass", permissionFingerprint: "initial" };
@@ -28,7 +30,7 @@ async function fixture(t, outcomes = {}) {
     activate: async () => { lifecycle.activated++; },
     close: async () => {},
   };
-  const bridge = createAntigravityOutboundBridge({ targets, resolveSender: async () => structuredClone(current), deliveries: new AntigravityDeliveries(path.join(directory, "receipts")), rootPolicy: { assert() {} }, env: { HOME: directory, USERPROFILE: directory, AGENT_RELAY_DIRECTORY: path.join(directory, "background-relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: outcomes.staged ? "1" : "0" }, channel: { send() {}, on() {} } });
+  const bridge = createAntigravityOutboundBridge({ readAccounts: fixtureAccounts, targets, resolveSender: async () => structuredClone(current), deliveries: new AntigravityDeliveries(path.join(directory, "receipts")), rootPolicy: { assert() {} }, env: { HOME: directory, USERPROFILE: directory, AGENT_RELAY_DIRECTORY: path.join(directory, "background-relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: outcomes.staged ? "1" : "0" }, channel: { send() {}, on() {} } });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await bridge.server.connect(a);
@@ -251,6 +253,60 @@ test("outbound reload waits for dispatch, transfers state and reads durable rece
   assert.equal(previous.lifecycle.activated, 1);
 });
 
+test("automatic routing requires a verified checkout even when a task reports ready", async (t) => {
+  const f = await fixture(t);
+  f.targets.list = async () => [{ target: "codex", conversationId: crypto.randomUUID(), ready: true }];
+  const { conversationId, ...request } = f.request;
+  const rejected = await f.call("send_to_agent_task", request);
+  assert.equal(rejected.code, "ANTIGRAVITY_RECIPIENT_MISSING");
+  assert.equal(f.calls.length, 0);
+});
+
+test("a completed Codex turn with no reply settles polling and remains completed on reread", async (t) => {
+  let reads = 0;
+  const f = await fixture(t, {
+    send: () => ({ status: "accepted", codexTracked: true }),
+    read: () => { reads++; return { status: "completed", completed: true, replyObservation: { status: "completed_no_reply" } }; },
+  });
+  const sent = await f.call("send_to_agent_task", { ...f.request, waitSec: 3 });
+  const recovered = await f.call("read_agent_delivery", { requestId: f.request.requestId });
+  for (const result of [sent, recovered]) {
+    assert.equal(result.status, "completed");
+    assert.equal(result.result.completed, true);
+    assert.equal(result.result.replyObservation.status, "completed_no_reply");
+    assert.equal(result.reply, undefined);
+    assert.equal(result.response, undefined);
+  }
+  assert.equal(reads, 1);
+  const list = await f.call("list_agent_deliveries", { status: "completed" });
+  assert.equal(list[0].hasReply, false);
+});
+
+test("a large Codex reply remains readable across polling, restart, listing and retry", async (t) => {
+  const assistantItems = [{ id: "a1", text: "x".repeat(450000) }, { id: "a2", text: "y".repeat(450000) }];
+  const reply = assistantItems.map((item) => item.text).join("\n\n");
+  const f = await fixture(t, {
+    send: () => ({ status: "accepted", codexTracked: true }),
+    read: () => ({ status: "reply_received", completed: true, response: reply, reply, assistantItems }),
+  });
+  const sent = await f.call("send_to_agent_task", { ...f.request, waitSec: 3 });
+  const store = new AntigravityDeliveries(path.join(f.directory, "receipts"));
+  const requestId = f.request.requestId;
+  assert.ok(fs.statSync(store.file(requestId)).size < 1024 * 1024);
+  const read = await f.call("read_agent_delivery", { requestId });
+  const retried = await f.call("send_to_agent_task", f.request);
+  for (const saved of [sent, read, retried, store.read(requestId)]) {
+    assert.equal(saved.status, "reply_received");
+    assert.equal(saved.reply, reply);
+    assert.equal(saved.response, reply);
+    assert.equal(saved.result.reply, reply);
+    assert.equal(saved.result.response, reply);
+    assert.deepEqual(saved.result.assistantItems, assistantItems);
+  }
+  assert.equal((await f.call("list_agent_deliveries"))[0].hasReply, true);
+  assert.equal(f.calls.filter(({ prompt }) => prompt).length, 1);
+});
+
 test("outbound auto-routing, create_agent_task, and waitSec reply elevation work for Codex and Claude", async (t) => {
   const f = await fixture(t);
   const codexId = crypto.randomUUID();
@@ -265,9 +321,12 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
       { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex A", ready: true, compatible: true },
       { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_1", cwd: f.directory, title: "Claude A", status: "ready", ready: true, compatible: true },
     ],
-    send: async (req) => req.target === "codex"
-      ? { status: "accepted", threadId: req.threadId, codexTracked: true }
-      : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId },
+    send: async (req) => {
+      assert.equal(req.automatic, true);
+      return req.target === "codex"
+        ? { status: "accepted", threadId: req.threadId, codexTracked: true }
+        : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId };
+    },
     create: async (req) => req.target === "claude"
       ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true }
       : { target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true },
@@ -293,7 +352,7 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
     restoreReloadState: () => {},
     activate: async () => {},
   };
-  const b2 = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r2")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const b2 = createAntigravityOutboundBridge({ readAccounts: fixtureAccounts, targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r2")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const c2 = new Client({ name: "t2", version: "1" });
@@ -375,7 +434,7 @@ test("auto-routed send retries remain idempotent after recipient turns busy and 
     restoreReloadState: () => {},
     activate: async () => {},
   };
-  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const b = createAntigravityOutboundBridge({ readAccounts: fixtureAccounts, targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
   const c = new Client({ name: "t3", version: "1" });
   const [tA, tB] = InMemoryTransport.createLinkedPair();
   await b.server.connect(tA);
@@ -456,7 +515,7 @@ test("S2 and D3/D4 MCP: missing Codex observation receipt preserves delivery rec
     restoreReloadState: () => {},
     activate: async () => {},
   };
-  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "s2-d3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const b = createAntigravityOutboundBridge({ readAccounts: fixtureAccounts, targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "s2-d3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
   const c = new Client({ name: "s2-d3", version: "1" });
   const [tA, tB] = InMemoryTransport.createLinkedPair();
   await b.server.connect(tA);
@@ -731,11 +790,10 @@ test("outbound prompt schemas document the 65536 UTF-8 byte limit alongside the 
   }
 });
 
-test("outbound waitSec polling verifies sender identity once per tick instead of twice", async (t) => {
+test("outbound waitSec polling rechecks sender after reading the transcript and withholds replies when sender changes mid-read", async (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-poll-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const identity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
-  let senderChecks = 0;
+  let currentIdentity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
   let readAttempts = 0;
   const msgId = crypto.randomUUID();
   const targets = {
@@ -743,14 +801,19 @@ test("outbound waitSec polling verifies sender identity once per tick instead of
     read: async (req) => {
       await req.beforeSend();
       readAttempts += 1;
-      if (readAttempts >= 3) return { msgId, status: "reply_received", reply: "done" };
+      if (readAttempts >= 3) {
+        currentIdentity = { ...currentIdentity, permissionFingerprint: "changed-mid-read" };
+        await req.beforeSend();
+        return { msgId, status: "reply_received", reply: "PRIVATE_MID_READ_REPLY" };
+      }
+      await req.beforeSend();
       return { msgId, status: "sent_unconfirmed" };
     },
     close: async () => {},
   };
   const bridge = createAntigravityOutboundBridge({
     targets,
-    resolveSender: async () => { senderChecks += 1; return identity; },
+    resolveSender: async () => structuredClone(currentIdentity),
     deliveries: new AntigravityDeliveries(path.join(dir, "receipts")),
     rootPolicy: { assert() {} },
     env: { HOME: dir, USERPROFILE: dir, AGENT_RELAY_DIRECTORY: path.join(dir, "relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: "0" },
@@ -764,16 +827,15 @@ test("outbound waitSec polling verifies sender identity once per tick instead of
   const reqId = crypto.randomUUID();
   await client.callTool({ name: "send_to_agent_task", arguments: { target: "claude", conversationId: crypto.randomUUID(), requestId: reqId, cwd: dir, prompt: "hello" } });
   await new Promise(setImmediate);
-  senderChecks = 0;
   readAttempts = 0;
   const waited = await client.callTool({ name: "read_agent_delivery", arguments: { requestId: reqId, waitSec: 5 } });
-  assert.equal(waited.isError, undefined);
-  assert.equal(JSON.parse(waited.content[0].text).status, "reply_received");
-  assert.equal(readAttempts, 3);
-  assert.equal(senderChecks, 4);
+  assert.equal(waited.isError, true);
+  const body = JSON.parse(waited.content[0].text);
+  assert.equal(body.code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_MID_READ_REPLY/);
 });
 
-test("create_agent_task and send_to_agent_task stay backward-compatible with v2.15.2 receipts, transient account unavailability, and legacy Claude accountContext", async (t) => {
+test("legacy Codex retries require a matching sender and verified account while Claude stays independent", async (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-compat-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const identity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
@@ -785,7 +847,7 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   const targets = {
     list: async () => [],
     create: async (req) => { creates++; return { target: "codex", threadId: crypto.randomUUID(), conversationId: crypto.randomUUID(), cwd: req.cwd, status: "accepted", completed: false, codexTracked: true, accountContext: { codex: "1".repeat(64) } }; },
-    send: async (req) => { sends++; return { status: "accepted", conversationId: req.conversationId, accountContext: { codex: "1".repeat(64) } }; },
+    send: async (req) => { sends++; return { status: "accepted", conversationId: req.conversationId, accountContext: { codex: codexAccount.fingerprint } }; },
     read: async (req) => ({ msgId: req.msgId, status: "reply_received", reply: "legacy claude reply" }),
     close: async () => {},
   };
@@ -816,12 +878,14 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   deliveries.write({
     requestId: legacyCreateId, digest: legacyCreateDigest, status: "accepted", operation: "create_agent_task",
     cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: crypto.randomUUID(), surface: "codex",
-    createdAt: new Date().toISOString(), result: { status: "accepted", completed: false },
+    createdAt: new Date().toISOString(), result: { status: "accepted", completed: false, accountContext: { codex: "1".repeat(64) } },
   });
   const retriedLegacyCreate = await call("create_agent_task", { target: "codex", requestId: legacyCreateId, cwd: dir, prompt: "Legacy create" });
   assert.equal(retriedLegacyCreate.isError, undefined, JSON.stringify(retriedLegacyCreate));
   assert.equal(retriedLegacyCreate.body.status, "accepted");
   assert.equal(creates, 0);
+  const acceptedLegacy = deliveries.read(legacyCreateId);
+  deliveries.write({ ...acceptedLegacy, status: "reply_received", reply: "PRIVATE_LEGACY_REPLY" });
 
   const transientId = crypto.randomUUID();
   const created = await call("create_agent_task", { target: "codex", requestId: transientId, cwd: dir, prompt: "Transient account check" });
@@ -829,7 +893,8 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   await new Promise(setImmediate);
   codexAccount = { status: "unavailable", fingerprint: null };
   const retriedUnavailable = await call("create_agent_task", { target: "codex", requestId: transientId, cwd: dir, prompt: "Transient account check" });
-  assert.equal(retriedUnavailable.isError, undefined, JSON.stringify(retriedUnavailable));
+  assert.equal(retriedUnavailable.isError, true);
+  assert.equal(retriedUnavailable.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(creates, 1);
 
   codexAccount = { status: "verified", fingerprint: "2".repeat(64) };
@@ -837,6 +902,13 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   assert.equal(switchedConflict.isError, true);
   assert.equal(switchedConflict.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(switchedConflict.body.deliveryState, "unknown");
+  const legacyConflict = await call("create_agent_task", { target: "codex", requestId: legacyCreateId, cwd: dir, prompt: "Legacy create" });
+  assert.equal(legacyConflict.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  const withheld = await call("read_agent_delivery", { requestId: legacyCreateId });
+  assert.equal(withheld.body.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
+  const privateList = await call("list_agent_deliveries");
+  assert.doesNotMatch(JSON.stringify([legacyConflict, withheld, privateList]), /PRIVATE_LEGACY_REPLY/);
+  assert.equal(creates, 1);
 
   const convId = crypto.randomUUID();
   const sendId = crypto.randomUUID();
@@ -849,9 +921,26 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
     cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: convId, surface: "codex",
     createdAt: new Date().toISOString(), result: { status: "accepted", completed: false },
   });
-  const retriedSend = await call("send_to_agent_task", { target: "codex", conversationId: convId, requestId: sendId, cwd: dir, prompt: "Legacy send" });
+  const sendArgs = { target: "codex", conversationId: convId, requestId: sendId, cwd: dir, prompt: "Legacy send" };
+  const legacy = deliveries.read(sendId);
+  const unverified = await call("send_to_agent_task", sendArgs);
+  assert.equal(unverified.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal((await call("read_agent_delivery", { requestId: sendId })).body.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
+  legacy.result.accountContext = { codex: codexAccount.fingerprint };
+  deliveries.write({ ...legacy, sender: { provider: "antigravity", id: crypto.randomUUID() } });
+  assert.equal((await call("send_to_agent_task", sendArgs)).body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  deliveries.write(legacy);
+  const retriedSend = await call("send_to_agent_task", sendArgs);
   assert.equal(retriedSend.isError, undefined, JSON.stringify(retriedSend));
+  codexAccount = { status: "verified", fingerprint: "3".repeat(64) };
+  assert.equal((await call("send_to_agent_task", sendArgs)).body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(sends, 0);
+  const newArgs = { ...sendArgs, requestId: crypto.randomUUID() };
+  await call("send_to_agent_task", newArgs);
+  await new Promise(setImmediate);
+  codexAccount = { status: "verified", fingerprint: "4".repeat(64) };
+  assert.equal((await call("send_to_agent_task", newArgs)).body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(sends, 1);
 
   const legacyClaudeId = crypto.randomUUID();
   deliveries.write({

@@ -72,7 +72,7 @@ function fixture(t) {
           if (native) delete native.projectId;
           result = { thread: state.readThread ? state.readThread(native) : native, turns: [{ text: "fixture turn" }] };
         }
-        else if (name === "send_message_to_thread") { result = { success: true }; await state.afterNative?.(); }
+        else if (name === "send_message_to_thread") { result = state.nativeResult ? state.nativeResult(args) : { threadId: args.threadId, success: true }; await state.afterNative?.(); }
         else assert.fail(`Unexpected operation ${name}`);
         return { result };
       },
@@ -123,6 +123,79 @@ test("Codex sends only to the exact existing task and retains native settings", 
   assert.deepEqual(Object.keys(sends[0].args).sort(), ["prompt", "threadId"]);
   assert.match(sends[0].args.prompt, /Agent handoff from Antigravity conversation/);
   assert.equal(f.state.nativeCalls.some((call) => call.name === "create_thread"), false);
+});
+
+test("unconfirmed Codex responses retain the original thread and never claim acceptance", async (t) => {
+  const f = fixture(t);
+  const threadId = f.thread.id;
+  const outcomes = [
+    null, {}, { success: true }, { threadId: crypto.randomUUID(), status: "accepted" },
+    { threadId, success: false }, { threadId, isError: true }, { threadId, status: "failed" },
+    { threadId, status: "outcome-unknown" }, { threadId, firstTurn: { status: "waitingOnApproval" } },
+  ];
+  for (const outcome of outcomes) {
+    f.state.nativeResult = () => outcome;
+    await assert.rejects(f.codexSend({ requestId: crypto.randomUUID() }), {
+      code: "CODEX_SEND_UNCONFIRMED", deliveryState: "unknown", conversationId: threadId,
+      accountContext: { codex: f.accounts.codex.fingerprint },
+    });
+  }
+  assert.equal(f.state.nativeCalls.filter((call) => call.name === "send_message_to_thread").length, outcomes.length);
+});
+
+test("automatic sends recheck the selected session is idle before native delivery", async (t) => {
+  const f = fixture(t);
+  f.thread.status = "idle";
+  f.session.activity = "idle";
+  f.state.beforeNative = () => { f.state.readThread = (thread) => ({ ...thread, status: "active" }); };
+  f.state.beforePeer = () => { f.session.activity = "waiting"; };
+  await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
+  await assert.rejects(f.claudeSend({ automatic: true }), { deliveryState: "not_sent" });
+  f.state.beforeNative = null;
+  f.state.readThread = null;
+  f.thread.status = "active";
+  await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
+  assert.equal(f.state.nativeCalls.some(({ name }) => name === "send_message_to_thread"), false);
+  assert.equal(f.state.peerCalls.length, 0);
+  f.thread.status = "idle";
+  f.state.beforePeer = null;
+  f.session.activity = "idle";
+  assert.equal((await f.codexSend({ automatic: true })).status, "accepted");
+  assert.equal((await f.claudeSend({ automatic: true })).status, "sent_unconfirmed");
+});
+
+test("creating in an unsaved Codex project rechecks trust synchronously inside the configured home", async (t) => {
+  const f = fixture(t);
+  const env = { HOME: f.other, USERPROFILE: f.other, CODEX_HOME: path.join(f.other, ".codex") };
+  const config = path.join(env.CODEX_HOME, "config.toml");
+  let opened = false;
+  let outcome = { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } };
+  const backend = createAntigravityOutboundTargets({
+    env, readAccounts: () => f.accounts, pause: async () => {},
+    openCodexProject: async (cwd, options) => {
+      assert.equal(cwd, f.cwd);
+      await options.beforeOpen();
+      assert.match(fs.readFileSync(config, "utf8"), /trust_level\s*=\s*"trusted"/);
+      opened = true;
+    },
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: opened ? [f.project] : [] } };
+        if (name === "get_creation_receipt") return { result: { status: "completed", result: outcome } };
+        if (name === "read_thread") return { result: { thread: f.thread, turns: [{ id: crypto.randomUUID() }] } };
+        assert.fail(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const create = () => backend.create({ target: "codex", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Create a task", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal((await create()).status, "accepted");
+  assert.equal(opened, true);
+  for (const failure of [{ status: "failed" }, { success: false }, { firstTurn: { status: "failed" } }]) {
+    outcome = { threadId: f.thread.id, hostId: "local", ...failure };
+    await assert.rejects(create(), { deliveryState: "unknown" });
+  }
 });
 
 test("Codex rejects mismatched project, missing assignment, remote task and ambiguous saved projects", async (t) => {
@@ -487,7 +560,7 @@ test("Codex send binds watermark, observes correlated replies across reload, and
         const found = threads.find((item) => item.id === args.threadId);
         return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: found?.id === createdThreadId ? createdTurnId : turnId }] } };
       }
-      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
       if (name === "get_creation_receipt") {
         return { executorThreadId: "exec-1", result: creationReceiptStatus === "missing" ? { status: "missing" } : { status: "completed", result: { threadId: createdThreadId, hostId: "local", status: "accepted" } } };
       }
@@ -537,6 +610,20 @@ test("Codex send binds watermark, observes correlated replies across reload, and
   const createReply = await restored.read({ target: "codex", threadId: createdThreadId, requestId: createReqId, cwd, sender });
   assert.equal(createReply.status, "reply_received");
   assert.equal(createReply.reply, "Codex created answer");
+  const noReply = ({ threadId }) => ({ status: "completed_no_reply", threadId, turnId, text: "", assistantItems: [] });
+  await restored.quiesce();
+  const empty = createAntigravityOutboundTargets({ ...opts, observeCreation: noReply, observeDispatch: noReply });
+  empty.restoreReloadState(restored.exportReloadState());
+  await empty.activate();
+  t.after(() => empty.close());
+  for (const [requestId, id] of [[reqId, threadId], [createReqId, createdThreadId]]) {
+    const result = await empty.read({ target: "codex", threadId: id, requestId, cwd, sender });
+    assert.equal(result.status, "completed");
+    assert.equal(result.completed, true);
+    assert.equal(result.replyObservation.status, "completed_no_reply");
+    assert.equal(result.reply, undefined);
+    assert.equal(result.response, undefined);
+  }
 });
 
 test("durable Codex observations and Claude transcript recovery survive full process restart", async (t) => {
@@ -558,7 +645,7 @@ test("durable Codex observations and Claude transcript recovery survive full pro
       if (name === "list_projects") return { result: { projects: [project] } };
       if (name === "list_threads") return { result: { threads: [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }], pinnedThreads: [] } };
       if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }, turns: [{ id: turnId }] } };
-      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
       throw new Error(`Unexpected ${name}`);
     },
   };
@@ -579,9 +666,11 @@ test("durable Codex observations and Claude transcript recovery survive full pro
   const reqId = crypto.randomUUID();
   await first.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Persist me", sender, beforeSend: async () => sender });
   await first.close();
+  fs.renameSync(path.join(obsDir, `${reqId}.json`), path.join(obsDir, `${reqId.toUpperCase()}.json`));
 
   const restarted = createAntigravityOutboundTargets(shared);
   t.after(() => restarted.close());
+  await assert.rejects(restarted.read({ target: "codex", threadId: crypto.randomUUID(), requestId: reqId, cwd, sender }), /does not belong/);
   const codexReply = await restarted.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
   assert.equal(codexReply.status, "reply_received");
   assert.equal(codexReply.reply, "Codex survived restart");
@@ -616,6 +705,7 @@ test("create supports starting a new Claude Desktop session and delivering the i
   const newTaskId = `local_${crypto.randomUUID()}`;
   const msgId = crypto.randomUUID();
   let prepared = false;
+  const released = [];
   const peer = {
     async start() {},
     async sendAndWait(_socket, _text, options) {
@@ -637,7 +727,7 @@ test("create supports starting a new Claude Desktop session and delivering the i
       session: { sessionId: newSessionId, socket: "new-socket", cwd, desktop: { taskId: newTaskId, permissionClass: "prompting", permissionMode: "default" } },
       assertReady() {},
       onPrepared: async () => { prepared = true; },
-      onUnsent: async () => {},
+      onUnsent: async (id) => { released.push(id); },
     }),
   });
   t.after(() => backend.close());
@@ -649,6 +739,15 @@ test("create supports starting a new Claude Desktop session and delivering the i
   assert.equal(created.msgId, msgId);
   const reply = await backend.read({ target: "claude", msgId, sender });
   assert.equal(reply.reply, "new claude session answer");
+  const reserved = crypto.randomUUID();
+  for (const failedId of [crypto.randomUUID(), reserved]) {
+    peer.sendAndWait = async (_socket, _text, options) => {
+      await options.onPrepared(reserved);
+      throw Object.assign(new Error("Unsent"), { sent: false, msgId: failedId });
+    };
+    await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Unsent attempt", sender, beforeSend: async () => sender }), /Unsent/);
+    assert.deepEqual(released, failedId === reserved ? [reserved] : []);
+  }
 });
 
 test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
@@ -682,7 +781,7 @@ test("persistCodexReceipt prunes expired observation files and stale temporary f
         if (name === "list_projects") return { result: { projects: [f.project] } };
         if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -776,7 +875,7 @@ test("S1: failed observation persistence on Codex send fails closed before dispa
         if (name === "list_projects") return { result: { projects: [f.project] } };
         if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") { dispatched++; return { result: { success: true } }; }
+        if (name === "send_message_to_thread") { dispatched++; return { result: { threadId: args.threadId, success: true } }; }
         if (name === "get_creation_receipt") return { executorThreadId: "exec-1", result: { status: "completed", result: { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } } } };
         throw new Error(`Unexpected ${name}`);
       },
@@ -1089,7 +1188,7 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
           const found = threads.find((item) => item.id === args.threadId);
           return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: "turn-0" }] } };
         }
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -1112,6 +1211,11 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
     [claudeWtA.sessionId, topo.wtA],
   ]);
 
+  const automatic = { automatic: true, cwd: topo.wtA, sender: senderWtA, prompt: "Auto", beforeSend: async () => senderWtA };
+  await assert.rejects(backend.send({ ...automatic, target: "codex", threadId: threadMain.id }), { deliveryState: "not_sent" });
+  await assert.rejects(backend.send({ ...automatic, target: "claude", sessionId: claudeMain.sessionId, taskId: taskMainId }), { deliveryState: "not_sent" });
+  assert.equal(observedCwds.length, 0);
+  assert.equal(peerCalls.length, 0);
   const codexReqId = crypto.randomUUID();
   const sentCodexMain = await backend.send({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, prompt: "Worktree A to Codex Main", sender: senderWtA, beforeSend: async () => senderWtA });
   assert.equal(sentCodexMain.cwd, topo.main);
@@ -1194,12 +1298,12 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
     peerFactory: () => peer,
     captureWatermark: () => ({ status: "available" }),
     relay: {
-      async requestDesktop(name, _args, options) {
+      async requestDesktop(name, args, options) {
         await options.beforeSend();
         if (name === "list_projects") return { result: { projects: [{ projectId: "proj-plain", projectKind: "local", hostId: "local", path: topo.plain }] } };
         if (name === "list_threads") return { result: { threads: [plainThread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-p", result: { thread: plainThread, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -1257,7 +1361,7 @@ test("outbound targets refuse invalid worktrees, mid-flight scope changes, outsi
         if (name === "list_projects") return { result: { projects: [{ projectId: "proj-main", projectKind: "local", hostId: "local", path: topo.main }] } };
         if (name === "list_threads") return { result: { threads: [threadWtB], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: threadWtB, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") { codexDispatched++; return { result: { success: true } }; }
+        if (name === "send_message_to_thread") { codexDispatched++; return { result: { threadId: args.threadId, success: true } }; }
         throw new Error(`Unexpected ${name}`);
       },
     },

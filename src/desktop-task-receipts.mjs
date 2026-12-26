@@ -9,6 +9,8 @@ import { desktopDirectory } from "./desktop-workspace.mjs";
 import { isSharingViolation, replaceFile } from "./file-replace.mjs";
 
 const CHANGED = new Error("The receipt changed while it was being read");
+const MAX_REPLACEMENTS = 64;
+const REPLACEMENT_WINDOW_MS = 2000;
 const HASH = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FIELDS = new Set(["version", "key", "cwd", "promptHash", "state", "startedAt", "threadId", "projectId", "projectName", "name", "accountContext", "requestId", "deliveryId"]);
@@ -67,18 +69,24 @@ export class DesktopReceiptStore {
   }
 
   async read(key) {
-    let changed;
+    let transient, deadline;
     for (let attempt = 1; ; attempt += 1) {
+      let receipt;
       try {
-        const receipt = await this.#readOnce(key);
-        if (!receipt && changed) throw changed;
-        return receipt;
+        receipt = await this.#readOnce(key);
+      } catch (error) {
+        const replaced = error.cause === CHANGED;
+        if (!replaced && !isSharingViolation(error.cause)) throw error;
+        transient = error;
+        const now = performance.now();
+        deadline ??= now + REPLACEMENT_WINDOW_MS;
+        const delay = replaced ? Math.min(2 ** (attempt - 1), 32) : 20 * attempt;
+        if (attempt >= (replaced ? MAX_REPLACEMENTS : 5) || now + delay >= deadline) throw error;
+        await sleep(delay);
+        continue;
       }
-      catch (error) {
-        if (error.cause === CHANGED) changed = error;
-        if (attempt === 5 || error.cause !== CHANGED && !isSharingViolation(error.cause)) throw error;
-        await sleep(20 * attempt);
-      }
+      if (!receipt && transient) throw transient;
+      return receipt;
     }
   }
 

@@ -47,6 +47,33 @@ for (const failing of [1, 2]) test(`a receipt unlinked by its replacement during
   assert.ok(checks > failing);
 });
 
+test("a burst of atomic replacements returns the latest verified receipt", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "receipt-burst-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const receipts = new DesktopTaskReceipts({ directory: path.join(cwd, "receipts") });
+  const identity = receipts.key({ cwd, prompt: "p", requestId: randomUUID() });
+  const value = { version: 1, ...identity, cwd, state: "pending", startedAt: Date.now() };
+  await receipts.write(identity.key, value);
+  const file = path.join(receipts.directory, `${identity.key}.json`);
+  const original = fs.promises.lstat;
+  let replacements = 0;
+  const mock = t.mock.method(fs.promises, "lstat", async (target, ...options) => {
+    const info = await original(target, ...options);
+    if (target === file && replacements < 8) {
+      const next = { ...value, startedAt: value.startedAt + ++replacements };
+      await fs.promises.writeFile(file + ".new", JSON.stringify(next), { flag: "wx", mode: 0o600 });
+      await fs.promises.rename(file + ".new", file);
+    }
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    const latest = await receipts.read(identity.key);
+    assert.equal(replacements, 8);
+    assert.equal(latest.startedAt, value.startedAt + replacements);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("receipts stay readable while another process keeps replacing them", async t => {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "receipt-race-")));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
@@ -55,10 +82,22 @@ test("receipts stay readable while another process keeps replacing them", async 
   const value = { version: 1, ...identity, cwd, state: "pending", startedAt: Date.now() };
   await receipts.write(identity.key, value);
   let writing = true;
-  const writer = (async () => { for (let index = 0; index < 40; index++) await receipts.write(identity.key, { ...value, startedAt: value.startedAt + index }); writing = false; })();
   let reads = 0;
-  while (writing) { assert.equal((await receipts.read(identity.key)).key, identity.key); reads++; await new Promise(resolve => setTimeout(resolve, 10)); }
-  await writer;
+  const writer = async () => {
+    try {
+      for (let index = 0; index < 40; index++) await receipts.write(identity.key, { ...value, startedAt: value.startedAt + index });
+    } finally { writing = false; }
+  };
+  const reader = async () => {
+    while (writing) {
+      assert.equal((await receipts.read(identity.key)).key, identity.key);
+      reads++;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  for (const result of await Promise.allSettled([writer(), reader()])) {
+    if (result.status === "rejected") throw result.reason;
+  }
   assert.ok(reads > 0);
 });
 

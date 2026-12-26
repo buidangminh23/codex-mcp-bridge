@@ -70,6 +70,27 @@ test("a retried enqueue returns the same entry and never exposes the body in a r
   assert.equal(receipt.dedupeKey, undefined);
 });
 
+test("a retried enqueue rejects changed account and workspace bindings without returning another receipt", (t) => {
+  const { root, enqueue, store } = harness(t);
+  const { entry } = enqueue();
+  const original = { message: entry.message, sender: entry.sender, recipient: entry.recipient };
+  for (const state of ["queued", "dispatching", "sent_unconfirmed", "unknown"]) {
+    store.update(entry, { state });
+    for (const role of ["sender", "recipient"]) {
+      for (const change of [{ accountFingerprint: "c".repeat(64) }, { cwd: path.join(root, "other") }]) {
+        assert.throws(() => store.enqueue({ ...original, [role]: { ...original[role], ...change } }), error => {
+          assert.equal(error.code, "CLAUDE_QUEUE_BINDING_MISMATCH");
+          assert.equal(error.sent, false);
+          assert.ok(!JSON.stringify(error).includes(entry.id));
+          return true;
+        });
+      }
+    }
+    assert.equal(store.enqueue({ ...original, sender: { ...entry.sender, turnId: "turn-2" } }).entry.id, entry.id);
+    assert.equal(store.list().length, 1);
+  }
+});
+
 test("bridges that queue the same message at once store it once", async (t) => {
   const { root, store } = harness(t);
   const gate = new Int32Array(new SharedArrayBuffer(8));

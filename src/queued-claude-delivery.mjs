@@ -212,7 +212,13 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     const entries = list();
     const repeatable = (entry) => entry.state === QUEUE_STATES.sentUnconfirmed && createdAt - entry.updatedAt > DELIVERED_DEDUPE_MS;
     const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
-    if (duplicate) return { entry: duplicate, duplicate: true };
+    if (duplicate) {
+      if (duplicate.sender.threadId !== draft.sender.threadId || duplicate.recipient.taskId !== draft.recipient.taskId
+        || ["sender", "recipient"].some(role => duplicate[role].accountFingerprint !== draft[role].accountFingerprint || duplicate[role].cwd !== draft[role].cwd)) {
+        throw preflightFailure("CLAUDE_QUEUE_BINDING_MISMATCH", "A matching Claude request belongs to a different account or working directory. Inspect the original task before any follow-up.");
+      }
+      return { entry: duplicate, duplicate: true };
+    }
     const active = entries.filter((entry) => ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
     if (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient) {
       throw preflightFailure("CLAUDE_QUEUE_FULL", "The queue for this Claude Desktop session is full. Nothing was queued or sent. Ask the user to open the session so the queue can drain.");

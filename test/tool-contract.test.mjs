@@ -12,6 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildFrame, parseFrame, peerKeyPath } from "../src/peer-protocol.mjs";
 import { editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
+import { createQueuedDeliveryStore } from "../src/queued-claude-delivery.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_SECTIONS } from "../src/prompt-guidance.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -432,6 +433,7 @@ describe("Claude Desktop account switching", () => {
       }
       activate(destinations[0]);
       const bridgeEnv = {
+        DO_NOT_TRACK: "1", CODEX_BRIDGE_TELEMETRY: "0",
         PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CLAUDE_DESKTOP_USER_DATA: userData, CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_DESKTOP_TASKS: "1",
       };
       const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: bridgeEnv, stderr: "ignore" });
@@ -513,6 +515,47 @@ describe("Claude Desktop account switching", () => {
       } finally {
         await scoped.close();
       }
+      const queue = createQueuedDeliveryStore({ root: path.join(home, ".claude", "bridge-delivery-queue") });
+      const original = queue.read(queued.structuredContent.receipt.queueId);
+      const retryQueue = () => send("auto", destinations[0].taskId);
+      const sessionId = destinations[0].sessionId;
+      const msgId = crypto.randomUUID();
+      for (const [state, sent] of [["dispatching", null], ["unknown", null], ["sent_unconfirmed", true]]) {
+        queue.update(original, { state, msgId, sessionId });
+        const result = await retryQueue();
+        const { receipt } = result.structuredContent;
+        assert.equal(receipt.status, state);
+        assert.equal(receipt.sent, sent);
+        assert.equal(receipt.duplicate, true);
+        assert.equal(receipt.queueId, original.id);
+        assert.doesNotMatch(result.content[0].text, /nothing has been sent yet/i);
+        assert.match(result.content[0].text, new RegExp(state));
+        if (state === "unknown") assert.equal(result.isError, true);
+      }
+      const transcript = path.join(transcripts, sessionId + ".jsonl");
+      for (const isApiErrorMessage of [false, true]) {
+        const frame = buildFrame({ text: "Account routing test", fromSocket: "fixture" });
+        queue.update(original, { state: "sent_unconfirmed", msgId: frame.uuid, sessionId });
+        fs.appendFileSync(transcript, [
+          { uuid: frame.uuid, isMeta: true, message: frame.message },
+          { uuid: crypto.randomUUID(), parentUuid: frame.uuid, isApiErrorMessage, message: { role: "assistant", stop_reason: "end_turn", content: "Queue response" } },
+        ].map(JSON.stringify).join("\n") + "\n");
+        const result = await retryQueue();
+        const { receipt } = result.structuredContent;
+        assert.equal(receipt.status, isApiErrorMessage ? "interrupted" : "reply_received");
+        assert.equal(receipt.duplicate, true);
+        assert.equal(receipt.sent, true);
+        if (isApiErrorMessage) {
+          assert.equal(result.isError, true);
+          assert.equal(result.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+          assert.equal(result.structuredContent.diagnostic.deliveryState, "unknown");
+        } else assert.equal(receipt.reply, "Queue response");
+      }
+      fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "another-fixture-account", id_token: idToken } }));
+      const mismatched = await retryQueue();
+      assert.equal(mismatched.structuredContent.preflight.code, "CLAUDE_QUEUE_BINDING_MISMATCH");
+      assert.equal(mismatched.structuredContent.receipt, undefined);
+      assert.ok(!JSON.stringify(mismatched).includes(original.id));
       assert.equal(received.length, 4);
       if (handlerError) throw handlerError;
     } finally {

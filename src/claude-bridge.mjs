@@ -155,11 +155,16 @@ async function queueDormantDelivery(error, { message, expectedCwd, sender, bindi
     sender: { threadId: active.threadId, turnId: active.turnId, cwd: active.cwd, accountFingerprint: accounts.codex.fingerprint },
     recipient: { taskId: error.taskId, title: error.title ?? null, cwd: expectedCwd, accountFingerprint: accounts.claude.fingerprint },
   });
+  if (duplicate) {
+    const existing = readQueuedReceipt(entry.id, { duplicate });
+    if (!existing) throw preflightFailure("CLAUDE_QUEUE_RECEIPT_UNAVAILABLE", "The original queued receipt cannot be verified. Inspect the original task before any follow-up.");
+    return existing;
+  }
   const receipt = { ...publicQueueReceipt(entry), duplicate, nextAction: "read_claude_delivery" };
   return { ...textResult(`Queued for Claude Desktop task "${entry.recipient.title ?? entry.recipient.taskId}" because its session is not running. Nothing was opened and nothing has been sent yet.\nThe codex-bridge inside that session delivers this when the user next opens the session, if it can verify the session and the recipient's crossSessionInbound setting is still accept. It expires at ${new Date(entry.expiresAt).toISOString()}.\nQueue id: ${entry.id}\nDo not resend. Inspect read_claude_delivery with this queue id.`), structuredContent: { receipt } };
 }
 
-function readQueuedReceipt(id) {
+function readQueuedReceipt(id, { duplicate = false } = {}) {
   if (!desktopOnly || queueBlockedByRoots()) return null;
   const entry = queuedDeliveries.peek(id);
   if (!entry || !sameAccountIdentity({ claude: entry.recipient.accountFingerprint, codex: entry.sender.accountFingerprint }, readBridgeAccounts())) return null;
@@ -167,14 +172,16 @@ function readQueuedReceipt(id) {
   const outcome = entry.state === QUEUE_STATES.sentUnconfirmed ? readTranscriptOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId) : null;
   const receipt = {
     ...publicQueueReceipt(entry),
+    ...(duplicate ? { duplicate, nextAction: "read_claude_delivery" } : {}),
     ...(outcome?.reply ? { status: "reply_received", reply: outcome.reply.text, source: outcome.reply.source, ...(outcome.reply.absorbed ? { replyAbsorbed: true } : {}) } : {}),
     ...(outcome?.status === "interrupted" ? { status: "interrupted", outcome: "unknown", reasonCode: outcome.reasonCode, reason: outcome.reason } : {}),
   };
-  const result = { ...textResult(JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
-  if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown].includes(entry.state)) return result;
-  return withBridgeDiagnostic({ ...result, isError: true }, new Error(entry.reason ?? `Queued delivery status: ${entry.state}`), {
-    component: "claude-bridge", operation: "read_claude_delivery", code: entry.reasonCode ?? `CLAUDE_QUEUE_${entry.state.toUpperCase()}`,
-    deliveryState: entry.state === QUEUE_STATES.unknown ? "unknown" : "not_sent", msgId: entry.id,
+  const prefix = duplicate ? "Existing Claude queue receipt. No additional message was queued or sent. Do not resend.\n" : "";
+  const result = { ...textResult(prefix + JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
+  if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown, "interrupted"].includes(receipt.status)) return result;
+  return withBridgeDiagnostic({ ...result, isError: true }, new Error(receipt.reason ?? `Queued delivery status: ${receipt.status}`), {
+    component: "claude-bridge", operation: duplicate ? "send_to_claude_session" : "read_claude_delivery", code: receipt.reasonCode ?? `CLAUDE_QUEUE_${receipt.status.toUpperCase()}`,
+    deliveryState: receipt.sent === false ? "not_sent" : "unknown", msgId: entry.id,
   });
 }
 

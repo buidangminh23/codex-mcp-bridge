@@ -7,6 +7,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 ### Delivery and recovery
 
 - Fleet now pins each request to its original host, checkout, session and UUID. Retries, overlapping reads and restarts honor the same receipt. A stopped creator can be resumed explicitly when its receipt allows it. Unconfirmed sends stay uncertain and are never replayed automatically.
+- An idle-session check that runs out of time no longer counts toward releasing an occupied session. The original caller can still collect a late reply.
 - Workers recheck enablement, project permissions and pinned Git revisions immediately before launch. Removing a worker's output now leaves a compact receipt without the prompt or reply, so a restart cannot replay that request. Receipts already deleted by earlier versions cannot be reconstructed.
 - Fleet keeps running and queued workers visible even when more than 50 newer jobs have finished. It counts each active job once and limits history cleanup to the visible jobs confirmed under the same filters.
 - Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Duplicate requests verify both accounts and directories before returning the stored outcome. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.

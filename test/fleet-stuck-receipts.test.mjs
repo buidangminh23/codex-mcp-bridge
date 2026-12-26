@@ -39,7 +39,7 @@ function receiver(t, readSessionReply, dispatchError) {
     try { store.reserve(id, hash([sender, "repo", cwd, target]), "d", { target, sender, cwd, repository: "repo", receiverPid: process.pid, reservedAt: Date.now() - 660000 }, targetSlot(cwd, target)); }
     finally { store.close(); }
   };
-  return { age, strand, inspect: async () => (await request({ action: "inspect", includeFreeBytes: false })).targets.length,
+  return { age, strand, options, inspect: async () => (await request({ action: "inspect", includeFreeBytes: false })).targets.length,
     send: (requestId = randomUUID()) => request({ action: "send", target, requestId, prompt: "hello" }),
     read: (requestId) => request({ action: "read", target, requestId }) };
 }
@@ -58,6 +58,33 @@ for (const [name, reply] of [["throws", async () => { throw new Error("The recei
     assert.notEqual((await f.read(first).catch(() => ({ status: "unreadable" }))).status, "failed");
   });
 }
+
+it("keeps a live destination reserved when idle checks exhaust the inspection deadline", async t => {
+  let time = 0;
+  let reads = 0;
+  const f = receiver(t, async ({ deadline }) => {
+    reads++;
+    if (reads === 1) throw relayFailure("FLEET_SESSION_BUDGET_EXCEEDED", "Inspection timed out");
+    if (reads === 2) { time = deadline; throw new Error("Timed out"); }
+    if (reads === 3) { time = deadline; return { status: "uncertain" }; }
+    return { status: "completed", output: "verified" };
+  });
+  f.options.now = () => time;
+  const id = randomUUID();
+  await f.send(id);
+  for (let index = 0; index < 3; index++) {
+    assert.equal(await f.inspect(), 0);
+    f.age(180000);
+  }
+  const list = f.options.adapters.listSessionTargets;
+  f.options.adapters.listSessionTargets = async (...args) => { time = args[1].deadline; return list(...args); };
+  assert.equal(await f.inspect(), 0);
+  assert.equal(reads, 3);
+  f.options.adapters.listSessionTargets = list;
+  await assert.rejects(f.send(), { code: "FLEET_SESSION_BUSY" });
+  assert.equal((await f.read(id)).output, "verified");
+  assert.equal(await f.inspect(), 1);
+});
 
 it("frees the session at once when the destination reports a final uncertain outcome", async (t) => {
   let settled = false;

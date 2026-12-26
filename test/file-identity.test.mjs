@@ -3,12 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
-import { fileIdentity, lstatWithDevice, lstatWithDeviceSync, sameFileIdentity } from "../src/file-identity.mjs";
+import { fileURLToPath } from "node:url";
+import { fileIdentity, lstatWithDevice, lstatWithDeviceSync, sameFileIdentity, storagePath } from "../src/file-identity.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 
 const HIGH = 2n ** 60n;
 
 it("validates storage paths before looking up file identities", async () => {
+  const directory = path.join(process.cwd(), "src");
+  assert.equal(storagePath("settings..local.json", directory), path.join(directory, "settings..local.json"));
+  assert.throws(() => storagePath(path.join(directory + "-other", "settings.json"), directory), /storage path/);
+  assert.throws(() => storagePath("settings.json", "relative"), /storage path/);
   const file = [process.cwd(), "src", "..", "package.json"].join(path.sep);
   assert.throws(() => lstatWithDeviceSync(file), /storage path/);
   await assert.rejects(lstatWithDevice(file), /storage path/);
@@ -38,7 +43,7 @@ it("preserves the configuration label when an optional file vanishes after inspe
   const file = new URL("../package.json", import.meta.url);
   const open = fs.openSync;
   t.mock.method(fs, "openSync", (candidate, ...args) => {
-    if (candidate === file) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    if (candidate === fileURLToPath(file)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
     return open(candidate, ...args);
   });
   assert.throws(() => readRegularConfigFile(file, { missing: true, label: "Project policy" }), /Project policy changed during access/);
@@ -49,7 +54,7 @@ it("reads a stable file even when Windows path stats omit the device", { skip: p
   const named = fs.lstatSync;
   t.mock.method(fs, "lstatSync", (target, options) => {
     const info = named(target, options);
-    if (target === file) info.dev = 0n;
+    if (target === fileURLToPath(file)) info.dev = 0n;
     return info;
   });
   assert.equal(readRegularConfigFile(file), fs.readFileSync(file, "utf8"));
@@ -60,7 +65,7 @@ it("rejects conflicting file identities even if the named device was omitted", {
   const named = fs.lstatSync;
   t.mock.method(fs, "lstatSync", (target, options) => {
     const info = named(target, options);
-    if (target === file) { info.dev = 0n; info.ino += 1n; }
+    if (target === fileURLToPath(file)) { info.dev = 0n; info.ino += 1n; }
     return info;
   });
   assert.throws(() => readRegularConfigFile(file), /changed/);

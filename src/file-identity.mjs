@@ -2,12 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export function storagePath(file) {
+export function storagePath(file, directory) {
   const name = file instanceof URL ? fileURLToPath(file) : file;
   if (typeof name !== "string" || !name || name.includes("\0") || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(name)) {
     throw new TypeError("Invalid storage path");
   }
-  return file instanceof URL ? file : path.normalize(name);
+  if (directory !== undefined && !path.isAbsolute(directory)) throw new TypeError("Invalid storage path root");
+  const root = path.resolve(directory ?? (path.isAbsolute(name) ? path.dirname(name) : process.cwd()));
+  const target = path.resolve(root, name);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  if (!target.startsWith(prefix)) throw new TypeError("Invalid storage path outside the selected directory");
+  return target;
 }
 
 function needsVolume(info) {
@@ -52,7 +57,10 @@ export function statWithDeviceSync(file, options) {
 export async function lstatWithDevice(file, options, filesystem = fs.promises) {
   const name = storagePath(file);
   const info = await filesystem.lstat(name, options);
-  if (!needsVolume(info)) return info;
+  return needsVolume(info) ? verifyNamedVolume(name, info, options, filesystem) : info;
+}
+
+async function verifyNamedVolume(name, info, options, filesystem) {
   let handle;
   try {
     handle = await filesystem.open(name, "r");

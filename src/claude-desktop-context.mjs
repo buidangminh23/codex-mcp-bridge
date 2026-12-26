@@ -1,4 +1,4 @@
-import { lstatWithDeviceSync } from "./file-identity.mjs";
+import { lstatWithDeviceSync, storagePath } from "./file-identity.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -40,7 +40,7 @@ function sessionsRoot(platform, env) {
     : platform === "win32"
       ? env.APPDATA || path.join(home, "AppData", "Roaming")
       : env.XDG_CONFIG_HOME || path.join(home, ".config");
-  return path.join(config, "Claude", "claude-code-sessions");
+  return storagePath("Claude/claude-code-sessions", config);
 }
 
 function metadataFiles(root, accountId) {

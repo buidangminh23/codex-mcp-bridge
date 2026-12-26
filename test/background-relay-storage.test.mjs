@@ -15,7 +15,7 @@ function temporary(t) {
 }
 
 function posixWriteFixture(t, platform = "darwin") {
-  const directory = path.join(os.tmpdir(), "relay-posix-fixture");
+  const directory = temporary(t);
   const file = path.join(directory, "receipt.json");
   const pendingFile = path.join(directory, ".receipt.json.fixture.tmp");
   const stat = (kind, ino) => ({ dev: 1n, ino, uid: 1000n, mode: kind === "directory" ? 0o40700n : 0o100600n,
@@ -45,7 +45,7 @@ function posixWriteFixture(t, platform = "darwin") {
 }
 
 function privacySnapshotFixture(t) {
-  const directory = path.join(os.tmpdir(), "relay-snapshot-fixture");
+  const directory = temporary(t);
   const state = { dev: 1n, ino: 10n, uid: 1000n, mode: 0o40700n, nlink: 2n, birthtimeNs: 100n, ctimeNs: 200n, mtimeNs: 200n, size: 0n,
     isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
   t.mock.method(fs, "lstatSync", target => { assert.equal(target, directory); return { ...state }; });

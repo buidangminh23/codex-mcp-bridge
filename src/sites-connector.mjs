@@ -83,7 +83,7 @@ export async function loadSitesConfig(file, options) {
 }
 
 export function defaultSitesConfigPath(env = process.env) {
-  return path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "sites-bridge", "connector.json");
+  return storagePath("sites-bridge/connector.json", env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
 }
 
 async function protectPrivatePath(target, directory = false) {
@@ -256,7 +256,7 @@ function checkJournalKey(key) {
 export class SitesOperationJournal {
   constructor({ directory, config }) {
     if (typeof directory !== "string" || !path.isAbsolute(directory)) throw new Error("Connector journal requires an absolute directory");
-    const root = path.resolve(storagePath(directory));
+    const root = storagePath(directory);
     if (root === path.parse(root).root) throw new Error("Connector journal requires a dedicated directory");
     this.directory = root;
     this.uploaded = new Map();

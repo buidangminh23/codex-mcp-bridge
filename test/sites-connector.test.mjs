@@ -304,6 +304,13 @@ it("recovers a lost upload from another connector after caching the earlier rece
   assert.deepEqual(uploads, [{ id: job.id, result: reply }, { id: retry.id, result: reply }]);
   assert.equal(calls, 1);
   assert.equal((await journal.read(journal.key(job))).uploaded, true);
+});
+
+it("cleans a stale pending marker left after confirming an upload", async t => {
+  const { journal } = await fixture(t);
+  const { entry } = await journal.begin(jobFor());
+  await journal.save({ ...entry, state: "finished", uploaded: true, result: reply });
+  const marker = path.join(journal.directory, entry.key + ".pending");
   await fs.writeFile(marker, "", { mode: 0o600, flag: "wx" });
   assert.deepEqual(await journal.pending(), []);
   await assert.rejects(fs.stat(marker), { code: "ENOENT" });

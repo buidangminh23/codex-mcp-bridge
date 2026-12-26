@@ -51,12 +51,18 @@ function storedOutcome(result, receipt) {
   };
 }
 
-async function observeIdle(record, native, store, check, deadline) {
+async function observeIdle(record, native, store, check, deadline, now) {
+  if (now() >= deadline) return;
   let status;
   try { status = await observe(record, native, store, check, deadline); }
-  catch { status = "uncertain"; }
-  if (status === "uncertain") store.releaseUnreadable(record.id);
-  else if (status) store.readable(record.id);
+  catch (error) {
+    if (error?.code === "FLEET_SESSION_BUDGET_EXCEEDED" || now() >= deadline) return;
+    check();
+    status = "uncertain";
+  }
+  if (status === "uncertain") {
+    if (now() < deadline) store.releaseUnreadable(record.id);
+  } else if (status) store.readable(record.id);
 }
 
 async function handleCreation(input, { cwd, sender, check, native, store, launch, deadline }) {
@@ -131,10 +137,10 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     try {
       const idle = sessions.filter(row => row.status === "idle").slice(0,256);
       const keys = idle.map(row => targetSlot(cwd, row));
-      const previous = store.claimIdleChecks(keys).filter(record => record && record.route.repository === input.repository
+      const previous = now() >= deadline ? [] : store.claimIdleChecks(keys).filter(record => record && record.route.repository === input.repository
         && idle.some(row => sameTarget(row, record.route.target)));
       await Promise.allSettled(previous.map(async record => {
-        if (record.route.cwd === cwd) return observeIdle(record, native, store, check, deadline);
+        if (record.route.cwd === cwd) return observeIdle(record, native, store, check, deadline, now);
         const original = record.route.cwd;
         const originalScope = capture(original, cwd);
         const verify = () => {
@@ -143,7 +149,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
           if (authorize(original) !== original || identify(original) !== input.repository) throw fail("PROJECT", "The original project grant or repository changed");
         };
         verify();
-        return observeIdle(record, native, store, verify, deadline);
+        return observeIdle(record, native, store, verify, deadline, now);
       }));
       check();
       const occupied = store.occupied();

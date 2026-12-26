@@ -634,6 +634,15 @@ it("rejects linked rollout files and linked session directories", { skip: proces
   assert.equal(g.read().status, "unavailable");
 });
 
+it("verifies a second account whose sessions link to the default account", () => {
+  const f = fixture();
+  const accountHome = path.join(f.home, ".codex-second");
+  fs.mkdirSync(accountHome);
+  fs.symlinkSync(path.join(f.home, ".codex", "sessions"), path.join(accountHome, "sessions"), "junction");
+  const result = f.read({ env: { HOME: f.home, USERPROFILE: f.home, CODEX_HOME: accountHome } });
+  assert.equal(result.status, "verified", result.reason);
+});
+
 it("fails closed on partial, malformed, empty, and oversized individual records", () => {
   const f = fixture();
   assert.equal(f.read({ maxRolloutBytes: 1 }).status, "unavailable");

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigDir, homeDir } from "./platform.mjs";
-import { findRolloutSegments } from "./rollout-segments.mjs";
+import { findRolloutSegments, resolveCodexSessions } from "./rollout-segments.mjs";
 
 export const SESSION_LENGTH_RATIO = 0.7;
 const TAIL_BYTES = 8 * 1024 * 1024;
@@ -43,7 +43,7 @@ export function measureSession(usedTokens, windowTokens) {
   return { status: usedTokens >= windowTokens * SESSION_LENGTH_RATIO ? "too_long" : "within_limit", usedTokens, windowTokens };
 }
 
-export function codexSessionLength(threadId, { sessions = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "sessions") } = {}) {
+export function codexSessionLength(threadId, { sessions = resolveCodexSessions(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex")) } = {}) {
   let latest;
   for (const file of findRolloutSegments(sessions, threadId)) {
     if (file.endsWith(".zst")) continue;

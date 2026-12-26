@@ -153,49 +153,57 @@ test("AI session inventory excludes dormant, foreign and duplicate sessions and 
     },
   });
   assert.equal(antigravityArgs, undefined);
-  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running" }]);
+  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running", targetable: false }]);
 });
 
 test("AI session inventory lists idle Antigravity rows, matches workspacePaths, caps idle history, and tracks agy CLI", async () => {
   const project = process.cwd();
   const multiRootId = randomUUID();
+  const missingProjectId = randomUUID();
   const runningId = randomUUID();
-  const idleRows = Array.from({ length: 30 }, (_, index) => ({
-    conversationId: randomUUID(), cwd: project, title: `Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE",
+  const idleRows = Array.from({ length: 29 }, (_, index) => ({
+    conversationId: randomUUID(), cwd: project, projectId: "proj-1", surface: "desktop", title: `Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE",
   }));
   const inventory = await listFleetSessions(project, {
     codex: () => ({ rows: [] }),
     claude: () => ({ rows: [] }),
     antigravity: () => [
-      { conversationId: multiRootId, cwd: os.tmpdir(), workspacePaths: [os.tmpdir(), project], title: "Multi-root idle", status: "CASCADE_RUN_STATUS_IDLE" },
+      { conversationId: multiRootId, cwd: os.tmpdir(), workspacePaths: [os.tmpdir(), project], projectId: "proj-1", surface: "desktop", title: "Multi-root idle", status: "CASCADE_RUN_STATUS_IDLE" },
+      { conversationId: missingProjectId, cwd: project, surface: "desktop", title: "No projectId idle", status: "CASCADE_RUN_STATUS_IDLE" },
       ...idleRows,
-      { conversationId: runningId, cwd: project, title: "Active Antigravity", status: "CASCADE_RUN_STATUS_RUNNING" },
+      { conversationId: runningId, cwd: project, projectId: "proj-1", surface: "desktop", title: "Active Antigravity", status: "CASCADE_RUN_STATUS_RUNNING" },
     ],
   });
   assert.equal(inventory.sessions[0].id, runningId);
   assert.equal(inventory.sessions[0].status, "running");
+  assert.equal(inventory.sessions[0].targetable, undefined);
   const idle = inventory.sessions.filter(row => row.status === "idle");
   assert.equal(idle.length, 20);
   assert.equal(idle[0].id, multiRootId);
   assert.equal(idle[0].targetable, false);
-  assert.equal(idle[1].targetable, undefined);
-  assert.match(inventory.note ?? "", /Desktop.*20|11/);
+  assert.equal(idle[1].id, missingProjectId);
+  assert.equal(idle[1].targetable, false);
+  assert.equal(idle[2].targetable, undefined);
+  assert.match(inventory.note ?? "", /Đã ẩn 11 phiên Antigravity Desktop đang rảnh \(giới hạn 20\)\./);
   assert.deepEqual(describeCodeProcess("agy", "agy.exe chat --prompt test"), { category: "agent", agent: "antigravity", label: "Antigravity CLI" });
 
   const cliIdleRows = Array.from({ length: 25 }, (_, index) => ({
-    conversationId: randomUUID(), cwd: project, title: `CLI Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE", surface: "cli",
+    conversationId: randomUUID(), cwd: project, projectId: "proj-1", title: `CLI Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE", surface: "cli",
   }));
   const separated = await listFleetSessions(project, {
     codex: () => ({ rows: [] }),
     claude: () => ({ rows: [] }),
     antigravity: () => [
-      ...idleRows.map(row => ({ ...row, surface: "desktop" })),
+      ...idleRows,
       ...cliIdleRows,
     ],
   });
   assert.equal(separated.sessions.filter(row => row.status === "idle").length, 40);
-  assert.match(separated.note ?? "", /Desktop/);
-  assert.match(separated.note ?? "", /CLI/);
+  const cliReturned = separated.sessions.filter(row => row.title.startsWith("CLI Idle"));
+  assert.equal(cliReturned.length, 20);
+  assert.equal(cliReturned.every(row => row.targetable === false), true);
+  assert.match(separated.note ?? "", /Đã ẩn 9 phiên Antigravity Desktop đang rảnh \(giới hạn 20\)\./);
+  assert.match(separated.note ?? "", /Đã ẩn 5 phiên Antigravity CLI đang rảnh \(giới hạn 20\)\./);
 });
 
 test("AI session inventory uses the mapped project on each host and rechecks permission before returning", async () => {

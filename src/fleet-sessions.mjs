@@ -124,7 +124,8 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
             continue;
           }
         }
-        const extra = match === "secondary" ? { targetable: false } : {};
+        const nonTargetable = match === "secondary" || surface !== "desktop" || typeof row.projectId !== "string" || !row.projectId;
+        const extra = nonTargetable ? { targetable: false } : {};
         if (add("antigravity", row.conversationId, row.title, status, extra) && status === "idle") {
           if (surface === "cli") antigravityCliIdle += 1;
           else antigravityDesktopIdle += 1;

@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { resolveAntigravitySenderContext } from "./antigravity-sender-context.mjs";
 import { createAntigravityOutboundTargets } from "./antigravity-outbound-targets.mjs";
-import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, antigravityDeliveryError, matchesCodexReceiptAccount } from "./antigravity-deliveries.mjs";
 import { antigravityBridgeDirectory } from "./antigravity-ipc.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope } from "./project-scope.mjs";
@@ -139,10 +139,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     return identity;
   }
 
-  function recheck(identity, extra) {
+  function recheck(identity, extra, binding) {
     return async () => {
       const current = await sender(extra);
       if (JSON.stringify(current) !== JSON.stringify(identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Antigravity sender identity or permissions changed before delivery");
+      if (binding?.accountFingerprint) assertAccountIdentity({ codex: binding.accountFingerprint }, readAccounts({ env }));
     };
   }
 
@@ -182,7 +183,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const listRows = Array.isArray(rows) ? rows : Array.isArray(rows?.items) ? rows.items : [];
     const scoped = listRows.filter((row) => {
       if (row?.target && row.target !== target) return false;
-      if (!row?.cwd) return true;
+      if (!row?.cwd) return false;
       try { exactScope(cwd, row.cwd); return true; }
       catch { return false; }
     });
@@ -217,7 +218,12 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       projectScope(identity.cwd, record.cwd);
       if (typeof record.result?.cwd === "string") projectScope(identity.cwd, record.result.cwd);
     }
-    if (record.result?.accountContext) {
+    if (record.surface === "codex") {
+      const recoverable = record.status === "unknown" && !record.accountFingerprint && !record.result?.accountContext?.codex;
+      if (!senderOwnedLocalState && !recoverable && !matchesCodexReceiptAccount(record, codexBinding())) {
+        throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "The original Codex account for this receipt cannot be verified");
+      }
+    } else if (record.result?.accountContext) {
       const expectedAccount = record.surface === "claude" && record.result.accountContext.claude
         ? { claude: record.result.accountContext.claude }
         : record.result.accountContext;
@@ -274,12 +280,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         }
         return { ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
       }
-      if (observed?.status === "reply_received") {
+      if (observed?.status === "reply_received" || observed?.status === "completed") {
         return ensureVerified(await deliveries.refresh(requestId, () => ({
           ...record,
-          status: "reply_received",
-          reply: observed.reply,
-          response: observed.response,
+          status: observed.status,
+          ...(observed.status === "reply_received" ? { reply: observed.reply, response: observed.response } : {}),
           result: { ...record.result, ...observed, completed: true },
         })));
       }
@@ -375,7 +380,9 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         return true;
       },
     });
+    const binding = rows.some((record) => record.surface === "codex") ? codexBinding() : null;
     return rows.map((record) => {
+      const readable = record.surface !== "codex" || matchesCodexReceiptAccount(record, binding);
       const replyText = typeof record.reply === "string" ? record.reply : typeof record.result?.reply === "string" ? record.result.reply : null;
       const accountFingerprint = record.accountFingerprint ?? record.result?.accountContext?.[record.surface] ?? null;
       return {
@@ -389,8 +396,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         createdAt: record.createdAt ?? null,
         finishedAt: record.finishedAt ?? null,
         hasReply: Boolean(replyText),
-        ...(replyText ? { replyPreview: replyText.slice(0, 200) } : {}),
-        ...(record.reason ? { reason: record.reason } : {}),
+        ...(readable && replyText ? { replyPreview: replyText.slice(0, 200) } : {}),
+        ...(readable && record.reason ? { reason: record.reason } : {}),
       };
     });
   });
@@ -421,8 +428,9 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       prompt,
       operation: "create_agent_task",
     }, async () => {
-      await recheck(identity, extra)();
-      const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend: recheck(identity, extra) });
+      const beforeSend = recheck(identity, extra, accountInfo);
+      await beforeSend();
+      const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend });
       return { ...created, completed: false };
     }, { component: "agent-bridge", operation: "create_agent_task" });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
@@ -455,15 +463,17 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       target: args.target,
       conversationId: resolved.conversationId,
       ...(resolved.taskId !== undefined ? { taskId: resolved.taskId } : {}),
+      ...(accountInfo ?? {}),
       cwd,
       surface: args.target,
       sender: { provider: identity.provider, id: identity.id },
       prompt,
     }, async () => {
-      await recheck(identity, extra)();
-      const sent = await targets.send({ target: args.target, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend: recheck(identity, extra) });
+      const beforeSend = recheck(identity, extra, accountInfo);
+      await beforeSend();
+      const sent = await targets.send({ target: args.target, automatic: !args.conversationId, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend });
       return { ...sent, completed: false };
-    }, { component: "agent-bridge", operation: "send_to_agent_task", ...(accountInfo ?? {}) });
+    }, { component: "agent-bridge", operation: "send_to_agent_task" });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 

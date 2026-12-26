@@ -327,8 +327,17 @@ test("local status returns every in-flight ID independently of the 50-row detail
   const summary = await box.call("status", { summary: true });
   assert.equal(summary.active + summary.queued, 2);
   assert.deepEqual(new Set(summary.activeRequestIds), new Set([running.requestId, queued.requestId]));
-  assert.equal((await box.call("list", { summary: true })).tasks.length, 50);
-  assert.equal((await box.call("status", { summary: true }, box.credentials(box.runs[0]))).activeRequestIds, undefined);
+  assert.equal(summary.activeTasks, undefined);
+  const options = { summary: true, includeActiveTasks: true };
+  const dashboard = await box.call("status", options);
+  assert.deepEqual(dashboard.activeTasks.map(row => [row.requestId, row.status]), [[running.requestId, "running"], [queued.requestId, "queued"]]);
+  assert.equal(dashboard.activeTasks.some(row => "prompt" in row || "binding" in row || "output" in row), false);
+  const recent = await box.call("list", options);
+  assert.equal(recent.tasks.length, 50);
+  assert.equal(recent.tasks.every(row => row.status === "completed"), true);
+  const scoped = await box.call("status", options, box.credentials(box.runs[0]));
+  assert.equal(scoped.activeRequestIds, undefined);
+  assert.equal(scoped.activeTasks, undefined);
 });
 
 test("worker launch rechecks the pin, provider and project after asynchronous preparation", async t => {

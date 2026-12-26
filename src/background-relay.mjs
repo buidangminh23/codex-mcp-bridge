@@ -223,7 +223,13 @@ export class BackgroundRelay {
     const actor = this.authenticate(request);
     const params = request.params ?? {};
     const summary = params.summary === true;
-    if (request.method === "status") return this.status(actor, summary);
+    if (request.method === "status") {
+      const status = this.status(actor, summary);
+      if (params.includeActiveTasks === true && status.activeRequestIds) {
+        status.activeTasks = status.activeRequestIds.map(id => this.receipt(this.jobs.get(jobKey(id)), true));
+      }
+      return status;
+    }
     if (request.method === "list") return { workers: this.status(actor, summary).workers,
       tasks: [...this.jobs.values()].filter(job => this.canRead(actor, job)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50).map(job => this.receipt(job, summary)) };
     if (request.method === "read") {

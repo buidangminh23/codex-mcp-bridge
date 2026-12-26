@@ -121,6 +121,60 @@ test("active counts use the relay status snapshot even when recent tasks omit a 
   box.activity.tasks = [task];
   await box.scan();
   assert.equal(box.el("stat-active").textContent, "2");
+  assert.equal(box.el("tab-count-live").textContent, "3");
+  const rows = box.el("live-work-list").children.filter(item => item.className?.includes("live-item"));
+  assert.equal(rows.at(-1).tag, "div");
+  assert.match(rows.at(-1).querySelector(".live-item-title").textContent, /another/);
+});
+
+test("live workers stay visible past 50 recent entries and stale status rows remain hidden", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?many-workers"));
+  const activeTasks = Array.from({ length: 55 }, (_, i) => ({ ...task, requestId: "active-" + i, status: i === 0 ? "running" : "queued" }));
+  box.activity.relay = { active: 1, queued: 54, activeRequestIds: activeTasks.map(item => item.requestId), activeTasks };
+  box.activity.tasks = Array.from({ length: 50 }, (_, i) => ({ ...task, requestId: "recent-" + i, status: "completed" }));
+  box.state.jobs.push({ ...job, history: [{ hostId: host.id, requestId: "ACTIVE-0" }] });
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "55");
+  assert.equal(box.el("tab-count-live").textContent, "56");
+  assert.equal(box.el("tab-count-bg").textContent, "105");
+  const buttons = box.el("live-work-list").children.filter(row => row.tag === "button");
+  const details = box.el("bg-task-list");
+  const queued = buttons.find(row => row.querySelector(".live-item-title")?.textContent.includes("active-5"));
+  queued.listeners.click();
+  assert.equal(details.children.find(item => item.dataset.requestId === "active-5").open, true);
+  box.el("bg-status-filter").value = "queued";
+  box.el("bg-status-filter").listeners.change();
+  assert.equal(details.children.length, 54);
+  box.activity.tasks = [activeTasks[0], { ...task, requestId: "stale" }];
+  box.activity.relay = { active: 1, queued: 0, activeRequestIds: [activeTasks[0].requestId], activeTasks: [activeTasks[0]] };
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "1");
+  assert.equal(box.el("tab-count-live").textContent, "2");
+  assert.equal(box.el("tab-count-bg").textContent, "1");
+  assert.equal(details.children[0].tag, "p");
+});
+
+test("worker receipt deduplication and live details stay scoped to the selected host", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?host-workers"));
+  box.state.hosts.push({ ...host, id: "office", hostname: "Office" });
+  box.state.jobs.push({ ...job });
+  box.activity.relay = { active: 1, queued: 0, activeRequestIds: [task.requestId], activeTasks: [task] };
+  box.activity.tasks = [];
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "2");
+  assert.equal(box.el("tab-count-live").textContent, "4");
+  assert.equal(box.el("tab-count-bg").textContent, "2");
+  const selectHost = box.el("activity-host-filter");
+  for (const id of ["office", "local"]) {
+    selectHost.value = id;
+    selectHost.listeners.change();
+    assert.equal(box.el("tab-count-live").textContent, "2");
+    assert.equal(box.el("tab-count-bg").textContent, "1");
+    const details = box.el("bg-task-list").children[0];
+    assert.equal(details.dataset.hostId, id);
+    const row = box.el("live-work-list").children.find(item => item.tag === "button");
+    assert.equal(row.querySelector(".live-item-title").textContent, id === "office" ? "Tác vụ chạy ngầm #example" : job.title);
+  }
 });
 
 test("the dashboard submits only the IDs shown at the first prune click", async t => {

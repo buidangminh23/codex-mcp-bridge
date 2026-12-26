@@ -345,12 +345,18 @@ function summarizeRelayTask(task) {
 
 function validActiveRequestIds({ activeRequestIds: ids, active, queued }) {
   return Array.isArray(ids) && ids.length === active + queued && ids.every(id => typeof id === "string" && RELAY_UUID.test(id))
-    && new Set(ids).size === ids.length;
+    && new Set(ids.map(id => id.toLowerCase())).size === ids.length;
+}
+
+function validActiveTasks({ activeRequestIds: ids, active, activeTasks: tasks }) {
+  return Array.isArray(ids) && Array.isArray(tasks) && tasks.length === ids.length
+    && tasks.every((task, i) => task?.requestId === ids[i] && BACKGROUND_AGENTS.includes(task.agent)
+      && task.status === (i < active ? "running" : "queued"));
 }
 
 export async function listFleetActivity({ relay = callBackgroundRelay, processes = listFleetProcesses } = {}) {
   const [statusResult, listResult, procResult] = await Promise.all([
-    Promise.resolve().then(() => relay("status", { summary: true })).then(value => ({ value }), error => ({ error })),
+    Promise.resolve().then(() => relay("status", { summary: true, includeActiveTasks: true })).then(value => ({ value }), error => ({ error })),
     Promise.resolve().then(() => relay("list", { summary: true })).then(value => ({ value }), error => ({ error })),
     Promise.resolve().then(() => processes()).then(value => ({ value }), error => ({ error })),
   ]);
@@ -376,7 +382,10 @@ export async function listFleetActivity({ relay = callBackgroundRelay, processes
         code: typeof w.code === "string" ? cleanText(w.code, 64) : null,
       })) : [],
     };
-    if (validActiveRequestIds({ ...relayView, activeRequestIds: s.activeRequestIds })) relayView.activeRequestIds = s.activeRequestIds;
+    if (validActiveRequestIds({ ...relayView, activeRequestIds: s.activeRequestIds })) {
+      relayView.activeRequestIds = s.activeRequestIds;
+      if (validActiveTasks({ ...relayView, activeTasks: s.activeTasks })) relayView.activeTasks = s.activeTasks.map(summarizeRelayTask);
+    }
   } else {
     relayView = { online: false, pid: null, version: null, startedAt: null, accepting: false, active: 0, queued: 0, workers: [] };
     notes.push("Dịch vụ worker-relay chạy ngầm hiện chưa sẵn sàng.");
@@ -384,7 +393,7 @@ export async function listFleetActivity({ relay = callBackgroundRelay, processes
   if (!Array.isArray(listResult.value?.tasks)) notes.push("Không đọc được danh sách tác vụ của worker-relay trên máy này.");
   const tasks = Array.isArray(listResult.value?.tasks)
     ? listResult.value.tasks
-      .filter(task => RELAY_UUID.test(task?.requestId ?? "") && BACKGROUND_AGENTS.includes(task.agent)
+      .filter(task => typeof task?.requestId === "string" && RELAY_UUID.test(task.requestId) && BACKGROUND_AGENTS.includes(task.agent)
         && ["queued", "running", "completed", "failed", "unknown"].includes(task.status))
       .slice(0, 50)
       .map(summarizeRelayTask)
@@ -630,7 +639,8 @@ async function exchange(host, input) {
   } else if (input.action === "activity") {
     if (!Array.isArray(body.result?.tasks) || body.result.tasks.length > 50
       || body.result.relay?.activeRequestIds !== undefined && !validActiveRequestIds(body.result.relay)
-      || !body.result.tasks.every(row => RELAY_UUID.test(row?.requestId ?? "") && BACKGROUND_AGENTS.includes(row.agent)
+      || body.result.relay?.activeTasks !== undefined && !validActiveTasks(body.result.relay)
+      || !body.result.tasks.every(row => typeof row?.requestId === "string" && RELAY_UUID.test(row.requestId) && BACKGROUND_AGENTS.includes(row.agent)
         && ["queued", "running", "completed", "failed", "unknown"].includes(row.status))
       || !Array.isArray(body.result?.processes) || body.result.processes.length > 120
       || !body.result.processes.every(row => Number.isSafeInteger(row?.pid) && row.pid > 0

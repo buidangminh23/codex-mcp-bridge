@@ -356,11 +356,35 @@ test("native ps identifies a runtime and script launched from paths containing s
   assert.deepEqual(inventory.processes.map(p => [p.pid, p.name, p.label]), [[child.pid, "node", "node server.js"]]);
 });
 
+test("activity snapshots retain more than 50 active workers independently of recent history", async () => {
+  const activeRequestIds = Array.from({ length: 55 }, () => randomUUID());
+  const activeTasks = activeRequestIds.map((requestId, i) => ({ requestId, agent: "claude", status: i === 0 ? "running" : "queued", prompt: "private" }));
+  const calls = [];
+  const snapshot = async tasks => listFleetActivity({
+    relay: async method => {
+      calls.push(method);
+      if (method === "status") return { active: 1, queued: 54, activeRequestIds, activeTasks: tasks };
+      return { tasks: [{ requestId: [randomUUID()], agent: "codex", status: "running" },
+        ...Array.from({ length: 50 }, () => ({ requestId: randomUUID(), agent: "codex", status: "completed" }))] };
+    },
+    processes: async () => ({ processes: [] }),
+  });
+  const view = await snapshot(activeTasks);
+  assert.deepEqual(calls, ["status", "list"]);
+  assert.equal(view.tasks.length, 50);
+  assert.equal(view.tasks.every(item => typeof item.requestId === "string"), true);
+  assert.deepEqual(view.relay.activeTasks.map(task => task.requestId), activeRequestIds);
+  assert.equal(view.relay.activeTasks.some(task => "prompt" in task), false);
+  const mismatch = await snapshot(activeTasks.with(0, { ...activeTasks[0], requestId: randomUUID() }));
+  assert.equal(mismatch.relay.activeTasks, undefined);
+  assert.deepEqual(mismatch.relay.activeRequestIds, activeRequestIds);
+});
+
 test("activity inventory reads background relay status, tasks and running processes with permission recheck", async () => {
   const taskId = randomUUID();
   const sample = await listFleetActivity({
     relay: async (method, params) => {
-      assert.deepEqual(params, { summary: true });
+      assert.deepEqual(params, method === "status" ? { summary: true, includeActiveTasks: true } : { summary: true });
       return method === "status"
       ? { pid: 500, version: "2.5.1", accepting: true, active: 1, queued: 0, activeRequestIds: [taskId], workers: [{ agent: "codex", ready: true, canAcceptWork: true, readiness: "ready", version: "0.167" }] }
       : { tasks: [{ requestId: taskId, agent: "codex", status: "running", deliveryState: "sent", source: { kind: "local-client" }, output: "Working", createdAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:05Z" }] };

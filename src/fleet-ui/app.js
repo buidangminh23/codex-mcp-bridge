@@ -1114,7 +1114,7 @@ function activeQueueReceipts(jobs) {
   for (const job of jobs) {
     if (job.status !== "running" && job.status !== "uncertain") continue;
     const entry = job.history.at(-1);
-    if (entry?.requestId) ids.add(entry.hostId + "/" + entry.requestId);
+    if (typeof entry?.requestId === "string") ids.add(entry.hostId + "/" + entry.requestId.toLowerCase());
   }
   return ids;
 }
@@ -1149,7 +1149,7 @@ function renderOverview(hosts, jobs) {
     if (act?.relay) {
       const ids = act.relay.activeRequestIds ?? (act.tasks || [])
         .filter(task => task.status === "running" || task.status === "queued").map(task => task.requestId);
-      const shared = ids.filter(id => counted.has(host.id + "/" + id)).length;
+      const shared = ids.filter(id => counted.has(host.id + "/" + id.toLowerCase())).length;
       bgActiveCount += Math.max(0, (act.relay.active || 0) + (act.relay.queued || 0) - shared);
     }
   }
@@ -1408,6 +1408,25 @@ function openBackgroundTask(requestId, hostId) {
   }
 }
 
+function activityTaskRows({ tasks = [], relay }) {
+  const ids = relay?.activeRequestIds;
+  if (!ids) return tasks;
+  const active = new Set(ids.map(id => id.toLowerCase()));
+  const details = new Map();
+  const history = [];
+  for (const task of tasks) {
+    const key = task.requestId.toLowerCase();
+    if (task.status === "running" || task.status === "queued") details.set(key, task);
+    else if (!active.has(key)) history.push(task);
+  }
+  const live = ids.map((requestId, i) => {
+    const task = relay.activeTasks?.[i] ?? details.get(requestId.toLowerCase());
+    const status = i < relay.active ? "running" : "queued";
+    return task ? { ...task, status } : { requestId, status, agent: "Worker", summaryOnly: true };
+  });
+  return [...live, ...history];
+}
+
 function renderActivity() {
   const allHosts = state.hosts.filter(host => !hostFilter || host.id === hostFilter);
   const hostSelect = el("activity-host-filter");
@@ -1487,10 +1506,9 @@ function renderActivity() {
     if (!act) continue;
     if (act.note) hostNotes.push({ host, note: act.note });
     totalProcCount += act.totalProcesses || (act.processes?.length || 0);
-    for (const task of act.tasks || []) {
-      const enrichedTask = { ...task, host };
-      allBgTasks.push(enrichedTask);
-      if ((task.status === "running" || task.status === "queued") && !counted.has(host.id + "/" + task.requestId)) {
+    for (const task of activityTaskRows(act)) {
+      if (!task.summaryOnly) allBgTasks.push({ ...task, host });
+      if ((task.status === "running" || task.status === "queued") && !counted.has(host.id + "/" + task.requestId.toLowerCase())) {
         activeItems.push({
           agent: task.agent,
           title: task.outputPreview ? task.outputPreview.split(/\r?\n/)[0].slice(0, 120) : "Tác vụ chạy ngầm #" + task.requestId.slice(0, 8),
@@ -1499,7 +1517,7 @@ function renderActivity() {
           timeText: task.updatedAt ? dates.format(new Date(task.updatedAt)) : "",
           statusText: relayTaskStatuses[task.status] || task.status,
           tone: relayTaskTones[task.status] || "gray",
-          onClick: () => openBackgroundTask(task.requestId, host.id),
+          onClick: task.summaryOnly ? undefined : () => openBackgroundTask(task.requestId, host.id),
         });
       }
     }

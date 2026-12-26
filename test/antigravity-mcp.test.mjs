@@ -10,6 +10,8 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { antigravityBridgeDirectory, antigravitySocket } from "../src/antigravity-ipc.mjs";
+import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
+import { antigravityDesktopDeliveryDigest } from "../src/antigravity-desktop.mjs";
 import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 
@@ -545,7 +547,7 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
       if (request.operation === "send") {
         const prev = sentReceipts.get(request.requestId);
         if (prev) return { result: prev.record };
-        const record = { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
+        const record = { requestId: request.requestId, digest: antigravityDesktopDeliveryDigest(request), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
         sentReceipts.set(request.requestId, { reads: 0, record });
         return { result: record };
       }
@@ -595,6 +597,7 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   listRows[0].status = "CASCADE_RUN_STATUS_RUNNING";
   const retriedBusy = payload(await f.call("send_to_antigravity_conversation", { requestId: retryReqId, cwd: f.cwd, prompt: "Idempotent auto", surface: "desktop" }, f.metadata));
   assert.equal(retriedBusy.conversationId, convA);
+  assert.equal(f.sidecarRequests.filter((request) => request.operation === "send" && request.requestId === retryReqId).length, 1);
   listRows[0].status = "CASCADE_RUN_STATUS_IDLE";
 
   listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
@@ -745,7 +748,7 @@ test("errors answered by a reachable sidecar keep their own code and reason", { 
 });
 
 function acceptedRecord(request) {
-  return { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender,
+  return { requestId: request.requestId, digest: antigravityDesktopDeliveryDigest(request), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender,
     createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
 }
 
@@ -824,6 +827,162 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const denied = await start("answer");
   assert.equal(denied.isError, true);
   assert.equal(denied.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_CAPACITY");
+});
+
+function desktopReceipt(f, args, operation = "send") {
+  const sender = { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint };
+  const prompt = `[Agent handoff from codex conversation ${f.threadId}. Native Antigravity permissions remain in effect.]\n\n${args.prompt}`;
+  const digest = antigravityDesktopDeliveryDigest({ ...args, operation, sender, prompt });
+  return {
+    requestId: args.requestId, digest, operation, sender, surface: "desktop", cwd: f.cwd,
+    conversationId: args.conversationId ?? crypto.randomUUID(), status: "reply_received", createdAt: new Date().toISOString(),
+  };
+}
+
+test("older sidecars cannot replay archived sends or creations when they miss the local receipt", { timeout: 20000 }, async (t) => {
+  let sends = 0;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "status") return { result: { available: true, createsConversations: true, modelSelectionSupported: true } };
+    if (request.operation === "receipt") return { result: null };
+    if (request.operation === "list") return { result: [{ cwd: f.cwd, conversationId: crypto.randomUUID(), surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE" }] };
+    sends++;
+    return { result: { ...request, status: "accepted" } };
+  } });
+  const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "desktop-deliveries"));
+  const send = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Saved send" };
+  const create = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Saved creation", title: "Original title" };
+  store.write(desktopReceipt(f, send));
+  store.write({ ...desktopReceipt(f, create, "create"), title: create.title });
+  store.prune(Date.now() + 31 * 86400000, { force: true });
+  const { conversationId, ...automatic } = send;
+  for (const [name, args] of [
+    ["send_to_antigravity_conversation", send], ["send_to_antigravity_conversation", automatic],
+    ["create_antigravity_conversation", create], ["read_antigravity_delivery", { requestId: create.requestId, surface: "desktop" }],
+  ]) {
+    const result = await f.call(name, args, f.metadata);
+    assert.equal(result.isError, undefined);
+    assert.equal(payload(result).pruned, true);
+    assert.equal(payload(result).requestId, args.requestId);
+  }
+  assert.equal(f.sidecarRequests.some((request) => request.operation === "list"), false);
+  const conflict = await f.call("create_antigravity_conversation", { ...create, title: "Changed" }, f.metadata);
+  assert.equal(payload(conflict).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(sends, 0);
+  const fresh = await f.call("send_to_antigravity_conversation", { ...send, requestId: crypto.randomUUID() }, f.metadata);
+  assert.equal(payload(fresh).status, "accepted");
+  assert.equal(sends, 1);
+  fs.writeFileSync(store.tombstoneFile(send.requestId), "");
+  const invalid = await f.call("send_to_antigravity_conversation", send, f.metadata);
+  assert.equal(payload(invalid).code, "ANTIGRAVITY_TOMBSTONE_INVALID");
+  assert.equal(payload(invalid).deliveryState, "unknown");
+  assert.equal(sends, 1);
+});
+
+test("automatic Desktop retries refuse malformed sidecar answers and reuse verified live receipts", { timeout: 20000 }, async (t) => {
+  let answer;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return answer;
+    return { error: "Unexpected dispatch", code: "UNEXPECTED", deliveryState: "unknown" };
+  } });
+  const args = { requestId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Retry with automatic selection" };
+  const record = desktopReceipt(f, { ...args, conversationId: crypto.randomUUID() });
+  const retry = (options = {}) => f.call("send_to_antigravity_conversation", { ...args, ...options }, f.metadata);
+  for (const result of [undefined, "", false, {}, { ...record, requestId: crypto.randomUUID() }, { ...record, digest: "" }, { ...record, surface: "cli" }]) {
+    answer = { result };
+    const refused = await retry();
+    assert.equal(payload(refused).code, "ANTIGRAVITY_RECEIPT_INVALID");
+    assert.equal(payload(refused).deliveryState, "unknown");
+    assert.equal(refused.structuredContent.diagnostic.retrySafe, false);
+  }
+  answer = { result: record };
+  assert.equal(payload(await retry()).status, "reply_received");
+  assert.equal(payload(await retry({ prompt: "Changed prompt" })).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("older sidecar misses cannot reopen damaged or conflicting legacy receipt files", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ result: null }) });
+  const requestId = "abcdefab-0000-4000-8000-000000000001";
+  const args = { requestId, surface: "desktop", cwd: f.cwd, prompt: "Preserve legacy receipt" };
+  const conversationId = crypto.randomUUID();
+  const record = desktopReceipt(f, { ...args, conversationId });
+  const directory = path.join(f.bridgeDirectory, "desktop-deliveries");
+  const index = path.join(directory, "pruned-index.json");
+  const file = path.join(directory, `${requestId}.json`);
+  const archived = { ...record, pruned: true };
+  const retry = (options = {}) => f.call("send_to_antigravity_conversation", { ...args, ...options }, f.metadata);
+  for (const data of ["", "{", JSON.stringify({ [requestId]: {} }), JSON.stringify({ [requestId]: archived, [requestId.toUpperCase()]: archived })]) {
+    fs.writeFileSync(index, data);
+    const result = await retry();
+    assert.equal(payload(result).code, "ANTIGRAVITY_TOMBSTONE_INVALID");
+    assert.equal(payload(result).deliveryState, "unknown");
+  }
+  fs.writeFileSync(index, JSON.stringify({ [requestId.toUpperCase()]: { ...archived, requestId: requestId.toUpperCase() } }));
+  assert.equal(payload(await retry()).pruned, true);
+  fs.unlinkSync(index);
+  for (const data of ["", "null", JSON.stringify({ ...record, requestId: crypto.randomUUID() }), JSON.stringify({ ...record, digest: null })]) {
+    fs.writeFileSync(file, data);
+    const result = await retry({ conversationId });
+    assert.equal(payload(result).code, "ANTIGRAVITY_RECEIPT_INVALID");
+    assert.equal(payload(result).deliveryState, "unknown");
+  }
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("duplicate Desktop requests read live pending status and preserve uppercase receipts without resending", { timeout: 20000 }, async (t) => {
+  let pending;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return { result: pending };
+    return { error: "Unexpected write", code: "UNEXPECTED", deliveryState: "unknown" };
+  } });
+  const args = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Already in progress" };
+  pending = { ...desktopReceipt(f, args), status: "pending" };
+  const file = path.join(f.bridgeDirectory, "desktop-deliveries", `${args.requestId.toUpperCase()}.json`);
+  fs.writeFileSync(file, JSON.stringify({ ...pending, requestId: args.requestId.toUpperCase() }));
+  const retry = () => f.call("send_to_antigravity_conversation", args, f.metadata);
+  assert.equal(payload(await retry()).status, "pending");
+  pending = null;
+  assert.equal(payload(await retry()).status, "unknown");
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("an escaped reply above the IPC frame limit is read from disk only for its verified owner", { timeout: 20000 }, async (t) => {
+  let changeAccount = false;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "send") store.write({ ...record, requestId: request.requestId });
+    if (changeAccount) f.writeAccount("other-account");
+    return { error: "Sidecar response exceeds size limit", code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response", deliveryState: "unknown" };
+  } });
+  const req = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Escaped reply" };
+  const reply = "\u0001".repeat(192 * 1024);
+  const record = { ...desktopReceipt(f, req), result: { status: "reply_received", completed: true, response: reply, reply } };
+  assert.ok(Buffer.byteLength(JSON.stringify({ result: record })) > 2 * 1024 * 1024);
+  const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "desktop-deliveries"));
+  store.write(record);
+  const read = () => f.call("read_antigravity_delivery", { requestId: req.requestId, surface: "desktop" }, f.metadata);
+  const recovered = await read();
+  assert.equal(recovered.isError, undefined);
+  assert.equal(payload(recovered).result.reply.length, reply.length);
+  const { accountFingerprint, ...legacySender } = record.sender;
+  store.write({ ...record, sender: legacySender, reply, response: reply });
+  const legacy = payload(await read());
+  assert.equal(legacy.replyObservation.code, "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND");
+  assert.equal(legacy.status, "unknown");
+  assert.equal(legacy.reply, undefined);
+  assert.equal(legacy.response, undefined);
+  assert.equal(legacy.result.reply, undefined);
+  store.write(record);
+  changeAccount = true;
+  const denied = await read();
+  assert.equal(payload(denied).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.equal(payload(denied).result, undefined);
+  f.writeAccount();
+  const postSend = await f.call("send_to_antigravity_conversation", { ...req, requestId: crypto.randomUUID() }, f.metadata);
+  assert.equal(payload(postSend).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.equal(payload(postSend).deliveryState, "unknown");
+  assert.equal(postSend.structuredContent.diagnostic.retrySafe, false);
+  assert.equal(payload(postSend).result, undefined);
+  assert.equal(f.sidecarRequests.filter((item) => item.operation === "send").length, 1);
 });
 
 test("retrying or reading a Desktop delivery after the sidecar dies recovers the persisted receipt instead of reporting not_sent", { timeout: 20000 }, async (t) => {
@@ -1322,12 +1481,12 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
         return { result: { ...row, projectId: "p1", lastStepIndex: 2, messages: [{ index: 1, role: "assistant", content: "ok" }] } };
       }
       if (req.operation === "create") {
-        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "create", surface: "desktop", conversationId: createdConv, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: createdConv, status: "accepted", completed: false } };
+        const record = { requestId: req.requestId, digest: antigravityDesktopDeliveryDigest(req), status: "accepted", operation: "create", surface: "desktop", conversationId: createdConv, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: createdConv, status: "accepted", completed: false } };
         storedReceipts.set(req.requestId, record);
         return { result: record };
       }
       if (req.operation === "send") {
-        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "send", surface: "desktop", conversationId: req.conversationId, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: req.conversationId, status: "accepted", completed: false } };
+        const record = { requestId: req.requestId, digest: antigravityDesktopDeliveryDigest(req), status: "accepted", operation: "send", surface: "desktop", conversationId: req.conversationId, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: req.conversationId, status: "accepted", completed: false } };
         storedReceipts.set(req.requestId, record);
         return { result: record };
       }

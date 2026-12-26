@@ -10,7 +10,7 @@ import { createThreadDelivery } from "./thread-delivery.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { desktopTasksConfigured, NativeDesktopRelay, desktopTaskSocketPath, accountRelaySocketPath } from "./native-relay.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
-import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
+import { createClaudeDesktopDiscovery, readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
 import { prepareClaudeDesktopStart } from "./claude-desktop-start.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, preflightFailure, withBridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -198,9 +198,9 @@ function formatSessionRow(s) {
   return `- ${s.name ?? "(unnamed)"}  [pid ${s.pid}]\n    session: ${s.sessionId ?? "?"}\n    cwd: ${s.cwd ?? "?"}\n    started: ${started}  kind: ${s.kind ?? "?"}  via: ${s.entrypoint ?? "?"}${task}`;
 }
 
-function withDesktopContext(session, accounts = readBridgeAccounts()) {
+function withDesktopContext(session, accounts = readBridgeAccounts(), readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
   return session.entrypoint === "claude-desktop"
-    ? { ...session, desktop: matchClaudeAccount(accounts, session)?.context ?? readClaudeDesktopContext(session, { account: accounts.claude }), inbound: readClaudeInboundPolicy(session.cwd) } : session;
+    ? { ...session, desktop: matchClaudeAccount(accounts, session, readContext)?.context ?? readContext(session, accounts.claude), inbound: readClaudeInboundPolicy(session.cwd) } : session;
 }
 
 function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
@@ -220,7 +220,7 @@ function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
   return matches.length === 1 ? selectClaudeAccount(accounts, matchClaudeAccount(accounts, matches[0])?.account.fingerprint) : accounts;
 }
 
-function inspectDiscovery(sessions, accounts, expectedCwd) {
+function inspectDiscovery(sessions, accounts, expectedCwd, snapshot = createClaudeDesktopDiscovery()) {
   const eligible = [];
   const excluded = [];
   let nonDesktopCount = 0;
@@ -236,7 +236,7 @@ function inspectDiscovery(sessions, accounts, expectedCwd) {
       continue;
     }
     candidateCount += 1;
-    const inspected = withDesktopContext(session, accounts);
+    const inspected = withDesktopContext(session, accounts, snapshot.readContext);
     if (!desktopOnly || inspected.desktop?.status === "matched") {
       eligible.push(inspected);
       continue;
@@ -386,17 +386,16 @@ registerTool(
       const accounts = readBridgeAccounts();
       const account = claudeAccounts(accounts)[0] ?? accounts.claude;
       if (desktopOnly && account.status !== "verified") return { ...textResult(`Claude account ${account.status}: ${account.reason} Sign in and retry discovery.`, true), structuredContent: { account: publicAccountState(account), sessions: [] } };
-      const { sessions, discovery } = inspectDiscovery(listClaudeSessions({ includeDead: includeDead ?? false }).filter((s) => s.pid !== process.pid), accounts, expectedCwd);
-      let saved = [];
-      if (desktopOnly) {
-        for (const owner of claudeAccounts(accounts)) { try { saved.push(...readClaudeDesktopTasks({ account: owner })); } catch {} }
-        saved = [...new Map(saved.map((task) => [task.taskId, task])).values()];
-      }
+      const snapshot = createClaudeDesktopDiscovery();
+      const { sessions, discovery } = inspectDiscovery(listClaudeSessions({ includeDead: includeDead ?? false }).filter((s) => s.pid !== process.pid), accounts, expectedCwd, snapshot);
+      const records = desktopOnly ? claudeAccounts(accounts).flatMap(snapshot.readTasks) : [];
+      const saved = [...new Map(records.map(task => [task.taskId, task])).values()];
+      const liveTasks = new Set(sessions.filter(session => session.alive).map(session => session.desktop?.taskId));
       const savedTasks = saved.filter((task) => {
         if (task.isArchived !== false || task.fileTaskId !== task.taskId || !rootPolicy.allows(task.cwd)) return false;
         if (expectedCwd !== undefined) { try { assertClaudeSessionCwd(task, expectedCwd); } catch { return false; } }
         return true;
-      }).map(({ taskId, title, cwd }) => ({ taskId, title, cwd, alive: sessions.some((session) => session.desktop?.taskId === taskId) }));
+      }).map(({ taskId, title, cwd }) => ({ taskId, title, cwd, alive: liveTasks.has(taskId) }));
       const relocatedProjects = saved.flatMap(task => {
         const candidate = discoverClaudeProject(task, { policy: rootPolicy });
         if (!candidate?.relocated || (expectedCwd !== undefined && !rootPolicy.same(candidate.cwd, expectedCwd))) return [];

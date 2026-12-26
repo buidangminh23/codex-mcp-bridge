@@ -118,25 +118,16 @@ function canonicalDirectory(directory) {
   return canonical;
 }
 
-export function readClaudeDesktopContext(session, { platform = process.platform, env = process.env, root, account } = {}) {
+function taskSnapshot({ platform = process.platform, env = process.env, root, account }) {
   if (account !== undefined && (account.status !== "verified" || !ACCOUNT_ID.test(account.accountId ?? "") || !account.root)) {
-    return result("missing", "Claude Desktop has no verified signed-in account; wait for sign-in to finish and discover its sessions again.");
+    return { failure: result("missing", "Claude Desktop has no verified signed-in account; wait for sign-in to finish and discover its sessions again.") };
   }
-  if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
-    return result("missing", "A live Claude sessionId is required to identify its Desktop task.");
-  }
-  if (session.bridgeSessionId !== undefined && session.bridgeSessionId !== null &&
-      (typeof session.bridgeSessionId !== "string" || !session.bridgeSessionId.trim())) {
-    return result("mismatch", "The live Claude bridge session identity is invalid.");
-  }
-  let records;
   try {
     const directory = root ?? (account ? path.join(account.root, "claude-code-sessions") : sessionsRoot(platform, env));
-    if (!fs.existsSync(directory)) return result("missing", "Claude Desktop task metadata is not available on this host.");
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (!fs.existsSync(directory)) return { failure: result("missing", "Claude Desktop task metadata is not available on this host.") };
+    for (let attempt = 0; ; attempt += 1) {
       try {
-        records = readClaudeDesktopTasks({ platform, env, root, account });
-        break;
+        return { records: readClaudeDesktopTasks({ platform, env, root, account }) };
       } catch (error) {
         if (error.message !== "metadata changed" || attempt === 2) throw error;
       }
@@ -154,9 +145,37 @@ export function readClaudeDesktopContext(session, { platform = process.platform,
       "scan limit": "SCAN_LIMIT",
       "metadata changed": "METADATA_CHANGED",
     }[error.message] ?? "UNREADABLE_METADATA";
-    return { ...result("mismatch", `Claude Desktop task metadata could not be read completely and consistently; no task identity is confirmed.${detail}`), diagnostic: { stage: "task_metadata", code } };
+    const mismatch = result("mismatch", `Claude Desktop task metadata could not be read completely and consistently; no task identity is confirmed.${detail}`);
+    return { failure: { ...mismatch, diagnostic: { stage: "task_metadata", code } } };
   }
+}
 
+export function createClaudeDesktopDiscovery() {
+  const accounts = new Map();
+  const snapshot = account => {
+    if (!accounts.has(account)) accounts.set(account, taskSnapshot({ account }));
+    return accounts.get(account);
+  };
+  return {
+    readContext: (session, account) => resolveDesktopSession(session, { account }, () => snapshot(account)),
+    readTasks: account => snapshot(account).records ?? [],
+  };
+}
+
+export function readClaudeDesktopContext(session, options = {}) {
+  return resolveDesktopSession(session, options, () => taskSnapshot(options));
+}
+
+function resolveDesktopSession(session, { platform = process.platform, account }, readSnapshot) {
+  if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
+    return result("missing", "A live Claude sessionId is required to identify its Desktop task.");
+  }
+  if (session.bridgeSessionId !== undefined && session.bridgeSessionId !== null &&
+      (typeof session.bridgeSessionId !== "string" || !session.bridgeSessionId.trim())) {
+    return result("mismatch", "The live Claude bridge session identity is invalid.");
+  }
+  const { records, failure } = readSnapshot();
+  if (failure) return failure;
   const primary = records.filter((record) => record.cliSessionId === session.sessionId);
   const bridge = session.bridgeSessionId
     ? records.filter((record) => Array.isArray(record.bridgeSessionIds) && record.bridgeSessionIds.includes(session.bridgeSessionId))

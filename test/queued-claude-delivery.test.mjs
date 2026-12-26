@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -141,6 +142,15 @@ test("the recipient's own session delivers once, in order, with no sender class"
   assert.equal(store.read(second.id).state, QUEUE_STATES.sentUnconfirmed);
 });
 
+test("same-millisecond admissions preserve FIFO order independent of random ids", t => {
+  const { enqueue, store } = harness(t);
+  let sequence = 100;
+  t.mock.method(crypto, "randomUUID", () => `00000000-0000-4000-8000-${String(--sequence).padStart(12, "0")}`);
+  const entries = ["first", "second", "third"].map(message => enqueue(message).entry);
+  assert.deepEqual(store.pending().map(entry => entry.id), entries.map(entry => entry.id));
+  assert.equal(publicQueueReceipt(entries[1]).order, undefined);
+});
+
 test("the delivered text says it is queued, stale-prone, from an agent, and how to answer", (t) => {
   const { enqueue } = harness(t);
   const text = queuedDeliveryText(enqueue("brief").entry);
@@ -267,6 +277,26 @@ test("the last pre-write check expires a queued message even after dispatch star
   assert.equal(writes, 0);
   assert.equal(store.read(entry.id).state, QUEUE_STATES.expired);
   assert.equal(store.read(entry.id).message, undefined);
+});
+
+test("a stale dispatch cannot write after another worker settles it as unknown", async t => {
+  let writes = 0;
+  const { drain, clock, store, enqueue } = harness(t, {
+    createPeer: () => ({
+      start() {}, stop() {},
+      async send(_socket, _text, options) {
+        await options.beforeSend();
+        clock.now += 6 * 60 * 1000;
+        store.sweep();
+        await options.beforeSend();
+        writes++;
+      },
+    }),
+  });
+  const { entry } = enqueue();
+  await drain.tick();
+  assert.equal(writes, 0);
+  assert.equal(store.read(entry.id).state, QUEUE_STATES.unknown);
 });
 
 test("a held claim blocks a second drainer and a dead dispatch becomes unknown", async (t) => {

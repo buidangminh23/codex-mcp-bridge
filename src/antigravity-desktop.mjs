@@ -15,6 +15,8 @@ const LOOPBACK_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/i;
 const TRANSCRIPT_ROW_LIMIT = 4096;
 const TRANSCRIPT_BYTE_LIMIT = 32 * 1024 * 1024;
 const IDLE_WITHOUT_REPLY_GRACE_MS = 5000;
+const STALE_IN_PROGRESS_STEP_GRACE_MS = 5 * 60 * 1000;
+const IN_PROGRESS_STEP_STATUSES = new Set([2, 8]);
 const LAUNCH_STEP_TYPE = 132;
 const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1,300}? with id ")([a-f0-9-]{36})["\]]/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -223,16 +225,19 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       }
       const singleStmt = db.prepare(`SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ? AND step_type = ${rootStepType}`);
       const matched = [];
-      let loadedBytes = 0;
+      let retainedBytes = 0;
       for (const row of rows) {
-        const oversized = row.metadata_bytes > 2 * 1024 * 1024 || row.payload_bytes > 2 * 1024 * 1024;
-        if (oversized || loadedBytes + row.metadata_bytes + row.payload_bytes > TRANSCRIPT_BYTE_LIMIT) {
+        if (row.metadata_bytes > 2 * 1024 * 1024 || row.payload_bytes > 2 * 1024 * 1024) continue;
+        const rowBytes = row.metadata_bytes + row.payload_bytes;
+        if (retainedBytes + rowBytes > TRANSCRIPT_BYTE_LIMIT) {
           if (matched.length > 0) continue;
           throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
         }
-        loadedBytes += row.metadata_bytes + row.payload_bytes;
         const step = decodeNativeStep(singleStmt.get(row.idx));
-        if (predicate(step)) matched.push(step);
+        if (predicate(step)) {
+          retainedBytes += rowBytes;
+          matched.push(step);
+        }
       }
       return matched;
     };
@@ -249,25 +254,24 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       let hasUnfinishedStep = false;
       let lastStepAt = root.createdAt;
       let scannedRows = 0;
-      let loadedBytes = 0;
       const iter = headerStmt.iterate(root.index);
       try {
         for (const header of iter) {
           if (ended) {
             if (!launches.size) break;
             if (header.step_type !== 101) continue;
-            if (header.payload_bytes > 2 * 1024 * 1024) continue;
+            if (header.payload_bytes > 2 * 1024 * 1024) return { ambiguous: true };
           }
           scannedRows += 1;
           if (scannedRows > TRANSCRIPT_ROW_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
           if (header.metadata_bytes > 2 * 1024 * 1024) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+          const retainedReplyBytes = reply?.response ? Buffer.byteLength(reply.response, "utf8") : 0;
           let step;
           const needsFullPayload = header.step_type === 15 || header.step_type === 101 || header.step_type === LAUNCH_STEP_TYPE;
           if (needsFullPayload) {
             if (header.payload_bytes > 2 * 1024 * 1024) {
               if (header.step_type === 15) {
-                if (loadedBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-                loadedBytes += header.metadata_bytes;
+                if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
                 const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
                 if (!executions.has(meta.executionId)) {
                   ended = true;
@@ -275,7 +279,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
                   continue;
                 }
                 hasTurnActivity = true;
-                if (meta.status !== 3) hasUnfinishedStep = true;
+                if (IN_PROGRESS_STEP_STATUSES.has(meta.status)) hasUnfinishedStep = true;
                 const stepTime = meta.completedAt ?? meta.createdAt;
                 if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
                 reply = null;
@@ -283,20 +287,17 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
                 continue;
               }
               if (header.step_type === LAUNCH_STEP_TYPE) {
-                if (loadedBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-                loadedBytes += header.metadata_bytes;
+                if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
                 step = decodeNativeStepMetadata(metaStmt.get(header.idx));
               } else {
                 throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
               }
             } else {
-              if (loadedBytes + header.metadata_bytes + header.payload_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-              loadedBytes += header.metadata_bytes + header.payload_bytes;
+              if (retainedReplyBytes + header.metadata_bytes + header.payload_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
               step = decodeNativeStep(fullStmt.get(header.idx));
             }
           } else {
-            if (loadedBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-            loadedBytes += header.metadata_bytes;
+            if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
             step = decodeNativeStepMetadata(metaStmt.get(header.idx));
           }
           const notice = backgroundNotice(step, launches, conversationId);
@@ -325,7 +326,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
             if (step.subagentId) launches.add(step.subagentId);
           }
           hasTurnActivity = true;
-          if (step.status !== 3) hasUnfinishedStep = true;
+          if (IN_PROGRESS_STEP_STATUSES.has(step.status)) hasUnfinishedStep = true;
           const stepTime = step.completedAt ?? step.finishedAt ?? step.createdAt;
           if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
           const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
@@ -334,8 +335,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
           if (step.type === 15) oversizedReply = false;
         }
       } finally { iter.return?.(); }
-      if (!reply && oversizedReply) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-      return { reply, executions, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt };
+      return { reply, oversizedReply, executions, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt };
     };
     let steps = [];
     let roots;
@@ -531,17 +531,26 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (!roots.length) return observation("pending", "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
     if (roots.length !== 1) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     const root = roots[0];
-    const { reply, executions, interleaved, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt } = snapshot.delivery;
+    const { reply, oversizedReply, executions, ambiguous, interleaved, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt } = snapshot.delivery;
+    if (ambiguous) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     if (interleaved) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
     if (!reply) {
-      if (ended || hasTurnActivity) {
+      if (oversizedReply || ended || hasTurnActivity) {
         const current = await lookup();
         if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
         const referenceTime = Math.max(lastStepAt ?? 0, createdAt, Number.isFinite(finishedAt) ? finishedAt : 0);
-        if (current.status === "CASCADE_RUN_STATUS_IDLE" && !hasUnfinishedStep && now - referenceTime >= IDLE_WITHOUT_REPLY_GRACE_MS) {
+        if (oversizedReply) {
+          if (current.status === "CASCADE_RUN_STATUS_IDLE" && (!hasUnfinishedStep || now - referenceTime >= STALE_IN_PROGRESS_STEP_GRACE_MS)) {
+            throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+          }
+          return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+        }
+        const requiredGrace = hasUnfinishedStep ? STALE_IN_PROGRESS_STEP_GRACE_MS : IDLE_WITHOUT_REPLY_GRACE_MS;
+        if (current.status === "CASCADE_RUN_STATUS_IDLE" && now - referenceTime >= requiredGrace) {
           const recheck = await readNativeSteps({ home, conversationId: record.conversationId, afterStepIndex: boundary?.status === "ready" ? boundary.beforeStepIndex : -1, findRoot: matchesRoot, rootStepType });
           if (recheck.trajectoryId !== snapshot.trajectoryId) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
-          if (recheck.lastStepIndex === snapshot.lastStepIndex && !recheck.delivery?.reply && !recheck.delivery?.hasUnfinishedStep) {
+          const recheckGrace = recheck.delivery?.hasUnfinishedStep ? STALE_IN_PROGRESS_STEP_GRACE_MS : IDLE_WITHOUT_REPLY_GRACE_MS;
+          if (recheck.lastStepIndex === snapshot.lastStepIndex && !recheck.delivery?.reply && now - referenceTime >= recheckGrace) {
             return observation("unavailable", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
           }
         }

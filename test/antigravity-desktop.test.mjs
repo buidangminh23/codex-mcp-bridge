@@ -542,6 +542,24 @@ test("idle turn ended without a final reply settles after the grace period with 
   fInProgress.insert(nativeStep({ index: 2, time: stepTime, status: 2, response: "" }));
   const stillRunningStep = await observeAntigravityDelivery(fInProgress.record, { home: fInProgress.home, list: async () => [fInProgress.row], now: stepTime + 60000 });
   assert.equal(stillRunningStep.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  const staleRunningStep = await observeAntigravityDelivery(fInProgress.record, { home: fInProgress.home, list: async () => [fInProgress.row], now: stepTime + 5 * 60 * 1000 + 1000 });
+  assert.equal(staleRunningStep.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+
+  for (const status of [4, 5, 6, 7]) {
+    const fTerminal = transcriptFixture(t);
+    fTerminal.insert(nativeStep({ index: 1, type: 101 }));
+    fTerminal.insert(nativeStep({ index: 2, type: 132, time: stepTime, status }));
+    const settled = await observeAntigravityDelivery(fTerminal.record, { home: fTerminal.home, list: async () => [fTerminal.row], now: stepTime + 6000 });
+    assert.equal(settled.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", `status=${status}`);
+  }
+
+  const fStatus8 = transcriptFixture(t);
+  fStatus8.insert(nativeStep({ index: 1, type: 101 }));
+  fStatus8.insert(nativeStep({ index: 2, time: stepTime, status: 8, response: "" }));
+  const recent8 = await observeAntigravityDelivery(fStatus8.record, { home: fStatus8.home, list: async () => [fStatus8.row], now: stepTime + 60000 });
+  assert.equal(recent8.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  const stale8 = await observeAntigravityDelivery(fStatus8.record, { home: fStatus8.home, list: async () => [fStatus8.row], now: stepTime + 5 * 60 * 1000 + 1000 });
+  assert.equal(stale8.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
 
   const fEndedEarly = transcriptFixture(t);
   fEndedEarly.insert(nativeStep({ index: 1, type: 101 }));
@@ -590,7 +608,47 @@ test("oversized non-message steps and oversized later turns do not break reply o
   fAfterTurn101.insert(nativeStep({ index: 3, response: "reply before later huge 101" }));
   fAfterTurn101.insert(nativeStep({ index: 4, type: 14, executionId: laterExecution }));
   fAfterTurn101.insert({ ...nativeStep({ index: 5, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
-  assert.equal((await fAfterTurn101.observe()).result.response, "reply before later huge 101");
+  assert.equal((await fAfterTurn101.observe()).replyObservation.code, "ANTIGRAVITY_REPLY_AMBIGUOUS");
+
+  const fAfterTurnNoLaunch = transcriptFixture(t);
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 1, type: 101 }));
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 2, response: "reply before later huge 101 without launch" }));
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 3, type: 14, executionId: laterExecution }));
+  fAfterTurnNoLaunch.insert({ ...nativeStep({ index: 4, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fAfterTurnNoLaunch.observe()).result.response, "reply before later huge 101 without launch");
+
+  const fHugeBeforeRoot = transcriptFixture(t);
+  fHugeBeforeRoot.insert({ ...nativeStep({ index: 0, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 4) });
+  fHugeBeforeRoot.insert(nativeStep({ index: 1, type: 101 }));
+  fHugeBeforeRoot.insert(nativeStep({ index: 2, response: "reply after earlier huge 101" }));
+  assert.equal((await fHugeBeforeRoot.observe()).result.response, "reply after earlier huge 101");
+
+  const fRunningOversized = transcriptFixture(t);
+  const runTime = 1793706601000;
+  fRunningOversized.row.status = "CASCADE_RUN_STATUS_RUNNING";
+  fRunningOversized.insert(nativeStep({ index: 1, type: 101 }));
+  fRunningOversized.insert({ ...nativeStep({ index: 2, type: 15, time: runTime }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 5) });
+  fRunningOversized.insert(nativeStep({ index: 3, type: 25, status: 2, time: runTime + 100 }));
+  const whileRunning = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(whileRunning.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.row.status = "CASCADE_RUN_STATUS_IDLE";
+  const whileUnfinished = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(whileUnfinished.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.db.prepare("UPDATE steps SET status = 3 WHERE idx = 3").run();
+  const onceIdle = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(onceIdle.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_LIMIT");
+
+  for (const heavyType of [132, 15]) {
+    const fHeavy = transcriptFixture(t);
+    fHeavy.insert(nativeStep({ index: 1, type: 101 }));
+    const padField = Buffer.concat([varint(99 * 8 + 2), varint(1850 * 1024), Buffer.alloc(1850 * 1024, 65)]);
+    for (let i = 2; i < 20; i++) {
+      const base = nativeStep({ index: i, type: heavyType, ...(heavyType === 15 ? { tools: true, response: "" } : {}) });
+      fHeavy.insert({ ...base, step_payload: Buffer.concat([base.step_payload, padField]) });
+    }
+    fHeavy.insert(nativeStep({ index: 20, response: `reply after 18 heavy type-${heavyType} steps` }));
+    assert.equal((await fHeavy.observe()).result.response, `reply after 18 heavy type-${heavyType} steps`);
+  }
 
   const fCreateLater = transcriptFixture(t);
   const createIdentity = { surface: "desktop", cwd: fCreateLater.cwd, sender: { provider: "codex", id: OTHER_ID }, prompt: "another user message" };

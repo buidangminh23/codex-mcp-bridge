@@ -614,8 +614,11 @@ describe("Desktop task MCP integration", () => {
           fs.writeFileSync(rollout, fs.readFileSync(rollout, "utf8").replace(executorThreadId, randomUUID()));
           if (newerStatus === "inProgress") thread.status = "waitingOnApproval";
           const unmatched = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: newerStatus === "completed" ? 10 : 3 } });
+          assert.equal(unmatched.structuredContent.deliveryId, deliveryId);
           assert.equal(unmatched.structuredContent.status, newerStatus === "completed" ? "observation_unavailable" : "timeout");
-          assert.equal(unmatched.structuredContent.turnId, null);
+          assert.equal(unmatched.structuredContent.responseStatus, "unavailable");
+          assert.equal(unmatched.structuredContent.turnId ?? null, null);
+          assert.equal(unmatched.structuredContent.text, "");
           assert.doesNotMatch(JSON.stringify(unmatched), /Original answer|Foreign answer/);
         } finally { await restarted.client.close(); }
         assert.equal(creates, 1);

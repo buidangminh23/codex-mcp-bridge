@@ -282,3 +282,67 @@ test("E2: list surfaces unreadable or replaced delivery directories instead of r
   store.directory = path.join(directory, "missing-subdir");
   assert.deepEqual(store.list(), []);
 });
+
+test("a definite not-sent failure runs again only for its listed code and unchanged payload", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const retry = { retryCodes: ["FIXTURE_PENDING"] };
+  let calls = 0;
+  const fail = (details) => async () => { calls++; throw Object.assign(new Error("fixture"), { code: "FIXTURE_PENDING", deliveryState: "not_sent", ...details }); };
+  await store.dispatch(request, fail(), {}, retry);
+  await delay(10);
+  const first = store.read(request.requestId);
+  assert.equal(first.status, "failed");
+  assert.equal((await store.dispatch(request, fail())).status, "failed");
+  await assert.rejects(store.dispatch({ ...request, prompt: "different" }, fail(), {}, retry), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT" });
+  assert.equal(calls, 1);
+  const other = new AntigravityDeliveries(directory);
+  let finish;
+  const succeed = () => { calls++; return new Promise((resolve) => { finish = resolve; }); };
+  const outcomes = await Promise.allSettled([store.dispatch(request, succeed, {}, retry), other.dispatch(request, succeed, {}, retry)]);
+  assert.equal(outcomes[0].value.status, "pending");
+  assert.equal(outcomes[1].value.status, "unknown");
+  assert.equal(calls, 2);
+  finish({ status: "accepted" });
+  await delay(10);
+  const settled = other.read(request.requestId);
+  assert.equal(settled.status, "accepted");
+  assert.equal(settled.createdAt, first.createdAt);
+  assert.equal(settled.diagnostic, undefined);
+  assert.equal((await other.dispatch(request, succeed, {}, retry)).status, "accepted");
+  assert.equal(calls, 2);
+  for (const details of [{ deliveryState: "unknown" }, { code: "FIXTURE_OTHER" }, { msgId: crypto.randomUUID() }]) {
+    const next = { ...request, requestId: crypto.randomUUID() };
+    calls = 0;
+    await store.dispatch(next, fail(details), {}, retry);
+    await delay(10);
+    await store.dispatch(next, fail(details), {}, retry);
+    assert.equal(calls, 1);
+  }
+});
+
+test("a retry already claimed by another process never runs the operation", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const retry = { retryCodes: ["FIXTURE_PENDING"] };
+  await store.dispatch(request, async () => { throw Object.assign(new Error("fixture"), { code: "FIXTURE_PENDING", deliveryState: "not_sent" }); }, {}, retry);
+  await delay(10);
+  fs.writeFileSync(path.join(directory, `${request.requestId}.json.retry`), "");
+  await assert.rejects(store.dispatch(request, async () => assert.fail("must not run"), {}, retry), { code: "ANTIGRAVITY_DELIVERY_IN_PROGRESS" });
+  assert.equal(store.read(request.requestId).status, "failed");
+});
+
+test("a retry lock left by a dead process is cleared before the retry runs", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const retry = { retryCodes: ["FIXTURE_PENDING"] };
+  await store.dispatch(request, async () => { throw Object.assign(new Error("fixture"), { code: "FIXTURE_PENDING", deliveryState: "not_sent" }); }, {}, retry);
+  await delay(10);
+  const lock = path.join(directory, `${request.requestId}.json.retry`);
+  fs.writeFileSync(lock, "");
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lock, old, old);
+  let runs = 0;
+  await store.dispatch(request, async () => { runs += 1; return { status: "accepted" }; }, {}, retry);
+  await delay(10);
+  assert.equal(runs, 1);
+  assert.equal(store.read(request.requestId).status, "accepted");
+  assert.equal(fs.existsSync(lock), false);
+});

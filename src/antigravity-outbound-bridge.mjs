@@ -2,7 +2,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -14,6 +13,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope } from "./project-scope.mjs";
 import { stopProcessInspectors } from "./claude-sender-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { isMainModule } from "./install-paths.mjs";
 import { BACKGROUND_WORKER_GUIDANCE, registerBackgroundTools } from "./background-relay-mcp.mjs";
 import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { fleetSender, registerFleetSessionTools } from "./fleet-session-tools.mjs";
@@ -35,16 +35,17 @@ const listTargetSchema = {
 const taskSchema = { ...targetSchema, conversationId: z.string().uuid(), taskId: z.string().min(1).max(256).optional() };
 const waitSecSchema = z.number().int().min(0).max(60).optional();
 const createSchema = {
-  target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional(),
+  target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional().describe("Destination app. Defaults to codex when omitted; pass claude or claude-desktop to create a Claude Desktop session."),
   requestId: z.string().uuid(),
   cwd: z.string().min(1),
   prompt: z.string().min(1).max(30000),
-  name: z.string().min(1).max(200).optional(),
-  prepareProject: z.boolean().optional(),
+  name: z.string().min(1).max(200).optional().describe("Title of the new Codex task. Codex only: a Claude target rejects it because Claude Desktop names its own sessions."),
+  prepareProject: z.boolean().optional().describe("Defaults to true: open and trust the project in the destination app when needed. false is accepted only for a Codex target; a Claude target always refuses it."),
   waitSec: waitSecSchema,
 };
 const readDeliverySchema = { requestId: z.string().uuid(), waitSec: waitSecSchema };
 const TERMINAL_OUTBOUND = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
+const CLAUDE_HANDSHAKE_RETRY_CODES = ["CLAUDE_DESKTOP_HANDSHAKE_PENDING", "CLAUDE_DESKTOP_HANDSHAKE_BLOCKED"];
 const CLAUDE_TERMINAL_FAILURES = new Set(["refused", "denied", "expired", "dropped", "send_failed", "interrupted"]);
 
 function receiptFailure(error) {
@@ -381,6 +382,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const cwd = exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
     const target = args.target ?? "codex";
+    if (target === "claude" && args.name !== undefined) throw preflightFailure("ANTIGRAVITY_NAME_UNSUPPORTED", "name applies only to a Codex target; Claude Desktop names its own sessions. Omit name for a Claude target.");
     const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
     const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
@@ -397,7 +399,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await recheck(identity, extra)();
       const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend: recheck(identity, extra) });
       return { ...created, completed: false };
-    }, { component: "agent-bridge", operation: "create_agent_task" });
+    }, { component: "agent-bridge", operation: "create_agent_task" }, { retryCodes: target === "claude" ? CLAUDE_HANDSHAKE_RETRY_CODES : [] });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 
@@ -454,7 +456,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
   return { server, reload, busy: () => deliveries.active.size ? "Antigravity outbound deliveries are still active" : null, close: async () => { await targets.close(); await server.close(); } };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   exitForVersionRequest(import.meta.url);
   const bridge = createAntigravityOutboundBridge();
   let stopping = false;

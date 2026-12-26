@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createAntigravityOutboundTargets } from "../src/antigravity-outbound-targets.mjs";
+import { NativeRelayError } from "../src/native-relay.mjs";
+import { PeerEndpoint } from "../src/peer-protocol.mjs";
+import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 
 function fixture(t) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
@@ -1324,4 +1327,70 @@ test("outbound targets refuse invalid worktrees, mid-flight scope changes, outsi
     (error) => error.deliveryState === "not_sent",
   );
   assert.deepEqual(await restrictedBackend.list({ target: "claude", sender: senderMain }), []);
+});
+
+test("a Claude create that fails before sending keeps receipts restorable by a reload", async (t) => {
+  const f = fixture(t);
+  const options = {
+    env: {},
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    readInbound: () => f.inbound,
+    peerFactory: (settings) => {
+      const peer = new PeerEndpoint(settings);
+      peer.start = async () => {};
+      peer.send = async () => { throw new Error("Fixture connection refused"); };
+      return peer;
+    },
+    prepareClaudeStart: async () => ({ session: { ...f.session, desktop: f.desktop }, assertReady() {}, onPrepared: async () => {}, onUnsent: async () => {} }),
+  };
+  const backend = createAntigravityOutboundTargets(options);
+  t.after(() => backend.close());
+  let failure;
+  await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend }), (error) => { failure = error; return /connection refused/.test(error.message); });
+  assert.equal(failure.deliveryState, "not_sent");
+  await backend.quiesce();
+  const state = backend.exportReloadState();
+  assert.deepEqual(state.peer.state.sentMessages.map(([id]) => id), [failure.msgId]);
+  assert.deepEqual(state.receipts.map(([id]) => id), [failure.msgId]);
+  const restored = createAntigravityOutboundTargets(options);
+  t.after(() => restored.close());
+  restored.restoreReloadState(state);
+  await restored.activate();
+  const receipt = await restored.read({ target: "claude", msgId: failure.msgId, sender: f.sender });
+  assert.equal(receipt.status, "send_failed");
+});
+
+test("a Codex lookup timeout before dispatch is not sent while an unanswered creation probe stays unknown", async (t) => {
+  const f = fixture(t);
+  const calls = [];
+  let failing;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    relay: {
+      async requestDesktop(name) {
+        calls.push(name);
+        if (name === failing) throw new NativeRelayError("Fixture timeout", "RELAY_TIMEOUT", { reachedCompanion: true });
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: f.state.threads, pinnedThreads: [] } };
+        if (name === "read_thread") return { result: { thread: f.thread, turns: [] } };
+        return assert.fail(`Unexpected operation ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const base = { target: "codex", cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend };
+  const outcome = async (method, name) => {
+    failing = name;
+    const error = await backend[method]({ ...base, requestId: crypto.randomUUID(), ...(method === "send" ? { threadId: f.thread.id } : {}) }).then(() => assert.fail("must fail"), (reason) => reason);
+    assert.equal(error.code, "RELAY_TIMEOUT");
+    return bridgeDiagnostic(error).deliveryState;
+  };
+  for (const name of ["list_projects", "list_threads", "read_thread"]) assert.equal(await outcome("send", name), "not_sent");
+  assert.equal(await outcome("create", "list_projects"), "not_sent");
+  assert.equal(await outcome("create", "get_creation_receipt"), "unknown");
+  assert.equal(await outcome("send", "send_message_to_thread"), "unknown");
+  assert.equal(calls.includes("create_thread"), false);
 });

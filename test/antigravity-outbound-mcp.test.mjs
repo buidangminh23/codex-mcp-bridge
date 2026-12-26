@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createAntigravityOutboundBridge } from "../src/antigravity-outbound-bridge.mjs";
 import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
+import { preflightFailure } from "../src/recipient-preflight.mjs";
 
 async function fixture(t, outcomes = {}) {
   const directory = outcomes.directory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
@@ -650,4 +651,67 @@ test("outbound MCP allows cross-worktree sends and delivery reads while keeping 
   const foreignReceipt = await f.call("read_agent_delivery", { requestId: reqId });
   assert.equal(foreignReceipt.isError, true);
   assert.equal(foreignReceipt.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
+});
+
+test("create_agent_task resumes a pending or blocked Claude handshake with the same requestId and payload only", async (t) => {
+  const f = await fixture(t);
+  const attempts = [];
+  let failure;
+  f.targets.create = async (request) => {
+    attempts.push(request.requestId);
+    if (failure) throw preflightFailure(failure, "Fixture handshake.");
+    return { target: request.target, conversationId: crypto.randomUUID(), cwd: request.cwd, msgId: crypto.randomUUID(), status: "sent_unconfirmed" };
+  };
+  const create = async (args) => {
+    await f.call("create_agent_task", args);
+    await new Promise(setImmediate);
+    return new AntigravityDeliveries(path.join(f.directory, "receipts")).read(args.requestId);
+  };
+  for (const code of ["CLAUDE_DESKTOP_HANDSHAKE_PENDING", "CLAUDE_DESKTOP_HANDSHAKE_BLOCKED"]) {
+    attempts.length = 0;
+    const args = { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Fixture only" };
+    failure = code;
+    assert.equal((await create(args)).diagnostic.code, code);
+    const changed = await f.call("create_agent_task", { ...args, prompt: "Changed" });
+    assert.equal(changed.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+    assert.equal(attempts.length, 1);
+    failure = null;
+    assert.equal((await create(args)).status, "sent_unconfirmed");
+    assert.equal((await create(args)).status, "sent_unconfirmed");
+    assert.deepEqual(attempts, [args.requestId, args.requestId]);
+  }
+  for (const [target, code] of [["claude", "CLAUDE_DESKTOP_RECIPIENT_API_ERROR"], ["codex", "CLAUDE_DESKTOP_HANDSHAKE_PENDING"]]) {
+    attempts.length = 0;
+    failure = code;
+    const args = { target, requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Fixture only" };
+    await create(args);
+    await create(args);
+    assert.equal(attempts.length, 1);
+  }
+});
+
+test("create_agent_task documents target-specific options and rejects name for Claude", async (t) => {
+  const f = await fixture(t);
+  f.targets.create = async () => assert.fail("must not create");
+  const { properties } = (await f.client.listTools()).tools.find((tool) => tool.name === "create_agent_task").inputSchema;
+  assert.match(properties.target.description, /Defaults to codex when omitted/);
+  assert.match(properties.name.description, /Codex only/);
+  assert.match(properties.prepareProject.description, /Claude target always refuses/);
+  for (const target of ["claude", "claude-desktop"]) {
+    const requestId = crypto.randomUUID();
+    const refused = await f.call("create_agent_task", { target, requestId, cwd: f.directory, prompt: "Fixture only", name: "Ignored title" });
+    assert.equal(refused.isError, true);
+    assert.equal(refused.code, "ANTIGRAVITY_NAME_UNSUPPORTED");
+    assert.equal(refused.deliveryState, "not_sent");
+    assert.equal(fs.existsSync(path.join(f.directory, "receipts", `${requestId}.json`)), false);
+  }
+});
+
+test("the outbound bridge starts when launched through a linked directory", (t) => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-linked-")));
+  const alias = path.join(directory, "src");
+  fs.symlinkSync(path.resolve(import.meta.dirname, "../src"), alias, "junction");
+  t.after(() => { fs.unlinkSync(alias); fs.rmdirSync(directory); });
+  const output = execFileSync(process.execPath, [path.join(alias, "antigravity-outbound-bridge.mjs"), "--version"], { encoding: "utf8", input: "", windowsHide: true });
+  assert.match(output, /\d+\.\d+\.\d+/);
 });

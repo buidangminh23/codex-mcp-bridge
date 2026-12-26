@@ -5,6 +5,7 @@ import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 
+const STALE_RETRY_LOCK_MS = 30_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function antigravityDeliveryError(record) {
@@ -164,13 +165,28 @@ export class AntigravityDeliveries {
     return false;
   }
 
-  async dispatch(request, operation, diagnosticOptions = {}) {
+  #canRetry(existing, retryCodes) {
+    return existing.status === "failed" && existing.diagnostic?.deliveryState === "not_sent" && !existing.result
+      && retryCodes.includes(existing.diagnostic.code) && !this.active.has(existing.requestId);
+  }
+
+  #restart(existing, record) {
+    const lock = `${this.file(record.requestId)}.retry`;
+    try { if (Date.now() - fs.statSync(lock).mtimeMs > STALE_RETRY_LOCK_MS) fs.rmSync(lock, { force: true }); } catch (error) { if (error.code !== "ENOENT") throw error; }
+    fs.closeSync(fs.openSync(lock, "wx", 0o600));
+    try {
+      if (JSON.stringify(this.#readRaw(record.requestId)) !== JSON.stringify(existing)) throw Object.assign(new Error("Delivery changed before the retry"), { code: "EEXIST" });
+      this.write(record);
+    } finally { fs.rmSync(lock, { force: true }); }
+  }
+
+  async dispatch(request, operation, diagnosticOptions = {}, { retryCodes = [] } = {}) {
     const { requestId, ...identity } = request;
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
     const existing = this.read(requestId);
     if (existing) {
       if (existing.digest !== digest) throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
-      return existing;
+      if (!this.#canRetry(existing, retryCodes)) return existing;
     }
     const record = {
       requestId,
@@ -185,11 +201,13 @@ export class AntigravityDeliveries {
       ...(request.effort !== undefined ? { effort: request.effort } : {}),
       ...(request.title !== undefined ? { title: request.title } : {}),
       surface: request.surface,
-      createdAt: new Date().toISOString(),
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
     };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
-    try { fs.writeFileSync(this.file(requestId), JSON.stringify(record), { flag: "wx", mode: 0o600 }); }
-    catch (error) {
+    try {
+      if (existing) this.#restart(existing, record);
+      else fs.writeFileSync(this.file(requestId), JSON.stringify(record), { flag: "wx", mode: 0o600 });
+    } catch (error) {
       if (error.code !== "EEXIST") {
         error.deliveryState = "not_sent";
         error.phase = "receipt";

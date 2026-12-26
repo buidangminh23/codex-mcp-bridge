@@ -76,6 +76,14 @@ function blocked(message) {
   return Object.assign(new Error(message), { deliveryState: "not_sent" });
 }
 
+async function beforeDispatch(lookup) {
+  try { return await lookup(); }
+  catch (error) {
+    error.deliveryState = "not_sent";
+    throw error;
+  }
+}
+
 function captureDirectory(value) {
   if (typeof value !== "string" || !path.isAbsolute(value)) throw blocked("An absolute existing project directory is required");
   const canonical = fs.realpathSync.native(value);
@@ -561,7 +569,7 @@ export function createAntigravityOutboundTargets(options = {}) {
     await context.check();
     const text = `[Agent handoff from Antigravity conversation ${context.identity.id}; native recipient permissions remain in effect.]\n\n${prompt}`;
     if (target === "codex") {
-      const recipient = await codexRecipient(context, threadId);
+      const recipient = await beforeDispatch(() => codexRecipient(context, threadId));
       const watermark = captureWatermark({ threadId, expectedCwd: recipient.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
       let tracking = { tracked: false, durable: false };
       if (requestId && UUID.test(requestId)) {
@@ -685,7 +693,7 @@ export function createAntigravityOutboundTargets(options = {}) {
         return { target: "claude", sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId: recipient.desktop.taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, newTask: true, accountContext: context.accountContext };
       } catch (error) {
         if (started.onUnsent && error.sent === false && error.msgId) await started.onUnsent(error.msgId).catch(() => {});
-        if (error.msgId && error.code !== "PEER_REPLY_PENDING" && error.sent !== false) receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+        if (error.msgId && error.code !== "PEER_REPLY_PENDING") receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
         if (msgId) error.msgId = msgId;
         if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
         else if (!error.deliveryState) error.deliveryState = "not_sent";
@@ -714,7 +722,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       if (match.status !== "matched") throw blocked("Codex Desktop has no single saved local project matching this directory");
       return match.project;
     };
-    const project = await resolveProject();
+    const project = await beforeDispatch(resolveProject);
     const title = creationTitle(prompt, name);
     const args = { prompt: text, title, target: { type: "project", projectId: project.projectId, environment: { type: "local" } } };
     const receiptId = requestId.toLowerCase();

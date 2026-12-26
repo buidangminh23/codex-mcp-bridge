@@ -1489,6 +1489,24 @@ test("late Codex create_thread resolution correlates the creation turn despite c
   assert.equal(finalRead.status, "reply_received");
   assert.equal(finalRead.turnId, creationTurnId);
   assert.equal(finalRead.reply, "Original creation reply");
+
+  const wrongBoundReqId = crypto.randomUUID();
+  fs.writeFileSync(path.join(obsDir, `${wrongBoundReqId}.json`), JSON.stringify({
+    operation: "create_thread",
+    threadId: createdThreadId,
+    turnId: completedFollowUpTurnId,
+    expectedCwd: f.cwd,
+    executorThreadId,
+    prompt: storedPrompt,
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+  const rescannedRead = await backend.read({ target: "codex", threadId: createdThreadId, requestId: wrongBoundReqId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(rescannedRead.status, "reply_received");
+  assert.equal(rescannedRead.turnId, creationTurnId);
+  assert.equal(rescannedRead.reply, "Original creation reply");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(obsDir, `${wrongBoundReqId}.json`), "utf8")).turnId, creationTurnId);
 });
 
 test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {

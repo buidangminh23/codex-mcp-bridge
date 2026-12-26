@@ -841,8 +841,15 @@ export function createAntigravityOutboundTargets(options = {}) {
             return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: receipt.turnId ?? null } };
           }
           const activeReceipt = { ...receipt, executorThreadId: resolvedExecutor };
-          const seen = observeCreation({ ...activeReceipt, desktopEvidence });
-          const resolvedTurnId = activeReceipt.turnId ?? (UUID.test(seen.turnId ?? "") ? seen.turnId : null);
+          let seen = observeCreation({ ...activeReceipt, desktopEvidence });
+          let resolvedTurnId = activeReceipt.turnId ?? (UUID.test(seen.turnId ?? "") ? seen.turnId : null);
+          if (activeReceipt.turnId && /\[check=dispatch_correlation/.test(seen.reason ?? "")) {
+            const rescanned = observeCreation({ ...activeReceipt, turnId: null, desktopEvidence });
+            if (["completed", "completed_no_reply"].includes(rescanned.status) || rescanned.dispatchObserved === true) {
+              seen = rescanned;
+              resolvedTurnId = UUID.test(rescanned.turnId ?? "") ? rescanned.turnId : null;
+            }
+          }
           const correlated = Boolean(resolvedTurnId) && (["completed", "completed_no_reply"].includes(seen.status) || seen.dispatchObserved === true);
           if (correlated && (resolvedTurnId !== receipt.turnId || resolvedExecutor !== receipt.executorThreadId)) {
             persistCodexReceipt(requestId, { ...activeReceipt, turnId: resolvedTurnId });
@@ -850,7 +857,7 @@ export function createAntigravityOutboundTargets(options = {}) {
           if (["completed", "completed_no_reply"].includes(seen.status) && resolvedTurnId) {
             return { target: "codex", threadId: receipt.threadId, status: "reply_received", completed: true, response: seen.text, reply: seen.text, turnId: resolvedTurnId, source: seen.source, replySha256: seen.replySha256, assistantItems: seen.assistantItems };
           }
-          if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (activeReceipt.turnId || seen.dispatchObserved === true)) {
+          if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (correlated || activeReceipt.turnId)) {
             return { target: "codex", threadId: receipt.threadId, status: "failed", completed: false, reason: seen.reason, replyObservation: { status: "failed", code: "CODEX_TURN_FAILED", reason: seen.reason } };
           }
           return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: resolvedTurnId } };

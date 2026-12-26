@@ -273,6 +273,49 @@ test("refresh recovers reply_received from an orphaned pending receipt after res
   release({});
 });
 
+test("list selects the newest matching deliveries with stable timestamps and a bounded limit", (t) => {
+  const { directory, request, store } = fixture(t);
+  for (let index = 0; index < 113; index++) {
+    const requestId = crypto.randomUUID();
+    const record = {
+      ...request, requestId, status: index % 4 ? "completed" : "failed",
+      createdAt: new Date(Date.UTC(2026, 4, 1 + index % 7)).toISOString(),
+      result: { response: String(index) },
+    };
+    fs.writeFileSync(path.join(directory, `${requestId}.json`), JSON.stringify(record));
+  }
+  const scanned = [];
+  const filter = (record) => { scanned.push(record); return record.status === "completed"; };
+  const selected = store.list({ limit: 16, filter, project: (record) => {
+    assert.equal(record.status, "completed");
+    return record.requestId;
+  } });
+  assert.equal(scanned.length, 113);
+  const sorted = scanned.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  assert.deepEqual(selected, sorted.filter((record) => record.status === "completed").slice(0, 16).map((record) => record.requestId));
+  for (const limit of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "2", null, undefined]) {
+    assert.deepEqual(store.list({ limit }), sorted.slice(0, 20));
+  }
+  assert.deepEqual(store.list({ limit: 1 }), sorted.slice(0, 1));
+  assert.deepEqual(store.list({ limit: 200 }), sorted.slice(0, 100));
+});
+
+test("list projects full compacted replies without changing default fields or durable reads", (t) => {
+  const { request, store } = fixture(t);
+  const text = "reply".repeat(8192);
+  const record = {
+    ...request, status: "reply_received", createdAt: new Date().toISOString(), taskId: "local-task",
+    reply: text, response: text, result: { reply: text, response: text, assistantItems: [{ text }], accountContext: { codex: "account" } },
+  };
+  store.write(record);
+  assert.deepEqual(store.list({ project: (entry) => {
+    assert.deepEqual(entry, record);
+    return { taskId: entry.taskId, preview: entry.result.reply.slice(0, 20) };
+  } }), [{ taskId: record.taskId, preview: text.slice(0, 20) }]);
+  assert.deepEqual(store.list(), [record]);
+  assert.deepEqual(store.read(request.requestId), record);
+});
+
 test("E2: list surfaces unreadable or replaced delivery directories instead of returning an empty array", (t) => {
   const { store, directory } = fixture(t);
   const filePath = path.join(directory, "not-a-directory");

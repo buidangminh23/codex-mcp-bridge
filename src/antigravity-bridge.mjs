@@ -12,7 +12,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, antigravityDeliveryError, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
@@ -202,6 +202,25 @@ function accountUnboundReceipt(record) {
     result: recovered ? { conversationId: record.conversationId, surface: "desktop", status, completed: false } : originalResult,
     replyObservation: { status: "unavailable", code: "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND", source: "native-transcript", retrySafe: false,
       reason: "The original delivery did not record its sending account. Recovered reply text is withheld; retain the original receipt and do not resend." } };
+}
+
+function inboundDeliverySummary(record) {
+  const preview = deliveryReplyPreview(record.result?.reply) ?? deliveryReplyPreview(record.result?.response);
+  return {
+    requestId: record.requestId,
+    surface: record.surface ?? "cli",
+    conversationId: record.conversationId ?? null,
+    status: record.status,
+    createdAt: record.createdAt ?? null,
+    finishedAt: record.finishedAt ?? null,
+    hasReply: Boolean(preview),
+    ...(preview ? { replyPreview: preview } : {}),
+    ...(record.reason ? { reason: record.reason } : {}),
+  };
+}
+
+function desktopDeliverySummary(record) {
+  return inboundDeliverySummary(Object.hasOwn(record.sender, "accountFingerprint") ? record : accountUnboundReceipt(record));
 }
 
 function handoff(prompt, identity) {
@@ -552,20 +571,20 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
       for (const raw of Array.isArray(desktopRows) ? desktopRows : []) {
         try {
           owns(raw, identity, matchesProject);
-          const safe = Object.hasOwn(raw.sender, "accountFingerprint") ? raw : accountUnboundReceipt(raw);
-          rows.push(safe);
+          rows.push(desktopDeliverySummary(raw));
         } catch {}
       }
     } catch (cause) {
       const error = desktopSidecarError(cause);
       const fallbackRows = desktopDeliveries.list({
         limit,
+        project: desktopDeliverySummary,
         filter: (record) => {
           try { owns(record, identity, matchesProject); } catch { return false; }
           if (status !== "all" && record.status !== status) return false;
           return true;
         },
-      }).map((raw) => Object.hasOwn(raw.sender, "accountFingerprint") ? raw : accountUnboundReceipt(raw));
+      });
       rows.push(...fallbackRows);
       if (surface === "desktop" && !fallbackRows.length) throw error;
       unavailable.push(listingUnavailableEntry("desktop", error, "list_antigravity_deliveries"));
@@ -575,6 +594,7 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
     try {
       const cliRows = deliveries.list({
         limit,
+        project: inboundDeliverySummary,
         filter: (record) => {
           try { owns(record, identity, matchesProject); } catch { return false; }
           if (status !== "all" && record.status !== status) return false;
@@ -587,21 +607,11 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
       unavailable.push(listingUnavailableEntry("cli", error, "list_antigravity_deliveries"));
     }
   }
+  if (rows.length && !sameSender(await sender(extra), identity)) {
+    throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while listing deliveries");
+  }
   rows.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
-  const items = rows.slice(0, limit).map((record) => {
-    const replyText = typeof record.result?.reply === "string" ? record.result.reply : typeof record.result?.response === "string" ? record.result.response : null;
-    return {
-      requestId: record.requestId,
-      surface: record.surface ?? "cli",
-      conversationId: record.conversationId ?? null,
-      status: record.status,
-      createdAt: record.createdAt ?? null,
-      finishedAt: record.finishedAt ?? null,
-      hasReply: Boolean(replyText),
-      ...(replyText ? { replyPreview: replyText.slice(0, 200) } : {}),
-      ...(record.reason ? { reason: record.reason } : {}),
-    };
-  });
+  const items = rows.slice(0, limit);
   if (surface === "desktop" && unavailable.length && items.length) {
     return { partial: true, items, unavailable };
   }

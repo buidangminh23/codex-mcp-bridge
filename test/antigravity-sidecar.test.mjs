@@ -189,6 +189,33 @@ test("sidecar closes on parent death while idle and stops monitoring after close
   assert.equal(state.checks, checks);
 });
 
+test("sidecar lists bounded reply previews after ownership filtering and preserves complete receipts", async (t) => {
+  const { state, options } = fixture(t);
+  options.observeDelivery = async (record) => record;
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+  const sender = { provider: "codex", id: crypto.randomUUID(), accountFingerprint: "a".repeat(64) };
+  const reply = "Preview ".repeat(8192);
+  const requestId = crypto.randomUUID();
+  const record = {
+    requestId, sender, surface: "desktop", cwd: options.directory, conversationId: crypto.randomUUID(), status: "reply_received",
+    createdAt: "2026-12-24T09:00:00Z", reply, response: reply, nativeObservation: { status: "ready" },
+    result: { status: "reply_received", completed: true, reply, response: reply, assistantItems: [{ text: reply }] },
+  };
+  const save = (row) => fs.writeFileSync(path.join(options.directory, "desktop-deliveries", `${row.requestId}.json`), JSON.stringify(row));
+  save(record);
+  save({ ...record, requestId: crypto.randomUUID(), createdAt: "2026-12-24T10:00:00Z", sender: { ...sender, accountFingerprint: "b".repeat(64) } });
+  const listed = await state.handler({ operation: "list-receipts", sender, limit: 1 });
+  const preview = reply.slice(0, 256);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].requestId, requestId);
+  assert.equal(listed[0].reply, preview);
+  assert.equal(listed[0].response, preview);
+  assert.equal(listed[0].nativeObservation, undefined);
+  assert.deepEqual(listed[0].result, { status: "reply_received", completed: true, reply: preview, response: preview });
+  assert.deepEqual(await state.handler({ operation: "receipt", requestId }), record);
+});
+
 test("sidecar persists the pre-send boundary and refreshes native replies without resending", async (t) => {
   const { state, options } = fixture(t);
   const requestId = crypto.randomUUID();

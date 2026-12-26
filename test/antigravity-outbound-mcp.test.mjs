@@ -158,6 +158,31 @@ test("Claude replies stay bound to the original account across retries, previews
   }
 });
 
+test("outbound summaries keep compacted native reply previews and reject conflicting account evidence", async (t) => {
+  const f = await fixture(t);
+  const store = new AntigravityDeliveries(path.join(f.directory, "receipts"));
+  const reply = "a".repeat(199) + "\u{1F600}" + "private".repeat(8192);
+  const accountFingerprint = fixtureAccounts().codex.fingerprint;
+  const record = {
+    requestId: crypto.randomUUID(), surface: "codex", account: "default", accountFingerprint,
+    status: "reply_received", operation: "create_agent_task", cwd: f.directory, sender: { provider: "antigravity", id: f.identity.id },
+    reply, response: reply, reason: "original reason", createdAt: "2026-12-24T09:00:00Z", finishedAt: "2026-12-24T09:01:00Z",
+    result: { reply, response: reply, assistantItems: [{ text: reply }], accountContext: { codex: accountFingerprint } },
+  };
+  store.write(record);
+  const listed = (await f.call("list_agent_deliveries"))[0];
+  assert.deepEqual(listed, {
+    requestId: record.requestId, target: "codex", account: "default", accountFingerprint, status: record.status, conversationId: null,
+    operation: record.operation, createdAt: record.createdAt, finishedAt: record.finishedAt, hasReply: true, replyPreview: reply.slice(0, 200), reason: record.reason,
+  });
+  assert.deepEqual(store.read(record.requestId), record);
+  store.write({ ...record, result: { ...record.result, accountContext: { codex: "b".repeat(64) } } });
+  const hidden = (await f.call("list_agent_deliveries"))[0];
+  assert.equal(hidden.replyPreview, undefined);
+  assert.equal(hidden.reason, undefined);
+  assert.equal(hidden.accountFingerprint, accountFingerprint);
+});
+
 test("Claude receipts without account evidence cannot return a reply or recover one from a different account", async (t) => {
   const f = await fixture(t);
   const store = new AntigravityDeliveries(path.join(f.directory, "receipts"));

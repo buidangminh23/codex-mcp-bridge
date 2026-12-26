@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { isMainModule } from "./install-paths.mjs";
@@ -205,6 +205,15 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (request.operation === "list-receipts") {
       return deliveries.list({
         limit: request.limit ?? 50,
+        project: ({ nativeObservation: _obs, replyObservation: _replyObs, result, reply, response, ...summary }) => {
+          const preview = deliveryReplyPreview(result?.reply, 256) ?? deliveryReplyPreview(result?.response, 256);
+          return {
+            ...summary,
+            ...(reply !== undefined ? { reply: deliveryReplyPreview(reply, 256) } : {}),
+            ...(response !== undefined ? { response: deliveryReplyPreview(response, 256) } : {}),
+            ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}),
+          };
+        },
         filter: (record) => {
           if (request.status && request.status !== "all" && record.status !== request.status) return false;
           if (request.sender) {
@@ -213,9 +222,6 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
           }
           return true;
         },
-      }).map(({ nativeObservation: _obs, replyObservation: _replyObs, result, ...summary }) => {
-        const preview = typeof result?.reply === "string" ? result.reply.slice(0, 256) : typeof result?.response === "string" ? result.response.slice(0, 256) : undefined;
-        return { ...summary, ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}) };
       });
     }
     if (request.operation === "create") {

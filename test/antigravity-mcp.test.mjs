@@ -610,6 +610,23 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   assert.equal(statusWithSummary.projectSummary.desktop.idle, 2);
 });
 
+test("list_antigravity_deliveries withholds previews when the sender changes during lookup", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    f.writeAccount("other-account");
+    return { result: [{
+      requestId: crypto.randomUUID(), status: "reply_received", surface: "desktop", conversationId: crypto.randomUUID(),
+      cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), result: { reply: "PRIVATE_DESKTOP_PREVIEW" },
+    }] };
+  } });
+  const record = { requestId: crypto.randomUUID(), surface: "cli", status: "completed", cwd: f.cwd,
+    sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint },
+    result: { response: "PRIVATE_CLI_PREVIEW" } };
+  fs.writeFileSync(path.join(f.bridgeDirectory, "cli-deliveries", `${record.requestId}.json`), JSON.stringify(record));
+  const denied = await f.call("list_antigravity_deliveries", {}, f.metadata);
+  assert.equal(payload(denied).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_DESKTOP_PREVIEW|PRIVATE_CLI_PREVIEW/);
+});
+
 test("list_antigravity_deliveries returns only owned receipts across CLI and Desktop", { timeout: 20000 }, async (t) => {
   const desktopReqId = crypto.randomUUID();
   const cliReqId = crypto.randomUUID();
@@ -963,6 +980,8 @@ test("an escaped reply above the IPC frame limit is read from disk only for its 
   const recovered = await read();
   assert.equal(recovered.isError, undefined);
   assert.equal(payload(recovered).result.reply.length, reply.length);
+  const list = async () => payload(await f.call("list_antigravity_deliveries", { surface: "desktop" }, f.metadata)).items;
+  assert.equal((await list())[0].replyPreview, reply.slice(0, 200));
   const { accountFingerprint, ...legacySender } = record.sender;
   store.write({ ...record, sender: legacySender, reply, response: reply });
   const legacy = payload(await read());
@@ -971,6 +990,7 @@ test("an escaped reply above the IPC frame limit is read from disk only for its 
   assert.equal(legacy.reply, undefined);
   assert.equal(legacy.response, undefined);
   assert.equal(legacy.result.reply, undefined);
+  assert.equal((await list())[0].hasReply, false);
   store.write(record);
   changeAccount = true;
   const denied = await read();

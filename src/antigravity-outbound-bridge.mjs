@@ -7,7 +7,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { resolveAntigravitySenderContext } from "./antigravity-sender-context.mjs";
 import { createAntigravityOutboundTargets } from "./antigravity-outbound-targets.mjs";
-import { AntigravityDeliveries, antigravityDeliveryError, matchesCodexReceiptAccount } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, antigravityDeliveryError, deliveryReplyPreview, matchesCodexReceiptAccount } from "./antigravity-deliveries.mjs";
 import { antigravityBridgeDirectory } from "./antigravity-ipc.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope } from "./project-scope.mjs";
@@ -54,6 +54,16 @@ const CLAUDE_TERMINAL_FAILURES = new Set(["refused", "denied", "expired", "dropp
 function receiptFailure(error) {
   const reason = error?.diagnostic?.reason ?? error?.preflight?.reason ?? error?.message ?? String(error);
   return Object.assign(new Error(reason, { cause: error }), { code: error?.diagnostic?.code ?? error?.code, phase: "receipt", deliveryState: "unknown" });
+}
+
+function outboundDeliverySummary(record) {
+  const { requestId, surface, conversationId, operation, status, account, accountFingerprint, createdAt, finishedAt, reason } = record;
+  return {
+    requestId, surface, conversationId, operation, status, account, accountFingerprint, createdAt, finishedAt, reason,
+    result: { accountContext: record.result?.accountContext },
+    claudeIdentity: claudeReceiptIdentity(record),
+    preview: deliveryReplyPreview(record.reply) ?? deliveryReplyPreview(record.result?.reply),
+  };
 }
 
 function claudeReceiptIdentity(record) {
@@ -385,6 +395,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const matchesProject = projectDirectoryMatcher(identity.cwd);
     const rows = deliveries.list({
       limit,
+      project: outboundDeliverySummary,
       filter: (record) => {
         if (record.sender?.provider !== "antigravity" || record.sender.id !== identity.id) return false;
         if (!matchesProject(record.cwd)) return false;
@@ -396,9 +407,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const accounts = rows.length ? readAccounts({ env }) : null;
     const binding = rows.some((record) => record.surface === "codex") ? codexBinding(accounts) : null;
     return rows.map((record) => {
-      const expected = claudeReceiptIdentity(record);
+      const expected = record.claudeIdentity;
       const readable = record.surface === "codex" ? matchesCodexReceiptAccount(record, binding) : !expected || sameAccountIdentity(expected, accounts);
-      const replyText = typeof record.reply === "string" ? record.reply : typeof record.result?.reply === "string" ? record.result.reply : null;
       const accountFingerprint = record.accountFingerprint ?? record.result?.accountContext?.[record.surface] ?? null;
       return {
         requestId: record.requestId,
@@ -410,8 +420,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         ...(accountFingerprint ? { accountFingerprint } : {}),
         createdAt: record.createdAt ?? null,
         finishedAt: record.finishedAt ?? null,
-        hasReply: Boolean(replyText),
-        ...(readable && replyText ? { replyPreview: replyText.slice(0, 200) } : {}),
+        hasReply: Boolean(record.preview),
+        ...(readable && record.preview ? { replyPreview: record.preview } : {}),
         ...(readable && record.reason ? { reason: record.reason } : {}),
       };
     });

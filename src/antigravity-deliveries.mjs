@@ -241,6 +241,12 @@ function restoreReply(record) {
   return { ...rest, reply, response: reply, result: { ...record.result, reply, response: reply } };
 }
 
+export function deliveryReplyPreview(value, limit = 200) {
+  if (typeof value !== "string") return undefined;
+  if (value.length <= limit) return value;
+  return Buffer.from(value.slice(0, limit), "utf16le").toString("utf16le");
+}
+
 export function matchesCodexReceiptAccount(record, { account, accountFingerprint }) {
   const native = record.result?.accountContext?.codex;
   return typeof accountFingerprint === "string" && accountFingerprint.length > 0
@@ -452,15 +458,25 @@ export class AntigravityDeliveries {
     }
   }
 
-  list({ filter, limit = 20 } = {}) {
+  list({ filter, limit = 20, project } = {}) {
     const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
     const records = [];
     for (const record of this.#records()) {
       if (filter && !filter(record)) continue;
-      records.push(record);
+      const parsed = Date.parse(record.createdAt ?? "");
+      const time = Number.isFinite(parsed) ? parsed : -Infinity;
+      if (records.length === max && time <= records[max - 1].time) continue;
+      let low = 0;
+      let high = records.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (records[mid].time >= time) low = mid + 1;
+        else high = mid;
+      }
+      if (records.length === max) records.pop();
+      records.splice(low, 0, { time, value: project ? project(record) : record });
     }
-    records.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
-    return records.slice(0, max);
+    return records.map(({ value }) => value);
   }
 
   some(predicate) {

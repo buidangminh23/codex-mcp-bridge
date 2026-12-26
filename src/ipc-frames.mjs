@@ -26,3 +26,44 @@ export class LineBuffer {
     return { line, next: newline + 1 };
   }
 }
+
+export class LengthPrefixedBuffer {
+  #header = Buffer.allocUnsafe(4);
+  #length = 0;
+  #received = 0;
+  #partial;
+
+  constructor(limit) {
+    this.limit = limit;
+  }
+
+  read(chunk, offset = 0) {
+    if (!this.#length) {
+      const copied = chunk.copy(this.#header, this.#received, offset);
+      this.#received += copied;
+      if (this.#received < this.#header.length) return null;
+      this.#received = 0;
+      offset += copied;
+      const length = this.#header.readUInt32LE();
+      if (!length || length > this.limit) {
+        throw Object.assign(new RangeError("Invalid IPC frame length"), { frameBytes: length });
+      }
+      this.#length = length;
+      if (offset === chunk.length) return null;
+    }
+    if (!this.#partial && chunk.length - offset >= this.#length) {
+      const next = offset + this.#length;
+      this.#length = 0;
+      return { body: chunk.subarray(offset, next), next };
+    }
+    this.#partial ??= Buffer.allocUnsafe(this.#length);
+    const copied = chunk.copy(this.#partial, this.#received, offset);
+    this.#received += copied;
+    if (this.#received < this.#length) return null;
+    const body = this.#partial;
+    this.#partial = undefined;
+    this.#received = 0;
+    this.#length = 0;
+    return { body, next: offset + copied };
+  }
+}

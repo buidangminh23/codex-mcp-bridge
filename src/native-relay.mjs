@@ -10,6 +10,7 @@ import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { LengthPrefixedBuffer } from "./ipc-frames.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -624,11 +625,7 @@ export class NativeToolsClient {
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });
       this.connectingSocket = socket;
-      const header = Buffer.allocUnsafe(4);
-      let headerBytes = 0;
-      let length = 0;
-      let partial = null;
-      let received = 0;
+      const frames = new LengthPrefixedBuffer(MAX_RESPONSE_FRAME_BYTES);
       let connected = false;
       let failed = false;
       const timer = globalThis.setTimeout(() => {
@@ -657,41 +654,19 @@ export class NativeToolsClient {
       socket.on("data", (chunk) => {
         let offset = 0;
         while (offset < chunk.length && !failed) {
-          if (!length) {
-            const copied = chunk.copy(header, headerBytes, offset);
-            headerBytes += copied;
-            offset += copied;
-            if (headerBytes < header.length) return;
-            length = header.readUInt32LE(0);
-            headerBytes = 0;
-            if (length > MAX_RESPONSE_FRAME_BYTES) {
-              fail(responseTooLargeError("native-pipe", length));
-              return;
-            }
-            if (!length) {
-              fail(new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
-              return;
-            }
-            if (offset === chunk.length) return;
+          let frame;
+          try { frame = frames.read(chunk, offset); }
+          catch (error) {
+            fail(error.frameBytes > MAX_RESPONSE_FRAME_BYTES
+              ? responseTooLargeError("native-pipe", error.frameBytes)
+              : new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
+            return;
           }
-          let body;
-          if (!partial && chunk.length - offset >= length) {
-            body = chunk.subarray(offset, offset + length);
-            offset += length;
-          } else {
-            partial ??= Buffer.allocUnsafe(length);
-            const copied = chunk.copy(partial, received, offset);
-            received += copied;
-            offset += copied;
-            if (received < length) return;
-            body = partial;
-            partial = null;
-            received = 0;
-          }
-          length = 0;
+          if (!frame) return;
+          offset = frame.next;
           let response;
           try {
-            response = JSON.parse(body.toString("utf8"));
+            response = JSON.parse(frame.body.toString("utf8"));
           } catch {
             fail(new NativeRelayError("Malformed Codex Desktop native response", "NATIVE_BAD_RESPONSE"));
             return;

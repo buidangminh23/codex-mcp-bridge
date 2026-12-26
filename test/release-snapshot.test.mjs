@@ -7,7 +7,7 @@ import childProcess, { spawn, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
-import { createReleaseSnapshot, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
+import { createReleaseSnapshot, monitorSourceRevision, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
 
 function installation(t, manifest = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-hoisted-"));
@@ -149,6 +149,59 @@ it("invalidates hoisted dependency content and rejects cached corruption", t => 
   assert.equal(runtimeRequire(updated)("leaf"), "modified");
   fs.writeFileSync(path.join(updated.directory, "node_modules", "leaf", "index.cjs"), "module.exports = 'tampered';");
   assert.throws(() => createReleaseSnapshot(fixture.root, options), /immutable runtime failed integrity verification/);
+});
+
+it("avoids rereading idle daemon sources and verifies bytes before requesting a restart", t => {
+  const { root, modules } = installation(t);
+  const file = path.join(root, "src", "index.mjs");
+  const original = fs.readFileSync(file);
+  const changed = monitorSourceRevision(root);
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file) reads++;
+    return read(name, ...args);
+  });
+  assert.equal(changed(), false);
+  assert.equal(reads, 0);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(file, future, future);
+  assert.equal(changed(), false);
+  assert.equal(reads, 1);
+  assert.equal(changed(), false);
+  assert.equal(reads, 1);
+  fs.writeFileSync(file, "export const value = 2;");
+  assert.equal(changed(), true);
+  fs.writeFileSync(file, original);
+  assert.equal(changed(), false);
+  for (const lock of [path.join(root, "package-lock.json"), path.join(root, "node_modules", ".package-lock.json"), path.join(modules, ".package-lock.json")]) {
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, "{}");
+    assert.equal(changed(), true);
+    fs.unlinkSync(lock);
+    assert.equal(changed(), false);
+  }
+  const added = path.join(root, "src", "another.mjs");
+  fs.writeFileSync(added, "export {};");
+  assert.equal(changed(), true);
+  fs.unlinkSync(added);
+  assert.equal(changed(), false);
+  fs.unlinkSync(file);
+  assert.equal(changed(), true);
+});
+
+it("rechecks daemon source bytes when file metadata cannot reveal an edit", t => {
+  const { root } = installation(t);
+  const file = path.join(root, "src", "index.mjs");
+  const stat = fs.statSync;
+  const original = stat(file, { bigint: true });
+  let elapsed = 0;
+  const changed = monitorSourceRevision(root, () => elapsed);
+  t.mock.method(fs, "statSync", (name, ...args) => name === file ? original : stat(name, ...args));
+  fs.writeFileSync(file, "export const value = 2;");
+  assert.equal(changed(), false);
+  elapsed = 30000;
+  assert.equal(changed(), true);
 });
 
 it("observes ancestor npm locks for reloads and preserves the revision in isolated runtimes", t => {

@@ -153,17 +153,23 @@ function inventory(root, prefix = "", omitModules = false) {
 const INSTALLATION_LOCKS = ".bridge-installation-locks.json";
 const dependencySearchPaths = (root, name) => createRequire(path.join(root, "package.json")).resolve.paths(name) ?? [];
 
-function installationLocks(root) {
+function installationLockFiles(root) {
   const saved = path.join(root, INSTALLATION_LOCKS);
-  if (fs.existsSync(saved)) return fs.readFileSync(saved, "utf8");
+  if (fs.existsSync(saved)) return { saved, files: [saved] };
   const local = path.join(root, "node_modules");
-  const hashes = [];
+  const files = [];
   for (const directory of dependencySearchPaths(root, "bridge-dependency-lock")) {
     if (directory === local) continue;
     const lock = path.join(directory, ".package-lock.json");
-    if (fs.existsSync(lock)) hashes.push(createHash("sha256").update(fs.readFileSync(lock)).digest("hex"));
+    if (fs.existsSync(lock)) files.push(lock);
   }
-  return JSON.stringify(hashes);
+  return { files };
+}
+
+function installationLocks(root) {
+  const { saved, files } = installationLockFiles(root);
+  if (saved) return fs.readFileSync(saved, "utf8");
+  return JSON.stringify(files.map(file => createHash("sha256").update(fs.readFileSync(file)).digest("hex")));
 }
 
 function dependencyFiles(root) {
@@ -225,12 +231,43 @@ function dependencyFiles(root) {
   return new Map([...files].sort(([left], [right]) => left.localeCompare(right, "en")));
 }
 
-export function sourceRevision(root) {
+function sourceFiles(root) {
   const files = ["package.json", ...inventory(root, "src")];
   for (const file of ["package-lock.json", "node_modules/.package-lock.json"]) {
     if (fs.existsSync(path.join(root, file))) files.push(file);
   }
-  return createHash("sha256").update(digestFiles(root, files)).update(installationLocks(root)).digest("hex");
+  return files;
+}
+
+export function sourceRevision(root) {
+  return createHash("sha256").update(digestFiles(root, sourceFiles(root))).update(installationLocks(root)).digest("hex");
+}
+
+function sourceMetadata(root) {
+  const files = sourceFiles(root).map(file => path.join(root, file));
+  files.push(...installationLockFiles(root).files);
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const info = fs.statSync(file, { bigint: true });
+    hash.update([file, info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs].join("\0")).update("\0");
+  }
+  return hash.digest("hex");
+}
+
+export function monitorSourceRevision(root, now = () => performance.now()) {
+  const initial = sourceMetadata(root);
+  const revision = sourceRevision(root);
+  let verified = initial === sourceMetadata(root) ? initial : null;
+  let checkedAt = now();
+  return () => {
+    const current = sourceMetadata(root);
+    const time = now();
+    if (current === verified && time - checkedAt < 30000) return false;
+    if (sourceRevision(root) !== revision) return true;
+    verified = current === sourceMetadata(root) ? current : null;
+    checkedAt = time;
+    return false;
+  };
 }
 
 export function snapshotRoot(env = process.env) {

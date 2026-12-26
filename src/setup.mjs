@@ -225,6 +225,10 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
       if (!entry) throw new Error("MCP registration is missing");
       const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, name === "antigravity-bridge" ? { caller: "codex" } : {});
       if (name === "codex-native-relay" && !entry.transport.env_vars?.includes("CODEX_APP_TOOLS_PIPE_PATH")) throw new Error("Native pipe forwarding is missing");
+      if (platform === "linux" && name === "antigravity-bridge") {
+        return { ...details, deliverySupported: false,
+          notices: [...(details?.notices ?? []), "Antigravity Desktop delivery is unsupported on Linux; configuration was saved, and background CLI workers remain available."] };
+      }
       return details;
     }, components);
   }

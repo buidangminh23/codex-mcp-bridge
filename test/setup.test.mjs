@@ -355,10 +355,12 @@ test("Linux setup reports Antigravity Desktop delivery unsupported notice instea
   };
   const result = runSetup({ ...setup, env: linuxEnv, run: linuxRun, args: ["--no-download"], platform: "linux", root });
   assert.equal(result.configured, true);
-  const outbound = result.verification.find((item) => item.name === "Antigravity / agent-bridge");
-  assert.equal(outbound.status, "configured");
-  assert.equal(outbound.deliverySupported, false);
-  assert.ok(outbound.notices.some((notice) => /delivery is unsupported on Linux/i.test(notice)));
+  for (const name of ["Codex / antigravity-bridge", "Claude Code / antigravity-bridge", "Antigravity / agent-bridge"]) {
+    const row = result.verification.find((item) => item.name === name);
+    assert.equal(row.status, "configured", name);
+    assert.equal(row.deliverySupported, false, name);
+    assert.ok(row.notices.some((notice) => /delivery is unsupported on Linux/i.test(notice)), name);
+  }
 });
 
 test("read-only verification distinguishes missing bootstrap from a disabled registration", (t) => {

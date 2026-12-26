@@ -8,7 +8,7 @@ import { DesktopTaskReceipts } from "./desktop-task-receipts.mjs";
 import { captureCodexRolloutWatermark, inspectCodexNativeTurn, readCodexNativeTurnResponse, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { repositoryBinding } from "./project-policy.mjs";
-import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
+import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
@@ -45,6 +45,16 @@ const RELEASE_STATUSES = new Set(["completed", "interrupted", "failed"]);
 const UNMATCHED_REPLY_GRACE_MS = 3000;
 const STALE_PROJECT_LOCK_MS = 300000;
 const METADATA_READ_OPTIONS = { includeOutputs: false, maxOutputCharsPerItem: 1 };
+
+function observeCreation(binding) {
+  const seen = readCodexNativeCreationResponse(binding);
+  if (seen.status !== "unavailable") return seen;
+  if (seen.dispatchObserved && /check=lifecycle_completion_count; count=0;/.test(seen.reason)
+      || !seen.turnId && /check=rollout_discovery/.test(seen.reason)) {
+    return { ...seen, status: "pending" };
+  }
+  return seen;
+}
 
 function unavailableWaitRenderer(error) {
   const cause = error.cause ?? error;
@@ -704,7 +714,7 @@ export class DesktopTaskDelivery {
     await recheck();
     const initial = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
     if (!resolveDispatch && initial.latestTurnId !== turnId) throw new Error("The selected native task changed before its response could be read; reply content was withheld");
-    const read = resolveDispatch ? this.resolveResponse : responseObservation.operation === "create_thread" ? readCodexNativeCreationResponse : this.readResponse;
+    const read = responseObservation.operation === "create_thread" ? observeCreation : resolveDispatch ? this.resolveResponse : this.readResponse;
     const observed = read({ ...responseObservation, threadId, turnId, desktopEvidence: initial });
     await recheck();
     const inspected = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
@@ -735,6 +745,7 @@ export class DesktopTaskDelivery {
 
   async wait(threadId, { timeoutMs = 240000, previousTurnId = null, responseObservation = null } = {}) {
     const startedAt = this.now();
+    const creation = responseObservation?.operation === "create_thread";
     let cursor;
     let turnId = null;
     let readSnapshots = false;
@@ -761,7 +772,8 @@ export class DesktopTaskDelivery {
     const observe = async (selectedTurnId, resolveDispatch = false) => {
       try {
         const observed = await this.observeNativeResponse(threadId, selectedTurnId, responseObservation, { deadline: startedAt + timeoutMs, resolveDispatch });
-        deferredReason = observed?.status === "unavailable" && isRolloutChangedDuringRead(observed.reason) ? observed.reason : null;
+        const transient = creation ? isTransientRolloutRead : isRolloutChangedDuringRead;
+        deferredReason = observed?.status === "unavailable" && transient(observed.reason) ? observed.reason : null;
         return deferredReason ? observeLater : observed;
       } catch (error) {
         if (deadlineError(error)) return null;
@@ -804,9 +816,9 @@ export class DesktopTaskDelivery {
       const turn = poll.latestTurn;
       const threadStatus = typeof poll.thread.status === "string" ? poll.thread.status : poll.thread.status?.type;
       const needsAttention = ["systemError", "waitingOnApproval", "waitingOnUserInput"].includes(threadStatus);
-      const attention = () => ({ threadId, turnId: turn?.id !== previousTurnId ? turn?.id ?? null : null, status: threadStatus, text: "", activity: [], errors: [], durationMs: this.now() - startedAt });
-      if (this.resolveResponse && responseObservation?.watermark?.status === "available" && responseObservation.operation !== "create_thread") {
-        const observed = await observe(null, true);
+      const attention = () => ({ threadId, turnId: creation ? turnId : turn?.id !== previousTurnId ? turn?.id ?? null : null, status: threadStatus, text: "", activity: [], errors: [], durationMs: this.now() - startedAt });
+      if (creation || this.resolveResponse && responseObservation?.watermark?.status === "available") {
+        const observed = await observe(creation ? turnId : null, true);
         if (!observed) return expired();
         if (observed === observeLater) {
           unmatchedTerminal = null;
@@ -827,7 +839,7 @@ export class DesktopTaskDelivery {
             activity: [], errors: [], durationMs: this.now() - startedAt,
           };
         }
-        if (needsAttention) return attention();
+        if (needsAttention && (!creation || !turnId || turnId === turn?.id)) return attention();
         if (turnId === null && observed.dispatchObserved !== true && threadStatus === "idle" &&
             typeof turn?.id === "string" && turn.id && turn.id !== previousTurnId && RELEASE_STATUSES.has(turn.status)) {
           if (unmatchedTerminal?.id !== turn.id || unmatchedTerminal.status !== turn.status) {

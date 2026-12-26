@@ -170,13 +170,13 @@ async function additionalBridgeProcess({ home, env }) {
   return { client, pid: transport.pid };
 }
 
-async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({})) {
+async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({}), executorThreadId = "executor") {
   let relay;
   const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
   const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-receipts-${randomUUID()}` : path.join(socketRoot, "d.sock");
   try {
     await withBridge(() => { throw new Error("Desktop receipt operations must not reach an external app-server"); }, run, async (home) => {
-      relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async (request) => ({ success: true, contentItems: [{ type: "inputText", text: JSON.stringify(await dispatch(request, home)) }] }) });
+      relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: executorThreadId }), dispatchDesktop: async (request) => ({ success: true, contentItems: [{ type: "inputText", text: JSON.stringify(await dispatch(request, home)) }] }) });
       await relay.start();
       return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint", CODEX_BRIDGE_OPEN_IN_APP: "", ...extraEnv(home) };
     });
@@ -547,6 +547,70 @@ describe("Desktop task MCP integration", () => {
       fs.rmSync(socketRoot, { recursive: true, force: true });
     }
   });
+
+  for (const [tool, newerStatus] of [["start_codex_thread", "inProgress"], ["delegate_to_codex", "completed"]]) {
+    it(`${tool} preserves the creation reply across reconnects while a newer user turn is ${newerStatus}`, async () => {
+      const threadId = randomUUID(), executorThreadId = randomUUID(), original = randomUUID(), newer = randomUUID();
+      const prompt = "Original creation prompt";
+      const latestTurn = { id: newer, status: newerStatus };
+      const thread = { id: threadId, hostId: "local", kind: "codex", status: newerStatus === "completed" ? "idle" : "active" };
+      let creates = 0;
+      let rollout;
+      await withDesktopReceiptBridge(async ({ operation }, home) => {
+        if (operation === "list_projects") return { projects: [{ projectId: "project", hostId: "local", projectKind: "local", path: home }] };
+        if (operation === "read_thread") return { thread: { ...thread, cwd: home }, turns: [latestTurn] };
+        if (operation === "wait_threads") return { polls: [{ thread, latestTurn, latestAssistantMessage: { turnId: newer, text: "Foreign answer" } }] };
+        assert.equal(operation, "create_thread");
+        creates++;
+        const directory = path.join(home, ".codex", "sessions", "2026", "09", "09");
+        fs.mkdirSync(directory, { recursive: true });
+        const records = [{ type: "session_meta", payload: { id: threadId, originator: "Codex Desktop", source: "vscode", cwd: home } }];
+        for (const turnId of [original, newer]) {
+          records.push({ type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+            { type: "turn_context", payload: { turn_id: turnId, cwd: home } });
+          records.push(turnId === original
+            ? { type: "response_item", payload: { type: "function_call_output", turn_id: turnId, namespace: "codex_app", name: "create_thread", output: `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${prompt}</input>\n</codex_delegation>` } }
+            : { type: "event_msg", payload: { type: "user_message", turn_id: turnId, message: prompt } });
+          if (turnId === newer && newerStatus === "inProgress") continue;
+          const text = turnId === original ? "Original answer" : "Foreign answer";
+          records.push({ type: "response_item", payload: { type: "message", id: "msg_" + turnId, role: "assistant", phase: "final_answer", turn_id: turnId, content: [{ type: "output_text", text }] } },
+            { type: "event_msg", payload: { type: "task_complete", turn_id: turnId } });
+        }
+        rollout = path.join(directory, `rollout-2026-09-09T11-44-55-${threadId}.jsonl`);
+        fs.writeFileSync(rollout, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+        return { threadId, hostId: "local", firstTurn: { status: "accepted" } };
+      }, async ({ client, home, env }) => {
+        const created = await client.callTool({ name: tool, arguments: { cwd: home, prompt, requestId: randomUUID() } });
+        assert.equal(created.isError, undefined, JSON.stringify(created.content));
+        const deliveryId = /deliveryId: ([0-9a-f-]{36})/.exec(created.content[0].text)?.[1];
+        assert.ok(deliveryId);
+        const verify = (response) => {
+          assert.equal(response.isError, undefined, JSON.stringify(response.content));
+          assert.equal(response.structuredContent.deliveryId, deliveryId);
+          assert.equal(response.structuredContent.turnId, original);
+          assert.equal(response.structuredContent.status, "completed");
+          assert.equal(response.structuredContent.text ?? response.structuredContent.items[0].item.text, "Original answer");
+          assert.doesNotMatch(JSON.stringify(response), /Foreign answer/);
+        };
+        if (tool === "delegate_to_codex") verify(created);
+        await client.close();
+        const restarted = await additionalBridgeProcess({ home, env });
+        try {
+          for (const responsePreferences of [undefined, { delivery: { type: "cursorPagination" } }]) {
+            verify(await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 5, responsePreferences } }));
+          }
+          if (newerStatus === "completed") {
+            fs.writeFileSync(rollout, fs.readFileSync(rollout, "utf8").replace(executorThreadId, randomUUID()));
+            const unmatched = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 5 } });
+            assert.equal(unmatched.structuredContent.status, "observation_unavailable");
+            assert.equal(unmatched.structuredContent.turnId, null);
+            assert.doesNotMatch(JSON.stringify(unmatched), /Original answer|Foreign answer/);
+          }
+        } finally { await restarted.client.close(); }
+        assert.equal(creates, 1);
+      }, undefined, executorThreadId);
+    });
+  }
 
   it("accepts one native send from a relocated Claude session and reports an unavailable response without resending", async () => {
     const calls = [];

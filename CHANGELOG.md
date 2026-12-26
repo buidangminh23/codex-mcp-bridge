@@ -2,6 +2,12 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `wait_codex_reply` and `delegate_to_codex` now find the original creation turn even after a later user turn starts or finishes. Repeated waits and reconnects use the exact creation prompt and executor from the same receipt, including receipts from `start_codex_thread`.
+
 ## [2.15.4] - 2026-12-26
 
 ### Fixed

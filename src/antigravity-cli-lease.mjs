@@ -1,11 +1,11 @@
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
 
 const SQLITE_BUSY = 5;
 
 export function acquireCliSessionLease(directory, conversationId) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const database = new DatabaseSync(path.join(ensureBridgeDirectory(directory), `${conversationId}.lock`));
   try {
     database.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");

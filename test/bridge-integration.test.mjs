@@ -556,10 +556,22 @@ describe("Desktop task MCP integration", () => {
       const thread = { id: threadId, hostId: "local", kind: "codex", status: newerStatus === "completed" ? "idle" : "active" };
       let creates = 0;
       let rollout;
+      let polls = 0;
+      let firstRead = false;
       await withDesktopReceiptBridge(async ({ operation }, home) => {
         if (operation === "list_projects") return { projects: [{ projectId: "project", hostId: "local", projectKind: "local", path: home }] };
+        if (operation === "read_thread" && firstRead) {
+          firstRead = false;
+          return { thread: { ...thread, cwd: home }, turns: [{ id: original, status: "completed" }] };
+        }
         if (operation === "read_thread") return { thread: { ...thread, cwd: home }, turns: [latestTurn] };
-        if (operation === "wait_threads") return { polls: [{ thread, latestTurn, latestAssistantMessage: { turnId: newer, text: "Foreign answer" } }] };
+        if (operation === "wait_threads") {
+          if (newerStatus === "inProgress" && ++polls === 1) {
+            firstRead = true;
+            return { polls: [{ thread, latestTurn: { id: original, status: "completed" } }] };
+          }
+          return { polls: [{ thread, latestTurn, latestAssistantMessage: { turnId: newer, text: "Foreign answer" } }] };
+        }
         assert.equal(operation, "create_thread");
         creates++;
         const directory = path.join(home, ".codex", "sessions", "2026", "09", "09");
@@ -597,15 +609,14 @@ describe("Desktop task MCP integration", () => {
         const restarted = await additionalBridgeProcess({ home, env });
         try {
           for (const responsePreferences of [undefined, { delivery: { type: "cursorPagination" } }]) {
-            verify(await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 5, responsePreferences } }));
+            verify(await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 10, responsePreferences } }));
           }
-          if (newerStatus === "completed") {
-            fs.writeFileSync(rollout, fs.readFileSync(rollout, "utf8").replace(executorThreadId, randomUUID()));
-            const unmatched = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 5 } });
-            assert.equal(unmatched.structuredContent.status, "observation_unavailable");
-            assert.equal(unmatched.structuredContent.turnId, null);
-            assert.doesNotMatch(JSON.stringify(unmatched), /Original answer|Foreign answer/);
-          }
+          fs.writeFileSync(rollout, fs.readFileSync(rollout, "utf8").replace(executorThreadId, randomUUID()));
+          if (newerStatus === "inProgress") thread.status = "waitingOnApproval";
+          const unmatched = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: newerStatus === "completed" ? 10 : 3 } });
+          assert.equal(unmatched.structuredContent.status, newerStatus === "completed" ? "observation_unavailable" : "timeout");
+          assert.equal(unmatched.structuredContent.turnId, null);
+          assert.doesNotMatch(JSON.stringify(unmatched), /Original answer|Foreign answer/);
         } finally { await restarted.client.close(); }
         assert.equal(creates, 1);
       }, undefined, executorThreadId);

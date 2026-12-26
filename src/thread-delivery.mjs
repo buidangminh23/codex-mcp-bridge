@@ -718,8 +718,11 @@ export class DesktopTaskDelivery {
     const observed = read({ ...responseObservation, threadId, turnId, desktopEvidence: initial });
     await recheck();
     const inspected = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
-    if (inspected.latestTurnId !== (resolveDispatch ? initial.latestTurnId : turnId)) throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
     await recheck();
+    if (inspected.latestTurnId !== (resolveDispatch ? initial.latestTurnId : turnId)) {
+      if (responseObservation.operation === "create_thread") return unavailableObservation("The latest native turn changed while reading the creation reply");
+      throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
+    }
     return observed;
   }
 
@@ -839,7 +842,7 @@ export class DesktopTaskDelivery {
             activity: [], errors: [], durationMs: this.now() - startedAt,
           };
         }
-        if (needsAttention && (!creation || !turnId || turnId === turn?.id)) return attention();
+        if (needsAttention && (!creation || turnId && turnId === turn?.id)) return attention();
         if (turnId === null && observed.dispatchObserved !== true && threadStatus === "idle" &&
             typeof turn?.id === "string" && turn.id && turn.id !== previousTurnId && RELEASE_STATUSES.has(turn.status)) {
           if (unmatchedTerminal?.id !== turn.id || unmatchedTerminal.status !== turn.status) {

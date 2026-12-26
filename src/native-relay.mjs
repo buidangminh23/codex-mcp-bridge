@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, homeDir } from "./platform.mjs";
+import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, codexHome, homeDir } from "./platform.mjs";
 import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
@@ -69,9 +69,7 @@ export function responseTooLargeError(boundary, bytes, limit = MAX_RESPONSE_FRAM
   return new NativeRelayError(`Response at ${boundary} exceeds ${limit} bytes (${bytes} bytes received or required); reduce the requested turns or outputs`, "RESPONSE_TOO_LARGE", { boundary, bytes, limit, reachedCompanion: true });
 }
 
-export function codexHome(env = process.env) {
-  return env.CODEX_HOME ?? path.join(homeDir(), ".codex");
-}
+export { codexHome };
 
 export function codexAccountName(env = process.env) {
   const home = path.resolve(codexHome(env));

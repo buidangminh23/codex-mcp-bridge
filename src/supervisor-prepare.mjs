@@ -1,13 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { claudeDataPinUsable } from "./claude-data-pin.mjs";
 import { currentInstallFiles, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { createHandshakeCache, handshakeIdentity } from "./handshake-cache.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { stableInstallPath } from "./install-paths.mjs";
-import { createNativeRelayParentResolver, desktopTasksConfigured, resolveNativeToolsPipePath } from "./native-relay.mjs";
-import { createReleaseSnapshot, snapshotRoot } from "./release-snapshot.mjs";
+import { snapshotRoot } from "./platform.mjs";
 
 const send = (payload) => new Promise((resolve, reject) => {
   process.stdout.write(JSON.stringify(payload) + "\n", (err) => err ? reject(err) : resolve());
@@ -30,6 +28,7 @@ async function prepare() {
   if (mode === "version") return send({ version });
   const relay = entry === "native-relay-companion.mjs";
   if (relay && mode === "first" && !env.CODEX_APP_TOOLS_PIPE_PATH) {
+    const { createNativeRelayParentResolver, resolveNativeToolsPipePath } = await import("./native-relay.mjs");
     const pipe = await resolveNativeToolsPipePath({ env, resolveRelayParent: createNativeRelayParentResolver() });
     if (pipe) env.CODEX_APP_TOOLS_PIPE_PATH = pipe;
   }
@@ -43,19 +42,21 @@ async function prepare() {
       }
     } catch { handshake = null; }
   }
+  const { createReleaseSnapshot } = await import("./release-snapshot.mjs");
   const release = createReleaseSnapshot(root, { cache: snapshotRoot(env), expectedRevision: expected || undefined, lease: true });
   const { directory, key, revision, copy } = release;
-  const routing = relay || entry.startsWith("antigravity-") ? null : desktopTasksConfigured(env);
-  const claude = current?.claudeDataRoot;
-  const repin = claude && env.CLAUDE_DESKTOP_USER_DATA !== undefined && env.CLAUDE_DESKTOP_USER_DATA !== claude && !claudeDataPinUsable(env);
-  const preload = path.join(directory, "src", "supervisor-worker.mjs");
-  const loader = fs.existsSync(preload) ? pathToFileURL(preload) : new URL("./supervisor-worker.mjs", import.meta.url);
-  const context = { installRoot, entry, managed, handshake, directory, key };
-  const watched = [
-    ...(managed ? currentInstallFiles(env) : []),
-    ...[...new Set([installRoot, root])].flatMap(base => ["package.json", "package-lock.json", "src", "node_modules/.package-lock.json"].map(file => path.join(base, file))),
-  ];
   try {
+    const routing = relay || entry.startsWith("antigravity-") ? null : (await import("./native-relay.mjs")).desktopTasksConfigured(env);
+    const claude = current?.claudeDataRoot;
+    const repin = claude && env.CLAUDE_DESKTOP_USER_DATA !== undefined && env.CLAUDE_DESKTOP_USER_DATA !== claude
+      && !(await import("./claude-data-pin.mjs")).claudeDataPinUsable(env);
+    const preload = path.join(directory, "src", "supervisor-worker.mjs");
+    const loader = fs.existsSync(preload) ? pathToFileURL(preload) : new URL("./supervisor-worker.mjs", import.meta.url);
+    const context = { installRoot, entry, managed, handshake, directory, key };
+    const watched = [
+      ...(managed ? currentInstallFiles(env) : []),
+      ...[...new Set([installRoot, root])].flatMap(base => ["package.json", "package-lock.json", "src", "node_modules/.package-lock.json"].map(file => path.join(base, file))),
+    ];
     await send({
       prepared: {
         context, watched, version, root, copy, revision, routing, loader: loader.href,

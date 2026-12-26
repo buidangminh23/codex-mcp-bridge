@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { codexHome } from "./native-relay.mjs";
-import { homeDir } from "./platform.mjs";
+import { codexHome, homeDir } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { isBridgePackage } from "./install-paths.mjs";

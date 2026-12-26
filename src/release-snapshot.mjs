@@ -3,12 +3,12 @@ import { acquireFileLock } from "./file-lock.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { nativeProcesses } from "./native-helper.mjs";
+import { snapshotRoot } from "./platform.mjs";
 
 function digestFiles(root, files) {
   const hash = createHash("sha256");
@@ -293,9 +293,7 @@ export function monitorSourceRevision(root, now = () => performance.now()) {
   };
 }
 
-export function snapshotRoot(env = process.env) {
-  return path.resolve(env.CODEX_BRIDGE_RUNTIME_CACHE ?? path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "bridge-runtimes"));
-}
+export { snapshotRoot };
 
 function removeOwned(directory, cache) {
   const relative = path.relative(cache, directory);

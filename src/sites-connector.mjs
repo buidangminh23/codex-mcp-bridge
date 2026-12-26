@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { lstatWithDevice } from "./file-identity.mjs";
+import { lstatWithDevice, storagePath } from "./file-identity.mjs";
 import * as fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -249,9 +249,16 @@ function canonicalJob(job) {
   return { ...job, requestId, arguments: { ...job.arguments, requestId } };
 }
 
+function checkJournalKey(key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+}
+
 export class SitesOperationJournal {
   constructor({ directory, config }) {
-    this.directory = directory;
+    if (typeof directory !== "string" || !path.isAbsolute(directory)) throw new Error("Connector journal requires an absolute directory");
+    const root = path.resolve(storagePath(directory));
+    if (root === path.parse(root).root) throw new Error("Connector journal requires a dedicated directory");
+    this.directory = root;
     this.uploaded = new Map();
     this.binding = hash(JSON.stringify([config.siteUrl, config.connectorId, config.accountContext, config.allowedRoots]));
   }
@@ -269,9 +276,13 @@ export class SitesOperationJournal {
     return false;
   }
   async prepare() {
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const info = await fs.lstat(this.directory);
+    if (!this.identity) await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const info = await fs.lstat(this.directory, { bigint: true });
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Connector journal directory is unsafe");
+    this.identity ??= info;
+    if (this.identity.dev !== info.dev || this.identity.ino !== info.ino || this.identity.birthtimeNs !== info.birthtimeNs) {
+      throw new Error("Connector journal directory changed");
+    }
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
   }
@@ -291,7 +302,7 @@ export class SitesOperationJournal {
     }
   }
   async read(key, { foreign = false } = {}) {
-    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+    checkJournalKey(key);
     try {
       await this.dropLeftoverLink(key);
       const entry = await readPrivateJson(path.join(this.directory, `${key}.json`));
@@ -315,6 +326,8 @@ export class SitesOperationJournal {
     return { entry: await this.read(key), fresh: false };
   }
   async save(entry) {
+    checkJournalKey(entry.key);
+    if (entry.binding !== this.binding) throw new Error("Connector journal identity is invalid");
     await this.prepare();
     const temporary = path.join(this.directory, `${entry.key}.${randomUUID()}.tmp`);
     const pending = path.join(this.directory, `${entry.key}.pending`);
@@ -505,7 +518,7 @@ export class SitesConnector {
 
 export async function runSitesConnector({ configFile, once = false, signal, ...dependencies }) {
   const config = await loadSitesConfig(configFile);
-  const directory = path.dirname(configFile);
+  const directory = await fs.realpath(path.dirname(configFile));
   const receiptDirectory = path.join(directory, "sites-task-receipts");
   await fs.mkdir(receiptDirectory, { recursive: true, mode: 0o700 });
   if ((await fs.lstat(receiptDirectory)).isSymbolicLink()) throw new Error("Sites task receipt directory is unsafe");

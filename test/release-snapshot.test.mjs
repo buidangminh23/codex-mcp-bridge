@@ -211,12 +211,14 @@ it("avoids rereading idle daemon sources and verifies bytes before requesting a 
 it("rechecks daemon source bytes when file metadata cannot reveal an edit", t => {
   const { root } = installation(t);
   const file = path.join(root, "src", "index.mjs");
+  const handle = fs.openSync(file, "r+");
+  t.after(() => fs.closeSync(handle));
   const stat = fs.statSync;
   const original = stat(file, { bigint: true });
   let elapsed = 0;
   const changed = monitorSourceRevision(root, () => elapsed);
   t.mock.method(fs, "statSync", (name, ...args) => name === file ? original : stat(name, ...args));
-  fs.writeFileSync(file, "export const value = 2;");
+  fs.writeFileSync(handle, "export const value = 2;");
   assert.equal(changed(), false);
   elapsed = 30000;
   assert.equal(changed(), true);

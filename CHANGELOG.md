@@ -12,6 +12,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Duplicate requests verify both accounts and directories before returning the stored outcome. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.
 - Codex keeps a pending turn protected across disconnects and ignores unrelated completions. Both ends of the native relay check the recipient and reject conflicting acknowledgements. VS Code keeps pending Claude replies bound to their original caller. Late socket events cannot invalidate a newer connection.
 - Sites connectors coordinate journal recovery across processes and retry an upload until the server confirms persistence. Conflicting results remain available for inspection. The Sites worker enforces the ten-job limit under concurrent requests and recognizes UUIDs regardless of letter case.
+- The connector checks its journal directory and pairing before saving a result. File identity checks reject parent traversal and recheck the named file while recovering a missing Windows volume ID. Claude reports an inaccessible session directory separately from missing metadata.
 
 ### Antigravity and agent tasks
 

@@ -1,4 +1,4 @@
-import { lstatWithDeviceSync } from "./file-identity.mjs";
+import { lstatWithDeviceSync, storagePath } from "./file-identity.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -13,7 +13,8 @@ const inside = (root, candidate) => {
 };
 const equal = (a, b) => path.relative(a, b) === "";
 
-export function readRegularConfigFile(file, { maxBytes = MAX_BYTES, missing = false, encoding = "utf8", label = "Configuration" } = {}) {
+export function readRegularConfigFile(input, { maxBytes = MAX_BYTES, missing = false, encoding = "utf8", label = "Configuration" } = {}) {
+  const file = storagePath(input);
   let entry, fd;
   const valid = stat => stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.size <= BigInt(maxBytes);
   const matches = (left, right) => ["dev", "ino", "size", "mtimeNs", "ctimeNs", "nlink"].every(field => left[field] === right[field]);

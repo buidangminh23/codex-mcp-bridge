@@ -44,7 +44,10 @@ function sessionsRoot(platform, env) {
 }
 
 function metadataFiles(root, accountId) {
-  if (!path.isAbsolute(root) || !fs.lstatSync(root).isDirectory()) throw new Error("invalid root");
+  if (!path.isAbsolute(root)) throw new Error("invalid root");
+  const directory = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (!directory) throw Object.assign(new Error("missing root"), { code: "ENOENT" });
+  if (!directory.isDirectory()) throw new Error("invalid root");
   const files = [];
   let entryCount = 0;
   const visit = (directory, depth) => {
@@ -124,8 +127,6 @@ function taskSnapshot({ platform = process.platform, env = process.env, root, ac
     return { failure: result("missing", "Claude Desktop has no verified signed-in account; wait for sign-in to finish and discover its sessions again.") };
   }
   try {
-    const directory = root ?? (account ? path.join(account.root, "claude-code-sessions") : sessionsRoot(platform, env));
-    if (!fs.existsSync(directory)) return { failure: result("missing", "Claude Desktop task metadata is not available on this host.") };
     for (let attempt = 0; ; attempt += 1) {
       try {
         return { records: readClaudeDesktopTasks({ platform, env, root, account }) };
@@ -134,6 +135,7 @@ function taskSnapshot({ platform = process.platform, env = process.env, root, ac
       }
     }
   } catch (error) {
+    if (error.message === "missing root") return { failure: result("missing", "Claude Desktop task metadata is not available on this host.") };
     const detail = {
       "file limit": " A task metadata file exceeds the 4 MiB per-file limit.",
       "identity limit": " Task identity fields exceed the 32 MiB retained-data limit.",

@@ -241,6 +241,19 @@ describe("Claude Desktop task identity", () => {
     }
   });
 
+  it("distinguishes absent metadata from an inaccessible session directory", t => {
+    writeTask();
+    const stat = fs.lstatSync;
+    t.mock.method(fs, "existsSync", () => false);
+    t.mock.method(fs, "lstatSync", (file, ...args) => {
+      if (file === root) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return stat(file, ...args);
+    });
+    const context = resolve();
+    assert.equal(context.status, "mismatch");
+    assert.equal(context.diagnostic.code, "UNREADABLE_METADATA");
+  });
+
   it("returns a clear missing result when no metadata or live ID exists", () => {
     assert.equal(resolve().status, "missing");
     assert.equal(resolve({ sessionId: undefined }).status, "missing");

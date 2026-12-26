@@ -1,11 +1,38 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { it } from "node:test";
-import { fileIdentity, sameFileIdentity } from "../src/file-identity.mjs";
+import { fileIdentity, lstatWithDevice, lstatWithDeviceSync, sameFileIdentity } from "../src/file-identity.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 
 const HIGH = 2n ** 60n;
+
+it("validates storage paths before looking up file identities", async () => {
+  const file = [process.cwd(), "src", "..", "package.json"].join(path.sep);
+  assert.throws(() => lstatWithDeviceSync(file), /storage path/);
+  await assert.rejects(lstatWithDevice(file), /storage path/);
+  assert.throws(() => readRegularConfigFile(file), /storage path/);
+});
+
+it("detects a replaced path while recovering a missing Windows volume", { skip: process.platform !== "win32" }, async () => {
+  const file = new URL("../package.json", import.meta.url);
+  let reads = 0;
+  let closed = false;
+  const filesystem = {
+    async lstat() {
+      const entry = fs.lstatSync(file, { bigint: true });
+      entry.dev = 0n;
+      if (reads++) entry.ino++;
+      return entry;
+    },
+    async open() {
+      return { stat: async () => fs.statSync(file, { bigint: true }), close: async () => { closed = true; } };
+    },
+  };
+  await assert.rejects(lstatWithDevice(file, { bigint: true }, filesystem), { code: "ESTALE" });
+  assert.equal(closed, true);
+});
 
 it("preserves the configuration label when an optional file vanishes after inspection", t => {
   const file = new URL("../package.json", import.meta.url);

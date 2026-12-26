@@ -304,9 +304,27 @@ it("recovers a lost upload from another connector after caching the earlier rece
   assert.deepEqual(uploads, [{ id: job.id, result: reply }, { id: retry.id, result: reply }]);
   assert.equal(calls, 1);
   assert.equal((await journal.read(journal.key(job))).uploaded, true);
-  await fs.writeFile(marker, "", { mode: 0o600 });
+  await fs.writeFile(marker, "", { mode: 0o600, flag: "wx" });
   assert.deepEqual(await journal.pending(), []);
   await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+});
+
+it("pins each operation journal to a dedicated directory and its original binding", async t => {
+  const { config, directory, journal } = await fixture(t);
+  const make = directory => new SitesOperationJournal({ directory, config });
+  assert.throws(() => make("relative"), /directory/);
+  assert.throws(() => make(path.parse(directory).root), /directory/);
+  const { entry } = await journal.begin(jobFor());
+  const original = await fs.readdir(journal.directory);
+  await assert.rejects(journal.read([entry.key]), /journal key/);
+  await assert.rejects(journal.save({ ...entry, key: "invalid" }), /journal key/);
+  await assert.rejects(journal.save({ ...entry, binding: "foreign" }), /journal identity/);
+  assert.deepEqual(await fs.readdir(journal.directory), original);
+  await fs.rename(journal.directory, path.join(directory, "previous"));
+  await fs.mkdir(journal.directory);
+  await assert.rejects(journal.pending(), /directory changed/);
+  await assert.rejects(journal.save(entry), /directory changed/);
+  assert.deepEqual(await fs.readdir(journal.directory), []);
 });
 
 it("expires confirmed results during continuous polling and keeps pending ones", async t => {

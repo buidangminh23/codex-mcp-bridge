@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { handshakeText, openClaudeDesktop } from "../../src/claude-desktop-open.mjs";
@@ -234,4 +236,37 @@ it("waits for the main window to start and refuses an account window that is clo
     assert.deepEqual(await attempt.open(), { status: "blocked", reason });
     assert.equal(attempt.calls.length, 0);
   }
+});
+
+for (const platform of ["darwin", "win32"]) {
+  it(platform + " opens the brief itself from a private file that is removed afterwards", async t => {
+    const temporary = mkdtempSync(path.join(os.tmpdir(), "claude-open-test-"));
+    t.after(() => rmSync(temporary, { recursive: true, force: true }));
+    const windows = platform === "win32";
+    const prompt = "[From Codex · Project · Work]\n\nPrivate brief\n\n[Bridge request " + nonce + "]";
+    const seen = [], links = [];
+    const replies = windows ? [opened, { ...submitted, windowId }] : [ready, "", selected, submitted];
+    const result = await openClaudeDesktop({ cwd: windows ? windowsCwd : macCwd, nonce, prompt, verify: async () => {} }, {
+      platform, temporary, pause: async () => {}, locate: async () => main,
+      run: async (file, args) => {
+        if (file === "/usr/bin/open") links.push(new URL(args.at(-1)));
+        else {
+          const target = windows ? Buffer.from(args[args.indexOf("-PromptFile64") + 1], "base64").toString("utf8") : args.at(-1);
+          seen.push(readFileSync(target, "utf8"));
+          assert.equal(JSON.stringify(args).includes("Private brief"), false);
+        }
+        const reply = replies.shift();
+        return { stdout: typeof reply === "string" ? reply : JSON.stringify(reply) };
+      },
+    });
+    assert.equal(result.status, "submitted");
+    assert.deepEqual(seen, Array(windows ? 2 : 3).fill(prompt));
+    if (!windows) assert.deepEqual([...links[0].searchParams], [["q", prompt]]);
+    assert.deepEqual(readdirSync(temporary), []);
+    await assert.rejects(openClaudeDesktop({ cwd: macCwd, nonce, prompt: "no marker", verify: async () => {} }, { platform, temporary }), /Invalid first message/);
+  });
+}
+
+it("never puts the folder in the external Windows link", () => {
+  assert.doesNotMatch(readFileSync(helper("ps1"), "utf8"), /&folder=/);
 });

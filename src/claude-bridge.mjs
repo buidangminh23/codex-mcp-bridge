@@ -36,7 +36,7 @@ void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageRepor
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
 const EXISTING_SESSION_ROUTING = "For an already-open Claude Code conversation, call list_claude_sessions with the intended expectedCwd, verify the returned title, cwd, sessionId and native taskId, then call send_to_claude_session with that exact session identity and expectedTaskId. Use read_claude_transcript when conversation context needs verification; no visual UI verification is required for a verified live session. ";
-const FIRST_CONTACT = "In Desktop mode, target auto with an exact expectedCwd and no expectedTaskId starts a new session when no live project endpoint exists. For independent new work use target new. Retain a fresh requestId UUID across retries. The bridge can create and trust the project directory, then open a visible Claude Code draft and submit only a random handshake. It sends work over the peer channel after the exact account, directory, task, session and READY reply match. Set prepareProject false to disable preparation. ";
+const FIRST_CONTACT = "In Desktop mode, target auto with an exact expectedCwd and no expectedTaskId starts a new session when no live project endpoint exists. For independent new work use target new. Retain a fresh requestId UUID across retries. The bridge can create and trust the project directory, then open a visible Claude Code draft in that exact local folder. A full-access sender's brief is submitted there as the first message, marked as sent through the bridge with its request ID, and a brief too long for one message is saved to a private file that the message points to. For a sender with restricted permissions the bridge submits only a random handshake and sends the work over the peer channel after the exact account, directory, task, session and READY reply match. Set prepareProject false to disable preparation. ";
 const NO_UI_DELIVERY_FALLBACK = "Do not use Computer Use, browser automation, OS scripting, clipboard paste, or clicks and typing in Claude to select or deliver to an existing conversation. Never open an app or an old, new, empty or failed chat to load a relay outside the bridge. If bridge tools are unavailable or session, account, scope or permission checks block sending, report the exact unavailable tool or blocked reason and use bridge diagnostics and never fall back to submitting the prompt through the UI. Include the Bridge diagnostic block when reporting errors. ";
 
 const log = (msg) => process.stderr.write(`[claude-bridge] ${msg}\n`);
@@ -123,6 +123,8 @@ function readReceipt(msgId) {
   }
   return receipt ? { ...receipt, forwarding: replyForwarder.read(msgId) ?? receipt.forwardingError ?? null } : null;
 }
+
+const desktopText = (message) => `${message}\n\n[Bridge response routing: reply with ordinary text in this conversation. The bridge reads the response associated with this message from the local transcript; no cross-session reply tool is needed. For native child tasks, check completion with native session/event tools. Do not infer completion by regex-matching JSON field order or leave an unbounded custom watcher running.]`;
 
 function priorDesktopStart(previous, accounts) {
   assertAccountIdentity(accounts);
@@ -459,6 +461,7 @@ registerTool(
     },
   },
   async ({ target, message, waitSec, expectedCwd, expectedTaskId, requestId, claudeAccount, prepareProject = true }, extra) => {
+    let submittedMsgId;
     try {
       if (claudeAccount !== undefined && (!desktopOnly || expectedTaskId !== undefined || !["auto", "new"].includes(target))) {
         throw preflightFailure("CLAUDE_ACCOUNT_SELECTION_INVALID", "claudeAccount selects the window for auto or new without expectedTaskId in Desktop mode. An exact session or task already identifies its account.");
@@ -474,7 +477,7 @@ registerTool(
       if (mayStart && (expectedCwd || target === "new")) {
         originalSender = await assertSender(extra?._meta);
         started = await prepareClaudeDesktopStart({
-          target, cwd: expectedCwd, message, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy, signal: extra?.signal,
+          target, cwd: expectedCwd, message, directMessage: desktopText(message), source: `Codex task ${originalSender.threadId}`, requestId, sender: originalSender, accounts: selectedAccounts, account: accounts.claude, rootPolicy, signal: extra?.signal,
           verifyCurrent() { runtime.assertCurrent(); assertAccountIdentity(selectedAccounts); },
           async verifySender() {
             if (JSON.stringify(await assertSender(extra?._meta)) !== JSON.stringify(originalSender)) {
@@ -482,6 +485,7 @@ registerTool(
             }
           },
         });
+        submittedMsgId = started?.submittedMsgId;
         if (started?.duplicate) return priorDesktopStart(started.duplicate, selectedAccounts);
       }
       let recoverySender = null;
@@ -525,20 +529,20 @@ registerTool(
         sender: rootPolicy.capture(sender?.cwd, "Codex sender working directory"),
         recipient: rootPolicy.capture(session.cwd, "Claude recipient working directory"),
       } : null;
-      if (desktopOnly) assertRecipientClass(session, sender);
+      if (desktopOnly && !started?.submittedMsgId) assertRecipientClass(session, sender);
       await peer.start();
 
       const wait = waitSec ?? 180;
       const desktop = session.entrypoint === "claude-desktop";
-      const text = desktop ? `${message}\n\n[Bridge response routing: reply with ordinary text in this conversation. The bridge reads the response associated with this message from the local transcript; no cross-session reply tool is needed. For native child tasks, check completion with native session/event tools. Do not infer completion by regex-matching JSON field order or leave an unbounded custom watcher running.]` : message;
+      const text = desktop ? desktopText(message) : message;
       const { msgId, reply, delivery } = await peer.sendAndWait(session.socket, text, {
         timeoutMs: wait * 1000,
         ...(selectedAccounts ? { accountContext: selectedAccounts } : {}),
         ...(sender ? { permissionMode: sender.mode, replyThreadId: sender.threadId, senderReview: sender.review, senderApprovalPolicy: sender.approvalPolicy } : {}),
         ...(desktop ? { recipient: { permissionMode: session.desktop.permissionMode ?? null, permissionClass: session.desktop.permissionClass ?? null, inboundPolicy: session.inbound?.value ?? null } } : {}),
         ...(scopeBindings ? { scopeBindings } : {}),
-        ...(started ? { onPrepared: started.onPrepared } : {}),
-        beforeSend: async () => {
+        ...(started?.submittedMsgId ? { submittedMsgId: started.submittedMsgId } : started ? { onPrepared: started.onPrepared } : {}),
+        beforeSend: started?.submittedMsgId ? undefined : async () => {
           runtime.assertCurrent();
           started?.assertReady();
           if (desktopOnly) assertAccountIdentity(selectedAccounts);
@@ -622,6 +626,10 @@ registerTool(
       const absorbedNote = reply.absorbed ? "\nThe recipient was mid-turn when this message arrived; the reply is the closing text of a turn that absorbed the message and may not address it." : "";
       return result(`Reply received from ${targetLabel}.\nMessage id: ${msgId}${absorbedNote}\n\n--- Claude reply ---\n${reply.text}`);
     } catch (err) {
+      if (submittedMsgId) {
+        delete err.preflight;
+        Object.assign(err, { msgId: submittedMsgId, sent: true, deliveryState: "unknown", deliveryUncertain: true });
+      }
       return failure(err);
     }
   },

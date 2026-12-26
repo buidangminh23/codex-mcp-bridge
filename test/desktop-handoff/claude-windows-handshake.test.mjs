@@ -142,14 +142,17 @@ function Get-BlockingDialogs { }
 function Get-MatchingDraft { 'draft' }
 function Get-VisibleButtons { $send }
 function Complete-Handshake($Status, $Reason) { throw ($Status + ':' + $Reason) }
+function Select-LocalFolder { $state.folder++; [string]$case.folderProblem }
+function Close-FolderPanel { $state.closed = $true }
 function Test-CodeMode { $state.code++; $state.code -ge $case.codeReadyAt }
 function Test-LocalDraft { $state.local++; $state.local -ge $case.localReadyAt }
 $Action = 'Inspect'
 $results = foreach ($case in ($env:BRIDGE_TEST_CASES | ConvertFrom-Json)) {
-  $state = @{ code = 0; local = 0 }
+  $state = @{ code = 0; local = 0; folder = 0; closed = $false }
+  $folderChosen = $false
   $deadline = [DateTime]::UtcNow.AddMilliseconds($case.limit)
   $outcome = try { . $loop } catch { $_.Exception.Message }
-  [PSCustomObject]@{ outcome = $outcome; retried = ($state.code -gt 1) }
+  [PSCustomObject]@{ outcome = $outcome; retried = ($state.code -gt 1); folder = $state.folder; closed = $state.closed }
 }
 ConvertTo-Json -Compress @($results)
 `;
@@ -161,10 +164,11 @@ it("waits for Code mode and the local folder until the deadline before blocking"
     [{ codeReadyAt: 1, localReadyAt: 3, limit: 30000 }, "ready:handshake_verified"],
     [{ codeReadyAt: never, localReadyAt: 1, limit: 1000 }, "blocked:code_mode_unverified"],
     [{ codeReadyAt: 1, localReadyAt: never, limit: 1000 }, "blocked:local_folder_unverified"],
+    [{ codeReadyAt: 1, localReadyAt: 1, limit: 30000, folderProblem: "folder_panel_unavailable" }, "blocked:folder_panel_unavailable"],
   ];
   const output = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", retryProbe], {
     encoding: "utf8", windowsHide: true, timeout: 90000,
     env: { ...process.env, BRIDGE_TEST_SCRIPT: script, BRIDGE_TEST_CASES: JSON.stringify(cases.map(([item]) => item)) },
   });
-  assert.deepEqual(JSON.parse(output), cases.map(([, outcome]) => ({ outcome, retried: true })));
+  assert.deepEqual(JSON.parse(output), cases.map(([item, outcome]) => ({ outcome, retried: !item.folderProblem, folder: 1, closed: Boolean(item.folderProblem) })));
 });

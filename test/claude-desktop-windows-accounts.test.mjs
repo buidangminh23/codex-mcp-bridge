@@ -249,7 +249,7 @@ test("Windows helper selects the matching window for each account when two Claud
     { pid: 1001, path: "__BIN__", cmd: '"__BIN__" ' },
     { pid: 2002, path: "__BIN__", cmd: '"__LOCAL__\\Microsoft\\WindowsApps\\claude-desktop.exe" "--user-data-dir=__ROAMING__\\Claude-Acc2"' },
   ];
-  const expectedUrl = "claude://code/new?q=" + encodeURIComponent(handshakeText(nonce)) + "&folder=" + encodeURIComponent(directory);
+  const expectedUrl = "claude://code/new?q=" + encodeURIComponent(handshakeText(nonce));
 
   const missingRootTwoWindows = runHandshake({ action: "Open", nonce, directory, binary: msixBinary, windows, root: null });
   assert.deepEqual(missingRootTwoWindows.result, { status: "blocked", reason: "desktop_window_unavailable", windowId: 0, trustConfirmed: false });
@@ -300,7 +300,7 @@ test("Windows helper selects the matching window for each account when two Claud
 test("Windows helper handles one window, closed account window, ambiguous windows, unreadable command lines, and paths with spaces", { skip: process.platform !== "win32" }, (t) => {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "claude-win-edge-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const expectedUrl = "claude://code/new?q=" + encodeURIComponent(handshakeText(nonce)) + "&folder=" + encodeURIComponent(directory);
+  const expectedUrl = "claude://code/new?q=" + encodeURIComponent(handshakeText(nonce));
 
   const singlePrimary = runHandshake({
     action: "Open", nonce, directory, binary: msixBinary,

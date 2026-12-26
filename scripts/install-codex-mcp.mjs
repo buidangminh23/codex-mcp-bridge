@@ -41,7 +41,7 @@ const account = codexAccountName();
 const launcher = codexSupervisorCommand({ name: serverName, existing, root, entry: "claude-bridge.mjs", node: nodeBin, setup: process.argv.includes("--setup") });
 const registration = codexMcpRegistration({ name: serverName, existing, launcher, env: process.env, account: account ? { CODEX_HOME: process.env.CODEX_HOME, CLAUDE_BRIDGE_PEER_NAME: `codex-desktop-${account}` } : {}, desktopOnly: desktopTasksConfigured() });
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...registration.environment }) });
-const defaultToolTimeoutSec = process.platform === "darwin" && registration.environment.CODEX_BRIDGE_DESKTOP_TASKS === "1" ? 360 : undefined;
+const defaultToolTimeoutSec = ["darwin", "win32"].includes(process.platform) && registration.environment.CODEX_BRIDGE_DESKTOP_TASKS === "1" ? 360 : undefined;
 const applied = applyStdioMcpRegistration({ name: serverName, registration, existing, run, configPath: codexAccessPaths().config, defaultToolTimeoutSec });
 
 console.log(`platform: ${PLATFORM_LABEL}`);

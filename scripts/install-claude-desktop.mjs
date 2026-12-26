@@ -14,6 +14,7 @@ import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs
 import { enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
 import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
 import { replaceFileSync } from "../src/file-replace.mjs";
+import { supervisorCommand, supervisorNode } from "../src/supervisor-command.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -124,9 +125,9 @@ if ((requestedEntryName || setup) && cfg.mcpServers[entryName] !== undefined) {
   const existing = cfg.mcpServers[entryName];
   const script = existing?.args?.[0];
   const ownedSource = isBridgeSource(script, sourceDirectories, ["index.mjs"]);
-  const supervised = existing?.args?.length === 2 && path.basename(script ?? "") === "mcp-supervisor.mjs" && existing.args[1] === "index.mjs";
-  const direct = existing?.args?.length === 1 && ["index.mjs", "codex-bridge-launcher.mjs"].includes(path.basename(script ?? ""));
-  if (!existing || typeof existing !== "object" || Array.isArray(existing) || !ownedSource || !(supervised || direct) || !isNodeLauncher(existing.command)
+  const supervised = supervisorNode(existing, "index.mjs", { allowMissing: true });
+  const direct = Array.isArray(existing?.args) && existing.args.length === 1 && typeof script === "string" && ["index.mjs", "codex-bridge-launcher.mjs"].includes(path.basename(script));
+  if (!existing || typeof existing !== "object" || Array.isArray(existing) || !ownedSource || !(supervised || direct && isNodeLauncher(existing.command))
       || existing.type !== undefined && existing.type !== "stdio" || ["url", "httpUrl", "serverUrl"].some((key) => existing[key] !== undefined)) {
     throw bridgeEntrypointConflict(`Desktop ${entryName}`, nodeBin, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
   }
@@ -150,8 +151,7 @@ const kept = Object.keys(previousEnv).filter(
 
 cfg.mcpServers[entryName] = {
   ...previousEntry,
-  command: nodeBin,
-  args: [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"],
+  ...supervisorCommand({ root, entry: "index.mjs", node: nodeBin, registration: previousEntry }),
   env: {
     /**
      * Keys this installer knows nothing about survive too - a setting added by

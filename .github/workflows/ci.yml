@@ -11,6 +11,26 @@ permissions:
 jobs:
   native:
     uses: ./.github/workflows/native.yml
+  native-package:
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: bridge-native
+          path: src/native
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mcp-supervisor-*
+          merge-multiple: true
+          path: libexec
+      - run: node scripts/check-native.mjs
+      - run: node scripts/check-supervisor.mjs
+      - run: npm pack --ignore-scripts --dry-run --json | node scripts/check-supervisor.mjs --check-pack
   sites-security:
     runs-on: ubuntu-latest
     permissions:

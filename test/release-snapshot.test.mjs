@@ -7,6 +7,7 @@ import childProcess, { spawn, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
+import { statWithDeviceSync } from "../src/file-identity.mjs";
 import { createReleaseSnapshot, monitorSourceRevision, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
 
 function installation(t, manifest = {}) {
@@ -29,6 +30,79 @@ function dependency(modules, name, value, manifest = {}, code) {
 }
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
+
+it("rechecks every dependency on each side once when a verified runtime can be reused", t => {
+  const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(modules, "leaf", "original");
+  const first = createReleaseSnapshot(root, { cache });
+  const paths = [path.join(fs.realpathSync.native(leaf), "index.cjs"), path.join(first.directory, "node_modules", "leaf", "index.cjs")];
+  const reads = new Map(paths.map(file => [file, 0]));
+  const stat = fs.statSync;
+  t.mock.method(fs, "statSync", (file, ...args) => {
+    if (reads.has(file) && args[0]?.bigint) reads.set(file, reads.get(file) + 1);
+    return stat(file, ...args);
+  });
+  for (const file of paths) statWithDeviceSync(file, { bigint: true });
+  const singlePass = [...reads.values()];
+  assert.ok(singlePass.every(value => value > 0));
+  for (const file of paths) reads.set(file, 0);
+  const next = createReleaseSnapshot(root, { cache });
+  t.mock.restoreAll();
+  assert.equal(next.copy, "reused");
+  assert.equal(next.key, first.key);
+  assert.deepEqual([...reads.values()], singlePass);
+});
+
+it("discards the cached candidate if a dependency changes during runtime validation", t => {
+  const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(modules, "leaf", "original");
+  const first = createReleaseSnapshot(root, { cache });
+  let replaced = false;
+  const read = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (file, ...args) => {
+    if (!replaced && String(file).startsWith(first.directory + path.sep)) {
+      replaced = true;
+      fs.writeFileSync(path.join(leaf, "index.cjs"), "module.exports = 'replacement';");
+    }
+    return read(file, ...args);
+  });
+  const next = createReleaseSnapshot(root, { cache, lease: true });
+  t.after(() => next.lease.release());
+  t.mock.restoreAll();
+  assert.equal(replaced, true);
+  assert.notEqual(next.key, first.key);
+  assert.equal(runtimeRequire(next)("leaf"), "replacement");
+  assert.deepEqual(fs.readdirSync(path.dirname(next.lease.file)), [path.basename(next.lease.file)]);
+});
+
+it("keeps supervisor images outside the worker revision and runtime cache", t => {
+  const { root, cache } = installation(t);
+  const revision = sourceRevision(root);
+  const destination = path.join(root, "libexec", "linux-x64");
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(path.join(destination, "mcp-supervisor"), Buffer.alloc(256 * 1024));
+  assert.equal(sourceRevision(root), revision);
+  const release = createReleaseSnapshot(root, { cache });
+  assert.equal(fs.existsSync(path.join(release.directory, "libexec")), false);
+});
+
+it("hashes source images in bounded chunks with the same revision as a whole-file read", t => {
+  const { root } = installation(t);
+  const file = path.join("src", "image.bin");
+  const image = Buffer.alloc(1024 * 1024 + 321, 78);
+  fs.writeFileSync(path.join(root, file), image);
+  const expected = createHash("sha256");
+  for (const name of ["package.json", file, path.join("src", "index.mjs")]) {
+    expected.update(name).update("\0").update(fs.readFileSync(path.join(root, name))).update("\0");
+  }
+  const revision = createHash("sha256").update(expected.digest("hex")).update("[]").digest("hex");
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    assert.notEqual(name, path.join(root, file));
+    return read(name, ...args);
+  });
+  assert.equal(sourceRevision(root), revision);
+});
 
 it("shares bounded hash storage across small and multi-block dependency reads", t => {
   const fixture = installation(t, { dependencies: { leaf: "*" } });
@@ -174,11 +248,11 @@ it("avoids rereading idle daemon sources and verifies bytes before requesting a 
   const file = path.join(root, "src", "index.mjs");
   const original = fs.readFileSync(file);
   const changed = monitorSourceRevision(root);
-  const read = fs.readFileSync;
+  const open = fs.openSync;
   let reads = 0;
-  t.mock.method(fs, "readFileSync", (name, ...args) => {
+  t.mock.method(fs, "openSync", (name, ...args) => {
     if (name === file) reads++;
-    return read(name, ...args);
+    return open(name, ...args);
   });
   assert.equal(changed(), false);
   assert.equal(reads, 0);

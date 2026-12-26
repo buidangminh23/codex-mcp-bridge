@@ -294,6 +294,8 @@ test("process inventory keeps only agent, CI, dev-server and hidden code runs wi
     ["node", "node -e internalvalue", "node script"],
     ["node", "node /work/internalteam.js", "node script"],
     ["node", "node /work/mcp-server-internalteam/index.js", "MCP Server"],
+    ["mcp-supervisor", "/work/fixture/.codex-bridge/supervisors/linux-x64/hash/mcp-supervisor /pkg/src/mcp-supervisor.mjs index.mjs /bin/node", "MCP Bridge Supervisor"],
+    ["mcp-supervisor.exe", "mcp-supervisor.exe C:/pkg/src/mcp-supervisor.mjs claude-bridge.mjs C:/bin/node.exe", "MCP Bridge Supervisor"],
     ["pwsh", "pwsh -File internalteam.ps1", "pwsh script"],
   ]) assert.equal(describeCodeProcess(name, command)?.label, label);
 

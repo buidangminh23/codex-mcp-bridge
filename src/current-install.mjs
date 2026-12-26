@@ -2,13 +2,12 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { codexHome } from "./native-relay.mjs";
-import { homeDir } from "./platform.mjs";
+import { codexHome, homeDir } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { bridgeSourceVersion } from "./install-paths.mjs";
 
-const PACKAGE = "@minhspark/codex-mcp-bridge";
-const MANAGED_INSTALL = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]?$/i;
+const MANAGED_INSTALL = /[\\/]node_modules[\\/]@(?:minhspark|buidangminh23)[\\/]codex-mcp-bridge[\\/]?$/i;
 
 export function newerVersion(left, right) {
   const split = (value) => {
@@ -45,13 +44,7 @@ export function currentInstallFiles(env = process.env) {
 }
 
 export function installedBridgeVersion(root) {
-  try {
-    const value = JSON.parse(readRegularConfigFile(path.join(root, "package.json"), { maxBytes: 128 * 1024 }));
-    if (value?.name !== PACKAGE || typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(value.version)) return null;
-    return fs.statSync(path.join(root, "src", "mcp-supervisor.mjs")).isFile() ? value.version : null;
-  } catch {
-    return null;
-  }
+  return bridgeSourceVersion(root, ["mcp-supervisor.mjs"]);
 }
 
 export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = null, now = () => new Date() }) {

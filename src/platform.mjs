@@ -44,6 +44,14 @@ export function homeDir(env = process.env, platform = process.platform) {
   return env[names[0]] || env[names[1]] || os.homedir();
 }
 
+export function codexHome(env = process.env) {
+  return env.CODEX_HOME ?? path.join(homeDir(), ".codex");
+}
+
+export function snapshotRoot(env = process.env) {
+  return path.resolve(env.CODEX_BRIDGE_RUNTIME_CACHE ?? path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "bridge-runtimes"));
+}
+
 export function windowsPowerShell() {
   const executable = String.raw`System32\WindowsPowerShell\v1.0\powershell.exe`;
   if (!IS_WINDOWS) return path.win32.join("C:\\Windows", executable);

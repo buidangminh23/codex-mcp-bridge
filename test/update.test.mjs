@@ -9,19 +9,21 @@ import { npmCliCandidates } from "../src/install-paths.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 
 const PACKAGE = "@minhspark/codex-mcp-bridge";
+const GITHUB_PACKAGE = "@buidangminh23/codex-mcp-bridge";
+const GITHUB_REGISTRY = "--@buidangminh23:registry=https://npm.pkg.github.com";
 const VERSION = "1.26.2";
 
-function fixture(t, previousVersion = "1.26.1", platform = "win32", userInstall = false) {
+function fixture(t, previousVersion = "1.26.1", platform = "win32", userInstall = false, packageName = PACKAGE) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "bridge-update-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, "cached package with spaces");
   const prefix = userInstall ? path.join(directory, ...(platform === "win32" ? ["roaming profile", "npm"] : [".local"])) : path.join(directory, "global prefix with spaces");
   const modules = path.join(prefix, ...(platform === "win32" ? [] : ["lib"]), "node_modules");
-  const globalRoot = path.join(modules, "@minhspark", "codex-mcp-bridge");
+  const globalRoot = path.join(modules, packageName);
   const npm = path.join(directory, "npm with spaces", "bin", "npm-cli.js");
-  const writePackage = (target, version) => {
+  const writePackage = (target, version, name = packageName) => {
     fs.mkdirSync(target, { recursive: true });
-    fs.writeFileSync(path.join(target, "package.json"), JSON.stringify({ name: PACKAGE, version }));
+    fs.writeFileSync(path.join(target, "package.json"), JSON.stringify({ name, version }));
   };
   writePackage(root, VERSION);
   if (previousVersion) writePackage(globalRoot, previousVersion);
@@ -622,11 +624,101 @@ function withLatest(f, latest = LATEST) {
   };
 }
 
+test("GitHub updates stay scoped to their package and never update npm installations", async t => {
+  for (const platform of ["win32", "darwin", "linux"]) {
+    const f = fixture(t, null, platform, true, GITHUB_PACKAGE);
+    const npmRoot = path.join(f.modules, PACKAGE);
+    f.writePackage(npmRoot, "1.25.0", PACKAGE);
+    const original = fs.readFileSync(path.join(npmRoot, "package.json"));
+    f.env.npm_config_registry = "https://registry.example.invalid/";
+    withLatest(f, VERSION);
+    const result = await runUpdate({ ...f.options, args: ["--user"], followLatest: true,
+      discoverInstalls: () => assert.fail("npm-only discovery cannot select a GitHub installation") });
+    assert.equal(result.updated, true);
+    assert.equal(result.previousVersion, null);
+    assert.deepEqual(result.otherInstalls, []);
+    assert.deepEqual(f.calls.find(item => item.args?.[1] === "view").args, [f.npm, "view", `${GITHUB_PACKAGE}@latest`, "version", GITHUB_REGISTRY]);
+    assert.deepEqual(f.installCalls().map(item => item.args), [
+      [f.npm, "install", "--global", "--prefix", f.prefix, GITHUB_REGISTRY, `${GITHUB_PACKAGE}@${VERSION}`, "--ignore-scripts"],
+    ]);
+    for (const call of f.calls.filter(item => item.kind === "command")) {
+      assert.equal(call.settings.env.npm_config_registry, "https://registry.example.invalid/");
+      if (!["view", "install"].includes(call.args[1])) assert.ok(!call.args.includes(GITHUB_REGISTRY));
+    }
+    assert.equal(f.calls.find(item => item.kind === "service").request.root, f.globalRoot);
+    assert.deepEqual(fs.readFileSync(path.join(npmRoot, "package.json")), original);
+  }
+});
+
+test("a newer GitHub package takes over from its own prefix using the scoped registry", async t => {
+  const f = fixture(t, VERSION, "linux", true, GITHUB_PACKAGE);
+  withLatest(f);
+  const result = await runUpdate({ ...f.options, followLatest: true, args: ["--user"] });
+  assert.equal(result.version, LATEST);
+  assert.deepEqual(f.installCalls().map(item => item.args), [
+    [f.npm, "install", "--global", "--prefix", f.prefix, GITHUB_REGISTRY, `${GITHUB_PACKAGE}@${LATEST}`, "--ignore-scripts"],
+  ]);
+  const handoff = f.calls.find(item => item.kind === "handoff");
+  assert.deepEqual(handoff.args, [path.join(f.globalRoot, "scripts", "update.mjs"), "--user", "--json"]);
+  assert.equal(handoff.settings.env.CODEX_BRIDGE_UPDATE_HANDOFF, "1");
+});
+
+test("update verifies the exact source and installed package identity before setup or handoff", async t => {
+  const unknown = fixture(t, VERSION);
+  unknown.writePackage(unknown.root, VERSION, "@unverified/codex-mcp-bridge");
+  await assert.rejects(runUpdate(unknown.options), { code: "UPDATE_PACKAGE_INVALID" });
+  assert.deepEqual(unknown.calls, []);
+  for (const [name, other] of [[PACKAGE, GITHUB_PACKAGE], [GITHUB_PACKAGE, PACKAGE]]) {
+    const prior = fixture(t, VERSION, "win32", false, name);
+    prior.writePackage(prior.globalRoot, VERSION, other);
+    await assert.rejects(runUpdate(prior.options), { code: "UPDATE_PACKAGE_INVALID" });
+    assert.deepEqual(prior.installCalls(), []);
+    for (const followLatest of [false, true]) {
+      const f = fixture(t, VERSION, "win32", false, name);
+      withLatest(f);
+      const run = f.options.run;
+      await assert.rejects(runUpdate({ ...f.options, followLatest, run: async (...args) => {
+        const result = await run(...args);
+        if (args[1][1] === "install") f.writePackage(f.globalRoot, followLatest ? LATEST : VERSION, other);
+        return result;
+      } }), { code: "UPDATE_PACKAGE_INVALID" });
+      assert.equal(f.installCalls().length, 1);
+      assert.ok(f.calls.every(item => item.kind === "command" && item.args[0] === f.npm));
+    }
+  }
+});
+
+test("GitHub failures do not recommend switching to the public npm package", async t => {
+  const f = fixture(t, VERSION, "win32", false, GITHUB_PACKAGE);
+  await assert.rejects(runUpdate({ ...f.options, run: (command, args, settings) => args[1] === "install"
+    ? { status: 1, stderr: "npm error code E401" } : f.options.run(command, args, settings) }), error => {
+    assert.equal(error.code, "UPDATE_NPM_FAILED");
+    assert.equal(error.cause.code, "E401");
+    assert.ok(!error.message.includes(PACKAGE));
+    assert.ok(error.message.includes(GITHUB_PACKAGE));
+    return true;
+  });
+});
+
+test("handoff refuses a different channel replacing the newer installation during npm view", async t => {
+  const f = fixture(t, LATEST, "win32", false, GITHUB_PACKAGE);
+  withLatest(f);
+  const run = f.options.run;
+  await assert.rejects(runUpdate({ ...f.options, followLatest: true, run: async (command, args, settings) => {
+    const result = await run(command, args, settings);
+    if (args[1] === "view") f.writePackage(f.globalRoot, LATEST, PACKAGE);
+    return result;
+  } }), { code: "UPDATE_PACKAGE_INVALID" });
+  assert.ok(f.calls.every(item => item.kind === "command" && item.args[0] === f.npm));
+  assert.equal(f.installCalls().length, 0);
+});
+
 test("an installed updater moves to the latest published version and hands the update to it", async t => {
   const f = fixture(t, VERSION);
   withLatest(f);
   const result = await runUpdate({ ...f.options, args: ["--user"].filter(() => false), followLatest: true });
   assert.equal(result.version, LATEST);
+  assert.deepEqual(f.calls.find(item => item.args?.[1] === "view").args, [f.npm, "view", `${PACKAGE}@latest`, "version"]);
   assert.equal(f.installCalls().at(-1).args.includes(`${PACKAGE}@${LATEST}`), true);
   assert.equal(f.installCalls().at(-1).settings.env.CODEX_BRIDGE_SKIP_SETUP, "1");
   const handoff = f.calls.find(item => item.kind === "handoff");
@@ -723,9 +815,11 @@ test("other installations move to the same version and one that cannot be writte
   const outdated = path.join(f.directory, "machine prefix", "node_modules", "@minhspark", "codex-mcp-bridge");
   const locked = path.join(f.directory, "locked prefix", "node_modules", "@minhspark", "codex-mcp-bridge");
   const current = path.join(f.directory, "current prefix", "node_modules", "@minhspark", "codex-mcp-bridge");
+  const github = path.join(f.directory, "github prefix", "node_modules", GITHUB_PACKAGE);
   f.writePackage(outdated, "1.26.1");
   f.writePackage(locked, "1.26.1");
   f.writePackage(current, VERSION);
+  f.writePackage(github, "1.26.1", GITHUB_PACKAGE);
   const original = f.options.run;
   f.options.run = async (command, args, settings) => {
     const target = args[args.indexOf("--prefix") + 1];
@@ -734,10 +828,11 @@ test("other installations move to the same version and one that cannot be writte
     if (args[1] === "install" && target === path.join(f.directory, "machine prefix")) { f.calls.push({ kind: "command", command, args, settings }); f.writePackage(outdated, VERSION); return { status: 0, stdout: "" }; }
     return original(command, args, settings);
   };
-  const result = await runUpdate({ ...f.options, discoverInstalls: () => [outdated, locked, current] });
+  const result = await runUpdate({ ...f.options, discoverInstalls: () => [outdated, locked, current, github] });
   assert.equal(result.updated, true);
   assert.deepEqual(result.otherInstalls.map(item => [item.version, item.updated]), [[VERSION, true], ["1.26.1", false], [VERSION, false]]);
   assert.equal(result.otherInstalls[1].code, "EPERM");
+  assert.equal(f.installCalls().length, 2);
   assert.match(updateSummary(result), /Another installation stays at 1\.26\.1/);
 });
 

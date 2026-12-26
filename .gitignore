@@ -10,4 +10,6 @@ node_modules/
 receipt*.json
 /extensions/*.mcpb
 /native/target/
+/supervisor/target/
 /src/native/
+/libexec/

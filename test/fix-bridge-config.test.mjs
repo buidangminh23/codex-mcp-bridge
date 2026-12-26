@@ -10,9 +10,11 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const available = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']).status === 0;
 
 test('configuration repair preserves policy, handles both entry names, and is idempotent', { skip: !available }, () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-config-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-config-'));
+  const directory = path.join(home, 'config');
+  fs.mkdirSync(directory);
   const file = path.join(directory, 'config.json');
-  const execute = (...args) => spawnSync('pwsh', ['-NoProfile', '-File', path.join(root, 'fix-bridge-config.ps1'), '-ConfigPath', file, ...args], { encoding: 'utf8' });
+  const execute = (...args) => spawnSync('pwsh', ['-NoProfile', '-File', path.join(root, 'fix-bridge-config.ps1'), '-ConfigPath', file, ...args], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_BRIDGE_SUPERVISOR: 'node' } });
   try {
     const original = { unrelated: { keep: [1, 2] }, mcpServers: {
       'codex-bridge': { command: process.execPath, args: ['old/index.mjs'], env: { CODEX_BRIDGE_THREAD_POLICY: 'on-request', CODEX_BRIDGE_ALLOWED_ROOTS: '/restricted', CUSTOM: 'keep' } },
@@ -49,7 +51,7 @@ test('configuration repair preserves policy, handles both entry names, and is id
     fs.writeFileSync(file, JSON.stringify({ mcpServers: {} }));
     assert.notEqual(execute().status, 0);
   } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -89,6 +91,11 @@ function guardFixture() {
     timeout: 30000,
     env: {
       ...process.env,
+      HOME: directory,
+      XDG_CACHE_HOME: path.join(directory, '.cache'),
+      XDG_CONFIG_HOME: path.join(directory, '.config'),
+      XDG_DATA_HOME: path.join(directory, '.local', 'share'),
+      CODEX_BRIDGE_SUPERVISOR: 'node',
       BRIDGE_TEST_APPDATA: appdata,
       BRIDGE_TEST_PROFILE: profile,
       BRIDGE_TEST_SCRIPT: path.join(root, 'fix-bridge-config.ps1'),

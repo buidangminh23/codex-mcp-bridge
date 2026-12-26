@@ -3,7 +3,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { readTomlStringArray, scanTomlStatements } from "./codex-mcp-toml.mjs";
+import { readTomlString, readTomlStringArray, scanTomlStatements } from "./codex-mcp-toml.mjs";
+import { supervisorNode } from "./supervisor-command.mjs";
 import { resolveAntigravityCliBinary } from "./antigravity-cli.mjs";
 import { claudeAccounts, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
@@ -89,19 +90,20 @@ function sameFile(left, right) {
   return typeof left === "string" && typeof right === "string" && path.relative(resolve(left), resolve(right)) === "";
 }
 
-function runsBridge(args, entry) {
-  const files = args.filter((argument) => typeof argument === "string").map((argument) => argument.replaceAll("\\", "/"));
-  const script = files.find((file) => path.posix.basename(file) === entry);
-  return Boolean(script) && (files.some((file) => path.posix.basename(file) === "mcp-supervisor.mjs")
-    || path.isAbsolute(script) && fs.existsSync(path.join(path.dirname(script), "mcp-supervisor.mjs")));
+function runsBridge(server, entry, home, codex = false) {
+  if (!Array.isArray(server?.args) || server.disabled || server.enabled === false) return false;
+  if (server.args.length !== 1) return Boolean(supervisorNode({ command: "node", ...server }, entry, { home }));
+  const script = server.args[0];
+  return typeof script === "string" && path.posix.basename(script.replaceAll("\\", "/")) === entry
+    && (codex || path.isAbsolute(script) && fs.existsSync(path.join(path.dirname(script), "mcp-supervisor.mjs")));
 }
 
 export function registeredServers(config, entry, home) {
-  return Object.entries(config?.mcpServers ?? {}).filter(([, server]) => server && !server.disabled && Array.isArray(server.args) && runsBridge(server.args, entry))
+  return Object.entries(config?.mcpServers ?? {}).filter(([, server]) => runsBridge(server, entry, home))
     .map(([name, server]) => ({ name, codexHome: server.env?.CODEX_HOME ?? path.join(home, ".codex") }));
 }
 
-function codexRunsAntigravityBridge(root) {
+function codexRunsAntigravityBridge(root, home) {
   const text = readText(path.join(root, "config.toml"));
   if (!text) return false;
   let statements;
@@ -119,13 +121,14 @@ function codexRunsAntigravityBridge(root) {
       const raw = text.slice(statement.valueStart, statement.valueEnd).trim();
       if (raw === "false") entry.enabled = false;
       else if (raw === "true") entry.enabled = true;
+    } else if (full[2] === "command") {
+      entry.command = readTomlString(text, statement);
     } else if (full[2] === "args") {
       entry.args = readTomlStringArray(text, statement);
     }
     servers.set(full[1], entry);
   }
-  return [...servers.values()].some((server) => server.enabled && Array.isArray(server.args)
-    && server.args.some((argument) => typeof argument === "string" && path.posix.basename(argument.replaceAll("\\", "/")) === "antigravity-bridge.mjs"));
+  return [...servers.values()].some(server => runsBridge(server, "antigravity-bridge.mjs", home, true));
 }
 
 function codexHomes(home, own) {
@@ -226,7 +229,7 @@ export async function readWorkers({ caller, claudeFingerprint = null, env = proc
   const claudeConfig = caller === "claude" ? readJson(path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json")) : null;
   const registered = caller === "claude" ? registeredServers(claudeConfig, "index.mjs", home)
     : caller === "antigravity" ? registeredServers(readJson(path.join(home, ".gemini", "config", "mcp_config.json")), "antigravity-outbound-bridge.mjs", home) : [];
-  const reaches = caller === "antigravity" || (caller === "claude" ? registeredServers(claudeConfig, "antigravity-bridge.mjs", home).length > 0 : codexRunsAntigravityBridge(own));
+  const reaches = caller === "antigravity" || (caller === "claude" ? registeredServers(claudeConfig, "antigravity-bridge.mjs", home).length > 0 : codexRunsAntigravityBridge(own, home));
   const [quota, catalog] = await Promise.all([readQuotas(), reaches ? antigravityModels({ env }) : []]);
   const claude = claudeWorkers({ caller, claudeFingerprint, accounts, quota });
   const codex = codexWorkers({ caller, env, home, own, registered, quota });

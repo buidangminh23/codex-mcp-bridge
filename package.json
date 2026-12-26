@@ -43,9 +43,11 @@
   },
   "files": [
     "src",
+    "libexec",
     "scripts",
     "!scripts/run-tests.mjs",
     "!scripts/check-native.mjs",
+    "!scripts/check-supervisor.mjs",
     "skills",
     "assets",
     "plugin.json",

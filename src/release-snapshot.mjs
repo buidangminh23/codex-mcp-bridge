@@ -3,16 +3,28 @@ import { acquireFileLock } from "./file-lock.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { nativeProcesses } from "./native-helper.mjs";
+import { snapshotRoot } from "./platform.mjs";
 
 function digestFiles(root, files) {
   const hash = createHash("sha256");
-  for (const file of files) hash.update(file).update("\0").update(fs.readFileSync(path.join(root, file))).update("\0");
+  const buffer = Buffer.allocUnsafe(128 * 1024);
+  for (const file of files) {
+    hash.update(file).update("\0");
+    const descriptor = fs.openSync(path.join(root, file), "r");
+    try {
+      for (;;) {
+        const count = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+        if (!count) break;
+        hash.update(buffer.subarray(0, count));
+      }
+    } finally { fs.closeSync(descriptor); }
+    hash.update("\0");
+  }
   return hash.digest("hex");
 }
 
@@ -25,18 +37,19 @@ function safeRelativePath(file) {
     && path.normalize(file) === file && !file.split(/[\\/]/).some((part) => !part || part === "." || part === "..");
 }
 
+const metadataPath = (cache, directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
+
 function digestMetadata(cache) {
   const directories = new Map();
   const dirty = new Set();
   let buffer;
-  const metadataPath = (directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
   const signature = (stat) => Object.fromEntries(DIGEST_FIELDS.map((field) => [field, String(stat[field])]));
   const matches = (left, right) => left && DIGEST_FIELDS.every((field) => left[field] === right[field]);
   const load = (directory) => {
     dirty.add(directory);
     let descriptor;
     try {
-      const file = metadataPath(directory);
+      const file = metadataPath(cache, directory);
       const info = lstatWithDeviceSync(file, { bigint: true });
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > 32n * 1024n * 1024n) return new Map();
       descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -67,6 +80,14 @@ function digestMetadata(cache) {
     }
   };
   return {
+    previous(directory) {
+      const records = load(directory);
+      directories.set(directory, records);
+      if (dirty.has(directory)) return null;
+      const hash = createHash("sha256");
+      for (const [file, record] of records) hash.update(file).update("\0").update(record.hash).update("\0");
+      return hash.digest("hex");
+    },
     digest(directory, files, sources) {
       const previous = directories.get(directory) ?? load(directory);
       const records = new Map();
@@ -77,9 +98,9 @@ function digestMetadata(cache) {
         const fullPath = sources?.get(file) ?? path.join(directory, file);
         const before = statWithDeviceSync(fullPath, { bigint: true });
         if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
-        const current = signature(before);
         let record = previous.get(file);
-        if (!matches(record, current)) {
+        if (!record || !DIGEST_FIELDS.every(field => record[field] === String(before[field]))) {
+          const current = signature(before);
           dirty.add(directory);
           const canonical = fs.realpathSync.native(fullPath);
           const descriptor = fs.openSync(canonical, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -119,7 +140,7 @@ function digestMetadata(cache) {
     flush() {
       for (const [directory, records] of directories) {
         if (!dirty.has(directory)) continue;
-        const file = metadataPath(directory);
+        const file = metadataPath(cache, directory);
         const temporary = path.join(cache, `.digests-${process.pid}-${randomUUID()}.tmp`);
         try {
           try {
@@ -272,9 +293,7 @@ export function monitorSourceRevision(root, now = () => performance.now()) {
   };
 }
 
-export function snapshotRoot(env = process.env) {
-  return path.resolve(env.CODEX_BRIDGE_RUNTIME_CACHE ?? path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "bridge-runtimes"));
-}
+export { snapshotRoot };
 
 function removeOwned(directory, cache) {
   const relative = path.relative(cache, directory);
@@ -333,7 +352,8 @@ function releaseActiveLeases() {
   for (const lease of activeLeases) lease.release();
 }
 
-function leaseSnapshot(cache, key, target) {
+export function leaseSnapshot(cache, key, target) {
+  if (!DIGEST_PATTERN.test(key) || target !== path.join(cache, key)) throw new Error("Invalid runtime lease target");
   const directory = path.join(cache, LEASES);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!isDirectory(directory)) throw new Error("The runtime lease directory is not a directory");
@@ -639,11 +659,39 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
   if (fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
   cache = fs.realpathSync.native(cache);
+  const digest = metadataPath(cache, root);
+  const firstRun = digest + ".lock";
+  let owner;
+  if (!fs.existsSync(digest) || fs.existsSync(firstRun)) {
+    try {
+      owner = acquireFileLock(firstRun, {
+        waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true,
+        skipIf: () => fs.existsSync(digest) && !fs.existsSync(firstRun),
+      });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+  try { return prepareRuntime(root, cache, expectedRevision, lease); }
+  finally { owner?.release(); }
+}
+
+function prepareRuntime(root, cache, expectedRevision, lease) {
   const metadata = digestMetadata(cache);
+  const previous = metadata.previous(root);
+  if (previous) {
+    const verified = prepareCandidate(root, cache, expectedRevision, lease, metadata, previous);
+    if (verified) return verified;
+  }
   const dependencies = dependencyFiles(root);
   const dependencyRevision = metadata.digest(root, [...dependencies.keys()], dependencies);
+  return prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies);
+}
+
+function prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies) {
   const key = createHash("sha256").update(expectedRevision).update(dependencyRevision).digest("hex");
   const target = path.join(cache, key);
+  if (!dependencies && !isDirectory(target)) return null;
   const validate = (directory) => {
     if (fs.lstatSync(directory).isSymbolicLink()) throw new Error("The release directory cannot be a symbolic link");
     return sourceRevision(directory) === expectedRevision && metadata.digest(directory, inventory(directory, "node_modules").sort((left, right) => left.localeCompare(right, "en"))) === dependencyRevision;
@@ -687,6 +735,11 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
     }
   };
   const held = lease ? leaseSnapshot(cache, key, target) : null;
+  const discard = () => {
+    held?.release();
+    metadata.forget(target);
+    return null;
+  };
   const finish = (copy) => {
     metadata.flush();
     touch(target);
@@ -695,6 +748,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   try {
     for (let attempt = 0; ; attempt++) {
       if (!fs.existsSync(target)) {
+        if (!dependencies) return discard();
         let lock;
         try {
           lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), {
@@ -709,11 +763,16 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
         } finally { lock?.release(); }
       }
       try {
-        if (!validate(target)) throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
+        if (!validate(target)) {
+          if (!dependencies) return discard();
+          throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
+        }
         const currentDependencies = dependencyFiles(root);
-        if (sourceRevision(root) !== expectedRevision || metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+        if (metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+          if (!dependencies) return discard();
           throw new Error("The installation changed during snapshot verification");
         }
+        if (sourceRevision(root) !== expectedRevision) throw new Error("The installation changed during snapshot verification");
         return finish("reused");
       } catch (error) {
         if (error?.code !== "ENOENT" || attempt >= 2) throw error;

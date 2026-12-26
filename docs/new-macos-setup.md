@@ -98,6 +98,11 @@ permission. The macOS and Windows Desktop installers set
 `tool_timeout_sec = 360` for the Claude bridge when no timeout is configured,
 so the default reply wait fits in one tool call. An explicit timeout is kept.
 
+On Apple silicon and Intel Macs, setup registers the packaged Rust supervisor.
+Existing MCP connections adopt it on their next reconnect. Check
+`autoReload.engine` for `rust`. Run `codex-bridge-add-account <name>` again
+for each extra account.
+
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open
 or create chats, restart apps or interrupt active work to load a relay. When the

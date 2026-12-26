@@ -13,12 +13,13 @@ import { codexAccountName } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { replaceFileSync } from "../src/file-replace.mjs";
+import { supervisorCommand, supervisorNode } from "../src/supervisor-command.mjs";
 
 const NAME = "antigravity-bridge";
 const SIDECAR = "codex-bridge";
 const OUTBOUND = "agent-bridge";
 
-const OUTBOUND_ALLOWED_POLICY_ENV = new Set(["CODEX_BRIDGE_PROJECT_POLICY", "CODEX_BRIDGE_HARDENED", "CODEX_BRIDGE_ALLOWED_ROOTS"]);
+const OUTBOUND_ALLOWED_POLICY_ENV = new Set(["CODEX_BRIDGE_PROJECT_POLICY", "CODEX_BRIDGE_HARDENED", "CODEX_BRIDGE_ALLOWED_ROOTS", "CODEX_BRIDGE_SUPERVISOR"]);
 
 function policyOverride(existingEnv, sharedPolicy) {
   if (!sharedPolicy) return {};
@@ -67,19 +68,20 @@ export function snapshot(file, jsonLabel) {
   } finally { fs.closeSync(descriptor); }
 }
 
-export function planOutboundCodexAccount({ home, root, node, name, codexHome, projectPolicy }) {
+export function planOutboundCodexAccount({ home, root, node, name, codexHome, projectPolicy, env = process.env, dryRun = true }) {
   const original = snapshot(path.join(home, ".gemini", "config", "mcp_config.json"));
   if (original.text === null) return { status: "missing", edit: null };
   const value = structuredClone(original.value);
   if (value.mcpServers !== undefined) object(value.mcpServers, "Antigravity mcpServers");
   const entry = `${OUTBOUND}-${name}`;
   const existing = value.mcpServers?.[entry];
-  ownEntry(existing, path.join(root, "src", "antigravity-outbound-bridge.mjs"), `Antigravity ${entry}`, true, true, node);
+  ownEntry(existing, path.join(root, "src", "antigravity-outbound-bridge.mjs"), `Antigravity ${entry}`, true, true, node, home);
   value.mcpServers ??= {};
   const sharedPolicy = typeof projectPolicy === "string" && projectPolicy ? projectPolicy
     : typeof value.mcpServers?.[OUTBOUND]?.env?.CODEX_BRIDGE_PROJECT_POLICY === "string" && value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY
       ? value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY : undefined;
-  value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome, ...policyOverride(existing?.env, sharedPolicy) } };
+  const launcher = supervisorCommand({ home, root, node, entry: "antigravity-outbound-bridge.mjs", env, dryRun, registration: existing });
+  value.mcpServers[entry] = { ...existing, ...launcher, env: { ...existing?.env, CODEX_HOME: codexHome, ...policyOverride(existing?.env, sharedPolicy) } };
   const edit = changed(original, value);
   return edit ? { status: "planned", edit } : { status: "unchanged", edit: null };
 }
@@ -92,11 +94,11 @@ export function validateCodexExecutable(executable, { platform = process.platfor
   return resolved;
 }
 
-function ownEntry(entry, expected, label, retarget = false, supervised = false, node = stableNodeBin()) {
+function ownEntry(entry, expected, label, retarget = false, supervised = false, node = stableNodeBin(), home = homeDir()) {
   if (entry === undefined || entry === null) return;
   object(entry, label);
   const script = entry.args?.[0];
-  const managed = supervised && Array.isArray(entry.args) && entry.args.length === 2
+  const managed = supervised && Array.isArray(entry.args) && (entry.args.length === 2 || entry.args.length === 3 && !isNodeLauncher(entry.command))
     && typeof script === "string" && path.basename(script) === "mcp-supervisor.mjs" && entry.args[1] === path.basename(expected);
   const commandArgs = supervised ? [path.join(path.dirname(expected), "mcp-supervisor.mjs"), path.basename(expected)] : [expected];
   const conflict = detail => bridgeEntrypointConflict(label, node, commandArgs, detail);
@@ -109,7 +111,7 @@ function ownEntry(entry, expected, label, retarget = false, supervised = false, 
     || !isBridgeSource(script, [], [path.basename(expected)])) || script.includes("\0")) {
     throw conflict("a different entrypoint");
   }
-  if (!isNodeLauncher(entry.command)) {
+  if (managed ? !supervisorNode(entry, path.basename(expected), { home, allowMissing: retarget }) : !isNodeLauncher(entry.command)) {
     throw conflict("a different launcher");
   }
 }
@@ -120,13 +122,19 @@ function changed(original, value) {
   return { ...original, next: text };
 }
 
-export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = process.env.CLAUDE_CONFIG_DIR || home, root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), node = stableNodeBin(), targets = ["codex", "claude", "desktop"], remove = false, setup = false, codexExisting = null, platform = process.platform, appData = process.env.APPDATA, env = process.env } = {}) {
+export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = process.env.CLAUDE_CONFIG_DIR || home, root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), node = stableNodeBin(), targets = ["codex", "claude", "desktop"], remove = false, setup = false, codexExisting = null, platform = process.platform, appData = process.env.APPDATA, env = process.env, dryRun = true } = {}) {
   if (!path.isAbsolute(home) || !path.isAbsolute(codeConfigDir) || !path.isAbsolute(root) || !path.isAbsolute(node)) throw new Error("Installer paths must be absolute");
   if (!targets.length || targets.some((target) => !["codex", "claude", "desktop"].includes(target))) throw new Error("Unknown installation target");
   const entry = path.join(root, "src", "antigravity-bridge.mjs");
   const sidecarEntry = path.join(root, "src", "antigravity-sidecar.mjs");
   const outboundEntry = path.join(root, "src", "antigravity-outbound-bridge.mjs");
   const supervisorEntry = path.join(root, "src", "mcp-supervisor.mjs");
+  let nativeLauncher;
+  const launch = (worker, registration) => {
+    const selected = supervisorCommand({ root, home, node, entry: path.basename(worker), env, dryRun, registration });
+    if (selected.args.length === 3) nativeLauncher = selected;
+    return selected;
+  };
   const claudeOriginal = targets.includes("claude") ? snapshot(path.join(codeConfigDir, ".claude.json")) : null;
   const sharedPolicy = (() => {
     if (typeof env.CODEX_BRIDGE_PROJECT_POLICY === "string" && env.CODEX_BRIDGE_PROJECT_POLICY) return env.CODEX_BRIDGE_PROJECT_POLICY;
@@ -142,10 +150,10 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
   let codex = null;
   if (targets.includes("codex")) {
     if (codexExisting && codexExisting.transport?.type !== "stdio") throw new Error("The existing Antigravity MCP transport is not stdio");
-    ownEntry(codexExisting?.transport, entry, "Codex Antigravity bridge", retarget, true, node);
+    ownEntry(codexExisting?.transport, entry, "Codex Antigravity bridge", retarget, true, node, home);
     const existingCaller = codexExisting?.transport?.env?.ANTIGRAVITY_BRIDGE_CALLER;
     if (existingCaller !== undefined && existingCaller !== "codex") throw new Error("The existing Codex bridge has a conflicting caller identity");
-    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, node, entry: supervisorEntry, entryArgs: [path.basename(entry)], envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex", ...(codexAccountName(env) ? { CODEX_HOME: env.CODEX_HOME } : {}), ...policyOverride(codexExisting?.transport?.env, sharedPolicy) } });
+    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, launcher: launch(entry, codexExisting?.transport), envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex", ...(codexAccountName(env) ? { CODEX_HOME: env.CODEX_HOME } : {}), ...policyOverride(codexExisting?.transport?.env, sharedPolicy) } });
     if (!remove) runtimeCaches.add(snapshotRoot({ ...env, ...codex.environment }));
   }
   if (targets.includes("claude")) {
@@ -153,14 +161,14 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     const value = structuredClone(original.value);
     if (value.mcpServers !== undefined) object(value.mcpServers, "Claude mcpServers");
     const existing = value.mcpServers?.[NAME];
-    ownEntry(existing, entry, "Claude Antigravity bridge", retarget, true, node);
+    ownEntry(existing, entry, "Claude Antigravity bridge", retarget, true, node, home);
     if (existing?.type !== undefined && existing.type !== "stdio") throw new Error("The existing Claude bridge transport is not stdio");
     if (existing?.env !== undefined) object(existing.env, "Claude bridge environment");
     if (existing?.env?.ANTIGRAVITY_BRIDGE_CALLER !== undefined && existing.env.ANTIGRAVITY_BRIDGE_CALLER !== "claude") throw new Error("The existing Claude bridge has a conflicting caller identity");
     if (remove) { if (existing) delete value.mcpServers[NAME]; }
     else {
       value.mcpServers ??= {};
-      value.mcpServers[NAME] = { ...existing, type: "stdio", command: node, args: [supervisorEntry, path.basename(entry)], env: { ...existing?.env, ANTIGRAVITY_BRIDGE_CALLER: "claude", ...policyOverride(existing?.env, sharedPolicy) } };
+      value.mcpServers[NAME] = { ...existing, type: "stdio", ...launch(entry, existing), env: { ...existing?.env, ANTIGRAVITY_BRIDGE_CALLER: "claude", ...policyOverride(existing?.env, sharedPolicy) } };
       runtimeCaches.add(snapshotRoot({ ...env, ...value.mcpServers[NAME].env }));
     }
     const edit = changed(original, value);
@@ -172,7 +180,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     const mcp = structuredClone(originalMcp.value);
     if (mcp.mcpServers !== undefined) object(mcp.mcpServers, "Antigravity mcpServers");
     const outbound = mcp.mcpServers?.[OUTBOUND];
-    ownEntry(outbound, outboundEntry, "Antigravity outbound bridge", retarget, true, node);
+    ownEntry(outbound, outboundEntry, "Antigravity outbound bridge", retarget, true, node, home);
     if (outbound?.type !== undefined && outbound.type !== "stdio" || outbound?.url !== undefined || outbound?.serverUrl !== undefined || outbound?.httpUrl !== undefined) throw new Error("The existing Antigravity outbound bridge transport is not stdio");
     if (outbound?.env !== undefined) object(outbound.env, "Antigravity outbound bridge environment");
     if (Object.keys(outbound?.env ?? {}).some((name) => !OUTBOUND_ALLOWED_POLICY_ENV.has(name) && /^(?:CLAUDE|CODEX_|ANTIGRAVITY_BRIDGE_CALLER$)/i.test(name))) throw new Error("The existing Antigravity outbound bridge contains a foreign caller environment; review it before installation");
@@ -184,7 +192,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
       for (const [key, entryValue] of Object.entries(mcp.mcpServers ?? {})) {
         if (!/^agent-bridge-[a-z0-9]{1,32}$/.test(key)) continue;
         try {
-          ownEntry(entryValue, outboundEntry, `Antigravity ${key}`, false, true, node);
+          ownEntry(entryValue, outboundEntry, `Antigravity ${key}`, false, true, node, home);
           delete mcp.mcpServers[key];
         } catch {
           notices.push(`Existing Antigravity MCP entry ${key} was preserved because it is not owned by this installation.`);
@@ -195,7 +203,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
       mcp.mcpServers ??= {};
       const outboundPolicy = policyOverride(outbound?.env, sharedPolicy);
       const outboundEnv = Object.keys(outboundPolicy).length ? { ...outbound?.env, ...outboundPolicy } : outbound?.env;
-      mcp.mcpServers[OUTBOUND] = { ...outbound, command: node, args: [supervisorEntry, path.basename(outboundEntry)], ...(outboundEnv !== undefined ? { env: outboundEnv } : {}) };
+      mcp.mcpServers[OUTBOUND] = { ...outbound, ...launch(outboundEntry, outbound), ...(outboundEnv !== undefined ? { env: outboundEnv } : {}) };
       runtimeCaches.add(snapshotRoot({ ...env, ...outboundEnv }));
     }
     const mcpEdit = changed(originalMcp, mcp);
@@ -248,7 +256,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     }
   }
   if (!remove) notices.push("Running direct Antigravity MCP processes retain their current version until the host reconnects normally. Future supervised workers update automatically when quiescent.");
-  return { name: NAME, targets: [...new Set(targets)], remove, edits, notices, codex, entry, sidecarEntry, outboundEntry, supervisorEntry, runtimeCaches: [...runtimeCaches], backgroundPreference };
+  return { name: NAME, targets: [...new Set(targets)], remove, edits, notices, codex, entry, sidecarEntry, outboundEntry, supervisorEntry, nativeLauncher, runtimeCaches: [...runtimeCaches], backgroundPreference };
 }
 
 function assertCurrent(edit) {
@@ -312,7 +320,7 @@ export function runAntigravityInstaller(args = process.argv.slice(2), { prepareR
     run = (command) => execFileSync(codexBin, command, { encoding: "utf8", env: spawnEnv(), windowsHide: true, shell: false, timeout: CODEX_MCP_TIMEOUT_MS, stdio: "pipe" });
     codexExisting = readCodexMcpServer(run, NAME);
   }
-  const plan = planAntigravityInstallation({ ...options, home, root, node, codexExisting });
+  const plan = planAntigravityInstallation({ ...options, home, root, node, codexExisting, dryRun: true });
   if (!options.remove) {
     for (const entry of [plan.supervisorEntry, plan.entry, ...(options.targets.includes("desktop") ? [plan.sidecarEntry, plan.outboundEntry] : [])]) {
       if (!fs.existsSync(entry)) throw new Error(`Missing bridge entrypoint: ${entry}`);
@@ -323,6 +331,10 @@ export function runAntigravityInstaller(args = process.argv.slice(2), { prepareR
     return plan;
   }
   for (const cache of plan.runtimeCaches) prepareRuntime(root, { cache });
+  if (plan.nativeLauncher) {
+    const active = supervisorCommand({ home, root, node, entry: plan.nativeLauncher.args[1] });
+    if (active.command !== plan.nativeLauncher.command) throw new Error("Supervisor changed during installation");
+  }
   for (const edit of plan.edits) assertCurrent(edit);
   applyJsonEdits(plan.edits, () => {
     if (!plan.codex) return;

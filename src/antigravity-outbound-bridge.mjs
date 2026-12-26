@@ -74,7 +74,7 @@ function claudeReceiptIdentity(record) {
   return { claude: bound !== undefined && native !== undefined && bound !== native ? null : bound ?? native };
 }
 
-export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), readAccounts = readBridgeAccounts, env = process.env, channel = process } = {}) {
+export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), readAccounts = readBridgeAccounts, env = process.env, channel } = {}) {
   const verifyClaudeReceipt = (record) => {
     const expected = claudeReceiptIdentity(record);
     if (expected) assertAccountIdentity(expected, readAccounts({ env }));

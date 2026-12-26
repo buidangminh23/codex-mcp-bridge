@@ -12,6 +12,7 @@ import { activeClaudeDataRoot, repairClaudeDataPin } from "./claude-data-pin.mjs
 import { newerVersion, writeCurrentInstall } from "./current-install.mjs";
 import { CODEX_MCP_TIMEOUT_MS } from "./codex-mcp-registration.mjs";
 import { readRelayConfig } from "./native-relay.mjs";
+import { supervisorCommand, supervisorNode } from "./supervisor-command.mjs";
 
 const ROOT = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const CODEX_PACKAGE = "@openai/codex@0.166.0";
@@ -179,6 +180,8 @@ export function ensureSetupCodex({ env, paths, platform, download = true, run = 
 
 export function setupEnvironment(env, paths, codex) {
   const result = Object.fromEntries(Object.entries(env).filter(([name]) => !/^(?:CODEX_BRIDGE_|CLAUDE_BRIDGE_|CODEX_NATIVE_RELAY_|CODEX_RELAY_ID$|CODEX_THREAD_ID$|CODEX_APP_TOOLS_PIPE_PATH$|AGENT_RELAY_(?:TOKEN|WORKER_ID|REQUEST_ID|ENDPOINT)$)/.test(name)));
+  if (env.CODEX_BRIDGE_SUPERVISOR === "node") result.CODEX_BRIDGE_SUPERVISOR = "node";
+  if (env.CODEX_NATIVE_RELAY_NODE && path.isAbsolute(env.CODEX_NATIVE_RELAY_NODE)) result.CODEX_NATIVE_RELAY_NODE = env.CODEX_NATIVE_RELAY_NODE;
   return { ...result, HOME: paths.home, USERPROFILE: paths.home, CODEX_HOME: paths.codex,
     CLAUDE_DESKTOP_CONFIG: paths.desktop, CODEX_EXE: codex, CODEX_BIN: codex };
 }
@@ -195,12 +198,14 @@ function configurationCheck(label, check, components) {
   catch (error) { components.push(failedComponent(label, error)); }
 }
 
-function assertEntry(entry, worker, root, { caller } = {}) {
+function assertEntry(entry, worker, root, { caller, env = process.env } = {}) {
   if (!entry || typeof entry.command !== "string" || !fs.existsSync(entry.command)) throw new Error("MCP command is missing or unavailable");
-  const args = entry.args ?? [];
-  const expected = ["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(worker)
-    ? [path.join(root, "src", "mcp-supervisor.mjs"), worker] : [path.join(root, "src", worker)];
-  if (JSON.stringify(args) !== JSON.stringify(expected)) throw Object.assign(new Error("MCP entry points to a different installation or unsupported launcher"), { code: "SETUP_ENTRYPOINT_CONFLICT" });
+  const direct = worker === "antigravity-sidecar.mjs";
+  const node = direct ? entry.command : supervisorNode(entry, worker, { env });
+  const expected = direct ? { command: node, args: [path.join(root, "src", worker)] }
+    : node && supervisorCommand({ root, entry: worker, node, env, registration: entry, dryRun: true });
+  if (!expected || expected.command !== entry.command || JSON.stringify(entry.args) !== JSON.stringify(expected.args)
+    || !usableBinary(node, process.platform)) throw Object.assign(new Error("MCP entry points to a different installation or unsupported launcher"), { code: "SETUP_ENTRYPOINT_CONFLICT" });
   if (caller && entry.env?.ANTIGRAVITY_BRIDGE_CALLER !== caller) throw new Error("Antigravity caller registration is missing or conflicting");
   if (entry.enabled === false || entry.disabled === true) return { deliveryEnabled: false,
     notices: ["This MCP registration is intentionally disabled. Its saved choice was preserved; delivery through this connector is disabled."] };
@@ -223,7 +228,7 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
       if (!inventory) throw new Error("Not checked because Codex CLI did not report its MCP servers; the registration may still be present");
       const entry = inventory.find((server) => server?.name === name);
       if (!entry) throw new Error("MCP registration is missing");
-      const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, name === "antigravity-bridge" ? { caller: "codex" } : {});
+      const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, { env, caller: name === "antigravity-bridge" ? "codex" : undefined });
       if (name === "codex-native-relay" && !entry.transport.env_vars?.includes("CODEX_APP_TOOLS_PIPE_PATH")) throw new Error("Native pipe forwarding is missing");
       if (platform === "linux" && name === "antigravity-bridge") {
         return { ...details, deliverySupported: false,
@@ -239,7 +244,7 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
     ["Antigravity / agent-bridge", path.join(paths.gemini, "mcp_config.json"), "agent-bridge", "antigravity-outbound-bridge.mjs"],
   ]) configurationCheck(label, () => {
     const entry = readJson(file)?.mcpServers?.[name];
-    const details = assertEntry(entry, worker, root, { caller });
+    const details = assertEntry(entry, worker, root, { caller, env });
     if (worker === "index.mjs" && entry.env?.CODEX_BRIDGE_OPEN_IN_APP === "1") {
       throw new Error("Managed bridge settings still allow opening Codex Desktop. Run codex-bridge-setup to apply the current silent configuration.");
     }

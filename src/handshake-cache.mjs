@@ -54,6 +54,9 @@ export function createHandshakeCache({ directory, identity }) {
     } catch {}
   };
   return {
+    entries() {
+      return Object.fromEntries(Object.entries(load()).filter(([, entry]) => usableEntry(entry)));
+    },
     read(protocolVersion) {
       if (typeof protocolVersion !== "string") return null;
       const entry = load()[protocolVersion];

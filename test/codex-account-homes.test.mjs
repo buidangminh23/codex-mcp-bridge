@@ -50,7 +50,7 @@ it("names the second Codex peer and binds its own home", () => {
 it("adds a separate Antigravity entry for the second Codex account and keeps the first", (t) => {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "codex-account-antigravity-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const root = path.resolve(import.meta.dirname, "..");
+  const root = path.join(directory, "package");
   const plan = () => planOutboundCodexAccount({ home: directory, root, node: process.execPath, name: "acc2", codexHome: path.join(directory, ".codex-acc2") });
   assert.deepEqual(plan(), { status: "missing", edit: null });
   const file = path.join(directory, ".gemini", "config", "mcp_config.json");

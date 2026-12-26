@@ -18,18 +18,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       native: ${{ steps.native.outputs.present }}
+      supervisor: ${{ steps.supervisor.outputs.present }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - id: native
         run: if [ -f native/Cargo.toml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+      - id: supervisor
+        run: if [ -f supervisor/Cargo.toml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
   native:
     needs: source
     if: needs.source.outputs.native == 'true'
     uses: ./.github/workflows/native.yml
     with:
       tag: ${{ inputs.tag || github.ref_name }}
+      supervisor: ${{ needs.source.outputs.supervisor == 'true' }}
   publish:
     needs: [source, native]
     if: ${{ !cancelled() && needs.source.result == 'success' && (needs.native.result == 'success' || needs.source.outputs.native == 'false') }}
@@ -62,6 +66,16 @@ jobs:
           path: src/native
       - run: node scripts/check-native.mjs
         if: needs.source.outputs.native == 'true'
+      - uses: actions/download-artifact@v8
+        if: needs.source.outputs.supervisor == 'true'
+        with:
+          pattern: mcp-supervisor-*
+          merge-multiple: true
+          path: libexec
+      - run: node scripts/check-supervisor.mjs
+        if: needs.source.outputs.supervisor == 'true'
+      - run: npm pack --ignore-scripts --dry-run --json | node scripts/check-supervisor.mjs --check-pack
+        if: needs.source.outputs.supervisor == 'true'
       - name: Publish repository-linked GitHub package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

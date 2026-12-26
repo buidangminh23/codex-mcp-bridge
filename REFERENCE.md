@@ -300,7 +300,7 @@ The name takes lowercase letters and digits. The command adds these entries and 
 | Antigravity | `agent-bridge-<name>` |
 | The second Codex | `claude-bridge`, `codex-native-relay`, `antigravity-bridge` |
 
-Reopen the second Codex window once, and start a new Claude Code session. Automatic setup updates only the first account, so run the command again if the bridge moves to another folder.
+Reopen the second Codex window once, and start a new Claude Code session. Automatic setup updates only the first account. Run `codex-bridge-add-account <name>` for each additional account after moving the package or upgrading the supervisor, even when the installation path stays the same.
 
 **Antigravity.** The app stores one sign-in per operating system user and allows one running copy, so only one Antigravity account can be active at a time. The bridge follows whichever account is signed in.
 
@@ -397,6 +397,16 @@ npm install -g git+https://github.com/buidangminh23/codex-mcp-bridge.git
 Either route puts the bridge servers, configuration installers, native relay, and `codex-npm-footer-install` on your PATH. Wherever this README runs `node scripts/install-claude-desktop.mjs`, an installed copy runs `codex-mcp-bridge-install` instead. Every packaged command supports `--version` and `-v` without starting a server or changing configuration.
 
 #### Upgrading an install you already have
+
+The published package includes a Rust MCP supervisor for Windows, macOS and Linux on x64 and arm64. Setup checks the SHA-256 of the packaged executable and copies it to `~/.codex-bridge/supervisors/<platform>-<arch>/<sha256>/`. The managed command starts that copy directly. Its three arguments identify the bridge script, worker and absolute Node executable. This keeps the package replaceable even while Windows has the supervisor executable open.
+
+A short-lived Node process prepares and verifies the worker snapshot. It exits after the worker has acquired its own lease. During a compatible update a second worker can exist briefly while the old one finishes and transfers state. The background relay and the workers still use Node.js.
+
+Existing connections keep their original supervisor until the MCP host reconnects. A worker version alone cannot confirm the switch. Look for `autoReload.engine` equal to `rust` in a status response. A stable supervisor PID and a changed worker PID indicate that an update preserved the connection.
+
+Run setup with `CODEX_BRIDGE_SUPERVISOR=node` in its environment to register the Node supervisor. Clear the variable and run setup again to select the packaged supervisor. An explicit override in a server's own environment takes precedence. Missing platform builds and source checkouts without binaries use the Node supervisor. A failed integrity check stops setup. Reinstall from the same registry to repair damaged package files.
+
+For a source build, compile the Rust crate from `supervisor/` with `cargo build --release --locked --target <triple>`. Use the host triple from the [native workflow](.github/workflows/native.yml), including its Linux musl linker flags. From the repository root, run `node scripts/check-supervisor.mjs --collect --host-only`. Set `CODEX_BRIDGE_TEST_RUST=1` to run the shared MCP tests against that binary. On POSIX hosts with `process.execve`, the three packaged CLI launchers can replace their own Node process with Rust. On Windows use managed setup to register the native executable directly.
 
 Use the same updater command above. It handles package replacement and all managed Claude Code, shared Claude Desktop, Codex, Antigravity and background-service settings. If an owned legacy Windows relay holds the global npm directory as its working directory, the updater first moves that service to newer code using private relay storage as its working directory and waits for active work to drain and replacement transport readiness. The temporary service runtime points to the downloaded updater package. A pending migration reports `UPDATE_RELAY_PENDING`; rerun the same command after work finishes. It does not kill processes, open apps or chats, remove project grants or enable deliberately disabled services.
 

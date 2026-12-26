@@ -13,6 +13,7 @@ import { ListRootsRequestSchema, ToolListChangedNotificationSchema } from "@mode
 import { createReleaseSnapshot, prepareReleaseSnapshot, sourceRevision } from "../src/release-snapshot.mjs";
 import { clientToolListState, supervisorInterval } from "../src/mcp-supervisor.mjs";
 import { createProcessReaper, processAlive, waitForExit } from "./helpers/process-reaper.mjs";
+import { copyTestInstallation } from "./helpers/runtime-installation.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workerSource = `
@@ -743,11 +744,7 @@ const REAL_ENTRIES = [["index.mjs", "codex_bridge_status"], ["claude-bridge.mjs"
 
 async function realWorker(t, entry, { prepare, env = {} } = {}) {
   const fixture = installation(t, entry);
-  // Node 24.13.0 on Windows can abort in cpSync with a Unicode checkout path.
-  // Await the async copy before preparing or starting the same real fixture.
-  await fs.promises.cp(path.join(repository, "src"), path.join(fixture.root, "src"), {recursive:true});
-  fs.copyFileSync(path.join(repository,"package.json"),path.join(fixture.root,"package.json"));
-  await fs.promises.cp(path.join(repository,"node_modules"),path.join(fixture.root,"node_modules"),{recursive:true});
+  await copyTestInstallation(repository, fixture.root);
   await prepare?.(fixture);
   const prefix = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\codex-native-relay-supervisor-${randomUUID()}` : path.join("/tmp",`supervisor-${randomUUID()}.sock`);
   const sockets = new Set();

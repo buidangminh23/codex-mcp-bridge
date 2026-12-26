@@ -548,6 +548,32 @@ function cloneRelease(entries, temporary, cache) {
   }
 }
 
+function copyRuntimeFiles(sources, directory) {
+  const buffer = process.platform === "win32" ? Buffer.allocUnsafe(256 * 1024) : null;
+  for (const [file, source] of sources) {
+    const target = path.join(directory, file);
+    if (!buffer || /\.(?:exe|dll|node)$/i.test(file)) {
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
+      continue;
+    }
+    const input = fs.openSync(source, "r");
+    try {
+      const info = fs.fstatSync(input);
+      if (!info.isFile() || !Number.isSafeInteger(info.size)) throw new Error(`Unsupported release file: ${file}`);
+      const output = fs.openSync(target, "wx", info.mode & 0o777);
+      try {
+        let remaining = info.size;
+        while (remaining > 0) {
+          const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), null);
+          if (!count) throw new Error("A release file changed while being copied");
+          fs.writeFileSync(output, buffer.subarray(0, count));
+          remaining -= count;
+        }
+      } finally { fs.closeSync(output); }
+    } finally { fs.closeSync(input); }
+  }
+}
+
 function renamePrepared(from, to) {
   for (let attempt = 1; ; attempt += 1) {
     try { return fs.renameSync(from, to); }
@@ -598,7 +624,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
       if (!cloneSupported() || !cloneRelease(sources, temporary, cache)) {
         copy = "copyfile";
         if (cloneSupported()) { removeOwned(temporary, cache); layout(); }
-        for (const [file, source] of sources) fs.copyFileSync(source, path.join(temporary, file), fs.constants.COPYFILE_FICLONE);
+        copyRuntimeFiles(sources, temporary);
       }
       fs.writeFileSync(path.join(temporary, INSTALLATION_LOCKS), installationLocks(root), { flag: "wx", mode: 0o600 });
       const currentDependencies = dependencyFiles(root);

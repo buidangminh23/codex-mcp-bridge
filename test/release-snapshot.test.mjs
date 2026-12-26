@@ -30,6 +30,40 @@ function dependency(modules, name, value, manifest = {}, code) {
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
 
+it("streams Windows runtime files through a bounded buffer and checks their complete bytes", { skip: process.platform !== "win32" }, t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(fixture.modules, "leaf", "original");
+  const bytes = Buffer.alloc(3 * 1024 * 1024 + 17);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  fs.writeFileSync(path.join(leaf, "data.bin"), bytes);
+  fs.writeFileSync(path.join(leaf, "empty"), "");
+  const copy = t.mock.method(fs, "copyFileSync");
+  const result = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
+  const dir = path.join(result.directory, "node_modules", "leaf");
+  assert.equal(copy.mock.callCount(), 0);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "data.bin")), bytes);
+  assert.equal(fs.statSync(path.join(dir, "empty")).size, 0);
+  assert.equal(createReleaseSnapshot(fixture.root, { cache: fixture.cache }).copy, "reused");
+});
+
+it("refuses to overwrite a file introduced while preparing a Windows runtime", { skip: process.platform !== "win32" }, t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  dependency(fixture.modules, "leaf", "original");
+  const original = fs.mkdirSync;
+  let inserted = false;
+  t.mock.method(fs, "mkdirSync", (dir, options) => {
+    const created = original(dir, options);
+    if (!inserted && dir.includes(".preparing-") && path.basename(dir) === "leaf") {
+      inserted = true;
+      fs.writeFileSync(path.join(dir, "index.cjs"), "other content");
+    }
+    return created;
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache: fixture.cache }), { code: "EEXIST" });
+  assert.equal(inserted, true);
+  assert.equal(fs.readdirSync(fixture.cache).some(name => name.startsWith(".preparing-")), false);
+});
+
 it("snapshots hoisted scoped packages and transitive dependencies without local node_modules", t => {
   const fixture = installation(t, { dependencies: { "@fixture/entry": "*" } });
   dependency(fixture.modules, "@fixture/entry", null, {

@@ -594,19 +594,29 @@ it("copies dependencies instead of sharing mutable installed files", t => {
 });
 
 function countDependencyReads(action) {
-  const original = fs.readFileSync;
-  const originalOpen = fs.openSync;
+  const { readFileSync, openSync, readSync, closeSync } = fs;
+  const descriptors = new Set();
+  const dependency = file => typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`);
   let count = 0;
   fs.readFileSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return original.call(fs, file, ...args);
+    if (dependency(file) || descriptors.delete(file)) count++;
+    return readFileSync.call(fs, file, ...args);
   };
   fs.openSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return originalOpen.call(fs, file, ...args);
+    const fd = openSync.call(fs, file, ...args);
+    if (dependency(file)) descriptors.add(fd);
+    return fd;
+  };
+  fs.readSync = (fd, ...args) => {
+    if (descriptors.delete(fd)) count++;
+    return readSync.call(fs, fd, ...args);
+  };
+  fs.closeSync = fd => {
+    descriptors.delete(fd);
+    return closeSync.call(fs, fd);
   };
   try { return { result: action(), count }; }
-  finally { fs.readFileSync = original; fs.openSync = originalOpen; }
+  finally { Object.assign(fs, { readFileSync, openSync, readSync, closeSync }); }
 }
 
 it("reuses validated dependency digests without rereading unchanged content", t => {

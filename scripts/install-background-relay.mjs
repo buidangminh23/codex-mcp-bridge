@@ -201,7 +201,7 @@ function plist(label, node, service, environment, enabled) {
 <key>EnvironmentVariables</key><dict>${Object.entries(environment).map(([key, value]) => `<key>${escapeXml(key)}</key><string>${escapeXml(value)}</string>`).join("")}</dict>
 <key>RunAtLoad</key><${enabled ? "true" : "false"}/><key>Disabled</key><${enabled ? "false" : "true"}/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-<key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Background</string>
+<key>ThrottleInterval</key><integer>10</integer><key>ProcessType</key><string>Standard</string>
 <key>StandardOutPath</key><string>/dev/null</string><key>StandardErrorPath</key><string>/dev/null</string>
 </dict></plist>\n`;
 }
@@ -300,6 +300,7 @@ async function installMac(context) {
   if (loaded.status === 0 && previous === null) throw installFailure("SERVICE_CONFIGURATION_CONFLICT");
   if (loaded.status !== 0 && loaded.status !== 113) throw installFailure("LAUNCH_AGENT_UNAVAILABLE");
   const changed = previous !== wanted;
+  const legacyScheduling = loaded.status === 0 && /\bspawn type\s*=\s*background\b/i.test(loaded.stdout);
   if (changed && mutate) atomicText(location, wanted, previous);
   const configured = startupText(location) === wanted;
   if (mutate && !configured) throw installFailure("SERVICE_READBACK_FAILED");
@@ -307,14 +308,16 @@ async function installMac(context) {
   let started = false;
   if (enabled && mutate) {
     const idle = loaded.status === 0 && !/\bstate = running\b/.test(loaded.stdout);
-    if (idle && changed) await bootOut(invoke, `${domain}/${label}`, context.sleep);
-    const args = loaded.status === 0 && !changed ? ["kickstart", `${domain}/${label}`] : ["bootstrap", domain, file];
+    const reload = changed || legacyScheduling;
+    if (idle && reload) await bootOut(invoke, `${domain}/${label}`, context.sleep);
+    const args = loaded.status === 0 && !reload ? ["kickstart", `${domain}/${label}`] : ["bootstrap", domain, file];
     if (loaded.status !== 0 || !/\bstate = running\b/.test(loaded.stdout)) {
       if ((await invoke("/bin/launchctl", args)).status !== 0) throw installFailure("SERVICE_START_FAILED");
       started = true;
     }
   }
-  return { configured, enabled, userDisabled, changed, started, registration: label, activationPending: changed && loaded.status === 0 && !started };
+  return { configured, enabled, userDisabled, changed, started, registration: label, activationPending: changed && loaded.status === 0 && !started,
+    ...(configured && enabled && legacyScheduling && !started ? { notice: "The running relay still uses background scheduling. Standard scheduling takes effect at the next login." } : {}) };
 }
 
 async function installLinux(context) {

@@ -222,7 +222,10 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
         return { enabled: false, ready: false, liveVerified: false };
       }
       if (service.enabled === true && service.liveVerified === true && service.ready === true && service.version === expectedVersion
-          && Number.isSafeInteger(service.pid) && service.pid > 0) return { enabled: true, ready: true, liveVerified: true, version: expectedVersion, pid: service.pid };
+          && Number.isSafeInteger(service.pid) && service.pid > 0) {
+        return { enabled: true, ready: true, liveVerified: true, version: expectedVersion, pid: service.pid,
+          ...(service.notice ? { notice: service.notice } : {}) };
+      }
       if (now() >= deadline) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The relay is still completing its owned runtime transition. ${RETRY}`, phase), { pending: true });
       await sleep(Math.min(1000, Math.max(1, deadline - now())));
     }
@@ -295,6 +298,7 @@ export function updateSummary(result) {
   const sidecarWarning = sidecarStale || sidecarUnverified;
   const stale = (result.otherInstalls ?? []).filter(install => install.version && install.version !== result.version);
   return [`Bridge ${result.version} updated; managed settings verified. Background relay ${result.service.ready ? "ready" : "remains intentionally disabled"}.`,
+    ...(result.service.notice ? [result.service.notice] : []),
     ...(result.relay ? [`${RELAY_SUMMARY[result.relay.state] ?? "Relay to Codex Desktop state is unknown."}${result.relay.code ? ` (${result.relay.code})` : ""}`] : ["Desktop connections have not been verified."]),
     ...(result.runtimes?.inspected ? [pending.length
       ? `${pending.length} running bridge process(es) have not loaded ${result.version} yet: ${pending.map(item => `${item.entry} ${item.version ?? "unknown"}`).join(", ")}. They reload when their current work finishes; restart the app that owns them if they do not.`

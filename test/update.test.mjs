@@ -66,6 +66,17 @@ function storedRuntime(f, overrides = {}) {
   f.options.readRuntime = readRelayServiceRuntime;
 }
 
+test("a ready relay preserves a pending macOS scheduling notice through the updater", async t => {
+  const f = fixture(t, VERSION, "darwin");
+  const notice = "Standard scheduling takes effect at the next login.";
+  const result = await runUpdate({ ...f.options, installService: async request => ({
+    ...await f.options.installService(request), notice,
+  }) });
+  assert.equal(result.service.ready, true);
+  assert.equal(result.service.notice, notice);
+  assert.ok(updateSummary(result).includes(notice));
+});
+
 test("retries a partial modern installation with missing runtime source while preserving saved environment", async t => {
   const f = fixture(t, VERSION);
   storedRuntime(f);

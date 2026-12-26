@@ -51,6 +51,20 @@ test("local and SSH transports resolve the enrolled destination and use the same
   }
 });
 
+test("probe offers an Antigravity worker that can accept work before runtime authentication", async () => {
+  const relay = async method => {
+    assert.equal(method, "status");
+    return { accepting: true, workers: [
+      { agent: "codex", ready: true, canAcceptWork: true },
+      { agent: "antigravity", ready: false, canAcceptWork: true, readiness: "ANTIGRAVITY_AUTH_UNVERIFIED" },
+      { agent: "claude", ready: false, canAcceptWork: false },
+    ] };
+  };
+  const probe = await handleFleetHostRequest({ version: 1, nonce: randomUUID(), action: "probe", cwd, repository }, { authorize, identity, env: {}, relay,
+    checkout: async () => ({ clean: true, revision }) });
+  assert.deepEqual(probe.agents, ["codex", "antigravity"]);
+});
+
 test("receiver blocks a changed mapping, stale clean revision, unexpected receipts and scoped worker identities", async () => {
   for (const [options, code] of [
     [{ identity: () => "example.com/other" }, "FLEET_REPOSITORY_MISMATCH"],

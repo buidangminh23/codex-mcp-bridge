@@ -531,7 +531,7 @@ export async function handleFleetHostRequest(input, { remote = true, relay = cal
       Object.assign(metrics, state);
       if (health.error) return { ...metrics, agents: [], reason: health.error.message };
       const status = health.status;
-      const ready = status.workers.filter(worker => worker.ready === true && worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
+      const ready = status.workers.filter(worker => worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
       return { ...metrics, agents: status.accepting ? ready.map(worker => worker.agent) : [],
         ...(status.accepting ? {} : { reason: "The relay is draining existing work" }) };
     } catch (error) {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
 import { SitesConnector, SitesOperationJournal, createSitesDesktopBackend, loadSitesConfig, pairSitesConnector, sitesHardenedEnv, validateSitesConfig, validateSitesJob } from "../src/sites-connector.mjs";
 
@@ -133,6 +133,40 @@ it("journals a mutation before dispatch and never executes duplicate requests tw
   assert.equal((await connector.step()).state, "completed");
   assert.equal(calls, 1);
   assert.deepEqual(net.requests.filter((request) => request.url.endsWith("/agent/result")).map((request) => request.body.result), [reply, reply]);
+});
+
+it("matches mixed-case request UUIDs once and still rejects edited prompts", async t => {
+  const f = await fixture(t);
+  const id = "aa234567-89AB-4cde-8f01-23456789ABCD";
+  const job = jobFor(id);
+  const edited = jobFor(id.toUpperCase());
+  edited.arguments.prompt = "Edited";
+  const net = transport([job, jobFor(id.toLowerCase()), edited]);
+  const calls = [];
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, async execute(value) { calls.push(value.arguments.requestId); return reply; } }, fetchImpl: net.fetch });
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "blocked");
+  assert.deepEqual(calls, [id.toLowerCase()]);
+  assert.deepEqual((await f.journal.read(f.journal.key(job))).result, reply);
+});
+
+it("recognizes earlier journal fingerprints without replaying or replacing unrelated evidence", async t => {
+  const f = await fixture(t);
+  const id = "AA234567-89AB-4CDE-8F01-23456789ABCD";
+  const job = jobFor(id);
+  const { entry } = await f.journal.begin(job);
+  const fingerprint = createHash("sha256").update(JSON.stringify([job.tool, job.arguments])).digest("hex");
+  await f.journal.save({ ...entry, state: "finished", uploaded: true, result: reply, fingerprint });
+  const edited = jobFor(id.toLowerCase());
+  edited.arguments.threadId = "another";
+  const net = transport([edited, jobFor(id.toLowerCase())]);
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, execute: () => assert.fail("Duplicate dispatch") }, fetchImpl: net.fetch });
+  assert.equal((await connector.step()).state, "blocked");
+  assert.equal((await f.journal.read(entry.key)).fingerprint, fingerprint);
+  assert.equal((await connector.step()).state, "completed");
+  assert.deepEqual(net.requests.at(-1).body.result, reply);
+  assert.equal((await f.journal.read(entry.key)).fingerprint, f.journal.fingerprint(jobFor(id.toLowerCase())));
 });
 
 it("blocks edited duplicate request IDs while preserving their original result", async (t) => {

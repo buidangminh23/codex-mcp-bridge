@@ -1,0 +1,1 @@
+CREATE INDEX `idx_bridge_jobs_request` ON `bridge_jobs` (`owner_id`,"request_id" COLLATE NOCASE);

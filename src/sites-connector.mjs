@@ -243,6 +243,12 @@ export function createSitesDesktopBackend(config, {
 
 const JOURNAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+function canonicalJob(job) {
+  if (!mutations.has(job.tool)) return job;
+  const requestId = job.arguments.requestId.toLowerCase();
+  return { ...job, requestId, arguments: { ...job.arguments, requestId } };
+}
+
 export class SitesOperationJournal {
   constructor({ directory, config }) {
     this.directory = directory;
@@ -250,7 +256,18 @@ export class SitesOperationJournal {
     this.binding = hash(JSON.stringify([config.siteUrl, config.connectorId, config.accountContext, config.allowedRoots]));
   }
   key(job) { return hash(JSON.stringify([this.binding, mutations.has(job.tool) ? job.arguments.requestId.toLowerCase() : job.id])); }
-  fingerprint(job) { return hash(JSON.stringify([job.tool, job.arguments])); }
+  fingerprint(job) { return hash(JSON.stringify([job.tool, canonicalJob(job).arguments])); }
+  matches(entry, job) {
+    if (entry.fingerprint === this.fingerprint(job)) return true;
+    if (!mutations.has(job.tool)) return false;
+    const original = job.arguments.requestId;
+    const aliases = new Set([job.requestId, original, original.toUpperCase()]);
+    aliases.delete(original.toLowerCase());
+    for (const requestId of aliases) {
+      if (requestId && entry.fingerprint === hash(JSON.stringify([job.tool, { ...job.arguments, requestId }]))) return true;
+    }
+    return false;
+  }
   async prepare() {
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     const info = await fs.lstat(this.directory);
@@ -431,7 +448,7 @@ export class SitesConnector {
       return { state: "blocked" };
     }
     const { entry, fresh } = await this.journal.begin(job);
-    if (!fresh && entry.fingerprint !== this.journal.fingerprint(job)) {
+    if (!fresh && !this.journal.matches(entry, job)) {
       await this.post("/agent/result", { id: job.id, result: failed("blocked", "The requestId belongs to a different operation. No prompt was sent.") });
       return { state: "blocked" };
     }
@@ -443,11 +460,11 @@ export class SitesConnector {
       let outcome;
       if (!fresh) outcome = entry.result ?? failed("uncertain", "An earlier connector claimed this request; it will not be replayed.");
       else {
-        try { this.backend.checkAccount(); outcome = await this.backend.execute(job, { beforeDispatch }); this.backend.checkAccount(); }
+        try { this.backend.checkAccount(); outcome = await this.backend.execute(canonicalJob(job), { beforeDispatch }); this.backend.checkAccount(); }
         catch { outcome = failed(mutations.has(job.tool) ? "uncertain" : "blocked", mutations.has(job.tool) ? "The Desktop operation could not be fully verified. It may have dispatched. Inspect the original task before any further send." : "The Desktop operation is unavailable or blocked by local account/project policy."); }
       }
       if (Buffer.byteLength(JSON.stringify(outcome)) > 90000) outcome = failed("result_too_large", "The operation produced a result larger than the hosted response limit. Inspect the original Desktop task. The operation will not be replayed.");
-      const finished = { ...entry, id: job.id, state: "finished", result: outcome, uploaded: false };
+      const finished = { ...entry, id: job.id, fingerprint: fresh ? entry.fingerprint : this.journal.fingerprint(job), state: "finished", result: outcome, uploaded: false };
       await this.journal.save(finished);
       if (!await this.upload(finished)) return { state: "result_conflict", id: job.id };
       return { state: outcome.isError ? outcome.structuredContent?.state ?? "blocked" : "completed", id: job.id };

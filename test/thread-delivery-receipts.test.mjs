@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
+import { replaceFile } from "../src/file-replace.mjs";
 import { DesktopTaskDelivery } from "../src/thread-delivery.mjs";
 import { ensureSetupCodex } from "../src/setup.mjs";
 import { createReloadControl } from "../src/reload-control.mjs";
@@ -55,16 +56,15 @@ test("a burst of atomic replacements returns the latest verified receipt", async
   const value = { version: 1, ...identity, cwd, state: "pending", startedAt: Date.now() };
   await receipts.write(identity.key, value);
   const file = path.join(receipts.directory, `${identity.key}.json`);
-  const original = fs.promises.lstat;
+  const original = fs.promises.open;
   let replacements = 0;
-  const mock = t.mock.method(fs.promises, "lstat", async (target, ...options) => {
-    const info = await original(target, ...options);
+  const mock = t.mock.method(fs.promises, "open", async (target, ...options) => {
     if (target === file && replacements < 8) {
       const next = { ...value, startedAt: value.startedAt + ++replacements };
       await fs.promises.writeFile(file + ".new", JSON.stringify(next), { flag: "wx", mode: 0o600 });
-      await fs.promises.rename(file + ".new", file);
+      await replaceFile(file + ".new", file);
     }
-    return info;
+    return original(target, ...options);
   });
   syncBuiltinESMExports();
   try {

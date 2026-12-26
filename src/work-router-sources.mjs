@@ -172,17 +172,17 @@ function signedInClaude(accounts, quota) {
 
 const CLAUDE_ROUTES = Object.freeze({
   claude: { tool: "Agent", modelApplied: true, how: "Run it in this session with the Agent tool and pass this model. Do it yourself when it is only a few steps." },
-  codex: { tool: "send_to_claude_session", target: "new" },
-  antigravity: { tool: "create_agent_task", target: "claude" },
+  codex: { tool: "send_to_claude_session", target: "auto" },
+  antigravity: { tool: "send_to_agent_task", target: "claude" },
 });
-const CLAUDE_SESSION_MODEL = Object.freeze({ modelApplied: false, how: "Claude Desktop keeps its own session model. Ask the recipient to run the work with the Agent tool on this model." });
+const CLAUDE_SESSION_MODEL = Object.freeze({ modelApplied: false, how: "Send to a Claude Code session that is already open in the project; the bridge cannot create one. Claude Desktop keeps its own session model. Ask the recipient to run the work with the Agent tool on this model." });
 
 function claudeWorkers({ caller, claudeFingerprint, accounts, quota }) {
   const signedIn = signedInClaude(accounts, quota);
   const mainOnly = caller === "codex" && accounts?.claude?.status !== "verified";
   const receiver = caller === "claude" ? signedIn.find(({ fingerprint }) => fingerprint === claudeFingerprint) : mainOnly ? undefined : signedIn[0];
   const why = caller === "claude" ? "the Agent tool runs on the account of this session. Plan from a session on that account to use it."
-    : "a new Claude session does not open on it. Name one of its open sessions, or switch the main Claude account, to use it.";
+    : "automatic selection uses the main Claude account. Name one of its open sessions, or switch the main Claude account, to use it.";
   const route = { ...CLAUDE_ROUTES[caller], ...(caller === "claude" ? {} : CLAUDE_SESSION_MODEL) };
   const worker = receiver ?? (caller === "claude" ? { id: "claude", agent: "claude", quota: null } : null);
   return {

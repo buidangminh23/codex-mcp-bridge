@@ -304,6 +304,40 @@ function completedMemoryCitation(item) {
   return `<oai-mem-citation>\n<citation_entries>\n${entries ? `${entries}\n` : ""}</citation_entries>\n<rollout_ids>\n${rolloutIds ? `${rolloutIds}\n` : ""}</rollout_ids>\n</oai-mem-citation>`;
 }
 
+function correlateDispatch(turns, contexts, end, otherTurnStarts, { operation = "send_message_to_thread", outputs, existingTurn, afterOffset = 0, executorThreadId }) {
+  const sends = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
+    record.payload.namespace === "codex_app" && record.payload.name === operation);
+  const matches = sends.filter(({ record }) => outputs.includes(record.payload.output));
+  const dispatch = matches[0];
+  const context = contexts[0];
+  if (matches.length !== 1 || !context || dispatch.start < afterOffset || context.start >= dispatch.start || dispatch.start >= end ||
+      (existingTurn && context.start >= afterOffset) || (!existingTurn && sends[0] !== dispatch) || (operation === "create_thread" && sends.length !== 1)) {
+    throw validationError("The newly observed turn is not correlated to the exact native dispatch", "dispatch_correlation", {
+      count: matches.length, dispatchBytes: recordOffsets(matches), contextByte: context?.start ?? "none", completionByte: end,
+    });
+  }
+  if (otherTurnStarts.some((start) => start > dispatch.start && start < end)) {
+    throw validationError("Another native turn superseded the dispatch before completion", "dispatch_superseded");
+  }
+  if (operation === "send_message_to_thread") {
+    if (turns.some(({ record, start }) => start > dispatch.start &&
+        (record.type === "response_item" && record.payload.type === "message" && record.payload.role === "user" ||
+         record.type === "event_msg" && record.payload.type === "user_message"))) {
+      throw validationError("New user input superseded the native dispatch in the active turn", "dispatch_superseded");
+    }
+    if (!existingTurn && sends.slice(1).some(({ record, start }) => start >= end || !isClaudeRelay(record.payload.output, executorThreadId))) {
+      throw validationError("Another native instruction superseded the dispatch", "dispatch_superseded");
+    }
+  }
+  return dispatch;
+}
+
+function isClaudeRelay(output, executorThreadId) {
+  const prefix = `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>`;
+  return typeof output === "string" && output.startsWith(prefix) && output.endsWith("</input>\n</codex_delegation>") &&
+    /^\[message from Claude session [^\]\r\n]+\]\n/.test(output.slice(prefix.length));
+}
+
 function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, otherTurnStarts = [] } = {}) {
   const turns = records.filter((entry) => recordBelongsToTurn(entry, threadId, turnId));
   const starts = turns.filter(({ record }) => record.type === "event_msg" && STARTED.has(record.payload.type));
@@ -312,14 +346,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
   const failures = turns.filter(({ record }) => record.type === "event_msg" && failedEvent(record.payload));
   const lifecycleError = (check, fields) => validationError("The native turn lifecycle is missing, ambiguous, failed, or out of order", check, fields);
   if (requireDispatch && failures.length) {
-    const dispatches = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
-      record.payload.namespace === "codex_app" && record.payload.name === (requireDispatch.operation ?? "send_message_to_thread") &&
-      (!requireDispatch.existingTurn || requireDispatch.outputs.includes(record.payload.output)));
-    if (dispatches.length !== 1 || !requireDispatch.outputs.includes(dispatches[0].record.payload.output) || dispatches[0].start < (requireDispatch.afterOffset ?? 0)) {
-      throw validationError("The newly observed turn is not correlated to the exact native dispatch", "dispatch_correlation", {
-        count: dispatches.length, dispatchBytes: recordOffsets(dispatches),
-      });
-    }
+    correlateDispatch(turns, contexts, Math.min(failures[0].start, completions[0]?.start ?? Infinity), otherTurnStarts, requireDispatch);
   }
   if (failures.length) {
     throw validationError(failureCause(failures) ?? "The Codex turn failed without a recognized cause", "lifecycle_failure", { count: failures.length, eventBytes: recordOffsets(failures) });
@@ -337,28 +364,7 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
     throw lifecycleError("lifecycle_order", { startByte: starts[0].start, contextByte: contexts[0].start, completionByte: completions[0].start });
   }
 
-  let dispatch = null;
-  if (requireDispatch) {
-    const dispatches = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
-      record.payload.namespace === "codex_app" && record.payload.name === (requireDispatch.operation ?? "send_message_to_thread") &&
-      (!requireDispatch.existingTurn || requireDispatch.outputs.includes(record.payload.output)));
-    if (dispatches.length !== 1 || !requireDispatch.outputs.includes(dispatches[0].record.payload.output) || dispatches[0].start < (requireDispatch.afterOffset ?? 0) ||
-        (requireDispatch.existingTurn && contexts[0].start >= requireDispatch.afterOffset) ||
-        contexts[0].start >= dispatches[0].start || dispatches[0].start >= completions[0].start) {
-      throw validationError("The newly observed turn is not correlated to the exact native dispatch", "dispatch_correlation", {
-        count: dispatches.length, dispatchBytes: recordOffsets(dispatches), contextByte: contexts[0].start, completionByte: completions[0].start,
-      });
-    }
-    dispatch = dispatches[0];
-    if (otherTurnStarts.some((start) => start > dispatch.start && start < completions[0].start)) {
-      throw validationError("Another native turn superseded the dispatch before completion", "dispatch_superseded");
-    }
-    if (requireDispatch.existingTurn && turns.some(({ record, start }) => start > dispatch.start &&
-        (record.type === "response_item" && record.payload.type === "message" && record.payload.role === "user" ||
-         record.type === "event_msg" && record.payload.type === "user_message"))) {
-      throw validationError("New user input superseded the native dispatch in the active turn", "dispatch_superseded");
-    }
-  }
+  const dispatch = requireDispatch && correlateDispatch(turns, contexts, completions[0].start, otherTurnStarts, requireDispatch);
 
   const allAssistantEntries = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "message" && record.payload.role === "assistant");
   const finalEntries = allAssistantEntries.filter(({ record }) => record.payload.phase === "final_answer");
@@ -592,7 +598,7 @@ export function readCodexNativeTurnResponse({ threadId, turnId, previousTurnId, 
       record.type === "response_item" && record.payload.type === "function_call_output" &&
       record.payload.namespace === "codex_app" && record.payload.name === "send_message_to_thread" && outputs.includes(record.payload.output));
     const inspected = inspectTurnRecords(selected.records, threadId, turnId, cwd, {
-      requireDispatch: { outputs, afterOffset: selectedMark?.size ?? 0, existingTurn },
+      requireDispatch: { outputs, executorThreadId, afterOffset: selectedMark?.size ?? 0, existingTurn },
       otherTurnStarts: selected.otherTurnStarts,
     });
     return { ...inspected, observationStatus: inspected.status, ...(existingTurn ? { responseScope: "same_turn_final" } : {}) };

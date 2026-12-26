@@ -104,7 +104,7 @@ as the parent for a new project.
 | Destination | First send |
 | --- | --- |
 | Codex Desktop | If the local project is absent, the bridge opens the exact folder and waits for one eligible match in the native project list. It never adds a linked Git worktree as a project. |
-| Claude Desktop Code | An unpinned `target: "auto"` can start a conversation only when none is running in `expectedCwd`. Use `target: "new"` for independent work. A sender with full access has its brief submitted as the first message. Other senders start with a one-time handshake that the bridge checks before relaying the brief. macOS requires Accessibility permission. |
+| Claude Desktop Code | Open a Code session in `expectedCwd` first. `target: "auto"` sends directly to it, also for independent work. The bridge cannot create one and sends nothing when none is open. |
 
 The bridge writes trust for the exact destination in the receiving app's
 settings, even if Claude already trusts the primary Git checkout. Claude

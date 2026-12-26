@@ -39,31 +39,15 @@ target according to the work.
 
 | Intent | Target | What happens |
 | --- | --- | --- |
-| Use the project's current conversation, or start one if needed | `target: "auto"` without `expectedTaskId` | Use the only running Code session in that exact folder. Start one if none is running. Multiple matches require an explicit choice. |
-| Start independent work | `target: "new"` without `expectedTaskId` | A new Code conversation starts even if another session is running there. |
+| Reach the project's open conversation, also for independent new work | `target: "auto"` without `expectedTaskId` | Use the only open Code session in that exact folder. Multiple matches require an explicit choice. If none is open, nothing is sent and the result is `CLAUDE_SESSION_NOT_READY`. |
 | Continue a specific task | `target: "auto"` with `expectedTaskId` | Only the selected task is eligible, including for queued delivery. |
 
-For a new conversation, a sender with full access has its brief submitted as
-the first message. On macOS this requires Accessibility permission. The bridge
-checks the sender, account and exact folder before it presses Send. The last
-line says the message came through the bridge and carries its request ID, which
-the bridge uses to find the session and its reply. Claude Desktop shows this
-message as typed input because it goes through the composer. A brief too long
-for one message is saved under `~/.claude/bridge-desktop-receipts/briefs` for
-30 days, and the first message points to that file.
-
-A sender with restricted permissions still starts with a one-time handshake
-asking Claude to reply `READY`. The bridge verifies the reply, account, task,
-permission class, process and exact path before sending the work through the
-relay. If the draft is blocked in either case, the work message is withheld.
-
-For session creation, supply a fresh UUID in the optional `requestId` field.
-If creation is pending or uncertain, repeat the original
-call from the same sending task with the same ID, target, message and directory.
-This checks the original creation and can finish delivery after verification.
-Once a `msgId` is available, use `read_claude_delivery` with that ID.
-An ordinary send to an existing session has its own receipt. Never change
-the creation ID to retry uncertain work.
+The bridge never creates a Claude conversation. Claude Desktop offers other
+programs only one way to start one, which is to fill in its composer, and the
+bridge does not use it. Open a Claude Code session in the project folder once
+and keep it open. Messages then go straight to it. Each send has its own
+receipt; use `read_claude_delivery` with its `msgId` and never resend
+uncertain work.
 
 ## Continue an existing Claude task
 

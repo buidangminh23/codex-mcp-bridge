@@ -215,6 +215,54 @@ describe("native Codex response observation", () => {
     assert.equal(result.text, body + citation);
   });
 
+  for (const failed of [false, true]) {
+    it(`correlates a new dispatch followed by three Claude relays: failed=${failed}`, (t) => {
+      const f = fixture(t);
+      const mark = f.capture();
+      const records = f.turn();
+      const relays = [1, 2, 3].map(id => f.turn({ prompt: `[message from Claude session peer-${id}]\n\nReply ${id}` })[2]);
+      if (failed) records.splice(3, 2, { type: "event_msg", payload: { type: "turn_aborted", turn_id: TURN_ID } });
+      records.splice(3, 0, ...relays);
+      f.append(records);
+      for (const result of [f.resolve(mark), f.read(mark)]) {
+        assert.equal(result.status, failed ? "unavailable" : "completed", result.reason);
+        assert.equal(result.text, failed ? "" : "Received safely");
+        if (failed) assert.match(result.reason, /was stopped.*check=lifecycle_failure/);
+      }
+    });
+
+    it(`withholds superseded new dispatches even alongside a relay: failed=${failed}`, (t) => {
+      for (const kind of ["user", "event", "agent", "other_turn"]) {
+        const f = fixture(t);
+        const mark = f.capture();
+        const records = f.turn();
+        const relay = f.turn({ prompt: "[message from Claude session peer]\n\nReply" })[2];
+        const next = {
+          user: { type: "response_item", payload: { type: "message", role: "user", turn_id: TURN_ID } },
+          event: { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID } },
+          agent: f.turn({ prompt: "New instruction quoting [message from Claude session peer]\n\nReply" })[2],
+          other_turn: f.turn({ turnId: EXECUTOR_ID })[0],
+        }[kind];
+        if (failed) records.splice(3, 2, { type: "event_msg", payload: { type: "turn_aborted", turn_id: TURN_ID } });
+        records.splice(3, 0, relay, next);
+        f.append(records);
+        const result = f.read(mark);
+        assert.equal(result.status, "unavailable", kind);
+        assert.match(result.reason, /check=dispatch_superseded/, kind);
+        assert.equal(result.text, "");
+      }
+    });
+  }
+
+  it("does not attribute an earlier failure to a later matching dispatch", (t) => {
+    const f = fixture(t);
+    const mark = f.capture();
+    const records = f.turn();
+    records.splice(2, 0, { type: "event_msg", payload: { type: "turn_failed", turn_id: TURN_ID, error: "usage_limit" } });
+    f.append(records);
+    assert.match(f.read(mark).reason, /check=dispatch_correlation/);
+  });
+
   it("observes a same-turn final after the exact peer dispatch and preserves distinct peer messages", (t) => {
     const f = fixture(t);
     const records = f.turn();

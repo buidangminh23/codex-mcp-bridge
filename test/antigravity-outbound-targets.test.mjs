@@ -702,59 +702,9 @@ test("durable Codex observations and Claude transcript recovery survive full pro
   assert.equal(probe.claude.dormant, 1);
 });
 
-test("create supports starting a new Claude Desktop session and delivering the initial prompt", async (t) => {
-  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-create-claude-")));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const id = crypto.randomUUID();
-  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "prompting", permissionFingerprint: "f".repeat(64) };
-  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
-  const newSessionId = crypto.randomUUID();
-  const newTaskId = `local_${crypto.randomUUID()}`;
-  const msgId = crypto.randomUUID();
-  let prepared = false;
-  const released = [];
-  const peer = {
-    async start() {},
-    async sendAndWait(_socket, _text, options) {
-      await options.beforeSend();
-      await options.onPrepared?.(msgId);
-      return { msgId, delivery: { status: "sent_unconfirmed" } };
-    },
-    readDelivery(mid) { return { msgId: mid, status: "reply_received", reply: "new claude session answer" }; },
-    stop() {},
-    closed: Promise.resolve(),
-  };
-  const backend = createAntigravityOutboundTargets({
-    env: {},
-    readAccounts: () => accounts,
-    assertAccounts() {},
-    readInbound: () => ({ value: null, source: null }),
-    peerFactory: () => peer,
-    prepareClaudeStart: async () => ({
-      session: { sessionId: newSessionId, socket: "new-socket", cwd, desktop: { taskId: newTaskId, permissionClass: "prompting", permissionMode: "default" } },
-      assertReady() {},
-      onPrepared: async () => { prepared = true; },
-      onUnsent: async (id) => { released.push(id); },
-    }),
-  });
-  t.after(() => backend.close());
-  const created = await backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Start fresh Claude task", sender, beforeSend: async () => sender });
-  assert.equal(prepared, true);
-  assert.equal(created.newTask, true);
-  assert.equal(created.sessionId, newSessionId);
-  assert.equal(created.taskId, newTaskId);
-  assert.equal(created.msgId, msgId);
-  const reply = await backend.read({ target: "claude", msgId, sender });
-  assert.equal(reply.reply, "new claude session answer");
-  const reserved = crypto.randomUUID();
-  for (const failedId of [crypto.randomUUID(), reserved]) {
-    peer.sendAndWait = async (_socket, _text, options) => {
-      await options.onPrepared(reserved);
-      throw Object.assign(new Error("Unsent"), { sent: false, msgId: failedId });
-    };
-    await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Unsent attempt", sender, beforeSend: async () => sender }), /Unsent/);
-    assert.deepEqual(released, failedId === reserved ? [reserved] : []);
-  }
+test("create refuses a Claude destination before reading accounts or starting a peer", async (t) => {
+  const f = fixture(t);
+  await assert.rejects(f.backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend }), /session that is already open/);
 });
 
 test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
@@ -1435,57 +1385,6 @@ test("outbound targets refuse invalid worktrees, mid-flight scope changes, outsi
     (error) => error.deliveryState === "not_sent",
   );
   assert.deepEqual(await restrictedBackend.list({ target: "claude", sender: senderMain }), []);
-});
-
-test("a Claude create that fails before sending keeps receipts restorable by a reload", async (t) => {
-  const f = fixture(t);
-  const prepared = [];
-  const released = [];
-  const options = {
-    env: {},
-    readAccounts: () => f.accounts,
-    assertAccounts() {},
-    readInbound: () => f.inbound,
-    peerFactory: (settings) => {
-      const peer = new PeerEndpoint(settings);
-      peer.start = async () => {};
-      peer.send = async () => { throw new Error("Fixture connection refused"); };
-      return peer;
-    },
-    prepareClaudeStart: async () => ({
-      session: { ...f.session, desktop: f.desktop },
-      assertReady() {},
-      onPrepared: async (id) => {
-        prepared.push(id);
-        if (prepared.length === 1) throw new Error("Fixture reservation changed");
-      },
-      onUnsent: async (id) => { released.push(id); },
-    }),
-  };
-  const backend = createAntigravityOutboundTargets(options);
-  t.after(() => backend.close());
-  for (const message of ["Fixture reservation changed", "Fixture connection refused"]) {
-    await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend }), (error) => {
-      assert.equal(error.message, message);
-      assert.equal(error.deliveryState, "not_sent");
-      assert.equal(error.msgId, prepared.at(-1));
-      return true;
-    });
-  }
-  assert.equal(prepared.length, 2);
-  assert.deepEqual(released, [prepared[1]]);
-  await backend.quiesce();
-  const state = backend.exportReloadState();
-  assert.deepEqual(state.peer.state.sentMessages.map(([id]) => id), prepared);
-  assert.deepEqual(state.receipts.map(([id]) => id), prepared);
-  const restored = createAntigravityOutboundTargets(options);
-  t.after(() => restored.close());
-  restored.restoreReloadState(state);
-  await restored.activate();
-  for (const msgId of prepared) {
-    const receipt = await restored.read({ target: "claude", msgId, sender: f.sender });
-    assert.equal(receipt.status, "send_failed");
-  }
 });
 
 test("a Codex lookup timeout before dispatch is not sent while an unanswered creation probe stays unknown", async (t) => {

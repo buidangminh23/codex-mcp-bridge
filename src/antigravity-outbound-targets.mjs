@@ -23,7 +23,6 @@ import { openCodexDesktopProject } from "./platform.mjs";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { antigravityReceiptFile } from "./antigravity-deliveries.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
-import { prepareClaudeDesktopStart } from "./claude-desktop-start.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OBSERVATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -134,7 +133,6 @@ export function createAntigravityOutboundTargets(options = {}) {
   const readClaudeOutcome = options.readClaudeOutcome ?? readTranscriptOutcome;
   const openCodexProject = options.openCodexProject ?? openCodexDesktopProject;
   const trustWorkspace = options.trustWorkspace ?? trustDesktopWorkspace;
-  const prepareClaudeStart = options.prepareClaudeStart ?? prepareClaudeDesktopStart;
   const observationDirectory = options.observationDirectory ? ensureBridgeDirectory(options.observationDirectory) : null;
   const now = options.now ?? Date.now;
   const pause = options.pause ?? delay;
@@ -670,84 +668,13 @@ export function createAntigravityOutboundTargets(options = {}) {
   }
 
   async function create({ target, requestId, cwd, prompt, name, prepareProject = true, sender, beforeSend } = {}) {
-    if (!["codex", "claude"].includes(target)) throw blocked("Creating new conversations is supported only for codex or claude");
+    if (target !== "codex") throw blocked("Creating new conversations is supported only for codex. Claude Desktop messages go directly to a session that is already open");
     const context = operation(sender, beforeSend, true, target);
     if (!UUID.test(requestId ?? "")) throw blocked("A valid requestId UUID is required");
     if (!sameDirectory(captureDirectory(cwd).path, context.cwd)) throw blocked("Destination directory must match the verified Antigravity sender project");
     if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > 65536) throw blocked("Prompt must contain between 1 and 65536 UTF-8 bytes");
     await context.check();
     const text = `[Agent handoff from Antigravity conversation ${context.identity.id}; native recipient permissions remain in effect.]\n\n${prompt}`;
-    if (target === "claude") {
-      if (!prepareProject) throw blocked("Creating a new Claude Desktop session requires prepareProject: true");
-      const started = await prepareClaudeStart({
-        target: "new",
-        cwd: context.cwd,
-        message: text,
-        directMessage: text,
-        source: `Antigravity conversation ${context.identity.id}`,
-        requestId,
-        sender: { threadId: context.identity.id, turnId: requestId, cwd: context.cwd, mode: context.identity.mode },
-        account: context.accounts.claude,
-        accounts: context.accountContext,
-        rootPolicy: roots,
-        verifyCurrent: () => assertAccounts(context.accountContext),
-        verifySender: context.check,
-      });
-      if (started?.duplicate) {
-        return { target: "claude", sessionId: started.duplicate.sessionId, conversationId: started.duplicate.sessionId, taskId: started.duplicate.taskId, cwd: context.cwd, msgId: started.duplicate.msgId, status: "sent_unconfirmed", completed: false, newTask: true, accountContext: context.accountContext };
-      }
-      const recipient = { ...started.session, inbound: readInbound(started.session.cwd) };
-      if (!started.submittedMsgId) assertRecipientClass(recipient, context.identity);
-      if (!peer) {
-        peerCwd = context.cwd;
-        peer = peerFactory({ name: `antigravity-${process.pid}`, cwd: peerCwd, signalExit: false, env, protectSocket: protectCurrentUserPipe });
-      }
-      try { await peer.start(); }
-      catch (error) {
-        if (started.submittedMsgId) Object.assign(error, { msgId: started.submittedMsgId, deliveryState: "unknown" });
-        throw error;
-      }
-      let msgId;
-      let preparedId;
-      let reserved = false;
-      try {
-        const outcome = await peer.sendAndWait(recipient.socket, text, {
-          timeoutMs: 0,
-          permissionMode: context.identity.mode,
-          transcriptSession: recipient,
-          accountContext: context.accountContext,
-          ...(started.submittedMsgId ? { submittedMsgId: started.submittedMsgId } : { onPrepared: async (id) => {
-            preparedId = id;
-            await started.onPrepared(id);
-            reserved = true;
-          } }),
-          recipient: { permissionMode: recipient.desktop.permissionMode ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null },
-          beforeSend: started.submittedMsgId ? undefined : async () => {
-            await context.check();
-            started.assertReady();
-            assertRecipientClass(recipient, context.identity);
-            await context.check();
-          },
-        });
-        msgId = outcome.msgId;
-        receipts.set(msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
-        await context.check();
-        return { target: "claude", sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId: recipient.desktop.taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, newTask: true, accountContext: context.accountContext };
-      } catch (error) {
-        if (error.msgId && error.code !== "PEER_REPLY_PENDING" && (preparedId ? error.msgId === preparedId : error.sent !== false)) {
-          if (started.onUnsent && reserved && error.sent === false) await started.onUnsent(preparedId).catch(() => {});
-          receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
-        }
-        if (msgId) error.msgId = msgId;
-        if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
-        else if (!error.deliveryState) error.deliveryState = "not_sent";
-        if (error.deliveryState === "unknown") {
-          error.conversationId = recipient.sessionId;
-          error.accountContext = context.accountContext;
-        }
-        throw error;
-      }
-    }
     const resolveProject = async () => {
       const listed = await request(context, "list_projects", {});
       if (!Array.isArray(listed?.projects)) throw blocked("Native Codex saved projects are unavailable");

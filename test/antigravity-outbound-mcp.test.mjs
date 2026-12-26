@@ -118,7 +118,7 @@ test("outbound delivery is idempotent, preserves authorship, and scopes receipt 
 });
 
 test("Claude replies stay bound to the original account across retries, previews and account changes", async (t) => {
-  for (const tool of ["send_to_agent_task", "create_agent_task"]) {
+  for (const tool of ["send_to_agent_task"]) {
     await t.test(tool, async (t) => {
       const accounts = fixtureAccounts();
       const original = accounts.claude;
@@ -412,9 +412,7 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
         ? { status: "accepted", threadId: req.threadId, codexTracked: true }
         : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId, accountContext: claudeContext };
     },
-    create: async (req) => req.target === "claude"
-      ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true, accountContext: claudeContext }
-      : { target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true },
+    create: async (req) => ({ target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true }),
     read: async (req) => {
       if (req.target === "codex" && req.requestId) {
         codexReads++;
@@ -478,12 +476,7 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
   const readyStatus = await call2("agent_bridge_status", { checkReadiness: true });
   assert.equal(readyStatus.readiness.codex.ready, 1);
   assert.equal(readyStatus.readiness.claude.compatible, 1);
-  assert.deepEqual(readyStatus.creatableTargets, ["codex-desktop", "claude-desktop"]);
-
-  claudeReads = 0;
-  const createdClaude = await call2("create_agent_task", { target: "claude-desktop", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "New Claude task", waitSec: 3 });
-  assert.equal(createdClaude.status, "reply_received");
-  assert.equal(createdClaude.reply, "claude waited reply");
+  assert.deepEqual(readyStatus.creatableTargets, ["codex-desktop"]);
 });
 
 test("auto-routed send retries remain idempotent after recipient turns busy and terminal API errors preserve exact diagnostic codes", async (t) => {
@@ -686,7 +679,7 @@ test("a failure while waiting after dispatch never reports the sent message as n
       ["receipt read", "NATIVE_RELAY_UNREACHABLE", () => { throw notSent("Relay is unreachable.", "NATIVE_RELAY_UNREACHABLE"); }],
       ["nested diagnostic", "NATIVE_RELAY_UNREACHABLE", () => { throw Object.assign(new Error("Relay is unreachable."), { diagnostic: { schemaVersion: 1, code: "NATIVE_RELAY_UNREACHABLE", deliveryState: "not_sent", reason: "Relay is unreachable." } }); }],
     ]) {
-      for (const tool of ["send_to_agent_task", "create_agent_task"]) {
+      for (const tool of target === "codex" ? ["send_to_agent_task", "create_agent_task"] : ["send_to_agent_task"]) {
         await t.test(target + " " + tool + " " + name, async (t) => {
           let f;
           let sends = 0;
@@ -796,55 +789,16 @@ test("outbound MCP allows cross-worktree sends and delivery reads while keeping 
   assert.equal(foreignReceipt.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
 });
 
-test("create_agent_task resumes a pending or blocked Claude handshake with the same requestId and payload only", async (t) => {
-  const f = await fixture(t);
-  const attempts = [];
-  let failure;
-  f.targets.create = async (request) => {
-    attempts.push(request.requestId);
-    if (failure) throw preflightFailure(failure, "Fixture handshake.");
-    return { target: request.target, conversationId: crypto.randomUUID(), cwd: request.cwd, msgId: crypto.randomUUID(), status: "sent_unconfirmed", accountContext: claudeContext };
-  };
-  const create = async (args) => {
-    await f.call("create_agent_task", args);
-    await new Promise(setImmediate);
-    return new AntigravityDeliveries(path.join(f.directory, "receipts")).read(args.requestId);
-  };
-  for (const code of ["CLAUDE_DESKTOP_HANDSHAKE_PENDING", "CLAUDE_DESKTOP_HANDSHAKE_BLOCKED"]) {
-    attempts.length = 0;
-    const args = { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Fixture only" };
-    failure = code;
-    assert.equal((await create(args)).diagnostic.code, code);
-    const changed = await f.call("create_agent_task", { ...args, prompt: "Changed" });
-    assert.equal(changed.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
-    assert.equal(attempts.length, 1);
-    failure = null;
-    assert.equal((await create(args)).status, "sent_unconfirmed");
-    assert.equal((await create(args)).status, "sent_unconfirmed");
-    assert.deepEqual(attempts, [args.requestId, args.requestId]);
-  }
-  for (const [target, code] of [["claude", "CLAUDE_DESKTOP_RECIPIENT_API_ERROR"], ["codex", "CLAUDE_DESKTOP_HANDSHAKE_PENDING"]]) {
-    attempts.length = 0;
-    failure = code;
-    const args = { target, requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Fixture only" };
-    await create(args);
-    await create(args);
-    assert.equal(attempts.length, 1);
-  }
-});
-
-test("create_agent_task documents target-specific options and rejects name for Claude", async (t) => {
+test("create_agent_task refuses a Claude destination without a receipt", async (t) => {
   const f = await fixture(t);
   f.targets.create = async () => assert.fail("must not create");
   const { properties } = (await f.client.listTools()).tools.find((tool) => tool.name === "create_agent_task").inputSchema;
-  assert.match(properties.target.description, /Defaults to codex when omitted/);
-  assert.match(properties.name.description, /Codex only/);
-  assert.match(properties.prepareProject.description, /Claude target always refuses/);
+  assert.match(properties.target.description, /Defaults to codex.*Claude sessions cannot be created/);
   for (const target of ["claude", "claude-desktop"]) {
     const requestId = crypto.randomUUID();
-    const refused = await f.call("create_agent_task", { target, requestId, cwd: f.directory, prompt: "Fixture only", name: "Ignored title" });
+    const refused = await f.call("create_agent_task", { target, requestId, cwd: f.directory, prompt: "Fixture only" });
     assert.equal(refused.isError, true);
-    assert.equal(refused.code, "ANTIGRAVITY_NAME_UNSUPPORTED");
+    assert.equal(refused.code, "CLAUDE_DESKTOP_START_UNAVAILABLE");
     assert.equal(refused.deliveryState, "not_sent");
     assert.equal(fs.existsSync(path.join(f.directory, "receipts", `${requestId}.json`)), false);
   }

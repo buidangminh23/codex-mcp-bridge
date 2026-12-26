@@ -17,6 +17,8 @@ import { planMessageAutomation } from "../src/message-automation.mjs";
 import { readWorkers, registeredServers } from "../src/work-router-sources.mjs";
 
 const workers = ["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"];
+const relay = "native-relay-companion.mjs";
+const nativeWorkers = workers.filter(entry => entry !== relay || process.platform !== "darwin");
 const target = `${process.platform}-${process.arch}`;
 const binary = process.platform === "win32" ? "mcp-supervisor.exe" : "mcp-supervisor";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -68,7 +70,19 @@ test("missing or explicitly disabled native artifacts select the exact existing 
   assert.throws(() => select("index.mjs", { node: "node" }), /absolute/);
 });
 
-test("all five native registrations share a private executable and retain their original Node runtime", t => {
+test("the macOS relay keeps the app-signed Node supervisor and leaves an earlier Rust registration", t => {
+  const { home, script, select, publish } = fixture(t);
+  publish();
+  assert.deepEqual(select(relay, { platform: "darwin" }), { command: process.execPath, args: [script, relay] });
+  assert.deepEqual(fs.readdirSync(home), []);
+  const rust = select(relay, { platform: "linux" });
+  assert.equal(rust.args.length, 3);
+  assert.equal(supervisorNode(rust, relay, { home }), process.execPath);
+  assert.deepEqual(select(relay, { platform: "darwin", registration: rust }), { command: process.execPath, args: [script, relay] });
+  assert.equal(select("claude-bridge.mjs", { platform: "darwin" }).command, rust.command);
+});
+
+test("all native registrations share a private executable and retain their original Node runtime", t => {
   const { home, script, file, select, publish } = fixture(t);
   publish();
   const preview = select("index.mjs", { dryRun: true });
@@ -86,7 +100,7 @@ test("all five native registrations share a private executable and retain their 
     if (process.platform !== "win32") assert.equal(info.mode & 0o777n, 0o700n);
     return info.ino;
   });
-  for (const entry of workers) {
+  for (const entry of nativeWorkers) {
     const selected = select(entry);
     assert.deepEqual(selected, { command, args: [script, entry, process.execPath] });
     assert.equal(supervisorNode(selected, entry, { home }), process.execPath);
@@ -95,7 +109,8 @@ test("all five native registrations share a private executable and retain their 
   const bundled = path.join(home, "App Bundle", "cua_node", "bin", path.basename(process.execPath));
   fs.mkdirSync(path.dirname(bundled), { recursive: true });
   fs.writeFileSync(bundled, "app runtime", { mode: 0o700 });
-  assert.deepEqual(select("native-relay-companion.mjs", { node: bundled }).args, [script, "native-relay-companion.mjs", bundled]);
+  assert.deepEqual(select(relay, { node: bundled }), process.platform === "darwin"
+    ? { command: bundled, args: [script, relay] } : { command, args: [script, relay, bundled] });
   publish("new version");
   assert.notEqual(select().command, command);
   assert.equal(supervisorNode(original, "index.mjs", { home }), process.execPath);
@@ -305,7 +320,7 @@ test("both Codex registrations use verified native commands for add and in-place
     const launch = existing => codexSupervisorCommand({ ...options, name, existing, entry, setup: true });
     const native = select(entry);
     const fresh = stdioMcpRegistration({ name, launcher: launch(null) });
-    assert.deepEqual(fresh.args.slice(-4), [native.command, ...native.args]);
+    assert.deepEqual(fresh.args.slice(-1 - native.args.length), [native.command, ...native.args]);
     const prior = { type: "stdio", command: process.execPath, args: [script, entry], env: { CUSTOM: "preserve" }, env_vars: ["CODEX_APP_TOOLS_PIPE_PATH"] };
     const existing = { transport: prior, enabled: false, tool_timeout_sec: 99 };
     const plan = stdioMcpRegistration({ name, existing, launcher: launch(existing) });
@@ -320,7 +335,7 @@ test("both Codex registrations use verified native commands for add and in-place
     assert.ok(updated.includes(native.args.map(value => JSON.stringify(value)).join(", ")));
     assert.ok(updated.endsWith(old.slice(old.indexOf("enabled ="))));
     assert.deepEqual(launch({ ...existing, transport: { ...prior, ...native } }), native);
-    for (const change of [{ ...native, command: process.execPath }, { ...native, args: [...native.args, "--custom"] }, { command: "other" }]) {
+    for (const change of [{ ...native, command: native.args.length === 3 ? process.execPath : "other" }, { ...native, args: [...native.args, "--custom"] }, { command: "other" }]) {
       assert.throws(() => launch({ ...existing, transport: { ...prior, ...change } }), /SETUP_ENTRYPOINT_CONFLICT/);
     }
   }
@@ -433,7 +448,6 @@ test("setup and secondary account opt-out migrate verified native launchers back
     assert.equal(environment.CODEX_HOME, account);
     assert.equal(environment.CODEX_NATIVE_RELAY_NODE, override);
     assert.equal(environment.CODEX_THREAD_ID, undefined);
-    const relay = "native-relay-companion.mjs";
     const selected = select(relay, { node: override, env: { ...environment, CODEX_BRIDGE_SUPERVISOR: undefined } });
     assert.equal(supervisorNode(selected, relay, { env: environment }), override);
     assert.equal(supervisorNode(selected, relay, { env }), null);
@@ -504,7 +518,7 @@ test("actual installers and setup readback agree with the host package in native
     const ag = planAntigravityInstallation({ root, home, codeConfigDir: home, env, targets: ["codex"], setup: true, codexExisting: inventory[2] }).codex;
     for (const [index, name, entry] of [[0, "claude-bridge", "claude-bridge.mjs"], [1, "codex-native-relay", "native-relay-companion.mjs"]]) {
       const launcher = codexSupervisorCommand({ name, existing: inventory[index], root, entry, env, node: process.execPath, setup: true });
-      assert.equal(launcher.args.length, expected);
+      assert.equal(launcher.args.length, entry === relay && process.platform === "darwin" ? 2 : expected);
       inventory[index] = { name, transport: { type: "stdio", ...launcher, env_vars: ["CODEX_APP_TOOLS_PIPE_PATH"] } };
     }
     inventory[2] = { name: "antigravity-bridge", transport: { type: "stdio", command: ag.command, args: ag.commandArgs, env: ag.environment } };

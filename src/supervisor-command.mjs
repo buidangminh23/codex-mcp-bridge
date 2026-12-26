@@ -131,11 +131,12 @@ function publish(home, paths, { hash, bytes }) {
   verifyCopy(paths.command, hash);
 }
 
-export function supervisorCommand({ root, entry, env = process.env, home = homeDir(env), node = stableNodeBin(env), dryRun = false, registration }) {
+export function supervisorCommand({ root, entry, env = process.env, home = homeDir(env), node = stableNodeBin(env), dryRun = false, registration, platform = process.platform }) {
   if (!WORKERS.has(entry)) throw new Error("Unsupported MCP supervisor worker");
   if (!absolute(root) || !absolute(node)) throw new Error("Bridge package and Node paths must be absolute");
   const args = [path.join(root, "src", SCRIPT), entry];
-  const artifact = SUPPORTED && env.CODEX_BRIDGE_SUPERVISOR !== "node" && registration?.env?.CODEX_BRIDGE_SUPERVISOR !== "node" && packaged(root);
+  const requiresAppSignature = platform === "darwin" && entry === "native-relay-companion.mjs";
+  const artifact = SUPPORTED && !requiresAppSignature && env.CODEX_BRIDGE_SUPERVISOR !== "node" && registration?.env?.CODEX_BRIDGE_SUPERVISOR !== "node" && packaged(root);
   if (!artifact) return { command: node, args };
   if (!runtimeAllowed(node, entry, env)) throw new Error("Expected a Node runtime for the MCP supervisor");
   const paths = locations(home, artifact.hash);

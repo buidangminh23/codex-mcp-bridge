@@ -275,9 +275,20 @@ test("excessive diagnostics fail with a bounded safe report instead of hiding la
     return true;
   });
   await new Promise(setImmediate);
-  f.child.stderr.write("private-output".repeat(6000));
+  f.child.stderr.write("private-output".repeat(20000));
   f.child.result();
   await pending;
+});
+
+test("diagnostics up to 256 KiB are accepted without failing on overflow", async (t) => {
+  const f = fixture(t);
+  const pending = f.run();
+  await new Promise(setImmediate);
+  f.child.stderr.write("diagnostic-line\n".repeat(6000));
+  f.child.accept();
+  f.child.result();
+  const result = await pending;
+  assert.equal(result.output, "worker answer");
 });
 
 test("permission tool events reject success while unrelated tool errors remain recoverable", async (t) => {

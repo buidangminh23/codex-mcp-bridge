@@ -47,7 +47,11 @@ if (isMainModule(process.argv[1], import.meta.url)) {
     }
     const name = process.argv[2];
     const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex, projectPolicy: plan.environment.CODEX_BRIDGE_PROJECT_POLICY });
-    if (outbound) applyJsonEdits([outbound]);
-    console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code and agent-bridge-${name} in Antigravity. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
+    if (outbound.status === "planned") applyJsonEdits([outbound.edit]);
+    if (outbound.status === "missing") {
+      console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code. Antigravity mcp_config.json was not found, so agent-bridge-${name} was not added. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
+    } else {
+      console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code and agent-bridge-${name} in Antigravity. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
+    }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

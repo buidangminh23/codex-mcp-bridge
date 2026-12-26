@@ -21,7 +21,7 @@ Read this before working in the repository. See also [DESIGN.md](DESIGN.md), [SE
 - Setup does not open apps or chats, kill them, or dispatch a prompt to make a relay look ready. (CONTRIBUTING.md, docs/project-onboarding.md)
 - A linked Git worktree is never added as a project. (docs/daily-handoffs.md)
 - Usage telemetry is off unless the user enables it. (README)
-- No Antigravity CLI outbound and no automatic forwarding of Antigravity App replies. (README, bridge server description)
+- No automatic forwarding of Antigravity App replies. (README, bridge server description)
 
 ## Invariants
 

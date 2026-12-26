@@ -146,9 +146,11 @@ function ownedEntry(entry, expected, platform) {
   if (!object(entry) || !nodeLauncher(entry.command, expected.command, platform)
       || !Array.isArray(entry.args) || entry.args.length !== 1 || !samePath(entry.args[0], expected.args[0], platform) && !movedRelay(entry.args[0])
       || entry.type !== undefined && entry.type !== "stdio"
-      || ["url", "serverUrl", "serverURL", "httpUrl", "headers", "oauth", "authProviderType"].some((key) => Object.hasOwn(entry, key))
-      || entry.env !== undefined && (!object(entry.env) || Object.keys(entry.env).length !== 0)) {
+      || ["url", "serverUrl", "serverURL", "httpUrl", "headers", "oauth", "authProviderType"].some((key) => Object.hasOwn(entry, key))) {
     throw relayFailure("WORKER_MCP_COLLISION", "The canonical worker-relay MCP name is already used by a different configuration. It was not overwritten.", "not_sent", "setup");
+  }
+  if (entry.env !== undefined && (!object(entry.env) || Object.keys(entry.env).length !== 0)) {
+    throw relayFailure("WORKER_MCP_ENV_UNSUPPORTED", "The worker-relay MCP entry must not define custom environment variables. Remove its env keys and rerun setup.", "not_sent", "setup");
   }
   if (entry.disabled !== undefined && typeof entry.disabled !== "boolean") throw invalid();
   for (const key of ["enabledTools", "disabledTools"]) {

@@ -10,7 +10,7 @@ import { isMainModule, stableInstallPath } from "./install-paths.mjs";
 import { CLIENT_CLOSE_DRAIN_MS, CLIENT_CLOSE_STOP_MS } from "./reload-control.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
-import { currentInstallFile, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
+import { currentInstallFiles, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
@@ -416,7 +416,7 @@ export async function runSupervisor(entry, options = {}) {
       }
       return;
     }
-    const installed = installationMarker(followInstall ? [currentInstallFile(env)] : [], installRoot, active.release.sourceRoot);
+    const installed = installationMarker(followInstall ? currentInstallFiles(env) : [], installRoot, active.release.sourceRoot);
     const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
     if (settled && installed === marker && Date.now() < inspectAt) return;
     if (installed === marker && Date.now() < retryAt && routingConfiguration() === observedRouting) return;

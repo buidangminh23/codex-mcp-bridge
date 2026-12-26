@@ -323,9 +323,13 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
       throw error;
     }
     try {
-      const latestIdentity = await sender(extra);
-      if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
-      current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      if (surface === "desktop") {
+        current = await readOwnedReceipt(surface, requestId, identity, extra);
+      } else {
+        const latestIdentity = await sender(extra);
+        if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
+        current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      }
     } catch (error) {
       if (error?.code !== "ANTIGRAVITY_PARENT_UNVERIFIED") throw unsettledDeliveryError(error);
     }

@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { activeClaudeDataRoot, claudeDataPinUsable, relayClaudeDataPin, repairClaudeDataPin } from "../src/claude-data-pin.mjs";
-import { isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
+import { currentInstallFiles, isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -213,4 +213,16 @@ test("bridge installs detect antigravity-sidecar processes, sidecar.json paths, 
   assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true, version: "2.2.0" }) }), { state: "running", version: "2.2.0" });
   assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true }) }), { state: "running", version: null });
   assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw new Error("ENOENT"); } }), { state: "not_listening" });
+});
+
+test("secondary CODEX_HOME falls back to primary ~/.codex/bridge-current-install.json", (t) => {
+  const { directory, env } = sandbox(t);
+  const own = install(directory, "machine", "2.2.0");
+  const newer = install(directory, "user", "2.3.0");
+  const secondaryHome = path.join(directory, ".codex-acc2");
+  fs.mkdirSync(secondaryHome);
+  assert.equal(writeCurrentInstall({ env, root: newer }), true);
+  const secondaryEnv = { ...env, CODEX_HOME: secondaryHome };
+  assert.equal(currentInstallFiles(secondaryEnv).length, 2);
+  assert.deepEqual(readCurrentInstall({ env: secondaryEnv, ownRoot: own }), { packageRoot: newer, version: "2.3.0", claudeDataRoot: null });
 });

@@ -664,12 +664,17 @@ test("outbound entrypoint collisions and foreign identity environments fail befo
   }
 });
 
-test("desktop removal deletes only its owned outbound registration", () => {
+test("desktop removal deletes owned agent-bridge and agent-bridge-<name> entries while keeping foreign entries", () => {
   const options = fixture();
-  const file = write(options.home, ".gemini/config/mcp_config.json", { custom: true, mcpServers: { existing: { command: "keep" } } });
+  const foreign = { command: "other-bin", args: ["foreign.mjs"] };
+  const file = write(options.home, ".gemini/config/mcp_config.json", { custom: true, mcpServers: {
+    existing: { command: "keep" },
+    "agent-bridge-acc2": { command: node, args: outboundArgs, env: { CODEX_HOME: path.join(options.home, ".codex-acc2") } },
+    "agent-bridge-foreign": foreign,
+  } });
   applyJsonEdits(planAntigravityInstallation({ ...options, targets: ["desktop"] }).edits);
   applyJsonEdits(planAntigravityInstallation({ ...options, targets: ["desktop"], remove: true }).edits);
-  assert.deepEqual(read(file), { custom: true, mcpServers: { existing: { command: "keep" } } });
+  assert.deepEqual(read(file), { custom: true, mcpServers: { existing: { command: "keep" }, "agent-bridge-foreign": foreign } });
   assert.equal(planAntigravityInstallation({ ...options, targets: ["desktop"], remove: true }).edits.length, 0);
 });
 

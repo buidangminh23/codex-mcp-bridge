@@ -199,7 +199,17 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     return { conversationId: chosen.conversationId ?? chosen.threadId ?? chosen.sessionId, taskId: chosen.taskId };
   }
 
-  async function readOnce(requestId, identity, extra) {
+  async function readOnce(requestId, identity, extra, { verifySender = false } = {}) {
+    let senderVerified = false;
+    const verifyOnce = async () => {
+      if (senderVerified) return;
+      senderVerified = true;
+      await recheck(identity, extra)();
+    };
+    const ensureVerified = async (value) => {
+      if (verifySender && !senderVerified) await verifyOnce();
+      return value;
+    };
     const record = deliveries.read(requestId);
     if (!record || record.sender?.provider !== "antigravity" || record.sender.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
     const senderOwnedLocalState = (record.status === "failed" && record.diagnostic?.deliveryState === "not_sent")
@@ -209,11 +219,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       if (typeof record.result?.cwd === "string") projectScope(identity.cwd, record.result.cwd);
     }
     if (record.result?.accountContext) assertAccountIdentity(record.result.accountContext, readAccounts({ env }));
-    if (TERMINAL_OUTBOUND.has(record.status)) return record;
+    if (TERMINAL_OUTBOUND.has(record.status)) return ensureVerified(record);
     const targetCwd = typeof record.result?.cwd === "string" ? record.result.cwd : record.cwd;
     if (record.surface === "claude" && record.result?.msgId) {
       try {
-        const nativeReceipt = await targets.read({ target: "claude", msgId: record.result.msgId, sessionId: record.conversationId, cwd: targetCwd, sender: identity, beforeSend: recheck(identity, extra) });
+        const nativeReceipt = await targets.read({ target: "claude", msgId: record.result.msgId, sessionId: record.conversationId, cwd: targetCwd, sender: identity, beforeSend: verifySender ? verifyOnce : recheck(identity, extra) });
         if (nativeReceipt?.status === "reply_received" && typeof nativeReceipt.reply === "string") {
           const updated = await deliveries.refresh(requestId, () => ({
             ...record,
@@ -222,7 +232,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
             response: nativeReceipt.reply,
             result: { ...record.result, status: "reply_received", completed: true, response: nativeReceipt.reply, reply: nativeReceipt.reply },
           }));
-          return { ...updated, nativeReceipt };
+          return ensureVerified({ ...updated, nativeReceipt });
         }
         if (CLAUDE_TERMINAL_FAILURES.has(nativeReceipt?.status) || nativeReceipt?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR") {
           const mappedStatus = nativeReceipt.status === "send_failed" ? "failed" : CLAUDE_TERMINAL_FAILURES.has(nativeReceipt.status) ? nativeReceipt.status : "failed";
@@ -237,57 +247,57 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
             diagnostic,
             result: { ...record.result, status: mappedStatus, completed: false, ...(nativeReceipt.reasonCode ? { reasonCode: nativeReceipt.reasonCode } : {}) },
           }));
-          return { ...updated, nativeReceipt };
+          return ensureVerified({ ...updated, nativeReceipt });
         }
-        return { ...record, nativeReceipt };
+        return ensureVerified({ ...record, nativeReceipt });
       } catch (error) {
         if (error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
         const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, msgId: record.result.msgId, conversationId: record.conversationId });
-        return { ...record, nativeReceipt: null, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
+        return ensureVerified({ ...record, nativeReceipt: null, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic });
       }
     }
     if (record.surface === "codex" && (record.status === "unknown" || record.status === "accepted" && record.result?.codexTracked === true)) {
       let observed;
       try {
-        observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: targetCwd, sender: identity, beforeSend: recheck(identity, extra) });
+        observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: targetCwd, sender: identity, beforeSend: verifySender ? verifyOnce : recheck(identity, extra) });
       } catch (error) {
         if (record.status !== "unknown" && error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
         const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, conversationId: record.conversationId });
         if (record.status === "unknown") {
-          await recheck(identity, extra)();
+          await (verifySender ? verifyOnce : recheck(identity, extra))();
           return { ...record, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason } };
         }
-        return { ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
+        return ensureVerified({ ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic });
       }
       if (observed?.status === "reply_received") {
-        return deliveries.refresh(requestId, () => ({
+        return ensureVerified(await deliveries.refresh(requestId, () => ({
           ...record,
           status: "reply_received",
           reply: observed.reply,
           response: observed.response,
           result: { ...record.result, ...observed, completed: true },
-        }));
+        })));
       }
       if (observed?.status === "failed") {
         const code = observed.replyObservation?.code ?? "CODEX_TURN_FAILED";
         const reason = observed.reason ?? "The Codex turn did not complete successfully";
         const diagnostic = bridgeDiagnostic(Object.assign(new Error(reason), { code, deliveryState: "unknown" }), { component: "agent-bridge", operation: record.operation ?? "send_to_agent_task", requestId, conversationId: record.conversationId });
-        return deliveries.refresh(requestId, () => ({
+        return ensureVerified(await deliveries.refresh(requestId, () => ({
           ...record,
           status: "failed",
           reason: diagnostic.reason,
           diagnostic,
           result: { ...record.result, ...observed, completed: false },
-        }));
+        })));
       }
-      return {
+      return ensureVerified({
         ...record,
         ...(observed?.replyObservation ? { replyObservation: observed.replyObservation } : {}),
         ...(observed?.threadStatus ? { threadStatus: observed.threadStatus } : {}),
         ...(observed?.latestTurnId ? { latestTurnId: observed.latestTurnId } : {}),
-      };
+      });
     }
-    return record;
+    return ensureVerified(record);
   }
 
   function settledOutbound(record) {
@@ -321,9 +331,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         if (extra?.signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") break;
         throw error;
       }
-      const latest = await sender(extra);
-      if (JSON.stringify(latest) !== JSON.stringify(identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Antigravity sender identity or permissions changed while waiting");
-      current = await readOnce(requestId, latest, extra);
+      current = await readOnce(requestId, identity, extra, { verifySender: true });
     }
     return current;
   }

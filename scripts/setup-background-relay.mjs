@@ -21,8 +21,11 @@ export async function setupBackgroundRelay({ env = process.env, platform = proce
     try { return { agent, ...await workers[agent].inspect({ env, platform, executable: saved?.providers[agent]?.executable ?? undefined }) }; }
     catch (error) { return { agent, available: false, authenticated: null, ready: false, code: error.code ?? "WORKER_INSPECTION_FAILED" }; }
   }));
+  const antigravity = typeof env.ANTIGRAVITY_CLI_BIN === "string" && env.ANTIGRAVITY_CLI_BIN ? readiness.find(item => item.agent === "antigravity") : null;
+  const providers = typeof antigravity?.executable === "string" && path.isAbsolute(antigravity.executable)
+    ? { antigravity: { executable: antigravity.executable } } : undefined;
   const config = check ? saved
-    : configure({ env, platform });
+    : configure({ env, platform, ...(providers ? { providers } : {}) });
   if (!config) throw relayFailure("WORKER_RELAY_NOT_CONFIGURED", "The independent relay has not been configured; rerun the package setup command");
   const mcp = registration({ env, platform, root, check });
   const installed = await service({ env, platform, root, check });

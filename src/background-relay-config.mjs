@@ -88,11 +88,12 @@ export function readRelayConfiguration({ env = process.env, platform = process.p
 export function configureRelay({ env = process.env, platform = process.platform, providers = {}, projectPolicy } = {}) {
   const paths = relayPaths(env, platform);
   const previous = readRelayConfiguration({ env, platform, missing: true });
+  const antigravityEnvBin = typeof env.ANTIGRAVITY_CLI_BIN === "string" && path.isAbsolute(env.ANTIGRAVITY_CLI_BIN) ? env.ANTIGRAVITY_CLI_BIN : null;
   const config = { schemaVersion: 1, enabled: previous?.enabled ?? true, endpoint: paths.endpoint,
     token: previous?.token ?? randomBytes(32).toString("base64url"),
     projectPolicy: projectPolicy ?? previous?.projectPolicy ?? paths.defaultPolicy,
     providers: Object.fromEntries(BACKGROUND_AGENTS.map(name => [name, { enabled: previous?.providers[name]?.enabled ?? true,
-      executable: providers[name]?.executable ?? previous?.providers[name]?.executable ?? null }])) };
+      executable: providers[name]?.executable ?? (name === "antigravity" ? antigravityEnvBin : null) ?? previous?.providers[name]?.executable ?? null }])) };
   if (!path.isAbsolute(config.projectPolicy)) throw relayFailure("WORKER_CONFIG_INVALID", "Project policy must use an absolute path");
   writeRelayJson(paths.config, config);
   return readRelayConfiguration({ env, platform });

@@ -59,7 +59,7 @@ export function snapshot(file, jsonLabel) {
 
 export function planOutboundCodexAccount({ home, root, node, name, codexHome, projectPolicy }) {
   const original = snapshot(path.join(home, ".gemini", "config", "mcp_config.json"));
-  if (original.text === null) return null;
+  if (original.text === null) return { status: "missing", edit: null };
   const value = structuredClone(original.value);
   if (value.mcpServers !== undefined) object(value.mcpServers, "Antigravity mcpServers");
   const entry = `${OUTBOUND}-${name}`;
@@ -70,7 +70,8 @@ export function planOutboundCodexAccount({ home, root, node, name, codexHome, pr
     : typeof value.mcpServers?.[OUTBOUND]?.env?.CODEX_BRIDGE_PROJECT_POLICY === "string" && value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY
       ? value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY : undefined;
   value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome, ...(sharedPolicy ? { CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : {}) } };
-  return changed(original, value);
+  const edit = changed(original, value);
+  return edit ? { status: "planned", edit } : { status: "unchanged", edit: null };
 }
 
 export function validateCodexExecutable(executable, { platform = process.platform } = {}) {
@@ -168,7 +169,16 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     for (const name of ["codex-bridge", "claude-bridge"]) {
       if (Object.hasOwn(mcp.mcpServers ?? {}, name)) notices.push(`Existing Antigravity MCP entry ${name} was preserved; it is separate from the native agent-bridge sender integration.`);
     }
-    if (remove) { if (outbound) delete mcp.mcpServers[OUTBOUND]; }
+    if (remove) {
+      if (outbound) delete mcp.mcpServers[OUTBOUND];
+      for (const [key, entryValue] of Object.entries(mcp.mcpServers ?? {})) {
+        if (!/^agent-bridge-[a-z0-9]{1,32}$/.test(key)) continue;
+        try {
+          ownEntry(entryValue, outboundEntry, `Antigravity ${key}`, true, true, node);
+          delete mcp.mcpServers[key];
+        } catch {}
+      }
+    }
     else {
       mcp.mcpServers ??= {};
       const outboundEnv = sharedPolicy ? { ...outbound?.env, CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : outbound?.env;

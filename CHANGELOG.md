@@ -4,6 +4,19 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fleet background dispatch now includes Antigravity CLI workers** when `canAcceptWork` is true even before runtime authentication (`ANTIGRAVITY_AUTH_UNVERIFIED`).
+- **Fleet Antigravity session replies no longer stick on `running` or break after a sidecar restart.** Desktop stop codes settle as a final uncertain outcome and immediately release the conversation slot, reads match on project, conversation, and sender instead of per-process `instanceId`, and fleet adapter calls use the default 30 s IPC timeout.
+- **Fleet session and process visibility now covers idle Antigravity sessions and `agy` CLI.** Idle Antigravity Desktop sessions are mapped and capped by count, multi-root `workspacePaths` entries match the project, and `agy` processes are classified as Antigravity CLI.
+- **Outbound `agent-bridge` receipts and task targeting are more reliable.** Claude targets bind only the Claude account so Codex account switches do not block Claude reads, Codex task creation persists an observation receipt even when `turnId` arrives late and resolves it on read, Claude reads/sends derive `taskId` from the live session when omitted, generated Codex titles strip `[Source conversation: ...]`, `list_agent_deliveries` accepts all stored statuses and labels accounts, and Codex task digests include the target Codex account.
+- **Antigravity delivery stores normalize `requestId` case, preserve terminal rejection statuses, and prune old terminal receipts** while keeping non-terminal receipts and the newest receipt per CLI conversation for resume.
+- **Antigravity Desktop reply observation handles empty turns, oversized non-message steps, and 64-bit varints.** Idle turns that end without a reply settle with `ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY` after a short grace period, oversized non-(14, 15, 101) steps load metadata only, scanning stops after the delivery's turn ends, and unconsumed varints above `Number.MAX_SAFE_INTEGER` are kept as `BigInt`.
+- **Prompt limits are enforced and documented consistently.** Fleet `send_to_fleet_session` checks the 30,000-character limit including the handoff header at the sender, and outbound schemas and `REFERENCE.md` document the 65,536 UTF-8 byte cap alongside the 30,000-character limit.
+- **Updater detects stale Antigravity sidecars** by reporting `version` from sidecar `status`, scanning `sidecar.json` for alternate installations, and asking to restart Antigravity when the live sidecar runs an older version.
+- **Shared `CODEX_BRIDGE_PROJECT_POLICY` is allowed and propagated** to Antigravity bridge entries when configured on other bridges without changing the opt-in default.
+- **Additional bridge fixes:** parse TOML tables (multiline `args` and `enabled = false`) for `antigravity-bridge` in the work router, report distinct statuses from `planOutboundCodexAccount`, remove owned `agent-bridge-<name>` entries on `--remove`, persist explicit `ANTIGRAVITY_CLI_BIN` for the background service, raise Antigravity worker stderr cap to 256 KiB, report a specific `WORKER_MCP_ENV_UNSUPPORTED` code for env keys on `worker-relay`, fall back to `~/.codex/bridge-current-install.json` for secondary `CODEX_HOME`, report Linux Antigravity Desktop delivery as unsupported and skipped Antigravity installs after failed Claude setup, verify sender identity once per polling tick, and remove outdated "No Antigravity CLI outbound" wording from `docs/PRODUCT.md`.
+
 ## [2.15.2] - 2026-12-25
 
 ### Fixed

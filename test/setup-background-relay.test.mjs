@@ -164,3 +164,13 @@ test("missing project policy requires explicit project authorization without cre
   assert.equal(result.opensApps, false);
   assert.equal(result.opensChats, false);
 });
+
+test("explicit ANTIGRAVITY_CLI_BIN is persisted to relay configuration and runtime environment", async () => {
+  const customBin = path.join(root, "custom-agy", "agy.exe");
+  const f = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created"), ANTIGRAVITY_CLI_BIN: customBin } });
+  f.state.saved = null;
+  f.adapters.antigravity.inspect = async () => ({ agent: "antigravity", available: true, authenticated: null, ready: false, executable: customBin, version: "1.4.9", code: "ANTIGRAVITY_AUTH_UNVERIFIED" });
+  await f.setup();
+  const configured = f.calls.find(({ type }) => type === "configure").options;
+  assert.deepEqual(configured.providers, { antigravity: { executable: customBin } });
+});

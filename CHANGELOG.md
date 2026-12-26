@@ -4,8 +4,20 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 ## [Unreleased]
 
+### Changed
+
+- Assemble fragmented native and remote replies in one pass. Reuse verified Claude task listings and check the active account again immediately before sending.
+- Prepare Windows runtime snapshots with bounded, exclusive writes. Verify the copied content before publishing the runtime and reuse verified hashes on subsequent starts.
+
 ### Fixed
 
+- Keep Fleet requests bound to the original host, checkout, session and UUID across retries, restarts and overlapping reads. Retain expired IDs, recover stopped creators explicitly, and preserve uncertainty when a launcher times out after dispatch may have begun.
+- Recheck worker enablement and pinned Git revisions after asynchronous preparation. Count each active job once in the dashboard and limit removals to the confirmed selection.
+- Release unused Claude reservations, serialize queued follow-ups and wait for related background results across parallel tool calls. Recognize messages containing both text and images as user input.
+- Check SSH and companion acknowledgements against the requested task and delivery before reporting success. Preserve ambiguous outcomes for inspection.
+- Verify Antigravity account ownership during receipt recovery and preserve large replies, exact workspace bindings and terminal outcomes.
+- Coordinate Sites journal recovery across connector processes and preserve conflicting results for inspection while polling continues.
+- Verify file identities on Windows when Node.js 22.13 omits the volume identifier from path metadata. Run the minimum supported version in Windows CI.
 - **Fleet background dispatch now includes Antigravity CLI workers** when `canAcceptWork` is true even before runtime authentication (`ANTIGRAVITY_AUTH_UNVERIFIED`).
 - **Fleet Antigravity session replies no longer stick on `running` or break after a sidecar restart.** Desktop stop codes settle as a final uncertain outcome and immediately release the conversation slot, reads match on project, conversation, and sender instead of per-process `instanceId`, and fleet adapter calls use the default 30 s IPC timeout.
 - **Fleet session and process visibility now covers idle Antigravity sessions and `agy` CLI.** Idle Antigravity Desktop sessions are mapped and capped by count, multi-root `workspacePaths` entries match the project, and `agy` processes are classified as Antigravity CLI.

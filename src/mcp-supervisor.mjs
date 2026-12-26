@@ -70,21 +70,25 @@ function clientToolListSummary({ state, added, removed, changed }) {
   return `client tool list: ${state} (${names}). ${advice} a conversation opened before this update can still show its old list. To use the current tools, start a new conversation; do not call a removed tool.`;
 }
 
-function lines(stream, receive, failed) {
+export function readMcpFrames(stream, receive, failed, limit = MAX_FRAME_BYTES) {
   const buffer = new LineBuffer();
-  stream.on("data", (chunk) => {
-    if (buffer.byteLength + chunk.length > MAX_FRAME_BYTES) { failed(new Error("MCP frame exceeds the buffer limit")); return; }
-    let offset = 0;
-    while (offset < chunk.length) {
-      const incoming = buffer.read(chunk, offset);
-      if (!incoming) return;
-      offset = incoming.next;
-      const frame = incoming.line.trim();
-      if (!frame) continue;
-      try { receive(JSON.parse(frame)); }
-      catch (error) { failed(error); }
+  function onData(chunk) {
+    try {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const incoming = buffer.read(chunk, offset, limit);
+        if (!incoming) return;
+        if (incoming.overflow) throw new Error("MCP frame exceeds the buffer limit");
+        offset = incoming.next;
+        const frame = incoming.line.trim();
+        if (frame) receive(JSON.parse(frame));
+      }
+    } catch (error) {
+      stream.off("data", onData);
+      failed(error);
     }
-  });
+  }
+  stream.on("data", onData);
 }
 
 class Worker {
@@ -118,7 +122,7 @@ class Worker {
       if (message.error) pending.reject(new Error(message.error));
       else pending.resolve(message.result);
     });
-    lines(this.process.stdout, (message) => {
+    readMcpFrames(this.process.stdout, (message) => {
       if (!message || message.jsonrpc !== "2.0") throw new Error("Invalid worker JSON-RPC message");
       if (!message.method && hasId(message) && this.rpcPending.has(message.id)) {
         const pending = this.rpcPending.get(message.id);
@@ -587,7 +591,7 @@ export async function runSupervisor(entry, options = {}) {
     process.stdin.pause();
   };
   let timer;
-  lines(process.stdin, (message) => {
+  readMcpFrames(process.stdin, (message) => {
     if (!message || message.jsonrpc !== "2.0" || (!message.method && !hasId(message))) throw new Error("Invalid client JSON-RPC message");
     dispatch(message);
   }, (error) => { log(error.message); void shutdown(); });

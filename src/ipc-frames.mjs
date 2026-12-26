@@ -4,15 +4,16 @@ export class LineBuffer {
 
   get byteLength() { return this.#length; }
 
-  read(chunk, start = 0) {
+  read(chunk, start = 0, limit = Infinity) {
     const newline = chunk.indexOf(10, start);
+    const end = newline < 0 ? chunk.length : newline;
+    const size = this.#length + end - start;
+    if (size + (newline < 0 ? 0 : 1) > limit) return { overflow: true };
     if (newline >= 0 && !this.#length) {
       return { line: chunk.toString("utf8", start, newline), next: newline + 1 };
     }
-    const end = newline < 0 ? chunk.length : newline;
-    const size = this.#length + end - start;
     if (!this.#storage || size > this.#storage.length) {
-      const capacity = newline < 0 ? Math.max(256, size, this.#length * 2) : size;
+      const capacity = newline < 0 ? Math.min(limit, Math.max(256, size, this.#length * 2)) : size;
       const storage = Buffer.allocUnsafe(capacity);
       this.#storage?.copy(storage, 0, 0, this.#length);
       this.#storage = storage;

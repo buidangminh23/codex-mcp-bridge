@@ -207,4 +207,32 @@ test("setup inspects new ANTIGRAVITY_CLI_BIN ahead of saved path, ignores invali
   await f3.setup();
   assert.deepEqual(staleCalls, [oldBin, undefined]);
   assert.deepEqual(f3.calls.find(({ type }) => type === "configure").options.providers, { antigravity: { executable: null } });
+
+  const fallbackCalls = [];
+  const f4 = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created"), ANTIGRAVITY_CLI_BIN: missingBin } });
+  f4.state.saved = { ...f4.config, providers: { ...f4.config.providers, antigravity: { enabled: true, executable: oldBin } } };
+  f4.adapters.antigravity.inspect = async ({ executable, env }) => {
+    fallbackCalls.push([executable, env.ANTIGRAVITY_CLI_BIN]);
+    if (executable === missingBin) return { agent: "antigravity", available: false, authenticated: null, ready: false, code: "ANTIGRAVITY_CLI_UNAVAILABLE" };
+    return { agent: "antigravity", available: true, authenticated: null, ready: false, executable, version: "1.4.9", code: "ANTIGRAVITY_AUTH_UNVERIFIED" };
+  };
+  const r4 = await f4.setup();
+  assert.deepEqual(fallbackCalls, [[missingBin, missingBin], [oldBin, undefined]]);
+  const agReadiness = r4.workerReadiness.find(item => item.agent === "antigravity");
+  assert.equal(agReadiness.available, true);
+  assert.equal(agReadiness.canAcceptWork, true);
+  assert.equal(f4.calls.find(({ type }) => type === "configure").options.providers, undefined);
+
+  const pathFallbackCalls = [];
+  const f5 = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created"), ANTIGRAVITY_CLI_BIN: missingBin } });
+  f5.state.saved = { ...f5.config, providers: { ...f5.config.providers, antigravity: { enabled: true, executable: oldBin } } };
+  f5.adapters.antigravity.inspect = async ({ executable, env }) => {
+    pathFallbackCalls.push([executable, env.ANTIGRAVITY_CLI_BIN]);
+    if (executable === missingBin || executable === oldBin) return { agent: "antigravity", available: false, authenticated: null, ready: false, code: "ANTIGRAVITY_CLI_UNAVAILABLE" };
+    return { agent: "antigravity", available: true, authenticated: null, ready: false, executable: path.join(root, "path-agy", "agy.exe"), version: "1.4.9", code: "ANTIGRAVITY_AUTH_UNVERIFIED" };
+  };
+  const r5 = await f5.setup();
+  assert.deepEqual(pathFallbackCalls, [[missingBin, missingBin], [oldBin, undefined], [undefined, undefined]]);
+  assert.equal(r5.workerReadiness.find(item => item.agent === "antigravity").canAcceptWork, true);
+  assert.deepEqual(f5.calls.find(({ type }) => type === "configure").options.providers, { antigravity: { executable: null } });
 });

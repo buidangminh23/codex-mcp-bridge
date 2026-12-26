@@ -30,7 +30,11 @@ export async function openClaudeDesktop({ cwd, nonce, verify, root, resume = fal
   };
   let submit, windowId;
   if (windows) {
-    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), "-Action"];
+    if (root !== undefined && (typeof root !== "string" || !/^[a-zA-Z]:[\\/]/.test(root) || /[\x00-\x1f]/.test(root))) {
+      throw new Error("Invalid Claude data directory.");
+    }
+    const rootArgs = root !== undefined ? ["-UserDataRoot64", Buffer.from(root, "utf8").toString("base64")] : [];
+    const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper("ps1"), "-Nonce", nonce, "-Directory64", Buffer.from(cwd).toString("base64"), ...rootArgs, "-Action"];
     const shell = windowsPowerShell();
     await verify();
     const opened = await call(shell, [...args, "Open", ...(resume ? ["-ResumeDraft"] : [])]);

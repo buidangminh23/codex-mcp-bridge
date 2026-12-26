@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet('Open', 'Submit', 'Inspect')][string]$Action,
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')][string]$Nonce,
     [Parameter(Mandatory = $true)][string]$Directory64,
+    [string]$UserDataRoot64 = '',
     [long]$WindowId = 0,
     [switch]$TrustWorkspace,
     [switch]$ResumeDraft
@@ -32,6 +33,206 @@ function Test-ClaudeDesktop($Candidate) {
 
 function Get-DesktopWindows {
     Get-Process -Name Claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and (Test-ClaudeDesktop $_) }
+}
+
+function Normalize-WindowsPath([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -match '[\x00-\x1f]') { return $null }
+    $trimmed = $Value.Trim()
+    if ($trimmed -notmatch '^[a-zA-Z]:[\\/]') { return $null }
+    try { $full = [IO.Path]::GetFullPath($trimmed) } catch { return $null }
+    if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+    return $full
+}
+
+function Get-CanonicalDataRootKey([string]$Path, [string]$Roaming, [string]$Local) {
+    if ([string]::IsNullOrEmpty($Path)) { return 'PRIMARY' }
+    $normalized = Normalize-WindowsPath $Path
+    if ($null -eq $normalized) { return $null }
+    $roamingNorm = Normalize-WindowsPath $Roaming
+    $localNorm = Normalize-WindowsPath $Local
+    $lower = $normalized.ToLowerInvariant()
+    if ($null -ne $roamingNorm) {
+        $primaryRoaming = (Join-Path $roamingNorm 'Claude').ToLowerInvariant()
+        if ($lower -eq $primaryRoaming) { return 'PRIMARY' }
+    }
+    if ($null -ne $localNorm) {
+        $localEsc = [Regex]::Escape($localNorm)
+        if ($normalized -imatch ('^' + $localEsc + '\\Claude-Data\\Claude_[a-z0-9._-]+$')) { return 'PRIMARY' }
+        if ($normalized -imatch ('^' + $localEsc + '\\Packages\\Claude_[a-z0-9._-]+\\LocalCache\\Roaming\\(.+)$')) {
+            $rel = $Matches[1].TrimEnd('\')
+            if ($rel -ieq 'Claude') { return 'PRIMARY' }
+            if ($null -ne $roamingNorm) { return (Join-Path $roamingNorm $rel).ToLowerInvariant() }
+        }
+        if ($normalized -imatch ('^' + $localEsc + '\\Packages\\Claude_[a-z0-9._-]+\\LocalCache\\Local\\(.+)$')) {
+            $rel = $Matches[1].TrimEnd('\')
+            return (Join-Path $localNorm $rel).ToLowerInvariant()
+        }
+    }
+    return $lower
+}
+
+function Split-WindowsCommandLine([string]$CommandLine) {
+    $args = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return @() }
+    $len = $CommandLine.Length
+    $i = 0
+    while ($i -lt $len) {
+        while ($i -lt $len -and ($CommandLine[$i] -eq ' ' -or $CommandLine[$i] -eq "`t")) { $i++ }
+        if ($i -ge $len) { break }
+        $sb = New-Object System.Text.StringBuilder
+        $inQuotes = $false
+        while ($i -lt $len) {
+            $c = $CommandLine[$i]
+            if (-not $inQuotes -and ($c -eq ' ' -or $c -eq "`t")) { break }
+            if ($c -eq '\') {
+                $bs = 0
+                while ($i -lt $len -and $CommandLine[$i] -eq '\') { $bs++; $i++ }
+                if ($i -lt $len -and $CommandLine[$i] -eq '"') {
+                    if ($bs -gt 1) { [void]$sb.Append('\', [int][Math]::Floor($bs / 2)) }
+                    if (($bs % 2) -eq 1) { [void]$sb.Append('"'); $i++ }
+                    else { $inQuotes = -not $inQuotes; $i++ }
+                } else {
+                    [void]$sb.Append('\', $bs)
+                }
+            } elseif ($c -eq '"') {
+                if ($inQuotes -and ($i + 1) -lt $len -and $CommandLine[$i + 1] -eq '"') {
+                    [void]$sb.Append('"')
+                    $i += 2
+                } else {
+                    $inQuotes = -not $inQuotes
+                    $i++
+                }
+            } else {
+                [void]$sb.Append($c)
+                $i++
+            }
+        }
+        $args.Add($sb.ToString())
+    }
+    return @($args.ToArray())
+}
+
+function Get-ProcessCommandLine([int]$ProcessId) {
+    try {
+        $procs = @(Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $ProcessId) -ErrorAction Stop)
+        if ($procs.Count -ne 1 -or $null -eq $procs[0] -or [string]::IsNullOrWhiteSpace($procs[0].CommandLine)) { return $null }
+        return [string]$procs[0].CommandLine
+    } catch { return $null }
+}
+
+function Get-ProcessUserDataDir([string]$CommandLine) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return @{ ok = $false; userDataDir = $null } }
+    $argv = @(Split-WindowsCommandLine $CommandLine)
+    if ($argv.Count -lt 1 -or [string]::IsNullOrWhiteSpace($argv[0])) { return @{ ok = $false; userDataDir = $null } }
+    $found = $null
+    for ($i = 1; $i -lt $argv.Count; $i++) {
+        $arg = $argv[$i]
+        if ($arg -eq '--') { break }
+        if ($arg -imatch '^--user-data-dir=(.*)$') {
+            $value = Normalize-WindowsPath $Matches[1]
+            if ($null -eq $value) { return @{ ok = $false; userDataDir = $null } }
+            if ($null -ne $found -and $found -ine $value) { return @{ ok = $false; userDataDir = $null } }
+            $found = $value
+        } elseif ($arg -ieq '--user-data-dir') {
+            return @{ ok = $false; userDataDir = $null }
+        }
+    }
+    return @{ ok = $true; userDataDir = $found }
+}
+
+function Select-DesktopWindow($Windows, [string]$RequestedRoot, [string]$Roaming, [string]$Local) {
+    if ([string]::IsNullOrEmpty($RequestedRoot)) { return @{ status = 'blocked'; reason = 'invalid_user_data_root'; app = $null; userDataDir = $null } }
+    $wantedKey = Get-CanonicalDataRootKey $RequestedRoot $Roaming $Local
+    if ($null -eq $wantedKey) { return @{ status = 'blocked'; reason = 'invalid_user_data_root'; app = $null; userDataDir = $null } }
+    $matches = @()
+    foreach ($candidate in @($Windows)) {
+        if ($null -eq $candidate) { continue }
+        $cmdLine = Get-ProcessCommandLine ([int]$candidate.Id)
+        $parsed = Get-ProcessUserDataDir $cmdLine
+        if (-not $parsed.ok) { return @{ status = 'blocked'; reason = 'app_ambiguous'; app = $null; userDataDir = $null } }
+        $candidateKey = Get-CanonicalDataRootKey $parsed.userDataDir $Roaming $Local
+        if ($null -eq $candidateKey) { return @{ status = 'blocked'; reason = 'app_ambiguous'; app = $null; userDataDir = $null } }
+        if ($candidateKey -ceq $wantedKey) {
+            $matches += [PSCustomObject]@{ App = $candidate; UserDataDir = $parsed.userDataDir }
+        }
+    }
+    if ($matches.Count -eq 0) { return @{ status = 'blocked'; reason = 'account_window_closed'; app = $null; userDataDir = $null } }
+    if ($matches.Count -gt 1) { return @{ status = 'blocked'; reason = 'app_ambiguous'; app = $null; userDataDir = $null } }
+    return @{ status = 'matched'; reason = $null; app = $matches[0].App; userDataDir = $matches[0].UserDataDir }
+}
+
+function Format-WindowsArgument([string]$Value) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $c = $Value[$i]
+        if ($c -eq '\') {
+            $bs++
+        } elseif ($c -eq '"') {
+            [void]$sb.Append('\', ($bs * 2) + 1)
+            [void]$sb.Append('"')
+            $bs = 0
+        } else {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+            [void]$sb.Append($c)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Test-ClaudeDesktopAlias([string]$AliasPath, [string]$TargetPath) {
+    if ([string]::IsNullOrEmpty($AliasPath) -or [string]::IsNullOrEmpty($TargetPath) -or -not [IO.File]::Exists($AliasPath)) { return $false }
+    try {
+        if (-not ('ClaudeBridgeAppExecLink' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class ClaudeBridgeAppExecLink {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inBuf, uint inSize, byte[] outBuf, uint outSize, out uint ret, IntPtr ovl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+    public static string[] Read(string path) {
+        IntPtr h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return null;
+        try {
+            byte[] buf = new byte[16384];
+            uint ret = 0;
+            if (!DeviceIoControl(h, 0x000900A8, IntPtr.Zero, 0, buf, (uint)buf.Length, out ret, IntPtr.Zero)) return null;
+            if (ret < 12 || BitConverter.ToUInt32(buf, 0) != 0x8000001Bu || BitConverter.ToUInt32(buf, 8) != 3u) return null;
+            int len = BitConverter.ToUInt16(buf, 4);
+            if (len < 4 || 8 + len > ret) return null;
+            return Encoding.Unicode.GetString(buf, 12, len - 4).Split(new char[] { (char)0 });
+        } finally { CloseHandle(h); }
+    }
+}
+"@
+        }
+        $parts = [ClaudeBridgeAppExecLink]::Read($AliasPath)
+        if ($null -eq $parts -or $parts.Length -lt 3) { return $false }
+        return $parts[0] -ceq 'Claude_pzs8sxrjxfjjc' -and $parts[1] -ceq 'Claude_pzs8sxrjxfjjc!Claude' -and $parts[2] -ieq $TargetPath
+    } catch { return $false }
+}
+
+function Get-ClaudeLaunchRequest([string]$AppPath, [string]$UserDataDir, [string]$Url, [string]$Local) {
+    $filePath = $AppPath
+    if (-not [string]::IsNullOrEmpty($UserDataDir)) {
+        if ($AppPath -match '^[A-Z]:\\Program Files\\WindowsApps\\Claude_[0-9.]+_(?:x64|arm64)__pzs8sxrjxfjjc\\app\\Claude\.exe$' -and -not [string]::IsNullOrEmpty($Local)) {
+            $alias = Join-Path $Local 'Microsoft\WindowsApps\claude-desktop.exe'
+            if (Test-ClaudeDesktopAlias $alias $AppPath) { $filePath = $alias }
+        }
+        return @{
+            FilePath = $filePath
+            ArgumentList = @((Format-WindowsArgument ('--user-data-dir=' + $UserDataDir)), (Format-WindowsArgument $Url))
+        }
+    }
+    return @{ FilePath = $filePath; ArgumentList = $Url }
 }
 
 function Start-InstalledDesktop {
@@ -164,20 +365,43 @@ try {
     if ($directory -notmatch '^[a-z]:\\[^\\]' -or [IO.Path]::GetFullPath($directory) -cne $directory -or -not [IO.Directory]::Exists($directory)) {
         Complete-Handshake 'blocked' 'invalid_local_directory'
     }
+    $roaming = [Environment]::GetFolderPath('ApplicationData')
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    $hasRequestedRoot = -not [string]::IsNullOrEmpty($UserDataRoot64)
+    $requestedRoot = ''
+    $wantedKey = $null
+    if ($hasRequestedRoot) {
+        try { $requestedRoot = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($UserDataRoot64)) }
+        catch { Complete-Handshake 'blocked' 'invalid_user_data_root' }
+        if ($null -eq (Normalize-WindowsPath $requestedRoot)) { Complete-Handshake 'blocked' 'invalid_user_data_root' }
+        $wantedKey = Get-CanonicalDataRootKey $requestedRoot $roaming $local
+        if ($null -eq $wantedKey) { Complete-Handshake 'blocked' 'invalid_user_data_root' }
+    }
     $leaf = [IO.Path]::GetFileName($directory)
     $handshake = "[Codex Bridge $Nonce] Reply only READY. Do not use tools or change files."
     $apps = @(Get-DesktopWindows)
-    if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId) {
+    if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId -and (-not $hasRequestedRoot -or $wantedKey -ceq 'PRIMARY')) {
         $started = Start-InstalledDesktop
         if ($started.reason) { Complete-Handshake 'blocked' $started.reason }
         $apps = @($started.windows)
     }
-    if ($WindowId -ne 0 -and $apps.Count -gt 1) {
-        $matchedWindow = @($apps | Where-Object { $_.MainWindowHandle.ToInt64() -eq $WindowId })
-        if ($matchedWindow.Count -eq 1) { $apps = $matchedWindow }
+    $selectedUserDataDir = $null
+    if ($hasRequestedRoot) {
+        $selected = Select-DesktopWindow $apps $requestedRoot $roaming $local
+        if ($selected.status -ne 'matched') { Complete-Handshake 'blocked' $selected.reason }
+        $app = $selected.app
+        $selectedUserDataDir = $selected.userDataDir
+    } else {
+        if ($WindowId -ne 0 -and $apps.Count -gt 1) {
+            $matchedWindow = @($apps | Where-Object { $_.MainWindowHandle.ToInt64() -eq $WindowId })
+            if ($matchedWindow.Count -eq 1) { $apps = $matchedWindow }
+        }
+        if ($apps.Count -ne 1) { Complete-Handshake 'blocked' 'desktop_window_unavailable' }
+        $app = $apps[0]
+        $parsed = Get-ProcessUserDataDir (Get-ProcessCommandLine ([int]$app.Id))
+        if (-not $parsed.ok) { Complete-Handshake 'blocked' 'app_ambiguous' }
+        $selectedUserDataDir = $parsed.userDataDir
     }
-    if ($apps.Count -ne 1) { Complete-Handshake 'blocked' 'desktop_window_unavailable' }
-    $app = $apps[0]
     $handle = $app.MainWindowHandle.ToInt64()
     if ($WindowId -ne 0 -and $WindowId -ne $handle) { Complete-Handshake 'blocked' 'desktop_window_changed' }
     Add-Type -AssemblyName UIAutomationClient
@@ -204,7 +428,8 @@ try {
             }
         }
         $url = 'claude://code/new?q=' + [Uri]::EscapeDataString($handshake) + '&folder=' + [Uri]::EscapeDataString($directory)
-        Start-Process -FilePath $app.Path -ArgumentList $url -WindowStyle Hidden -ErrorAction Stop
+        $launch = Get-ClaudeLaunchRequest $app.Path $selectedUserDataDir $url $local
+        Start-Process -FilePath $launch.FilePath -ArgumentList $launch.ArgumentList -WindowStyle Hidden -ErrorAction Stop
         Complete-Handshake 'opened' 'new_code_draft_requested'
     }
     if ($WindowId -eq 0) { Complete-Handshake 'blocked' 'expected_window_required' }

@@ -8,6 +8,7 @@ import test from "node:test";
 import { callBackgroundRelay } from "../src/background-relay-client.mjs";
 import { serveBackgroundRelay } from "../src/background-relay.mjs";
 import { relayFailure } from "../src/background-relay-config.mjs";
+import { LineBuffer } from "../src/ipc-frames.mjs";
 import { relayHello, relayChallenge, relayOperation, relayResponse, verifyRelayChallenge, verifyRelayOperation, verifyRelayResponse } from "../src/background-relay-protocol.mjs";
 
 const TOKEN = "fixture-private-relay-secret-not-on-the-wire";
@@ -53,6 +54,49 @@ function signedServer(handler) {
     });
   };
 }
+
+test("a split UTF-8 line retains only incomplete bytes across coalesced messages", () => {
+  const lines = ["", "ế", "🌐".repeat(2000), "done", "", "last"];
+  const wire = Buffer.from(lines.join("\n") + "\n");
+  for (const step of [1, 3, 257, wire.length - 2, wire.length]) {
+    const buffer = new LineBuffer();
+    const seen = [];
+    for (let start = 0; start < wire.length; start += step) {
+      const chunk = wire.subarray(start, start + step);
+      let offset = 0;
+      while (offset < chunk.length) {
+        const frame = buffer.read(chunk, offset);
+        if (!frame) break;
+        seen.push(frame.line);
+        assert.ok(frame.next > offset);
+        offset = frame.next;
+        assert.equal(buffer.byteLength, 0);
+      }
+    }
+    assert.deepEqual(seen, lines);
+    assert.equal(buffer.byteLength, 0);
+  }
+});
+
+test("large Unicode requests and receipts cross the relay without rescanning every prefix", async t => {
+  const prompt = "ế🌐".repeat(73000);
+  const output = "ữ🛰".repeat(300000);
+  const box = await fixture(t, { handle: request => {
+    assert.equal(request.params.prompt, prompt);
+    return { output };
+  } });
+  const byteLength = Buffer.byteLength;
+  let scanned = 0;
+  t.mock.method(Buffer, "byteLength", (value, ...args) => {
+    const size = byteLength(value, ...args);
+    if (typeof value === "string") scanned += size;
+    return size;
+  });
+  const result = await callBackgroundRelay("send", { prompt }, { connection: box.connection });
+  assert.equal(result.output, output);
+  assert.equal(box.calls.length, 1);
+  assert.ok(scanned < 6 * (byteLength(prompt) + byteLength(output)), "cumulative prefixes were scanned repeatedly");
+});
 
 test("mutual authentication carries no bearer token and signs one operation and receipt", async t => {
   const box = await fixture(t);

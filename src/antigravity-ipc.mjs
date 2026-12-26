@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { releasePrivateSocketLinks, relayFileIdentity, removeRelayFile, staleSocketIdentity } from "./native-relay-files.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 const LIMIT = 2 * 1024 * 1024;
 export const ANTIGRAVITY_IPC_TIMEOUT_MS = 30000;
@@ -48,7 +49,7 @@ export function ensureBridgeDirectory(directory) {
 export function callAntigravityDesktop(request, { directory = antigravityBridgeDirectory(), timeoutMs = ANTIGRAVITY_IPC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(antigravitySocket(directory));
-    let buffer = Buffer.alloc(0);
+    const buffer = new LineBuffer();
     let finished = false;
     let dispatched = false;
     const done = (error, result) => {
@@ -73,12 +74,12 @@ export function callAntigravityDesktop(request, { directory = antigravityBridgeD
       socket.write(frame);
     });
     socket.on("data", (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > LIMIT) return done(Object.assign(new Error("Sidecar response exceeds size limit"), { code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response" }));
-      const end = buffer.indexOf(10);
-      if (end < 0) return;
+      if (finished) return;
+      if (buffer.byteLength + chunk.length > LIMIT) return done(Object.assign(new Error("Sidecar response exceeds size limit"), { code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response" }));
+      const incoming = buffer.read(chunk);
+      if (!incoming) return;
       try {
-        const response = JSON.parse(buffer.subarray(0, end).toString("utf8"));
+        const response = JSON.parse(incoming.line);
         if (response.error) return done(Object.assign(new Error(response.error), { code: response.code, phase: response.phase, deliveryState: response.deliveryState, diagnostic: response.diagnostic, fromSidecar: true }));
         done(null, response.result);
       } catch (error) { done(Object.assign(new Error("Antigravity sidecar returned an invalid response"), { code: "ANTIGRAVITY_RESPONSE_INVALID", phase: "response", cause: error })); }
@@ -98,19 +99,18 @@ export async function serveAntigravityDesktop(handler, { directory = antigravity
     socket.on("close", () => { connections.delete(socket); answering.delete(socket); });
     socket.on("error", () => {});
     socket.setTimeout(35000, () => socket.destroy());
-    let buffer = Buffer.alloc(0);
+    const buffer = new LineBuffer();
     let received = false;
     socket.on("data", async (chunk) => {
       if (received) return;
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > LIMIT) return socket.destroy();
-      const end = buffer.indexOf(10);
-      if (end < 0) return;
+      if (buffer.byteLength + chunk.length > LIMIT) return socket.destroy();
+      const incoming = buffer.read(chunk);
+      if (!incoming) return;
       received = true;
       answering.add(socket);
       let request;
       try {
-        try { request = JSON.parse(buffer.subarray(0, end).toString("utf8")); }
+        try { request = JSON.parse(incoming.line); }
         catch { throw Object.assign(new Error("Invalid Antigravity sidecar request"), { code: "ANTIGRAVITY_REQUEST_INVALID", phase: "validation", deliveryState: "not_sent" }); }
         const result = await handler(request);
         const frame = JSON.stringify({ result }) + "\n";

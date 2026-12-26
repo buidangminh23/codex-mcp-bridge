@@ -10,6 +10,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID, canStartBackgroundWorker, privateRelayDi
 import { RELAY_FRAME_LIMIT, RELAY_REPLY_LIMIT, validRelayHello, relayChallenge, verifyRelayOperation, relayResponse } from "./background-relay-protocol.mjs";
 import { assertPrivateRelayFile, assertPrivateRelayFiles } from "./background-relay-storage.mjs";
 import { checkoutState, validRevision } from "./checkout-state.mjs";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const terminal = new Set(["completed", "failed", "unknown"]);
@@ -349,26 +350,23 @@ export async function serveBackgroundRelay(relay, { protectPipe = protectCurrent
     }
     if (sockets.size >= 128) { socket.destroy(); return; }
     sockets.add(socket);
-    socket.setEncoding("utf8");
     socket.setTimeout(5000, () => socket.destroy());
     socket.on("error", () => {});
     socket.on("close", () => sockets.delete(socket));
-    let buffer = "";
+    const buffer = new LineBuffer();
     let handled = false;
     let hello;
     let challenge;
     let secret;
     socket.on("data", data => {
       if (handled) { socket.destroy(); return; }
-      buffer += data;
-      if (Buffer.byteLength(buffer) > (hello ? RELAY_FRAME_LIMIT : 4096)) { socket.destroy(); return; }
-      const end = buffer.indexOf("\n");
-      if (end < 0) return;
-      if (buffer.slice(end + 1).length) { socket.destroy(); return; }
+      if (buffer.byteLength + data.length > (hello ? RELAY_FRAME_LIMIT : 4096)) { socket.destroy(); return; }
+      const incoming = buffer.read(data);
+      if (!incoming) return;
+      if (incoming.next !== data.length) { socket.destroy(); return; }
       let frame;
-      try { frame = JSON.parse(buffer.slice(0, end)); }
+      try { frame = JSON.parse(incoming.line); }
       catch { socket.destroy(); return; }
-      buffer = "";
       if (!hello) {
         if (!validRelayHello(frame)) { socket.destroy(); return; }
         try { secret = relay.transportSecret(frame.workerId); }

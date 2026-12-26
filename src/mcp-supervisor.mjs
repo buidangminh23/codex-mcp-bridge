@@ -12,6 +12,7 @@ import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
 import { currentInstallFiles, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
 const ENTRIES = new Set(["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"]);
@@ -70,14 +71,15 @@ function clientToolListSummary({ state, added, removed, changed }) {
 }
 
 function lines(stream, receive, failed) {
-  let buffer = Buffer.alloc(0);
+  const buffer = new LineBuffer();
   stream.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    if (buffer.length > MAX_FRAME_BYTES) { failed(new Error("MCP frame exceeds the buffer limit")); return; }
-    let index;
-    while ((index = buffer.indexOf(10)) !== -1) {
-      const frame = buffer.subarray(0, index).toString("utf8").trim();
-      buffer = buffer.subarray(index + 1);
+    if (buffer.byteLength + chunk.length > MAX_FRAME_BYTES) { failed(new Error("MCP frame exceeds the buffer limit")); return; }
+    let offset = 0;
+    while (offset < chunk.length) {
+      const incoming = buffer.read(chunk, offset);
+      if (!incoming) return;
+      offset = incoming.next;
+      const frame = incoming.line.trim();
       if (!frame) continue;
       try { receive(JSON.parse(frame)); }
       catch (error) { failed(error); }

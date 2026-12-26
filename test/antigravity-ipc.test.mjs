@@ -76,6 +76,15 @@ test("private desktop IPC preserves results, delivery uncertainty and frame boun
     await assert.rejects(call({ operation: "uncertain" }), (error) => error.message === "Native connection disappeared" && error.deliveryState === "unknown");
   });
 
+  await t.test("large split UTF-8 messages are reassembled with bounded copying", async t => {
+    const value = "ế🌐".repeat(230000);
+    const concat = t.mock.method(Buffer, "concat");
+    const response = await call({ operation: "echo", value });
+    assert.equal(response.received, value);
+    const copied = concat.mock.calls.reduce((sum, call) => sum + call.result.length, 0);
+    assert.ok(copied < 4 * Buffer.byteLength(value), "previous fragments were repeatedly copied");
+  });
+
   await t.test("a request exceeding the client bound is never dispatched", async () => {
     const previous = calls;
     await assert.rejects(call({ operation: "echo", value: "x".repeat(FRAME_LIMIT) }), (error) => /size limit/.test(error.message) && error.deliveryState === "not_sent");

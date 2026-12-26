@@ -35,8 +35,11 @@ async function fixtureWorker(reloaded) {
     if (message?.id === "from-client") record("unexpected-control");
   });
   process.on("disconnect", () => process.exit(0));
-  let retiring = false;
-  process.stdin.on("end", () => { if (!retiring) process.exit(0); });
+  let retirement;
+  process.stdin.on("end", async () => {
+    await retirement;
+    process.exit(0);
+  });
   createInterface({ input: process.stdin }).on("line", async line => {
     const { id, method, params, result } = JSON.parse(line);
     if (method === "initialize") {
@@ -63,14 +66,12 @@ async function fixtureWorker(reloaded) {
     }
     if (method !== "tools/call") return;
     const args = params.arguments;
-    await control.run(async () => {
+    await control.run(() => {
       if (params.name === "slow-exit") {
-        retiring = true;
         record("delivered");
+        retirement = sleep(550).then(() => record("retired"));
         process.stdout.write("invalid worker output\n");
-        await sleep(550);
-        record("retired");
-        process.exit(1);
+        return retirement;
       }
       if (params.name === "stall") {
         const wait = new Int32Array(new SharedArrayBuffer(4));

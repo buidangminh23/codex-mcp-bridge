@@ -6,6 +6,14 @@ import path from "node:path";
 import test from "node:test";
 import { checkSupervisorArtifacts, checkSupervisorPackage } from "../scripts/check-supervisor.mjs";
 
+function inspectArtifact(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const { ino, mode, nlink } = fs.fstatSync(fd, { bigint: true });
+    return { bytes: fs.readFileSync(fd), ino, mode, nlink };
+  } finally { fs.closeSync(fd); }
+}
+
 function pe(machine) {
   const data = Buffer.alloc(512);
   data.write("MZ");
@@ -117,12 +125,14 @@ test("Cargo hardlinks are copied without changing the build or sharing the packa
   fs.mkdirSync(path.dirname(source), { recursive: true });
   fs.writeFileSync(source, hostBytes, { mode: 0o644 });
   fs.linkSync(source, source + ".cargo");
-  const before = fs.statSync(source, { bigint: true });
+  const before = inspectArtifact(source);
   checkSupervisorArtifacts(directory, { collect: true, hostOnly: true, run });
-  assert.deepEqual(fs.readFileSync(source), hostBytes);
-  assert.equal(fs.statSync(source, { bigint: true }).mode, before.mode);
-  assert.equal(fs.statSync(file(host)).nlink, 1);
-  assert.notEqual(fs.statSync(file(host), { bigint: true }).ino, before.ino);
+  assert.deepEqual(inspectArtifact(source), before);
+  const packaged = inspectArtifact(file(host));
+  const expected = process.platform === "darwin" ? Buffer.concat([hostBytes, Buffer.from("signed")]) : hostBytes;
+  assert.deepEqual(packaged.bytes, expected);
+  assert.equal(packaged.nlink, 1n);
+  assert.notEqual(packaged.ino, before.ino);
 });
 
 test("collection and verification reject hardlinked binaries and manifests without modifying either", (t) => {
@@ -134,12 +144,10 @@ test("collection and verification reject hardlinked binaries and manifests witho
     const linked = file(host) + suffix;
     const external = path.join(directory, "external");
     fs.linkSync(linked, external);
-    const before = fs.readFileSync(external);
-    const mode = fs.statSync(external).mode;
+    const before = inspectArtifact(external);
     for (const collect of [false, true]) {
       assert.throws(() => checkSupervisorArtifacts(directory, { hostOnly: true, collect, run }), /linked|regular file/i);
-      assert.deepEqual(fs.readFileSync(external), before);
-      assert.equal(fs.statSync(external).mode, mode);
+      assert.deepEqual(inspectArtifact(external), before);
       assert.deepEqual(fs.readFileSync(file(host)), hostBytes);
       assert.equal(fs.statSync(linked).nlink, 2);
     }

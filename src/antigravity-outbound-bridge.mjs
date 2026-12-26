@@ -17,7 +17,8 @@ import { exitForVersionRequest } from "./cli-version.mjs";
 import { BACKGROUND_WORKER_GUIDANCE, registerBackgroundTools } from "./background-relay-mcp.mjs";
 import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { fleetSender, registerFleetSessionTools } from "./fleet-session-tools.mjs";
-import { assertAccountIdentity } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, readBridgeAccounts } from "./bridge-account-context.mjs";
+import { codexAccountName } from "./native-relay.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
 import { createReloadControl, exitWhenClientCloses } from "./reload-control.mjs";
 
@@ -52,7 +53,12 @@ function receiptFailure(error) {
   return Object.assign(new Error(reason, { cause: error }), { code: error?.diagnostic?.code ?? error?.code, phase: "receipt", deliveryState: "unknown" });
 }
 
-export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), env = process.env, channel = process } = {}) {
+export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), readAccounts = readBridgeAccounts, env = process.env, channel = process } = {}) {
+  const codexBinding = () => {
+    const codex = readAccounts({ env })?.codex;
+    const accountFingerprint = codex?.status === "verified" && typeof codex.fingerprint === "string" && codex.fingerprint ? codex.fingerprint : undefined;
+    return { account: codexAccountName(env) ?? "default", ...(accountFingerprint ? { accountFingerprint } : {}) };
+  };
   const reload = createReloadControl({
     entry: "antigravity-outbound-bridge.mjs", env, channel,
     inspect: () => deliveries.active.size ? "Antigravity outbound deliveries are still active" : targets.reloadReason?.() ?? null,
@@ -200,7 +206,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       projectScope(identity.cwd, record.cwd);
       if (typeof record.result?.cwd === "string") projectScope(identity.cwd, record.result.cwd);
     }
-    if (record.result?.accountContext) assertAccountIdentity(record.result.accountContext);
+    if (record.result?.accountContext) assertAccountIdentity(record.result.accountContext, readAccounts({ env }));
     if (TERMINAL_OUTBOUND.has(record.status)) return record;
     const targetCwd = typeof record.result?.cwd === "string" ? record.result.cwd : record.cwd;
     if (record.surface === "claude" && record.result?.msgId) {
@@ -339,7 +345,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
 
   register("list_agent_deliveries", "List recent outbound deliveries owned by this Antigravity conversation in the current project so you can recover requestIds or inspect status without resending.", {
     target: z.enum(["all", "codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional(),
-    status: z.enum(["all", "pending", "accepted", "sent_unconfirmed", "reply_received", "completed", "failed", "unknown"]).optional(),
+    status: z.enum(["all", "pending", "accepted", "sent_unconfirmed", "reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted", "unknown"]).optional(),
     limit: z.number().int().min(1).max(100).optional(),
   }, true, async ({ target = "all", status = "all", limit = 20 } = {}, extra) => {
     const identity = await sender(extra);
@@ -356,12 +362,15 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     });
     return rows.map((record) => {
       const replyText = typeof record.reply === "string" ? record.reply : typeof record.result?.reply === "string" ? record.result.reply : null;
+      const accountFingerprint = record.accountFingerprint ?? record.result?.accountContext?.[record.surface] ?? null;
       return {
         requestId: record.requestId,
         target: record.surface,
         conversationId: record.conversationId ?? null,
         operation: record.operation ?? "send_to_agent_task",
         status: record.status,
+        ...(record.account ? { account: record.account } : {}),
+        ...(accountFingerprint ? { accountFingerprint } : {}),
         createdAt: record.createdAt ?? null,
         finishedAt: record.finishedAt ?? null,
         hasReply: Boolean(replyText),
@@ -381,6 +390,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const cwd = exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
     const target = args.target ?? "codex";
+    const accountInfo = target === "codex" ? codexBinding() : null;
     const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
     const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
@@ -388,6 +398,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       target,
       ...(args.name !== undefined ? { name: args.name } : {}),
       ...(args.prepareProject !== undefined ? { prepareProject: args.prepareProject } : {}),
+      ...(accountInfo?.account ? { account: accountInfo.account } : {}),
+      ...(accountInfo?.accountFingerprint ? { accountFingerprint: accountInfo.accountFingerprint } : {}),
       cwd,
       surface: target,
       sender: { provider: identity.provider, id: identity.id },
@@ -420,6 +432,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         resolved = await resolveAutoDestination(args.target, identity.cwd, identity, extra);
       }
     }
+    const accountInfo = args.target === "codex" ? codexBinding() : null;
     const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
     const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
@@ -427,6 +440,8 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       target: args.target,
       conversationId: resolved.conversationId,
       ...(resolved.taskId !== undefined ? { taskId: resolved.taskId } : {}),
+      ...(accountInfo?.account ? { account: accountInfo.account } : {}),
+      ...(accountInfo?.accountFingerprint ? { accountFingerprint: accountInfo.accountFingerprint } : {}),
       cwd,
       surface: args.target,
       sender: { provider: identity.provider, id: identity.id },

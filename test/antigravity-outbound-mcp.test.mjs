@@ -651,3 +651,64 @@ test("outbound MCP allows cross-worktree sends and delivery reads while keeping 
   assert.equal(foreignReceipt.isError, true);
   assert.equal(foreignReceipt.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
 });
+
+test("list_agent_deliveries accepts all stored terminal statuses and isolates Codex account digests", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-acct-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const identity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
+  const sharedDeliveries = new AntigravityDeliveries(path.join(dir, "outbound-deliveries"));
+  const mkBridge = async (codexHome, fingerprint) => {
+    const targets = {
+      list: async () => [],
+      create: async (req) => ({ target: "codex", threadId: crypto.randomUUID(), conversationId: crypto.randomUUID(), cwd: req.cwd, status: "accepted", completed: false, codexTracked: true, accountContext: { codex: fingerprint } }),
+      send: async (req) => ({ status: "accepted", conversationId: req.conversationId, accountContext: { codex: fingerprint } }),
+      read: async () => ({ status: "idle" }),
+      close: async () => {},
+    };
+    const bridge = createAntigravityOutboundBridge({
+      targets,
+      resolveSender: async () => identity,
+      deliveries: sharedDeliveries,
+      rootPolicy: { assert() {} },
+      readAccounts: () => ({ codex: { status: "verified", fingerprint }, claude: { status: "unavailable", fingerprint: null } }),
+      env: { HOME: dir, USERPROFILE: dir, CODEX_HOME: codexHome, AGENT_RELAY_DIRECTORY: path.join(dir, "relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: "0" },
+      channel: { send() {}, on() {} },
+    });
+    const client = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await bridge.server.connect(a);
+    await client.connect(b);
+    t.after(async () => { await client.close(); await bridge.close(); });
+    return async (name, args = {}) => {
+      const response = await client.callTool({ name, arguments: args });
+      return { body: JSON.parse(response.content[0].text), isError: response.isError };
+    };
+  };
+  const callMain = await mkBridge(path.join(dir, ".codex"), "1".repeat(64));
+  const callAcc2 = await mkBridge(path.join(dir, ".codex-acc2"), "2".repeat(64));
+  const sharedReqId = crypto.randomUUID();
+  const first = await callMain("create_agent_task", { target: "codex", requestId: sharedReqId, cwd: dir, prompt: "Same payload" });
+  assert.equal(first.isError, undefined);
+  await new Promise(setImmediate);
+  const conflict = await callAcc2("create_agent_task", { target: "codex", requestId: sharedReqId, cwd: dir, prompt: "Same payload" });
+  assert.equal(conflict.isError, true);
+  assert.equal(conflict.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+
+  const secondReqId = crypto.randomUUID();
+  const second = await callAcc2("create_agent_task", { target: "codex", requestId: secondReqId, cwd: dir, prompt: "Second account task" });
+  assert.equal(second.isError, undefined);
+  await new Promise(setImmediate);
+  const listed = await callMain("list_agent_deliveries", { limit: 10 });
+  assert.equal(listed.isError, undefined);
+  const byId = new Map(listed.body.map((row) => [row.requestId, row]));
+  assert.equal(byId.get(sharedReqId).account, "default");
+  assert.equal(byId.get(sharedReqId).accountFingerprint, "1".repeat(64));
+  assert.equal(byId.get(secondReqId).account, "acc2");
+  assert.equal(byId.get(secondReqId).accountFingerprint, "2".repeat(64));
+
+  for (const status of ["refused", "held", "denied", "expired", "dropped", "interrupted"]) {
+    const res = await callMain("list_agent_deliveries", { status });
+    assert.equal(res.isError, undefined, status);
+    assert.deepEqual(res.body, []);
+  }
+});

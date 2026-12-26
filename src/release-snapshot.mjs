@@ -1,4 +1,5 @@
 import { lstatWithDeviceSync, statWithDeviceSync } from "./file-identity.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -27,6 +28,7 @@ function safeRelativePath(file) {
 function digestMetadata(cache) {
   const directories = new Map();
   const dirty = new Set();
+  let buffer;
   const metadataPath = (directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
   const signature = (stat) => Object.fromEntries(DIGEST_FIELDS.map((field) => [field, String(stat[field])]));
   const matches = (left, right) => left && DIGEST_FIELDS.every((field) => left[field] === right[field]);
@@ -85,7 +87,7 @@ function digestMetadata(cache) {
             const opened = fs.fstatSync(descriptor, { bigint: true });
             if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
             const content = createHash("sha256");
-            const buffer = Buffer.alloc(64 * 1024);
+            buffer ??= Buffer.alloc(64 * 1024);
             let remaining = opened.size;
             while (remaining > 0n) {
               const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
@@ -690,7 +692,18 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
     return { directory: target, revision: expectedRevision, key, copy, ...(held ? { lease: held } : {}) };
   };
   try {
-    for (let attempt = 0; fs.existsSync(target); attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      if (!fs.existsSync(target)) {
+        let lock;
+        try {
+          lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), { waitMs: 15000, protectLiveOwner: true });
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+        }
+        try {
+          if (!fs.existsSync(target)) return finish(prepare());
+        } finally { lock?.release(); }
+      }
       try {
         if (!validate(target)) throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
         const currentDependencies = dependencyFiles(root);
@@ -702,7 +715,6 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
         if (error?.code !== "ENOENT" || attempt >= 2) throw error;
       }
     }
-    return finish(prepare());
   } catch (error) {
     held?.release();
     throw error;

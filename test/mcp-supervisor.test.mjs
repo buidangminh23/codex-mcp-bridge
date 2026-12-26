@@ -693,10 +693,10 @@ it("rehashes dependencies when persisted digest metadata is malformed or unsafe"
   }
 });
 
-it("publishes complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
+it("publishes one runtime and complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
   const fixture = installation(t);
   t.after(() => fixture.cleanup());
-  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  for (let i = 0; i < 64; i++) fs.writeFileSync(path.join(fixture.root, "node_modules", `dependency-${i}.js`), "original");
   const cache = path.join(fixture.root, "cache");
   const script = `import { createReleaseSnapshot } from ${JSON.stringify(new URL("../src/release-snapshot.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(createReleaseSnapshot(process.argv[1], {cache:process.argv[2]})));`;
   const results = await Promise.allSettled(Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
@@ -707,9 +707,10 @@ it("publishes complete digest metadata during concurrent snapshot preparation", 
   })));
   for (const result of results) assert.equal(result.status, "fulfilled", result.reason?.message);
   assert.equal(new Set(results.map(result => result.value.key)).size, 1);
+  assert.equal(results.filter(result => result.value.copy !== "reused").length, 1);
   const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, { cache }));
   assert.equal(repeated.count, 0);
-  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.startsWith(".preparing-")), false);
+  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.endsWith(".lock") || name.startsWith(".preparing-")), false);
 });
 
 it("resumes the original worker if candidate state restoration fails", async t => {

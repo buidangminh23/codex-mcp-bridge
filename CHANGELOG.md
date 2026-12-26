@@ -8,7 +8,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 - Assemble fragmented native, remote, worker, VS Code, Antigravity and MCP frames in one pass. Reuse verified Claude task listings and check the active account again immediately before sending.
 - Check source metadata during idle relay polls. Verify all bytes when metadata changes and every 30 seconds while idle.
-- Prepare Windows runtime snapshots with bounded, exclusive writes. Verify the copied content before publishing the runtime and reuse verified hashes on subsequent starts.
+- Coordinate concurrent starts so workers can reuse a verified runtime. Reuse one buffer when hashing dependencies and use bounded, exclusive writes for Windows snapshots.
 
 ### Fixed
 
@@ -20,6 +20,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Verify Antigravity account ownership during receipt recovery and preserve large replies, exact workspace bindings and terminal outcomes.
 - Coordinate Sites journal recovery across connector processes and preserve conflicting results for inspection while polling continues. Serialize queue admission and deduplicate request IDs regardless of letter case. Apply the new Sites database migration with the worker update.
 - Verify file identities on Windows when Node.js 22.13 omits the volume identifier from path metadata. Run the minimum supported version in Windows CI.
+- Resolve both Linux Node.js main thread names through the process executable so Fleet also recognizes Node.js 26 servers launched from paths containing spaces.
 - **Fleet background dispatch now includes Antigravity CLI workers** when `canAcceptWork` is true even before runtime authentication (`ANTIGRAVITY_AUTH_UNVERIFIED`).
 - **Fleet Antigravity session replies no longer stick on `running` or break after a sidecar restart.** All Desktop stop codes release the conversation slot while only permanent stop codes (`ANTIGRAVITY_REPLY_AMBIGUOUS`, `ANTIGRAVITY_REPLY_INTERLEAVED`, `ANTIGRAVITY_TRANSCRIPT_REPLACED`) settle as final uncertain outcomes, reads match on project, conversation, and sender (accepting legacy v2.15.2 target fingerprints) instead of per-process `instanceId`, and each receiver request shares one sub-45 s deadline across adapter calls (with a 5 s cap on `fleet-status`).
 - **Fleet session and process visibility now covers idle Antigravity sessions and `agy` CLI.** Idle Antigravity Desktop and CLI sessions are mapped and capped separately (20 each, with a note when rows are omitted), multi-root `workspacePaths`, CLI, and unprojected rows are marked `targetable: false`, and `agy` processes are classified as Antigravity CLI.

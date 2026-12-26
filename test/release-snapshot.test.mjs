@@ -30,6 +30,24 @@ function dependency(modules, name, value, manifest = {}, code) {
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
 
+it("shares bounded hash storage across small and multi-block dependency reads", t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(fixture.modules, "leaf", "original");
+  const bytes = Buffer.alloc(192 * 1024 + 13, 37);
+  fs.writeFileSync(path.join(leaf, "data.bin"), bytes);
+  const buffers = new Set();
+  const read = fs.readSync;
+  t.mock.method(fs, "readSync", (fd, buffer, ...args) => {
+    if (buffer?.length === 64 * 1024) buffers.add(buffer);
+    return read(fd, buffer, ...args);
+  });
+  const result = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
+  t.mock.restoreAll();
+  assert.equal(buffers.size, 1);
+  assert.equal(runtimeRequire(result)("leaf"), "original");
+  assert.deepEqual(fs.readFileSync(path.join(result.directory, "node_modules", "leaf", "data.bin")), bytes);
+});
+
 it("streams Windows runtime files through a bounded buffer and checks their complete bytes", { skip: process.platform !== "win32" }, t => {
   const fixture = installation(t, { dependencies: { leaf: "*" } });
   const leaf = dependency(fixture.modules, "leaf", "original");
@@ -61,7 +79,7 @@ it("refuses to overwrite a file introduced while preparing a Windows runtime", {
   });
   assert.throws(() => createReleaseSnapshot(fixture.root, { cache: fixture.cache }), { code: "EEXIST" });
   assert.equal(inserted, true);
-  assert.equal(fs.readdirSync(fixture.cache).some(name => name.startsWith(".preparing-")), false);
+  assert.equal(fs.readdirSync(fixture.cache).some(name => name.startsWith(".preparing-") || name.endsWith(".lock")), false);
 });
 
 it("snapshots hoisted scoped packages and transitive dependencies without local node_modules", t => {
@@ -257,6 +275,33 @@ function realCache(t) {
   const snapshot = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
   return { fixture, snapshot, cache: path.dirname(snapshot.directory) };
 }
+
+it("recovers a preparation lock when its publishing process has exited", t => {
+  const { fixture, snapshot, cache } = realCache(t);
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  fs.renameSync(snapshot.directory, path.join(fixture.directory, "retired"));
+  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid(), token: randomUUID() }));
+  const result = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(result.directory, snapshot.directory);
+  assert.equal(sourceRevision(result.directory), snapshot.revision);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(fs.existsSync(`${lock}.reap`), false);
+});
+
+it("verifies a runtime published while acquiring the preparation lock", t => {
+  const { fixture, snapshot, cache } = realCache(t);
+  const moved = path.join(fixture.directory, "publishing");
+  fs.renameSync(snapshot.directory, moved);
+  fs.writeFileSync(path.join(moved, "src", "index.mjs"), "export const value = 2;");
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === lock && fs.existsSync(moved)) fs.renameSync(moved, snapshot.directory);
+    return open(file, ...args);
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache }), /immutable runtime failed integrity verification/);
+  assert.equal(fs.existsSync(lock), false);
+});
 
 it("prunes unused runtimes oldest first, bounded per call, and keeps the most recently used ones", async t => {
   const { snapshot, cache } = realCache(t);

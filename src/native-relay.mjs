@@ -624,7 +624,11 @@ export class NativeToolsClient {
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });
       this.connectingSocket = socket;
-      let buffer = Buffer.alloc(0);
+      const header = Buffer.allocUnsafe(4);
+      let headerBytes = 0;
+      let length = 0;
+      let partial = null;
+      let received = 0;
       let connected = false;
       let failed = false;
       const timer = globalThis.setTimeout(() => {
@@ -651,26 +655,47 @@ export class NativeToolsClient {
         resolve();
       });
       socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (buffer.length >= 4) {
-          const length = buffer.readUInt32LE(0);
-          if (length > MAX_RESPONSE_FRAME_BYTES) {
-            fail(responseTooLargeError("native-pipe", length));
-            return;
-          }
+        let offset = 0;
+        while (offset < chunk.length && !failed) {
           if (!length) {
-            fail(new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
-            return;
+            const copied = chunk.copy(header, headerBytes, offset);
+            headerBytes += copied;
+            offset += copied;
+            if (headerBytes < header.length) return;
+            length = header.readUInt32LE(0);
+            headerBytes = 0;
+            if (length > MAX_RESPONSE_FRAME_BYTES) {
+              fail(responseTooLargeError("native-pipe", length));
+              return;
+            }
+            if (!length) {
+              fail(new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
+              return;
+            }
+            if (offset === chunk.length) return;
           }
-          if (buffer.length < length + 4) return;
+          let body;
+          if (!partial && chunk.length - offset >= length) {
+            body = chunk.subarray(offset, offset + length);
+            offset += length;
+          } else {
+            partial ??= Buffer.allocUnsafe(length);
+            const copied = chunk.copy(partial, received, offset);
+            received += copied;
+            offset += copied;
+            if (received < length) return;
+            body = partial;
+            partial = null;
+            received = 0;
+          }
+          length = 0;
           let response;
           try {
-            response = JSON.parse(buffer.subarray(4, length + 4).toString("utf8"));
+            response = JSON.parse(body.toString("utf8"));
           } catch {
             fail(new NativeRelayError("Malformed Codex Desktop native response", "NATIVE_BAD_RESPONSE"));
             return;
           }
-          buffer = buffer.subarray(length + 4);
           if (!response || typeof response !== "object" || response.jsonrpc !== "2.0") {
             fail(new NativeRelayError("Invalid Codex Desktop JSON-RPC response", "NATIVE_BAD_RESPONSE"));
             return;
@@ -905,7 +930,8 @@ export class NativeDesktopRelay {
 
   #roundTrip(line, timeoutMs, beforeSend, socketPath, beforeWrite, ackTimeoutMs) {
     return new Promise((resolve, reject) => {
-      let buffer = Buffer.alloc(0);
+      const chunks = [];
+      let bytes = 0;
       let settled = false;
       let dispatched = false;
       let ackTimer;
@@ -959,15 +985,16 @@ export class NativeDesktopRelay {
         if (settled) return;
         const newline = chunk.indexOf(10);
         const frameChunk = newline < 0 ? chunk : chunk.subarray(0, newline + 1);
-        if (buffer.length + frameChunk.length > MAX_RESPONSE_FRAME_BYTES) {
-          finish(reject, responseTooLargeError("companion-to-bridge", buffer.length + frameChunk.length));
+        bytes += frameChunk.length;
+        if (bytes > MAX_RESPONSE_FRAME_BYTES) {
+          finish(reject, responseTooLargeError("companion-to-bridge", bytes));
           return;
         }
-        buffer = Buffer.concat([buffer, frameChunk]);
-        const index = buffer.indexOf(10);
-        if (index < 0) return;
+        chunks.push(frameChunk);
+        if (newline < 0) return;
         try {
-          finish(resolve, JSON.parse(buffer.subarray(0, index).toString("utf8")));
+          const buffer = chunks.length === 1 ? frameChunk : Buffer.concat(chunks, bytes);
+          finish(resolve, JSON.parse(buffer.toString("utf8", 0, bytes - 1)));
         } catch (err) {
           finish(
             reject,

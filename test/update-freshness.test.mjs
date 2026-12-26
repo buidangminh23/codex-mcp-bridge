@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeNativeRelay } from "../src/bridge-installs.mjs";
+import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { activeClaudeDataRoot, claudeDataPinUsable, relayClaudeDataPin, repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
 
@@ -199,4 +199,18 @@ test("an installation under a path with an apostrophe is found in every client c
   assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }), [first]);
   fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), `args = ['${path.join(directory, "other")}','${entry(second)}']\n`);
   assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }).sort(), [first, second].sort());
+});
+
+test("bridge installs detect antigravity-sidecar processes, sidecar.json paths, and live sidecar version", async (t) => {
+  const { directory, env } = sandbox(t);
+  const sidecarInstall = install(directory, "sidecar-install", "2.2.0");
+  const sidecarDir = path.join(directory, ".gemini", "config", "sidecars", "codex-bridge");
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  fs.writeFileSync(path.join(sidecarDir, "sidecar.json"), JSON.stringify({ command: "node", args: [path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")] }));
+  assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }), [sidecarInstall]);
+  assert.deepEqual(classifyBridgeRuntimes([`"node" "${path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")}"`]),
+    [{ entry: "antigravity-sidecar.mjs", version: "2.2.0" }]);
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true, version: "2.2.0" }) }), { state: "running", version: "2.2.0" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true }) }), { state: "running", version: null });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw new Error("ENOENT"); } }), { state: "not_listening" });
 });

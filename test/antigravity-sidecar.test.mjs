@@ -1075,3 +1075,13 @@ test("sidecar refuses create and send before dispatch when projectScope changes"
   }
   assert.equal(dispatched, 0);
 });
+
+test("sidecar status reports the running bridge package version", async (t) => {
+  const { state, options } = fixture(t);
+  const server = await startAntigravitySidecar(options);
+  t.after(() => server.close());
+  const status = await state.handler({ operation: "status" });
+  const expected = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  assert.equal(status.available, true);
+  assert.equal(status.version, expected);
+});

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -10,6 +11,8 @@ import { homeDir } from "./platform.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
 import { HUMAN_SENDER, humanDeliveryInput, humanReceipt, humanWorkspace } from "./antigravity-human.mjs";
+
+const { version: SIDECAR_VERSION } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 function publicConversation({ workspacePaths, ...record }) {
   return record;
@@ -155,7 +158,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (!request || typeof request !== "object") throw new Error("Invalid sidecar request");
     if (request.instanceId !== undefined && request.instanceId !== instanceId) throw Object.assign(new Error("The selected Antigravity sidecar changed"), { deliveryState: "not_sent" });
     if (request.operation === "fleet-status") return { instanceId };
-    if (request.operation === "status") return { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1, createsConversations: true, modelSelectionSupported: true };
+    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1, createsConversations: true, modelSelectionSupported: true };
     if (["human-inspect", "human-send", "human-receipt"].includes(request.operation)) {
       const operation = request.operation.slice("human-".length);
       const target = humanDeliveryInput(request, operation);

@@ -111,6 +111,27 @@ test("inspection rejects invalid version output and explicit nonzero status", as
   }
 });
 
+test("inspection falls back to PATH when no explicit executable is configured and inherited ANTIGRAVITY_CLI_BIN is missing", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-worker-fallback-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const binName = process.platform === "win32" ? "agy.exe" : "agy";
+  const pathBin = path.join(binDir, binName);
+  fs.writeFileSync(pathBin, "stub", { mode: 0o755 });
+  const missingBin = path.join(dir, "missing", binName);
+  const env = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: path.join(dir, "local"), PATH: binDir, ANTIGRAVITY_CLI_BIN: missingBin };
+
+  const serviceFallback = await inspectAntigravityWorker({ env, executable: undefined, run: async () => ({ stdout: "1.5.0\n", stderr: "" }) });
+  assert.equal(serviceFallback.available, true);
+  assert.equal(serviceFallback.executable, fs.realpathSync.native(pathBin));
+  assert.equal(serviceFallback.code, "ANTIGRAVITY_AUTH_UNVERIFIED");
+
+  const explicitMissing = await inspectAntigravityWorker({ env, executable: missingBin, run: async () => ({ stdout: "1.5.0\n", stderr: "" }) });
+  assert.equal(explicitMissing.available, false);
+  assert.equal(explicitMissing.code, "ANTIGRAVITY_CLI_UNAVAILABLE");
+});
+
 test("runs a fresh hidden CLI with literal input and isolated relay identity", async (t) => {
   const f = fixture(t);
   const prompt = "literal ` $(echo unsafe) & \"quoted\"\nTiếng Việt";

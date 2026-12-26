@@ -291,15 +291,18 @@ const RELAY_SUMMARY = {
 export function updateSummary(result) {
   const pending = result.runtimes?.pending ?? [];
   const sidecarStale = result.sidecar?.state === "running" && result.sidecar.version !== result.version;
+  const sidecarUnverified = result.sidecar?.state === "unverified";
+  const sidecarWarning = sidecarStale || sidecarUnverified;
   const stale = (result.otherInstalls ?? []).filter(install => install.version && install.version !== result.version);
   return [`Bridge ${result.version} updated; managed settings verified. Background relay ${result.service.ready ? "ready" : "remains intentionally disabled"}.`,
     ...(result.relay ? [`${RELAY_SUMMARY[result.relay.state] ?? "Relay to Codex Desktop state is unknown."}${result.relay.code ? ` (${result.relay.code})` : ""}`] : ["Desktop connections have not been verified."]),
     ...(result.runtimes?.inspected ? [pending.length
       ? `${pending.length} running bridge process(es) have not loaded ${result.version} yet: ${pending.map(item => `${item.entry} ${item.version ?? "unknown"}`).join(", ")}. They reload when their current work finishes; restart the app that owns them if they do not.`
-      : sidecarStale
+      : sidecarWarning
         ? `${result.runtimes.current} running bridge worker/daemon process(es) loaded ${result.version}.`
         : `All ${result.runtimes.current} running bridge process(es) loaded ${result.version}.`] : []),
     ...(sidecarStale ? [`Antigravity sidecar is still running ${result.sidecar.version ?? "an older version"} (installed ${result.version}); restart Antigravity to load the new version.`] : []),
+    ...(sidecarUnverified ? [`Antigravity sidecar version could not be verified${result.sidecar.code ? ` (${result.sidecar.code})` : ""}; restart Antigravity if it is running to ensure it loads ${result.version}.`] : []),
     ...stale.map(install => `Another installation stays at ${install.version} at ${install.root}${install.code ? ` (${install.code})` : ""}. Running processes follow ${result.version}; update it from an administrator terminal to remove it from this list.`),
     "A conversation opened before this update can keep its old tool list; the tools it already has use the new version.",
   ].join("\n") + "\n";

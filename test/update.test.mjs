@@ -773,4 +773,13 @@ test("the update asks to restart Antigravity when the live sidecar runs an older
   });
   assert.doesNotMatch(updateSummary(current), /restart Antigravity/i);
   assert.match(updateSummary(current), /All 2 running bridge process\(es\) loaded/);
+
+  const unverified = await runUpdate({ ...f.options,
+    verifyRuntimes: async () => ({ inspected: true, current: 2, pending: [] }),
+    verifySidecar: async () => ({ state: "unverified", code: "ANTIGRAVITY_IPC_TIMEOUT" }),
+  });
+  const unverifiedSummary = updateSummary(unverified);
+  assert.match(unverifiedSummary, /could not be verified \(ANTIGRAVITY_IPC_TIMEOUT\)/);
+  assert.match(unverifiedSummary, /restart Antigravity/i);
+  assert.doesNotMatch(unverifiedSummary, /All 2 running bridge process\(es\) loaded/);
 });

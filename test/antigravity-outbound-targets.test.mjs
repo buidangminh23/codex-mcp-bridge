@@ -1507,6 +1507,29 @@ test("late Codex create_thread resolution correlates the creation turn despite c
   assert.equal(rescannedRead.turnId, creationTurnId);
   assert.equal(rescannedRead.reply, "Original creation reply");
   assert.equal(JSON.parse(fs.readFileSync(path.join(obsDir, `${wrongBoundReqId}.json`), "utf8")).turnId, creationTurnId);
+
+  const runningFollowUpTurnId = crypto.randomUUID();
+  fs.appendFileSync(rolloutFile, [
+    { type: "event_msg", payload: { type: "task_started", turn_id: runningFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: runningFollowUpTurnId, cwd: f.cwd } },
+  ].map((record) => `${JSON.stringify(record)}\n`).join(""));
+  const wrongRunningReqId = crypto.randomUUID();
+  fs.writeFileSync(path.join(obsDir, `${wrongRunningReqId}.json`), JSON.stringify({
+    operation: "create_thread",
+    threadId: createdThreadId,
+    turnId: runningFollowUpTurnId,
+    expectedCwd: f.cwd,
+    executorThreadId,
+    prompt: storedPrompt,
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+  const rescannedRunning = await backend.read({ target: "codex", threadId: createdThreadId, requestId: wrongRunningReqId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(rescannedRunning.status, "reply_received");
+  assert.equal(rescannedRunning.turnId, creationTurnId);
+  assert.equal(rescannedRunning.reply, "Original creation reply");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(obsDir, `${wrongRunningReqId}.json`), "utf8")).turnId, creationTurnId);
 });
 
 test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {

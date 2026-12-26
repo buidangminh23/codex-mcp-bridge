@@ -843,18 +843,19 @@ export function createAntigravityOutboundTargets(options = {}) {
           const activeReceipt = { ...receipt, executorThreadId: resolvedExecutor };
           let seen = observeCreation({ ...activeReceipt, desktopEvidence });
           let resolvedTurnId = activeReceipt.turnId ?? (UUID.test(seen.turnId ?? "") ? seen.turnId : null);
-          if (activeReceipt.turnId && /\[check=dispatch_correlation/.test(seen.reason ?? "")) {
+          const isCompleted = (result) => ["completed", "completed_no_reply"].includes(result?.status);
+          if (activeReceipt.turnId && !isCompleted(seen) && seen.dispatchObserved !== true) {
             const rescanned = observeCreation({ ...activeReceipt, turnId: null, desktopEvidence });
-            if (["completed", "completed_no_reply"].includes(rescanned.status) || rescanned.dispatchObserved === true) {
+            if ((isCompleted(rescanned) || rescanned.dispatchObserved === true) && UUID.test(rescanned.turnId ?? "")) {
               seen = rescanned;
-              resolvedTurnId = UUID.test(rescanned.turnId ?? "") ? rescanned.turnId : null;
+              resolvedTurnId = rescanned.turnId;
             }
           }
-          const correlated = Boolean(resolvedTurnId) && (["completed", "completed_no_reply"].includes(seen.status) || seen.dispatchObserved === true);
+          const correlated = Boolean(resolvedTurnId) && (isCompleted(seen) || seen.dispatchObserved === true);
           if (correlated && (resolvedTurnId !== receipt.turnId || resolvedExecutor !== receipt.executorThreadId)) {
             persistCodexReceipt(requestId, { ...activeReceipt, turnId: resolvedTurnId });
           }
-          if (["completed", "completed_no_reply"].includes(seen.status) && resolvedTurnId) {
+          if (isCompleted(seen) && resolvedTurnId) {
             return { target: "codex", threadId: receipt.threadId, status: "reply_received", completed: true, response: seen.text, reply: seen.text, turnId: resolvedTurnId, source: seen.source, replySha256: seen.replySha256, assistantItems: seen.assistantItems };
           }
           if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (correlated || activeReceipt.turnId)) {

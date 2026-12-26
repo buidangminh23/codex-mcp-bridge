@@ -2,35 +2,44 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [2.15.3] - 2026-12-26
 
-### Changed
+### Delivery and recovery
 
-- Assemble fragmented native, remote, worker, VS Code, Antigravity and MCP frames in one pass. Reuse verified Claude task listings and check the active account again immediately before sending.
-- Check source metadata during idle relay polls. Verify all bytes when metadata changes and every 30 seconds while idle.
-- Coordinate concurrent starts so workers can reuse a verified runtime. Reuse one buffer when hashing dependencies and use bounded, exclusive writes for Windows snapshots.
+- Fleet now pins each request to its original host, checkout, session and UUID. Retries, overlapping reads and restarts honor the same receipt. A stopped creator can be resumed explicitly when its receipt allows it. Unconfirmed sends stay uncertain and are never replayed automatically.
+- Workers recheck enablement, project permissions and pinned Git revisions immediately before launch. Fleet counts each active job once and limits history cleanup to the visible jobs confirmed under the same filters.
+- Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.
+- SSH, companion and VS Code handoffs verify that an acknowledgement belongs to the original task and delivery. Late socket events cannot invalidate a newer connection.
+- Sites connectors coordinate journal recovery across processes and retain conflicting results for inspection while polling continues. Queue admission enforces the ten-job limit under concurrent requests and recognizes UUIDs regardless of letter case.
 
-### Fixed
+### Antigravity and agent tasks
 
-- Keep Fleet requests bound to the original host, checkout, session and UUID across retries, restarts and overlapping reads. Retain expired IDs, recover stopped creators explicitly, and preserve uncertainty when a launcher times out after dispatch may have begun.
-- Recheck worker enablement and pinned Git revisions after asynchronous preparation. Count each active job once in the dashboard and limit history cleanup to visible jobs confirmed under the same filters.
-- Isolate VS Code and app-server reconnects from late socket events. Verify VS Code reply ownership and keep unconfirmed submissions pending for inspection.
-- Release unused Claude reservations, serialize queued follow-ups and wait for related background results across parallel tool calls. Recognize messages containing both text and images as user input.
-- Check SSH and companion acknowledgements against the requested task and delivery before reporting success. Preserve ambiguous outcomes for inspection.
-- Verify Antigravity account ownership during receipt recovery and preserve large replies, exact workspace bindings and terminal outcomes.
-- Coordinate Sites journal recovery across connector processes and preserve conflicting results for inspection while polling continues. Serialize queue admission and deduplicate request IDs regardless of letter case. Apply the new Sites database migration with the worker update.
-- Verify file identities on Windows when Node.js 22.13 omits the volume identifier from path metadata. Run the minimum supported version in Windows CI.
-- Resolve both Linux Node.js main thread names through the process executable so Fleet also recognizes Node.js 26 servers launched from paths containing spaces.
-- **Fleet background dispatch now includes Antigravity CLI workers** when `canAcceptWork` is true even before runtime authentication (`ANTIGRAVITY_AUTH_UNVERIFIED`).
-- **Fleet Antigravity session replies no longer stick on `running` or break after a sidecar restart.** All Desktop stop codes release the conversation slot while only permanent stop codes (`ANTIGRAVITY_REPLY_AMBIGUOUS`, `ANTIGRAVITY_REPLY_INTERLEAVED`, `ANTIGRAVITY_TRANSCRIPT_REPLACED`) settle as final uncertain outcomes, reads match on project, conversation, and sender (accepting legacy v2.15.2 target fingerprints) instead of per-process `instanceId`, and each receiver request shares one sub-45 s deadline across adapter calls (with a 5 s cap on `fleet-status`).
-- **Fleet session and process visibility now covers idle Antigravity sessions and `agy` CLI.** Idle Antigravity Desktop and CLI sessions are mapped and capped separately (20 each, with a note when rows are omitted), multi-root `workspacePaths`, CLI, and unprojected rows are marked `targetable: false`, and `agy` processes are classified as Antigravity CLI.
-- **Outbound `agent-bridge` receipts and task targeting are more reliable.** Claude targets bind only the Claude account so Codex account switches do not block Claude reads, Codex task creation persists an observation receipt even when `turnId` arrives late and resolves it on read, Claude reads/sends derive `taskId` from the live session when omitted, generated Codex titles strip `[Source conversation: ...]`, `list_agent_deliveries` accepts all stored statuses and labels accounts, and Codex task digests include the target Codex account.
-- **Antigravity delivery stores normalize `requestId` case, preserve terminal rejection statuses, and prune old terminal receipts** while keeping non-terminal receipts and the newest receipt per CLI conversation for resume.
-- **Antigravity Desktop reply observation handles empty turns, oversized non-message steps, and 64-bit varints.** Idle turns that end without a reply settle with `ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY` after a short grace period, oversized non-(14, 15, 101) steps load metadata only, scanning stops after the delivery's turn ends, and unconsumed varints above `Number.MAX_SAFE_INTEGER` are kept as `BigInt`.
-- **Prompt limits are enforced and documented consistently.** Fleet `send_to_fleet_session` checks the 30,000-character limit including the handoff header at the sender, and outbound schemas and `REFERENCE.md` document the 65,536 UTF-8 byte cap alongside the 30,000-character limit.
-- **Updater detects stale Antigravity sidecars** by reporting `version` from sidecar `status`, scanning `sidecar.json` for alternate installations, and asking to restart Antigravity when the live sidecar runs an older version.
-- **Shared `CODEX_BRIDGE_PROJECT_POLICY` is allowed and propagated** to Antigravity bridge entries when configured on other bridges without changing the opt-in default.
-- **Additional bridge fixes:** parse TOML tables (multiline `args` and `enabled = false`) for `antigravity-bridge` in the work router, report distinct statuses from `planOutboundCodexAccount`, remove owned `agent-bridge-<name>` entries on `--remove`, persist validated `ANTIGRAVITY_CLI_BIN` in background relay config (dropping stale saved paths), raise Antigravity worker stderr cap to 256 KiB, report a specific `WORKER_MCP_ENV_UNSUPPORTED` code for env keys on `worker-relay`, fall back to `~/.codex/bridge-current-install.json` for secondary `CODEX_HOME`, report Linux Antigravity Desktop delivery as unsupported and skipped Antigravity installs after failed Claude setup, keep live sender verification across outbound read polling and catch recovery paths, and remove outdated "No Antigravity CLI outbound" wording from `docs/PRODUCT.md`.
+- Fleet can dispatch to CLI workers that report `canAcceptWork`. It lists idle Desktop and CLI sessions separately, reports omitted rows above 20 per group, and marks entries that cannot be targeted. Fleet also recognizes `agy` processes.
+- Desktop stop codes release the conversation slot. Permanent reply ambiguity, interleaving and transcript replacement settle as uncertain. Reads verify project, conversation and sender across sidecar restarts, including older target fingerprints. Adapter calls share the receiver's deadline.
+- Outbound tasks use the correct destination account. A newly created Codex task can recover a late turn ID from its rollout. Claude tasks can resolve a missing task ID from the live session. Generated Codex titles omit source metadata. Delivery listings label accounts and accept all stored statuses.
+- Receipt storage keeps rejection outcomes, normalizes UUIDs and preserves compact records after pruning. Active deliveries and the latest receipt needed to resume each CLI conversation remain available.
+- Desktop reply tracking handles empty turns, large replies, oversized non-message steps and 64-bit values. A turn that ends without a reply settles after a short grace period. Fleet checks the 30,000-character limit including the handoff header, and outbound schemas document the 65,536-byte limit.
+- Setup preserves shared opt-in project policies, honors disabled TOML entries, removes owned outbound registrations and falls back from stale CLI paths. The updater detects outdated sidecars and reports when Antigravity needs a restart.
+
+### Performance and compatibility
+
+- The bridge assembles fragmented IPC messages in one pass, reuses verified Claude task listings and avoids hashing unchanged source files on every idle poll. It still checks all source bytes every 30 seconds and whenever metadata changes.
+- Concurrent starts share a verified runtime. Dependency hashing reuses one buffer. Windows snapshots use bounded, exclusive writes.
+- Windows file checks work when Node.js 22.13 omits volume identifiers. Linux process discovery also recognizes Node.js 26 servers launched from paths containing spaces.
+
+### Upgrade and verification
+
+For managed installations, including older Windows relay services, run the updater in an interactive terminal. Use `npm.cmd` in Windows PowerShell.
+
+```sh
+npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update
+```
+
+For a direct global installation with the setup hook enabled, run `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Existing project grants, account settings and disabled services are preserved.
+
+Sites operators should apply the `0001_colossal_krista_starr.sql` migration with the worker update. It adds an owner and request ID index and keeps the existing receipt history.
+
+Verification included Windows and Linux test suites, macOS checks for APFS and launch behavior, concurrent startup from a packed installation, and a two-turn test with a real local Codex app-server and a simulated model. Windows ARM64 was cross-compiled. A successful installation does not establish that an already open client has loaded the new version. Check the version in the live bridge status.
 
 ## [2.15.2] - 2026-12-25
 

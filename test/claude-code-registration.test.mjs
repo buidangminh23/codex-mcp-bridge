@@ -117,8 +117,8 @@ test("installer rejects oversized configuration before JSON parsing", (t) => {
   assert.match(result.stderr, /size|limit|oversized/i);
 });
 
-const initialPlan = (options = {}) => planInitialCodeRegistration({ code: {}, desktop: {}, root: path.resolve("."), node: process.execPath,
-  environment: { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_ALLOWED_ROOTS: path.resolve("test") }, ...options });
+const initialPlan = ({ environment = { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_ALLOWED_ROOTS: path.resolve("test") }, ...options } = {}) =>
+  planInitialCodeRegistration({ code: {}, desktop: {}, root: path.resolve("."), node: process.execPath, environment: { CODEX_BRIDGE_SUPERVISOR: "node", ...environment }, ...options });
 
 test("first-install plan creates the supervised Code bridge without copying permissions or unrelated environment", () => {
   const code = { preferences: { keep: true }, mcpServers: { other: { command: "keep" } } };

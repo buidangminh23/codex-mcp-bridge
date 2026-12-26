@@ -27,6 +27,8 @@ https://github.com/user-attachments/assets/98b23989-826f-4d7d-9dcb-ad7dd2739095
 
 Requires **Node.js 22.13+**. Use the same command for a fresh install or an update.
 
+Managed local connections use a Rust supervisor on Windows, macOS and Linux (x64 and arm64). Node.js runs the tools. The npm package includes the executables. Existing connections switch supervisors when the MCP host reconnects. See [upgrading and selecting a supervisor](REFERENCE.md#upgrading-an-install-you-already-have).
+
 **Windows PowerShell**
 
 ```powershell

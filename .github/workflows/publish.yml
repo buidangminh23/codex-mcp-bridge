@@ -76,6 +76,16 @@ jobs:
           path: src/native
       - run: node scripts/check-native.mjs
         if: steps.published.outputs.already == 'false'
+      - uses: actions/download-artifact@v8
+        if: steps.published.outputs.already == 'false'
+        with:
+          pattern: mcp-supervisor-*
+          merge-multiple: true
+          path: libexec
+      - run: node scripts/check-supervisor.mjs
+        if: steps.published.outputs.already == 'false'
+      - run: npm pack --ignore-scripts --dry-run --json | node scripts/check-supervisor.mjs --check-pack
+        if: steps.published.outputs.already == 'false'
       - run: npm publish
         if: steps.published.outputs.already == 'false'
 

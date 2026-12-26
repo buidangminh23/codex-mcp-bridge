@@ -8,7 +8,7 @@ import { installBackgroundRelay } from "./install-background-relay.mjs";
 import { readRelayConfiguration } from "../src/background-relay-config.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 import { assertPrivateRelayFile } from "../src/background-relay-storage.mjs";
-import { isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
+import { isBridgePackage, isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic } from "../src/recipient-preflight.mjs";
@@ -18,25 +18,26 @@ import { repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { SETUP_INSPECTION, setupFailureSummary } from "../src/setup.mjs";
 import { acquireUpdateLock } from "../src/update-lock.mjs";
 
-const PACKAGE = "@minhspark/codex-mcp-bridge";
+const GITHUB_PACKAGE = "@buidangminh23/codex-mcp-bridge";
+const GITHUB_REGISTRY = "--@buidangminh23:registry=https://npm.pkg.github.com";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANAGED_ENV = new Set(["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"]);
-const RETRY = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved. If that command is missing, run npx -y @minhspark/codex-mcp-bridge@latest instead.";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function failure(code, message, phase, cause) {
   return Object.assign(new Error(message), { code, phase, deliveryState: "not_applicable", ...(cause ? { cause } : {}) });
 }
 
-function packageVersion(root, missing = false) {
+function readBridgePackage(root, { missing = false, expectedName } = {}) {
   const raw = readRegularConfigFile(path.join(root, "package.json"), { missing, maxBytes: 128 * 1024 });
   if (raw === null) return null;
   let value;
   try { value = JSON.parse(raw); } catch {}
-  if (value?.name !== PACKAGE || typeof value.version !== "string" || value.version.length > 96 || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(value.version)) {
+  if (!isBridgePackage(value?.name) || expectedName !== undefined && value.name !== expectedName
+      || typeof value.version !== "string" || value.version.length > 96 || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(value.version)) {
     throw failure("UPDATE_PACKAGE_INVALID", "The bridge package identity or version could not be verified.", "preflight");
   }
-  return value.version;
+  return { name: value.name, version: value.version };
 }
 
 export function resolveUpdateNpm(env = process.env) {
@@ -95,7 +96,7 @@ function handedFailure(stdout, phase) {
   return pending === true ? Object.assign(handed, { pending: true }) : handed;
 }
 
-function childFailure(result, phase, setupCommand = false) {
+function childFailure(result, phase, setupCommand, retry) {
   if (setupCommand === "handoff") {
     const handed = handedFailure(result?.stdout, phase);
     if (handed) return handed;
@@ -113,10 +114,10 @@ function childFailure(result, phase, setupCommand = false) {
   const setupSummary = setupCheck && phase === "verification" && !signal && !timedOut ? setupFailureSummary(result?.stdout) : null;
   return failure(permissionDenied ? "UPDATE_INSTALL_PERMISSION" : code === "EBUSY" ? "UPDATE_PACKAGE_BUSY" : timedOut ? "UPDATE_COMMAND_TIMEOUT" : phase === "verification" ? "UPDATE_SETUP_INCOMPLETE" : "UPDATE_NPM_FAILED",
     permissionDenied ? "npm could not write to the installation directory. Run codex-bridge-update --user to install and configure the bridge in your user account without administrator rights. Existing work and receipts were preserved."
-      : timedOut ? `The update command exceeded its deadline. ${RETRY}`
-      : code === "EBUSY" ? `The installed package is still held open by another process. No process was stopped. ${RETRY}`
-      : setupSummary ? `The global bridge settings are incomplete. ${setupSummary} ${RETRY}`
-      : `The ${phase === "verification" ? "installed setup verification" : "npm command"} did not complete. ${setupCheck ? `${SETUP_INSPECTION} ` : ""}${RETRY}`, phase, cause);
+      : timedOut ? `The update command exceeded its deadline. ${retry}`
+      : code === "EBUSY" ? `The installed package is still held open by another process. No process was stopped. ${retry}`
+      : setupSummary ? `The global bridge settings are incomplete. ${setupSummary} ${retry}`
+      : `The ${phase === "verification" ? "installed setup verification" : "npm command"} did not complete. ${setupCheck ? `${SETUP_INSPECTION} ` : ""}${retry}`, phase, cause);
 }
 
 function serviceQuiescent(config) {
@@ -144,7 +145,12 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   if (env.CODEX_BRIDGE_SKIP_SETUP === "1") throw failure("UPDATE_SETUP_DISABLED", "CODEX_BRIDGE_SKIP_SETUP=1 disables managed setup. Remove that explicit opt-out before requesting this complete update.", "preflight");
   if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 600000) throw failure("UPDATE_ARGUMENT_INVALID", "The update readiness deadline is invalid.", "preflight");
   root = fs.realpathSync.native(root);
-  const version = packageVersion(root);
+  const { name, version } = readBridgePackage(root);
+  const packageVersion = (target, missing = false) => readBridgePackage(target, { expectedName: name, missing })?.version ?? null;
+  const github = name === GITHUB_PACKAGE;
+  const registry = github ? [GITHUB_REGISTRY] : [];
+  const retry = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved. "
+    + (github ? `If that command is missing, reinstall ${name} from GitHub Packages.` : `If that command is missing, run npx -y ${name}@latest instead.`);
   const npm = resolveUpdateNpm(env);
   const userPrefix = args.includes("--user") ? platform === "win32"
     ? path.join(env.APPDATA || path.join(env.USERPROFILE || os.homedir(), "AppData", "Roaming"), "npm")
@@ -160,8 +166,8 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
     try {
       result = await run(process.execPath, arguments_, { env: environment, cwd, encoding: "utf8", windowsHide: true,
         shell: false, timeout, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], ...(onStderrLine ? { onStderrLine } : {}) });
-    } catch (error) { throw childFailure({ error, stdout: error.stdout, stderr: error.stderr }, phase, setupCommand); }
-    if (result?.error || (result?.status ?? result?.exitCode ?? 0) !== 0) throw childFailure(result, phase, setupCommand);
+    } catch (error) { throw childFailure({ error, stdout: error.stdout, stderr: error.stderr }, phase, setupCommand, retry); }
+    if (result?.error || (result?.status ?? result?.exitCode ?? 0) !== 0) throw childFailure(result, phase, setupCommand, retry);
     return String(result?.stdout ?? "");
   };
   const modules = (await command([npm, "root", "--global", ...prefixArgs], "preflight", 30000)).trim();
@@ -171,34 +177,39 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
       || path.relative(modules, path.join(prefix, ...(platform === "win32" ? [] : ["lib"]), "node_modules")) !== "") {
     throw failure("UPDATE_GLOBAL_ROOT_INVALID", "npm returned inconsistent global prefix and installation directories.", "preflight");
   }
-  const globalRoot = path.join(modules, "@minhspark", "codex-mcp-bridge");
+  const install = (target, release) => command([npm, "install", "--global", "--prefix", target, ...registry, `${name}@${release}`, "--ignore-scripts"],
+    "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
+  const globalRoot = path.join(modules, name);
+  const verifyGlobal = expected => {
+    if (packageVersion(globalRoot) !== expected) throw failure("UPDATE_VERSION_MISMATCH", "The global package version does not match the expected version. Rerun the same update command.", "verification");
+  };
   cwd = neutralDirectory([root, globalRoot], env);
   const previousVersion = packageVersion(globalRoot, true);
   const installedNewer = Boolean(previousVersion && newerVersion(previousVersion, version));
   const canHandOver = followLatest && env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1";
   if (installedNewer && !canHandOver) throw failure("UPDATE_DOWNGRADE_REFUSED", "The global bridge is newer than this updater. Run the update command with the latest published package.", "preflight");
   if (canHandOver) {
-    const handOver = async () => {
+    const handOver = async expected => {
+      verifyGlobal(expected);
       const handoff = [path.join(globalRoot, "scripts", "update.mjs"), ...args.filter(arg => arg !== "--json"), "--json"];
       const output = await command(handoff, "verification", 1200000, { ...childEnv, CODEX_BRIDGE_UPDATE_HANDOFF: "1" }, "handoff", line => { if (line) onProgress(line); });
       let handed;
       try { handed = JSON.parse(output); } catch {}
-      if (handed?.updated !== true) throw failure("UPDATE_SETUP_INCOMPLETE", `The latest bridge updater did not return a verifiable result. ${RETRY}`, "verification");
+      if (handed?.updated !== true) throw failure("UPDATE_SETUP_INCOMPLETE", `The latest bridge updater did not return a verifiable result. ${retry}`, "verification");
       return handed;
     };
     let latest = null;
-    try { latest = (await command([npm, "view", `${PACKAGE}@latest`, "version"], "preflight", 60000)).trim(); }
+    try { latest = (await command([npm, "view", `${name}@latest`, "version", ...registry], "preflight", 60000)).trim(); }
     catch { onProgress(`npm could not report the latest bridge; continuing with ${installedNewer ? previousVersion : version}.`); }
     const newest = installedNewer ? previousVersion : version;
     if (latest && /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(latest) && newerVersion(latest, newest)) {
       onProgress(`Bridge ${latest} is available and this updater is ${version}. Installing it and handing over.`);
-      await command([npm, "install", "--global", "--prefix", prefix, `${PACKAGE}@${latest}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
-      if (packageVersion(globalRoot) !== latest) throw failure("UPDATE_VERSION_MISMATCH", "The global package version does not match the latest published version. Rerun the same update command.", "verification");
-      return handOver();
+      await install(prefix, latest);
+      return handOver(latest);
     }
     if (installedNewer) {
       onProgress(`Bridge ${previousVersion} is already installed and this updater is ${version}. Handing over.`);
-      return handOver();
+      return handOver(previousVersion);
     }
   }
   const config = readConfig({ env: childEnv, platform, missing: true });
@@ -215,10 +226,10 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
     for (;;) {
       const service = await installService({ env: childEnv, platform, root: target, check, pollAttempts: 1 });
       check = true;
-      if (service.configured !== true) throw failure("UPDATE_SERVICE_UNVERIFIED", `The owned relay service could not be verified. ${RETRY}`, phase,
+      if (service.configured !== true) throw failure("UPDATE_SERVICE_UNVERIFIED", `The owned relay service could not be verified. ${retry}`, phase,
         service.code ? Object.assign(new Error("The service installer reported a failure."), { code: service.code }) : undefined);
       if (service.enabled === false) {
-        if (phase === "migration" && !quiescent(config)) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The disabled relay still has an owned process whose release could not be verified. ${RETRY}`, phase), { pending: true });
+        if (phase === "migration" && !quiescent(config)) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The disabled relay still has an owned process whose release could not be verified. ${retry}`, phase), { pending: true });
         return { enabled: false, ready: false, liveVerified: false };
       }
       if (service.enabled === true && service.liveVerified === true && service.ready === true && service.version === expectedVersion
@@ -226,7 +237,7 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
         return { enabled: true, ready: true, liveVerified: true, version: expectedVersion, pid: service.pid,
           ...(service.notice ? { notice: service.notice } : {}) };
       }
-      if (now() >= deadline) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The relay is still completing its owned runtime transition. ${RETRY}`, phase), { pending: true });
+      if (now() >= deadline) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The relay is still completing its owned runtime transition. ${retry}`, phase), { pending: true });
       await sleep(Math.min(1000, Math.max(1, deadline - now())));
     }
   };
@@ -234,7 +245,7 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   const legacy = value => ["1.26.0", "1.26.1"].includes(value);
   if (platform === "win32" && config && (legacy(previousVersion) || legacy(runtime.packageVersion))) {
     if (config.enabled === false) {
-      if (!quiescent(config)) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The disabled relay still has an owned process whose release could not be verified. ${RETRY}`, "migration"), { pending: true });
+      if (!quiescent(config)) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The disabled relay still has an owned process whose release could not be verified. ${retry}`, "migration"), { pending: true });
     } else {
       onProgress("Waiting for the legacy relay to finish existing work and activate the update runtime.");
       const staged = runtime.filesAvailable !== false && runtime.packageVersion && !legacy(runtime.packageVersion) && !newerVersion("1.26.2", runtime.packageVersion);
@@ -243,12 +254,13 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
     }
   }
   onProgress(`Installing bridge ${version}.`);
-  await command([npm, "install", "--global", "--prefix", prefix, `${PACKAGE}@${version}`, "--ignore-scripts"],
-    "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
-  if (packageVersion(globalRoot) !== version) throw failure("UPDATE_VERSION_MISMATCH", "The global package version does not match the updater version. Rerun the same update command.", "verification");
+  await install(prefix, version);
+  verifyGlobal(version);
   const otherInstalls = [];
-  for (const other of discoverInstalls ? discoverInstalls({ env: childEnv, platform, exclude: [globalRoot, root] }) : []) {
-    const before = packageVersion(other, true);
+  for (const other of discoverInstalls && !github ? discoverInstalls({ env: childEnv, platform, exclude: [globalRoot, root] }) : []) {
+    const candidate = readBridgePackage(other, { missing: true });
+    if (candidate && candidate.name !== name) continue;
+    const before = candidate?.version ?? null;
     if (!before || !newerVersion(version, before)) { otherInstalls.push({ root: other, version: before, updated: false }); continue; }
     const otherPrefix = installPrefix(other, platform);
     try {
@@ -259,7 +271,7 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
         continue;
       }
       onProgress(`Updating the other bridge installation at ${other}.`);
-      await command([npm, "install", "--global", "--prefix", otherPrefix, `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
+      await install(otherPrefix, version);
       const after = packageVersion(other, true);
       otherInstalls.push({ root: other, version: after, updated: after === version, ...(after === version ? {} : { code: "UPDATE_VERSION_MISMATCH" }) });
     } catch (error) {
@@ -267,11 +279,12 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
     }
   }
   onProgress("Applying and verifying managed settings from the installed bridge. Each step can take up to a minute while Codex CLI reads its configuration.");
+  if (otherInstalls.length) verifyGlobal(version);
   const setupProgress = line => { const step = SETUP_PROGRESS.exec(line)?.[1]; if (step) onProgress(`  ${step}`); };
   let setup;
   try { setup = JSON.parse(await command([path.join(globalRoot, "scripts", "setup.mjs"), "--json", "--progress"], "verification", 600000, childEnv, true, setupProgress)); }
-  catch (error) { if (error?.code) throw error; throw failure("UPDATE_SETUP_INCOMPLETE", `Global setup did not return a verifiable result. ${SETUP_INSPECTION} ${RETRY}`, "verification"); }
-  if (setup?.configured !== true) throw failure("UPDATE_SETUP_INCOMPLETE", `The global bridge settings are incomplete. ${setupFailureSummary(setup) ?? SETUP_INSPECTION} ${RETRY}`, "verification");
+  catch (error) { if (error?.code) throw error; throw failure("UPDATE_SETUP_INCOMPLETE", `Global setup did not return a verifiable result. ${SETUP_INSPECTION} ${retry}`, "verification"); }
+  if (setup?.configured !== true) throw failure("UPDATE_SETUP_INCOMPLETE", `The global bridge settings are incomplete. ${setupFailureSummary(setup) ?? SETUP_INSPECTION} ${retry}`, "verification");
   onProgress("Verifying the owned relay runtime.");
   const service = await awaitService(globalRoot, false, "verification");
   if (verifyRuntimes) onProgress("Waiting for running bridge processes to load the new version.");

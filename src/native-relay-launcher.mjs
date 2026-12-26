@@ -1,3 +1,3 @@
 #!/usr/bin/env node
-import { runSupervisor } from "./mcp-supervisor.mjs";
-await runSupervisor("native-relay-companion.mjs");
+import { runInstalledSupervisor } from "./mcp-supervisor.mjs";
+await runInstalledSupervisor("native-relay-companion.mjs");

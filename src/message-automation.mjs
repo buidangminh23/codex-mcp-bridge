@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readProjectPolicy, readRegularConfigFile, backupRegularConfigFile } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { supervisorNode } from "./supervisor-command.mjs";
 
 export const MESSAGE_TOOLS = Object.freeze([
   "mcp__codex-bridge__send_to_codex_thread",
@@ -36,10 +37,10 @@ function matches(rule, tool) {
   return new RegExp(`^${name.split("*").map(s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(tool);
 }
 
-export function planMessageAutomation({ claudeHome, codeFile }) {
+export function planMessageAutomation({ claudeHome, codeFile, env = process.env }) {
   const code = json(read(codeFile));
   const entry = code.mcpServers?.["codex-bridge"];
-  if (entry?.env?.CODEX_BRIDGE_DESKTOP_TASKS !== "1" || path.basename(entry?.args?.[0] ?? "") !== "mcp-supervisor.mjs" || entry?.args?.[1] !== "index.mjs") throw new Error("Configure the supervised user-level Desktop codex-bridge first");
+  if (entry?.env?.CODEX_BRIDGE_DESKTOP_TASKS !== "1" || !supervisorNode({ command: "node", ...entry }, "index.mjs", { env })) throw new Error("Configure the supervised user-level Desktop codex-bridge first");
   const policyFile = entry.env.CODEX_BRIDGE_PROJECT_POLICY;
   if (!policyFile || !path.isAbsolute(policyFile)) throw new Error("A shared absolute project policy is required; messaging setup does not grant projects");
   readProjectPolicy(policyFile);

@@ -66,7 +66,7 @@ public static class FleetWindowList {
 ConvertTo-Json -InputObject @([FleetWindowList]::Read()) -Compress
 `;
 
-const trackedExecutables = ["node", "codex", "claude", "antigravity", "agy", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
+const trackedExecutables = ["node", "mcp-supervisor", "codex", "claude", "antigravity", "agy", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
 const windowsProcessList = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

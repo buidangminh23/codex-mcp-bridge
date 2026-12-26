@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { storagePath } from "./file-identity.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
 
 const KEG_PATH = /^(\/.*?)\/Cellar\/([^/]+)\/[^/]+(\/.*)?$/;
@@ -43,27 +44,37 @@ export function isNodeLauncher(command) {
     && (path.isAbsolute(command) || command === path.basename(command));
 }
 
+export function isBridgePackage(name) {
+  return name === "@minhspark/codex-mcp-bridge" || name === "@buidangminh23/codex-mcp-bridge";
+}
+
 export function isBridgeSource(script, sources = [], workers = []) {
   if (typeof script !== "string" || !path.isAbsolute(script) || script.includes("\0")) return false;
   const source = path.dirname(path.resolve(script));
   if ([...sources].some(value => path.relative(value, source) === "")) return true;
   if (path.basename(source) !== "src") return false;
-  const root = path.dirname(source);
+  return bridgeSourceVersion(path.dirname(source), [path.basename(script), ...workers]) !== null;
+}
+
+export function bridgeSourceVersion(root, entries) {
+  if (typeof root !== "string" || !path.isAbsolute(root) || /[\u0000-\u001f\u007f]/.test(root)) return null;
   try {
-    for (const directory of [root, source]) {
+    const base = storagePath(root);
+    const source = storagePath("src", base);
+    for (const directory of [base, source]) {
       const stat = fs.lstatSync(directory);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
     }
-    const metadata = JSON.parse(readRegularConfigFile(path.join(root, "package.json"), { maxBytes: 128 * 1024 }));
-    if (metadata?.name !== "@minhspark/codex-mcp-bridge" || typeof metadata.version !== "string"
-      || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(metadata.version)) return false;
-    for (const name of new Set([path.basename(script), ...workers])) {
-      if (typeof name !== "string" || path.basename(name) !== name) return false;
-      const stat = fs.lstatSync(path.join(source, name));
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return false;
+    const metadata = JSON.parse(readRegularConfigFile(storagePath("package.json", base), { maxBytes: 128 * 1024 }));
+    if (!isBridgePackage(metadata?.name) || typeof metadata.version !== "string"
+      || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(metadata.version)) return null;
+    for (const name of new Set(entries)) {
+      if (typeof name !== "string" || path.basename(name) !== name) return null;
+      const stat = fs.lstatSync(storagePath(name, source));
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
     }
-    return true;
-  } catch { return false; }
+    return metadata.version;
+  } catch { return null; }
 }
 
 export function bridgeEntrypointConflict(label, node, args, detail = "an unrecognized or customized entrypoint") {

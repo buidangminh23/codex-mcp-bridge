@@ -49,6 +49,7 @@ function installOutput({ config, env = {}, args = [], cwd, timeout = INSTALL_TIM
       CLAUDE_DESKTOP_CONFIG: config,
       CODEX_HOME: sandbox,
       CODEX_EXE: codexStub,
+      CODEX_BRIDGE_SUPERVISOR: "node",
       ...(fs.existsSync(runtimeCache) ? { CODEX_BRIDGE_RUNTIME_CACHE: runtimeCache } : {}),
       ...env,
     },

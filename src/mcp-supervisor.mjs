@@ -197,6 +197,8 @@ class Worker {
   }
 }
 
+export const runInstalledSupervisor = entry => runSupervisor(entry, { replaceProcess: true });
+
 export async function runSupervisor(entry, options = {}) {
   if (!ENTRIES.has(entry)) throw new Error(`Expected one of: ${[...ENTRIES].join(", ")}`);
   const installRoot = stableInstallPath(fs.realpathSync.native(options.root ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")));
@@ -208,6 +210,11 @@ export async function runSupervisor(entry, options = {}) {
   if (process.argv.includes("--version") || process.argv.includes("-v")) {
     process.stdout.write(`${JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version}\n`);
     return;
+  }
+  if (options.replaceProcess && process.platform !== "win32" && typeof process.execve === "function" && env.CODEX_BRIDGE_SUPERVISOR !== "node") {
+    const { supervisorCommand } = await import("./supervisor-command.mjs");
+    const { command, args } = supervisorCommand({ root: installRoot, entry, node: WORKER_NODE, env });
+    if (args.length === 3) process.execve(command, [command, ...args], process.env);
   }
   const log = (message) => process.stderr.write(`[bridge-supervisor] ${message}\n`);
   process.stderr.on("error", () => {});
@@ -292,9 +299,18 @@ export async function runSupervisor(entry, options = {}) {
 
   const handlers = {
     message(worker, message) {
+      if (message.method === "notifications/cancelled" && !hasId(message)) {
+        for (const [key, pending] of reverse) {
+          if (pending.worker !== worker || pending.id !== message.params?.requestId) continue;
+          reverse.delete(key);
+          output({ ...message, params: { ...message.params, requestId: pending.externalId } });
+          break;
+        }
+        return;
+      }
       if (message.method && hasId(message)) {
         const id = `bridge-server:${++sequence}`;
-        reverse.set(idKey(id), { worker, id: message.id });
+        reverse.set(idKey(id), { worker, id: message.id, externalId: id });
         output({ ...message, id });
         return;
       }
@@ -454,6 +470,8 @@ export async function runSupervisor(entry, options = {}) {
       const catalog = await candidate.rpc("tools/list", {});
       if (!Array.isArray(catalog.tools) || !catalog.tools.length || catalog.nextCursor) throw new Error("The candidate tool catalog is incomplete");
       const oldCatalog = await previous.rpc("tools/list", {});
+      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
+      if (catalogChanged && initializeResult.capabilities?.tools?.listChanged !== true) throw new Error("The replacement tool catalog requires an explicit client reconnect");
       if (sourceRevision(currentRoot()) !== revision) throw new Error("The installation changed before activation");
       if (routingConfiguration() !== routing) throw new Error("The routing configuration changed before activation");
       quiesced = true;
@@ -465,7 +483,6 @@ export async function runSupervisor(entry, options = {}) {
       active = candidate;
       candidate = null;
       initializeCatalog = catalog;
-      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
       recordCatalog(catalog.tools, catalogChanged);
       activeSince = Date.now();
       failure = null;

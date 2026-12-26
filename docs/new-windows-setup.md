@@ -87,6 +87,10 @@ sender identity. Use the actual Code session for native Codex Desktop work.
 Existing project restrictions, permission modes, and custom settings are
 preserved. Setup does not sign in, grant workspace trust, or close applications.
 
+On x64 and arm64, setup registers the packaged Rust supervisor. Existing MCP
+connections adopt it on their next reconnect. Check `autoReload.engine` for
+`rust`. Run `codex-bridge-add-account.cmd <name>` again for each extra account.
+
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open
 or create a chat to load it. A conversation refresh may leave the previous

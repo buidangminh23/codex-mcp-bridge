@@ -89,7 +89,7 @@ function fixture(t) {
   fs.mkdirSync(home);
   fs.writeFileSync(binary, "");
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const env = { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "roaming"), CODEX_HOME: path.join(home, "codex"), npm_config_global: "true" };
+  const env = { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "roaming"), CODEX_HOME: path.join(home, "codex"), npm_config_global: "true", CODEX_BRIDGE_SUPERVISOR: "node" };
   const paths = {
     home,
     code: path.join(home, ".claude.json"),
@@ -222,6 +222,7 @@ test("setup does not copy active agent permission overrides or temporary pipe id
   const setup = fixture(t);
   const env = setupEnvironment({ ...setup.env, CODEX_BRIDGE_APPROVAL_POLICY: "never", CODEX_BRIDGE_ENFORCE_FULL_ACCESS: "1", CODEX_BRIDGE_SANDBOX: "danger-full-access", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_APP_TOOLS_PIPE_PATH: "private-pipe", CODEX_THREAD_ID: "private-thread", PATH: "preserved" }, setup.paths, process.execPath);
   assert.equal(env.PATH, "preserved");
+  assert.equal(env.CODEX_BRIDGE_SUPERVISOR, "node");
   for (const key of ["CODEX_BRIDGE_APPROVAL_POLICY", "CODEX_BRIDGE_ENFORCE_FULL_ACCESS", "CODEX_BRIDGE_SANDBOX", "CLAUDE_BRIDGE_PERMISSION_MODE", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_THREAD_ID"]) assert.equal(Object.hasOwn(env, key), false);
   assert.equal(env.CODEX_HOME, setup.paths.codex);
 });

@@ -116,6 +116,11 @@ reply wait fit in one tool call. It preserves an explicit timeout. After
 an interrupted first send, keep the original `requestId` and check the
 [existing session or receipt](daily-handoffs.md).
 
+On Apple silicon and Intel Macs, setup registers the packaged Rust supervisor.
+Existing MCP connections adopt it on their next reconnect. Check
+`autoReload.engine` for `rust`. Run `codex-bridge-add-account <name>` again
+for each extra account.
+
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open
 or create chats, restart apps or interrupt active work to load a relay. When the

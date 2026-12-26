@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { accountIdentity, assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, requireBridgeAccounts, sameAccountIdentity } from "../src/bridge-account-context.mjs";
+import { accountIdentity, assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, readBridgeAccounts, requireBridgeAccounts, sameAccountIdentity } from "../src/bridge-account-context.mjs";
 import { ReplyForwarder } from "../src/reply-forwarder.mjs";
 import { PeerEndpoint } from "../src/peer-protocol.mjs";
 
@@ -175,6 +175,17 @@ it("names the provider and reason when an account became unreadable instead of o
   assert.throws(() => assertAccountIdentity(identity, accounts), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED"
     && /Claude is unavailable: Claude Desktop account state is unavailable/.test(error.message));
   assert.throws(() => assertAccountIdentity(identity, signedIn("claude-b")), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED" && !/ is unavailable/.test(error.message));
+});
+
+it("bound account reads only inspect the providers in the relay identity", () => {
+  let claudeReads = 0;
+  const env = { CODEX_HOME: "invalid", get CLAUDE_DESKTOP_USER_DATA() { claudeReads++; return "invalid"; } };
+  const codex = readBridgeAccounts({ env, identity: { codex: "codex-a" } });
+  assert.deepEqual(Object.keys(codex), ["codex"]);
+  assert.equal(claudeReads, 0);
+  const both = readBridgeAccounts({ env, identity: accountIdentity(signedIn()) });
+  assert.deepEqual(Object.keys(both).sort(), ["claude", "claudeProfiles", "codex"]);
+  assert.ok(claudeReads > 0);
 });
 
 it("Codex-only requirement ignores an unavailable Claude account and still binds Codex", () => {

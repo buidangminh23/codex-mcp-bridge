@@ -12,6 +12,14 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Simultaneous first starts share dependency verification. Workers hash large source files in bounded chunks. Supervisor binaries stay outside the worker snapshots.
 - Existing connections adopt the new supervisor on their next MCP reconnect. Run `codex-bridge-add-account <name>` again for each additional account. To select the Node supervisor, run setup with `CODEX_BRIDGE_SUPERVISOR=node`.
 
+## [2.15.4] - 2026-12-26
+
+### Fixed
+
+- Codex tasks created by another agent or adopted from the CLI can now reach Antigravity Desktop and CLI when Claude Desktop has multiple profiles or is signed out. The native relay verifies the original Codex account, task, workspace and active turn. Operations involving both accounts still verify both.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
 ## [2.15.3] - 2026-12-26
 
 ### Delivery and recovery

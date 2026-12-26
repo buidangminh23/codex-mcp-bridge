@@ -6,6 +6,9 @@ on:
       tag:
         type: string
         default: ""
+      supervisor:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -43,4 +46,58 @@ jobs:
         with:
           name: bridge-native
           path: src/native
+          if-no-files-found: error
+  supervisor:
+    if: inputs.supervisor
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32
+            x64: x86_64-pc-windows-msvc
+            arm64: aarch64-pc-windows-msvc
+            flags: -C target-feature=+crt-static
+          - os: macos-latest
+            platform: darwin
+            x64: x86_64-apple-darwin
+            arm64: aarch64-apple-darwin
+          - os: ubuntu-latest
+            platform: linux
+            x64: x86_64-unknown-linux-musl
+            arm64: aarch64-unknown-linux-musl
+            flags: -C linker=rust-lld -C link-self-contained=yes -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.tag == ''
+      - uses: actions/checkout@v7
+        if: inputs.tag != ''
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target ${{ matrix.x64 }},${{ matrix.arm64 }}
+      - run: cargo +stable fmt --check
+        working-directory: supervisor
+      - run: cargo +stable clippy --release --locked --target ${{ matrix.x64 }} --target ${{ matrix.arm64 }} -- -D warnings
+        working-directory: supervisor
+      - run: cargo +stable test --locked --target ${{ runner.arch == 'ARM64' && matrix.arm64 || matrix.x64 }}
+        working-directory: supervisor
+      - run: cargo +stable build --release --locked --target ${{ matrix.x64 }} --target ${{ matrix.arm64 }}
+        working-directory: supervisor
+      - run: node scripts/check-supervisor.mjs --collect
+      - run: npm ci --ignore-scripts
+      - name: Exercise the packaged supervisor
+        run: node scripts/run-tests.mjs --test-concurrency=1 test/mcp-supervisor.test.mjs test/rust-supervisor.test.mjs test/supervisor-command.test.mjs
+        env:
+          CODEX_BRIDGE_TEST_RUST: "1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcp-supervisor-${{ matrix.platform }}
+          path: libexec
           if-no-files-found: error

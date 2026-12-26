@@ -43,6 +43,10 @@ export function isNodeLauncher(command) {
     && (path.isAbsolute(command) || command === path.basename(command));
 }
 
+export function isBridgePackage(name) {
+  return name === "@minhspark/codex-mcp-bridge" || name === "@buidangminh23/codex-mcp-bridge";
+}
+
 export function isBridgeSource(script, sources = [], workers = []) {
   if (typeof script !== "string" || !path.isAbsolute(script) || script.includes("\0")) return false;
   const source = path.dirname(path.resolve(script));
@@ -55,7 +59,7 @@ export function isBridgeSource(script, sources = [], workers = []) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
     }
     const metadata = JSON.parse(readRegularConfigFile(path.join(root, "package.json"), { maxBytes: 128 * 1024 }));
-    if (metadata?.name !== "@minhspark/codex-mcp-bridge" || typeof metadata.version !== "string"
+    if (!isBridgePackage(metadata?.name) || typeof metadata.version !== "string"
       || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(metadata.version)) return false;
     for (const name of new Set([path.basename(script), ...workers])) {
       if (typeof name !== "string" || path.basename(name) !== name) return false;

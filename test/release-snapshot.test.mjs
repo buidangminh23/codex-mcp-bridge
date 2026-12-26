@@ -30,6 +30,35 @@ function dependency(modules, name, value, manifest = {}, code) {
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
 
+it("keeps supervisor images outside the worker revision and runtime cache", t => {
+  const { root, cache } = installation(t);
+  const revision = sourceRevision(root);
+  const destination = path.join(root, "libexec", "linux-x64");
+  fs.mkdirSync(destination, { recursive: true });
+  fs.writeFileSync(path.join(destination, "mcp-supervisor"), Buffer.alloc(256 * 1024));
+  assert.equal(sourceRevision(root), revision);
+  const release = createReleaseSnapshot(root, { cache });
+  assert.equal(fs.existsSync(path.join(release.directory, "libexec")), false);
+});
+
+it("hashes source images in bounded chunks with the same revision as a whole-file read", t => {
+  const { root } = installation(t);
+  const file = path.join("src", "image.bin");
+  const image = Buffer.alloc(1024 * 1024 + 321, 78);
+  fs.writeFileSync(path.join(root, file), image);
+  const expected = createHash("sha256");
+  for (const name of ["package.json", file, path.join("src", "index.mjs")]) {
+    expected.update(name).update("\0").update(fs.readFileSync(path.join(root, name))).update("\0");
+  }
+  const revision = createHash("sha256").update(expected.digest("hex")).update("[]").digest("hex");
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    assert.notEqual(name, path.join(root, file));
+    return read(name, ...args);
+  });
+  assert.equal(sourceRevision(root), revision);
+});
+
 it("shares bounded hash storage across small and multi-block dependency reads", t => {
   const fixture = installation(t, { dependencies: { leaf: "*" } });
   const leaf = dependency(fixture.modules, "leaf", "original");
@@ -174,11 +203,11 @@ it("avoids rereading idle daemon sources and verifies bytes before requesting a 
   const file = path.join(root, "src", "index.mjs");
   const original = fs.readFileSync(file);
   const changed = monitorSourceRevision(root);
-  const read = fs.readFileSync;
+  const open = fs.openSync;
   let reads = 0;
-  t.mock.method(fs, "readFileSync", (name, ...args) => {
+  t.mock.method(fs, "openSync", (name, ...args) => {
     if (name === file) reads++;
-    return read(name, ...args);
+    return open(name, ...args);
   });
   assert.equal(changed(), false);
   assert.equal(reads, 0);

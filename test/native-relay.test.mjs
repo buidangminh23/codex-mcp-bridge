@@ -28,6 +28,7 @@ import {
   relayConfigPath,
   relaySocketPath,
   resolveRelayThreadId,
+  createNativeRelayParentResolver,
   resolveNativeToolsPipePath,
   writeRelayConfig,
   validateDesktopOperation,
@@ -1657,6 +1658,61 @@ describe("native tools pipe discovery", () => {
     });
     assert.equal(resolved, modernPipe);
     assert.deepEqual(probed, [10]);
+  });
+
+  it("pins the native relay supervisor and launcher process identities across discovery attempts", async () => {
+    const pid = process.ppid;
+    const launcher = pid + 1;
+    let rows = [{ pid, parentPid: launcher, processStart: "200" }, { pid: launcher, parentPid: launcher + 1, processStart: "100" }];
+    const resolve = createNativeRelayParentResolver(async options => {
+      assert.deepEqual(options, { parentPid: pid, maxDepth: 2 });
+      return rows;
+    });
+    assert.equal(await resolve(), launcher);
+    assert.equal(await resolve(), launcher);
+    const [wrapper, host] = rows;
+    for (const next of [
+      [],
+      [wrapper],
+      [{ ...wrapper, pid: pid + 3 }, host],
+      [{ ...wrapper, parentPid: launcher + 2 }, host],
+      [{ ...wrapper, processStart: "201" }, host],
+      [wrapper, { ...host, processStart: "101" }],
+      [{ ...wrapper, parentPid: launcher + 1 }, { ...host, pid: launcher + 1 }],
+    ]) {
+      rows = next;
+      assert.equal(await resolve(), null);
+    }
+  });
+
+  it("rediscovers a rotated Desktop pipe through the native relay worker's verified launcher", async t => {
+    const key = Symbol.for("bridge.reloadChannel");
+    const original = globalThis[key];
+    t.after(() => { if (original === undefined) delete globalThis[key]; else globalThis[key] = original; });
+    const calls = [];
+    const snapshot = modernSnapshot();
+    snapshot.ancestors[0].executablePath = String.raw`C:\Temp\mcp-supervisor.exe`;
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentPid: 10, localAppData }), null);
+    const options = {
+      env: { LOCALAPPDATA: localAppData }, platform: "win32",
+      readParentCommandLine: async () => null,
+      readWindowsSnapshot: async pid => {
+        calls.push(pid);
+        return { ...snapshot, ancestors: pid === 20 ? snapshot.ancestors.slice(1) : snapshot.ancestors };
+      },
+      probeWindowsPipe: async () => true,
+    };
+    globalThis[key] = { resolveRelayParent: async () => 20 };
+    assert.equal(await resolveNativeToolsPipePath(options), modernPipe);
+    snapshot.pipes[0].path += "-rotated";
+    assert.equal(await resolveNativeToolsPipePath(options), modernPipe + "-rotated");
+    snapshot.pipes[0].serverPid = 40;
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    globalThis[key].resolveRelayParent = async () => null;
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    globalThis[key].resolveRelayParent = async () => { throw new Error("Supervisor exited"); };
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    assert.deepEqual(calls, [20, 20, 20]);
   });
 
   it("supports a direct app-server parent and its bundled runtime", () => {

@@ -7,6 +7,7 @@ import test from "node:test";
 import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { activeClaudeDataRoot, claudeDataPinUsable, relayClaudeDataPin, repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { currentInstallFiles, isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
+import { isBridgeSource } from "../src/install-paths.mjs";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -42,6 +43,27 @@ test("running supervisors follow the recorded installation only when it is at le
   assert.equal(writeCurrentInstall({ env, root: newer, claudeDataRoot: path.join(directory, "Claude") }), true);
   assert.deepEqual(readCurrentInstall({ env, ownRoot: own }), { packageRoot: newer, version: "2.3.0", claudeDataRoot: path.join(directory, "Claude") });
   fs.writeFileSync(path.join(own, "package.json"), JSON.stringify({ name: "@minhspark/codex-mcp-bridge", version: "2.4.0" }));
+  assert.equal(readCurrentInstall({ env, ownRoot: own }), null);
+});
+
+test("GitHub Packages and npm recognize each other's managed supervisor source", (t) => {
+  const { directory, env } = sandbox(t);
+  const own = install(directory, "npm", "2.15.3");
+  const github = path.join(directory, "gh", "node_modules", "@buidangminh23", "codex-mcp-bridge");
+  const script = path.join(github, "src", "mcp-supervisor.mjs");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, "");
+  fs.writeFileSync(path.join(github, "src", "index.mjs"), "");
+  const manifest = name => fs.writeFileSync(path.join(github, "package.json"), JSON.stringify({ name, version: "2.16.0" }));
+  manifest("@buidangminh23/codex-mcp-bridge");
+  assert.equal(isManagedInstall(github), true);
+  assert.equal(isBridgeSource(script, [], ["index.mjs"]), true);
+  assert.equal(writeCurrentInstall({ env, root: github }), true);
+  assert.equal(readCurrentInstall({ env, ownRoot: own }).packageRoot, github);
+  assert.deepEqual(classifyBridgeRuntimes([`"node" "${path.join(github, "src", "background-relay-daemon.mjs")}"`]),
+    [{ entry: "background-relay-daemon.mjs", version: "2.16.0" }]);
+  manifest("@unrelated/codex-mcp-bridge");
+  assert.equal(isBridgeSource(script, [], ["index.mjs"]), false);
   assert.equal(readCurrentInstall({ env, ownRoot: own }), null);
 });
 
@@ -140,6 +162,21 @@ test("running workers and the daemon are read from their command lines, spaces i
     "node something-else.mjs",
   ]);
   assert.deepEqual(runtimes, [{ entry: "index.mjs", version: "2.2.0" }, { entry: "background-relay-daemon.mjs", version: "2.3.0" }]);
+});
+
+test("worker discovery ignores the Rust supervisor preload and identifies the actual worker", t => {
+  const { directory } = sandbox(t);
+  const hash = "c".repeat(64);
+  const runtime = path.join(directory, "home dir", ".codex", "bridge-runtimes", hash);
+  fs.mkdirSync(runtime, { recursive: true });
+  fs.writeFileSync(path.join(runtime, "package.json"), JSON.stringify({ version: "2.16.0" }));
+  const preload = "file:///home%20dir/.codex/bridge-runtimes/" + hash + "/src/supervisor-worker.mjs";
+  const entry = path.join(runtime, "src", "claude-bridge.mjs");
+  assert.deepEqual(classifyBridgeRuntimes([
+    '"node" --import ' + preload + ' "' + entry + '"',
+    "node --import " + preload + " " + entry,
+    "node --import " + preload,
+  ]), Array(2).fill({ entry: "claude-bridge.mjs", version: "2.16.0" }));
 });
 
 test("the update waits for running workers and names the ones that stay behind", async (t) => {

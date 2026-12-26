@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.15.3";
+const VERSION = "2.16.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;

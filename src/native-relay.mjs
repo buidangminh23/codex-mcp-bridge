@@ -568,9 +568,24 @@ async function probeWindowsNativeToolsPipe(socketPath, { env, timeoutMs }) {
   }
 }
 
+export function createNativeRelayParentResolver(readAncestry) {
+  const pid = process.ppid;
+  let identity;
+  return async () => {
+    const inspect = readAncestry ?? (await import("./claude-sender-context.mjs")).readProcessAncestry;
+    const [supervisor, launcher] = await inspect({ parentPid: pid, maxDepth: 2 });
+    if (process.ppid !== pid || supervisor?.pid !== pid || !Number.isSafeInteger(launcher?.pid) || launcher.pid <= 0
+        || launcher.pid === pid || supervisor.parentPid !== launcher.pid || !supervisor.processStart || !launcher.processStart) return null;
+    const observed = JSON.stringify([supervisor.processStart, launcher.pid, launcher.processStart]);
+    identity ??= observed;
+    return identity === observed ? launcher.pid : null;
+  };
+}
+
 export async function resolveNativeToolsPipePath({
   env = process.env,
-  parentPid = process.ppid,
+  parentPid,
+  resolveRelayParent = globalThis[Symbol.for("bridge.reloadChannel")]?.resolveRelayParent,
   platform = process.platform,
   readParentCommandLine: readParent = readParentCommandLine,
   readWindowsSnapshot = readWindowsNativePipeSnapshot,
@@ -578,6 +593,11 @@ export async function resolveNativeToolsPipePath({
   windowsDiscoveryTimeoutMs = 7000,
 } = {}) {
   if (env.CODEX_APP_TOOLS_PIPE_PATH) return env.CODEX_APP_TOOLS_PIPE_PATH;
+  if (parentPid === undefined) {
+    try { parentPid = resolveRelayParent ? await resolveRelayParent() : process.ppid; }
+    catch { return null; }
+  }
+  if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
   try {
     const inherited = nativeToolsPipeFromCommandLine(await readParent(parentPid, platform), { platform });
     if (inherited) return inherited;

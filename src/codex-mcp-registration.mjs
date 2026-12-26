@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { retargetMcpServerToml } from "./codex-mcp-toml.mjs";
 import { backupRegularConfigFile } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher } from "./install-paths.mjs";
+import { supervisorCommand, supervisorNode } from "./supervisor-command.mjs";
 
 const PRESERVED_FIELDS = ["enabled", "disabled_reason", "enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec"];
 
@@ -39,24 +41,39 @@ function addLosesSettings(existing) {
   return existing.enabled === false || customized || Boolean(existing.transport?.cwd) || Boolean(existing.transport?.env_vars?.length);
 }
 
-export function stdioMcpRegistration({ name, existing, node, entry, entryArgs = [], envOverrides = {} }) {
+export function codexSupervisorCommand({ name, existing, root, entry, node, env = process.env, setup = false, dryRun = false }) {
+  const prior = existing?.transport;
+  if (existing) {
+    const script = prior?.args?.[0];
+    const launcher = entry === "native-relay-companion.mjs" ? "native-relay-launcher.mjs" : "claude-bridge-launcher.mjs";
+    const direct = Array.isArray(prior?.args) && prior.args.length === 1 && typeof script === "string" && path.isAbsolute(script) && !script.includes("\0")
+      && [entry, launcher].includes(path.basename(script)) && (isNodeLauncher(prior.command) || prior.command === node);
+    if (prior?.type !== "stdio" || !(direct || supervisorNode(prior, entry, { env, allowMissing: setup }))
+      || setup && !isBridgeSource(script, [path.join(root, "src")], [entry])) {
+      throw bridgeEntrypointConflict(`Codex ${name}`, node, [path.join(root, "src", "mcp-supervisor.mjs"), entry]);
+    }
+  }
+  return supervisorCommand({ root, entry, node, env, registration: prior, dryRun });
+}
+
+export function stdioMcpRegistration({ name, existing, node, entry, entryArgs = [], launcher, envOverrides = {} }) {
   const values = { ...existing?.transport?.env, ...envOverrides };
   for (const [key, value] of Object.entries(values)) {
     if (typeof value !== "string") throw new Error(`MCP environment value ${key} must be a string`);
   }
-  const commandArgs = [entry, ...entryArgs];
-  const manual = `Keep those settings and update only command=${JSON.stringify(node)} and args=${JSON.stringify(commandArgs)} in the existing entry, then restart Codex Desktop once.`;
-  const plan = { command: node, commandArgs, environment: values, environmentKeys: Object.keys(values).sort(), manual };
+  const { command, args: commandArgs } = launcher ?? { command: node, args: [entry, ...entryArgs] };
+  const manual = `Keep those settings and update only command=${JSON.stringify(command)} and args=${JSON.stringify(commandArgs)} in the existing entry, then restart Codex Desktop once.`;
+  const plan = { command, commandArgs, environment: values, environmentKeys: Object.keys(values).sort(), manual };
   const addIsSafe = !existing || existing.transport?.type === "stdio" && !addLosesSettings(existing);
   const addArgs = ["mcp", "add", name];
   for (const [key, value] of Object.entries(values).sort(([a], [b]) => a.localeCompare(b))) addArgs.push("--env", `${key}=${value}`);
-  const add = addIsSafe ? { args: [...addArgs, "--", node, ...commandArgs] } : {};
+  const add = addIsSafe ? { args: [...addArgs, "--", command, ...commandArgs] } : {};
   if (existing?.transport?.type === "stdio" && sameEnvironment(existing.transport.env, values)) return { ...plan, ...add, mode: "retarget" };
   if (!addIsSafe) throw new Error(`The existing MCP entry has custom access, timeout, or transport settings. The installer will not remove or reset it. ${manual}`);
   return { ...plan, ...add, mode: "add" };
 }
 
-export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], env, account = {}, desktopOnly }) {
+export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], launcher, env, account = {}, desktopOnly }) {
   const values = { ...existing?.transport?.env, ...account };
   for (const key of ["CLAUDE_BRIDGE_PEER_NAME", "CLAUDE_BRIDGE_PERMISSION_MODE", "CODEX_BRIDGE_DESKTOP_TASKS", "CLAUDE_DESKTOP_USER_DATA", "CODEX_BRIDGE_PROJECT_POLICY"]) {
     if (env[key] !== undefined) values[key] = env[key];
@@ -68,7 +85,7 @@ export function codexMcpRegistration({ name, existing, node, entry, entryArgs = 
     throw new Error("CLAUDE_BRIDGE_PERMISSION_MODE must be bypass or prompting; never infer it from the recipient");
   }
   if (values.CODEX_BRIDGE_DESKTOP_TASKS === "1") values.CODEX_BRIDGE_AUTOSTART = "0";
-  return stdioMcpRegistration({ name, existing, node, entry, entryArgs, envOverrides: values });
+  return stdioMcpRegistration({ name, existing, node, entry, entryArgs, launcher, envOverrides: values });
 }
 
 function readConfigSnapshot(configPath) {

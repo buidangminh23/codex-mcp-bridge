@@ -13,8 +13,8 @@ import { homeDir } from "./platform.mjs";
 
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
 const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)(?:[^"'\r\n]|'(?![\s,\]}]))*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
-const WORKER = /[\\/]bridge-runtimes[\\/]([0-9a-f]{64})[\\/]src[\\/]([\w.-]+\.mjs)/;
-const DAEMON = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs|antigravity-sidecar\.mjs)/;
+const WORKER = /[\\/]bridge-runtimes[\\/]([0-9a-f]{64})[\\/]src[\\/](?!supervisor-worker\.mjs\b)([\w.-]+\.mjs)/;
+const DAEMON = /[\\/]node_modules[\\/](@minhspark|@buidangminh23)[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs|antigravity-sidecar\.mjs)/;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const NOT_LISTENING = new Set(["RELAY_UNREACHABLE"]);
 const SIDECAR_NOT_LISTENING = new Set(["ENOENT", "ECONNREFUSED"]);
@@ -116,7 +116,7 @@ export function classifyBridgeRuntimes(commands) {
     const worker = WORKER.exec(command);
     if (worker) return [{ entry: worker[2], version: versionBefore(command, worker.index, ["bridge-runtimes", worker[1]]) }];
     const daemon = DAEMON.exec(command);
-    if (daemon) return [{ entry: daemon[1], version: versionBefore(command, daemon.index, ["node_modules", ...SEGMENTS]) }];
+    if (daemon) return [{ entry: daemon[2], version: versionBefore(command, daemon.index, ["node_modules", daemon[1], "codex-mcp-bridge"]) }];
     return [];
   });
 }

@@ -24,6 +24,8 @@ export function planCodexAccount({ name, home = homeDir(), code = {}, env = proc
   const source = code.mcpServers?.["codex-bridge"]?.env ?? {};
   const shared = Object.fromEntries(SHARED_ENVIRONMENT.filter((key) => typeof source[key] === "string").map((key) => [key, source[key]]));
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(?:CODEX_|CLAUDE_BRIDGE_|ANTIGRAVITY_|AGENT_RELAY_)/.test(key)));
+  if (env.CODEX_BRIDGE_SUPERVISOR === "node") clean.CODEX_BRIDGE_SUPERVISOR = "node";
+  if (env.CODEX_NATIVE_RELAY_NODE && path.isAbsolute(env.CODEX_NATIVE_RELAY_NODE)) clean.CODEX_NATIVE_RELAY_NODE = env.CODEX_NATIVE_RELAY_NODE;
   const environment = { ...clean, ...shared, ...(env.CODEX_EXE ? { CODEX_EXE: env.CODEX_EXE } : shared.CODEX_BIN ? { CODEX_EXE: shared.CODEX_BIN } : {}), CODEX_HOME: codex };
   return { codex, environment, steps: [
     ["install-native-relay.mjs", "--setup", "--desktop-tasks"],
@@ -46,7 +48,7 @@ if (isMainModule(process.argv[1], import.meta.url)) {
       console.log(`configured: ${script}`);
     }
     const name = process.argv[2];
-    const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex, projectPolicy: plan.environment.CODEX_BRIDGE_PROJECT_POLICY });
+    const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex, projectPolicy: plan.environment.CODEX_BRIDGE_PROJECT_POLICY, env: plan.environment, dryRun: false });
     if (outbound.status === "planned") applyJsonEdits([outbound.edit]);
     if (outbound.status === "missing") {
       console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code. Antigravity mcp_config.json was not found, so agent-bridge-${name} was not added. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);

@@ -2,6 +2,16 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.16.0] - 2026-12-26
+
+### Native MCP supervisor
+
+- Managed installations now launch a Rust supervisor for all five MCP workers on Windows, macOS and Linux, on x64 and arm64. Node.js still runs the tools. Each connection keeps one Node worker after startup.
+- Setup verifies the packaged binary and installs a private copy so a running Windows session can keep its executable open during npm updates. The existing Node supervisor remains available for source checkouts, unsupported targets and explicit opt-outs.
+- The supervisor keeps pending operations on their original worker, translates cancellation IDs in both directions, and reserves room for control traffic when requests back up. It can retire a worker even if the client has stopped reading a large response. A replacement with a changed tool list waits for a reconnect if the client cannot be notified.
+- Simultaneous first starts share dependency verification. Workers hash large source files in bounded chunks. Supervisor binaries stay outside the worker snapshots.
+- Existing connections adopt the new supervisor on their next MCP reconnect. Run `codex-bridge-add-account <name>` again for each additional account. To select the Node supervisor, run setup with `CODEX_BRIDGE_SUPERVISOR=node`.
+
 ## [2.15.3] - 2026-12-26
 
 ### Delivery and recovery

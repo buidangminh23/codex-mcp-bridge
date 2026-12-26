@@ -92,7 +92,7 @@ function sandbox(t, config) {
   const log = path.join(root, "codex.log");
   fs.writeFileSync(log, "");
   const env = { ...process.env, HOME: root, CODEX_HOME: codexHome, CODEX_EXE: fake, FAKE_CODEX_LOG: log, NODE_EXE: "/runtime/node",
-    CODEX_NATIVE_RELAY_NODE: "/signed/relay/node", CODEX_BRIDGE_RUNTIME_CACHE: path.join(root, "cache") };
+    CODEX_NATIVE_RELAY_NODE: "/signed/relay/node", CODEX_BRIDGE_RUNTIME_CACHE: path.join(root, "cache"), CODEX_BRIDGE_SUPERVISOR: "node" };
   for (const key of ["CODEX_BRIDGE_DESKTOP_TASKS", "CLAUDE_BRIDGE_PEER_NAME", "CLAUDE_BRIDGE_PERMISSION_MODE", "CLAUDE_DESKTOP_USER_DATA", "CODEX_BRIDGE_PROJECT_POLICY", "CODEX_NATIVE_RELAY_NAME", "CLAUDE_BRIDGE_NAME"]) delete env[key];
   return {
     root, env,

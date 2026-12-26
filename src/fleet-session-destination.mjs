@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { DESKTOP_STOP_CODES } from "./antigravity-desktop.mjs";
 import { callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
@@ -361,6 +362,8 @@ function antigravityAdapter(cwd, { antigravity }, check) {
       if (record.status === "reply_received" && record.replyObservation?.status === "reply_received" && typeof record.result?.reply === "string"
           && createHash("sha256").update(record.result.reply).digest("hex") === record.replyObservation.replySha256) return { status: "completed", output: record.result.reply };
       if (["failed", "refused"].includes(record.status)) return ended(record.reason, ANTIGRAVITY_FAILED);
+      const stop = record.replyObservation?.code;
+      if (DESKTOP_STOP_CODES.has(stop)) return { status: "uncertain", output: "Antigravity accepted this delivery but its reply cannot be confirmed (" + stop + "). Inspect the conversation before sending the work again.", final: true };
       return { status: record.status === "unknown" ? "uncertain" : "running" };
     },
   };

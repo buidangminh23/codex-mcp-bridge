@@ -17,6 +17,7 @@ const TRANSCRIPT_BYTE_LIMIT = 32 * 1024 * 1024;
 const LAUNCH_STEP_TYPE = 132;
 const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1,300}? with id ")([a-f0-9-]{36})["\]]/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+export const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
 const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
 
 function transcriptFailure(code = "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED") {

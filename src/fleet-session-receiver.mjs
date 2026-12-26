@@ -33,7 +33,11 @@ async function observe(record, native, store, check) {
   const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, check }));
   check();
   publicResult(record.id, target, undefined, result);
-  store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt });
+  store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt, ...(result.final === true ? { final: true } : {}) });
+  if (result.status === "uncertain" && result.final === true) {
+    store.release(record.id);
+    return "released";
+  }
   return result.status;
 }
 
@@ -41,6 +45,7 @@ async function observeIdle(record, native, store, check) {
   let status;
   try { status = await observe(record, native, store, check); }
   catch { status = "uncertain"; }
+  if (status === "released") return;
   if (status === "uncertain") store.releaseUnreadable(record.id);
   else if (status) store.readable(record.id);
 }
@@ -169,7 +174,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       }
       record = store.get(requestId, owner, digest);
     }
-    if (!terminal(record.state)) {
+    if (!terminal(record.state) && !record.result?.final) {
       await observe(record, native, store, check);
     }
     check();

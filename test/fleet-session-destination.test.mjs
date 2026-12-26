@@ -160,6 +160,22 @@ test("a failed Antigravity delivery carries its reason", async t => {
   assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Antigravity did not complete this delivery" });
 });
 
+test("an Antigravity reply the bridge stops observing ends as a final uncertain outcome", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  const input = await inputFor("claude", "antigravity");
+  const sent = await api.dispatchSession(input);
+  const read = { ...input, receipt: sent.adapterReceipt };
+  for (const code of ["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]) {
+    controls.sidecarFailure = { status: "accepted", replyObservation: { status: "ambiguous", code } };
+    const result = await api.readSessionReply(read);
+    assert.equal(result.status, "uncertain", code);
+    assert.equal(result.final, true, code);
+    assert.ok(result.output.includes(code));
+  }
+  controls.sidecarFailure = { status: "accepted", replyObservation: { status: "pending", code: "ANTIGRAVITY_REPLY_NOT_OBSERVED" } };
+  assert.deepEqual(await api.readSessionReply(read), { status: "running" });
+});
+
 for (const source of providers) {
   for (const destination of providers) {
     test(source + " sends to the exact " + destination + " session and observes its own native reply", async t => {

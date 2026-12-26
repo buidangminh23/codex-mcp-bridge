@@ -125,7 +125,11 @@ export class SessionReceipts {
   releaseUnreadable(id, now = Date.now()) {
     this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(id, now);
     if (now - this.db.prepare("SELECT since FROM unreadable WHERE id=?").get(id).since < UNREADABLE_RELEASE_MS) return;
+    this.release(id);
+  }
+  release(id) {
     this.db.prepare("UPDATE deliveries SET destination=NULL WHERE id=? AND state NOT IN ('completed','failed')").run(id);
+    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
   }
   claimIdleChecks(destinations) {
     if (!destinations.length) return [];

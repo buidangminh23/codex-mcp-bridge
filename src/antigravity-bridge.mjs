@@ -13,7 +13,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
-import { antigravityDesktopDeliveryDigest, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -44,7 +44,6 @@ const createPromptSchema = z.string().min(1).max(30000).describe("Initial prompt
 const sendPromptSchema = z.string().min(1).max(65536).describe("Prompt to send. Antigravity Desktop accepts up to 30000 characters including the bridge handoff header; CLI sessions accept up to 65536 characters.");
 const schema = { ...baseSchema, prompt: z.string().min(1).max(65536) };
 const TERMINAL_DELIVERY_STATUSES = new Set(["reply_received", "completed", "failed", "refused", "held"]);
-const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
 const openSessionCount = () => [...sessions.values()].filter(({ session }) => !session.exited).length;
 const reloadReason = () => startingSessions ? "Antigravity CLI sessions are still starting"
   : deliveries.active.size ? "Antigravity deliveries are still active"

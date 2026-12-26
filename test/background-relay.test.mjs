@@ -652,6 +652,118 @@ test("old finished receipts make room for new work and never block a restart", a
   assert.ok(restarted.jobs.size <= 2);
 });
 
+test("retired worker receipts block replay before and after restart without retaining project or payload", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 1 } });
+  const params = { requestId: randomUUID(), prompt: "private retired prompt" };
+  const original = await box.send(params);
+  await box.wait(original.requestId);
+  const fresh = await box.send();
+  await box.wait(fresh.requestId);
+  const retry = { ...params, requestId: params.requestId.toUpperCase() };
+  const expired = { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "sent" };
+  await assert.rejects(box.send(retry), expired);
+  await assert.rejects(box.send({ ...params, requestId: [params.requestId] }), { code: "WORKER_REQUEST_INVALID" });
+  const marker = path.join(box.config.paths.jobs, "retired", params.requestId + ".json");
+  const raw = fs.readFileSync(marker, "utf8");
+  assert.doesNotMatch(raw, /private retired prompt|claude completed|worker-relay-|Authorized fixture task/);
+  if (process.platform !== "win32") assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
+  const restarted = box.makeRelay({ maxRecords: 8 });
+  await restarted.initialize();
+  const send = extra => restarted.handle(box.request("send", { agent: "claude", cwd: box.project, ...retry, ...extra }));
+  await assert.rejects(send({}), expired);
+  await assert.rejects(send({ prompt: "changed" }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(send({ cwd: box.otherProject }), { code: "WORKER_REQUEST_CONFLICT" });
+  const receipt = await restarted.handle(box.request("read", { requestId: retry.requestId }));
+  assert.equal(receipt.workerId, original.workerId);
+  assert.equal(receipt.status, "unknown");
+  assert.equal(receipt.sent, true);
+  assert.equal(receipt.diagnostic.code, expired.code);
+  assert.equal(receipt.diagnostic.deliveryState, "sent");
+  assert.equal(fs.readFileSync(marker, "utf8"), raw);
+  assert.equal(box.runs.length, 2);
+});
+
+test("expired uncertain receipts stay scoped to their original delegation tree", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxRecords: 1 } });
+  const previous = await box.send();
+  await until(() => box.runs.length === 1);
+  box.runs[0].reject(relayFailure("FIXTURE_LOST", "No reply", "unknown"));
+  await box.wait(previous.requestId);
+  await box.send();
+  await until(() => box.runs.length === 2);
+  const id = { requestId: previous.requestId };
+  const credentials = box.credentials(box.runs[1]);
+  await assert.rejects(box.call("read", id, credentials), { code: "WORKER_RECEIPT_NOT_FOUND" });
+  await assert.rejects(box.send(id, credentials), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send(id), { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "unknown" });
+  assert.equal((await box.call("read", id)).sent, null);
+  assert.equal(box.runs.length, 2);
+});
+
+test("a failed retirement batch preserves every full receipt and interrupted cleanup cannot restart a queued alias", async t => {
+  const box = await fixture(t);
+  const first = await box.send();
+  await box.wait(first.requestId);
+  const second = await box.send();
+  await box.wait(second.requestId);
+  const jobs = box.config.paths.jobs;
+  const files = [first, second].map(job => path.join(jobs, job.requestId + ".json"));
+  const original = files.map(file => fs.readFileSync(file, "utf8"));
+  const retired = path.join(jobs, "retired");
+  box.relay.maxRecords = 1;
+  let writes = 0;
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    if (path.dirname(to) === retired && ++writes === 2) throw Object.assign(new Error("No space"), { code: "ENOSPC" });
+    return rename(from, to);
+  });
+  try { assert.throws(() => box.relay.prune()); }
+  finally { mock.mock.restore(); }
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  const marker = path.join(retired, fs.readdirSync(retired)[0]);
+  const saved = fs.readFileSync(marker, "utf8");
+  fs.writeFileSync(marker, "{}");
+  assert.throws(() => box.relay.prune(), { code: "WORKER_RECEIPT_INVALID" });
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  assert.equal(fs.readFileSync(marker, "utf8"), "{}");
+  fs.writeFileSync(marker, saved);
+  const restarted = box.makeRelay();
+  await restarted.initialize();
+  const index = files.findIndex(file => path.basename(file) === path.basename(marker));
+  assert.equal(fs.existsSync(files[index]), false);
+  assert.equal(fs.existsSync(files[1 - index]), true);
+  const queued = { ...JSON.parse(original[index]), status: "queued", deliveryState: "not_sent" };
+  writeRelayJson(files[index], queued);
+  await assert.rejects(box.makeRelay().initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+  await next();
+  assert.equal(box.runs.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(files[index], "utf8")).status, "queued");
+});
+
+test("a legacy uppercase worker receipt retains its identity and a duplicate case alias stops recovery", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const first = await box.send();
+  const lower = path.join(box.config.paths.jobs, first.requestId + ".json");
+  const requestId = first.requestId.toUpperCase();
+  const upper = path.join(box.config.paths.jobs, requestId + ".json");
+  const queued = JSON.parse(fs.readFileSync(lower, "utf8"));
+  fs.unlinkSync(lower);
+  writeRelayJson(upper, { ...queued, requestId, rootId: requestId, status: "completed", deliveryState: "sent" });
+  const single = box.makeRelay({ maxConcurrent: 1 });
+  await single.initialize();
+  const duplicate = await single.handle(box.request("send", { agent: "claude", cwd: box.project, requestId: first.requestId, prompt: queued.prompt }));
+  assert.equal(duplicate.workerId, first.workerId);
+  assert.equal(duplicate.requestId, requestId);
+  assert.equal(duplicate.status, "completed");
+  if (!fs.existsSync(lower)) {
+    writeRelayJson(lower, queued);
+    await assert.rejects(box.makeRelay({ maxConcurrent: 1 }).initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+    assert.equal(JSON.parse(fs.readFileSync(lower, "utf8")).status, "queued");
+  }
+  await next();
+  assert.equal(box.runs.length, 0);
+});
+
 test("one request ID spelled in upper and lower case runs once", async t => {
   const f = await fixture(t);
   await f.relay.initialize();
@@ -660,6 +772,7 @@ test("one request ID spelled in upper and lower case runs once", async t => {
   const input = { agent: "codex", cwd: f.project, prompt: "once" };
   const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
   const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.throws(() => f.relay.enqueue(actor, { ...input, requestId: [requestId] }), { code: "WORKER_REQUEST_INVALID" });
   assert.equal(first.requestId, requestId);
   assert.equal(second.workerId, first.workerId);
   await until(() => f.relay.jobs.get(requestId).status === "completed");

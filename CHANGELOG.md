@@ -2,11 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [2.15.5] - 2026-12-26
 
 ### Fixed
 
 - `wait_codex_reply` and `delegate_to_codex` now find the original creation turn even after a later user turn starts or finishes. Repeated waits and reconnects use the exact creation prompt and executor from the same receipt, including receipts from `start_codex_thread`.
+- On Windows with two Claude Desktop accounts open, new sessions from Codex and Antigravity now open in the window of the right account instead of stopping with `desktop_window_unavailable`. The bridge matches each window by its data folder and starts the session link in that same instance. It still blocks, with nothing sent, when that account's window is closed, when several windows match, or when it cannot tell which account is meant.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
 
 ## [2.15.4] - 2026-12-26
 

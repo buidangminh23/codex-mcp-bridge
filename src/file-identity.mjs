@@ -25,7 +25,8 @@ function staleVolume() {
 
 function withVolume(info, opened, current) {
   const fields = typeof info.ino === "bigint" ? ["ino", "birthtimeNs", "nlink"] : ["ino", "birthtimeMs", "nlink"];
-  if (!opened.isFile() || !current?.isFile() || current.isSymbolicLink()) throw staleVolume();
+  if (!opened.isFile()) throw new Error("Expected a regular file during volume verification");
+  if (!current?.isFile() || current.isSymbolicLink()) throw staleVolume();
   if (!fields.every(key => info[key] === opened[key] && opened[key] === current[key])) throw staleVolume();
   if (current.dev && current.dev !== opened.dev) throw staleVolume();
   info.dev = opened.dev;

@@ -61,11 +61,11 @@ function workerEnvironment(env, relayMcp, requestId) {
   return cleaned;
 }
 
-export async function runAntigravityWorker({ executable, cwd, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, signal, timeoutMs = 600000, spawn, conversationId, resume } = {}) {
+export async function runAntigravityWorker({ executable, cwd, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, beforeDispatch, signal, timeoutMs = 600000, spawn, conversationId, resume } = {}) {
   if (conversationId !== undefined || resume !== undefined) throw failure("ANTIGRAVITY_WORKER_RESUME_UNSUPPORTED", "Background Antigravity jobs require a fresh CLI conversation and cannot resume an external conversation.", "preflight");
   if (typeof prompt !== "string" || !prompt.trim() || !UUID.test(requestId ?? "")
       || sessionId !== undefined && !UUID.test(sessionId) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1
-      || typeof onEvent !== "function") {
+      || typeof onEvent !== "function" || beforeDispatch !== undefined && typeof beforeDispatch !== "function") {
     throw failure("ANTIGRAVITY_WORKER_INPUT_INVALID", "The Antigravity worker requires a non-empty prompt, valid request identity, and bounded timeout.", "preflight");
   }
   if (signal?.aborted) throw failure("ANTIGRAVITY_WORKER_ABORTED", "The Antigravity worker was canceled before dispatch.", "cancellation");
@@ -161,6 +161,7 @@ export async function runAntigravityWorker({ executable, cwd, prompt, requestId,
     notify({ type: "session", sessionId: started.conversationId });
     await observe(Promise.all(observers));
     if (observerFailed) throw failure("ANTIGRAVITY_WORKER_OBSERVER_FAILED", "The Antigravity worker could not record its session event.", "observation");
+    if (beforeDispatch && !signal?.aborted) await observe(beforeDispatch());
     if (signal?.aborted) throw failure("ANTIGRAVITY_WORKER_ABORTED", "The Antigravity worker was canceled before dispatch.", "cancellation");
     const remaining = deadline - Date.now();
     if (remaining < 1) throw failure("ANTIGRAVITY_WORKER_TIMEOUT", "The Antigravity worker exceeded its observation deadline.", "observation");
@@ -174,8 +175,9 @@ export async function runAntigravityWorker({ executable, cwd, prompt, requestId,
     return { output: result.response, sessionId: result.conversation_id, ...(sessionId ? { workerSessionId: sessionId } : {}), deliveryState: "sent", sent: true, authenticated: true, ...relayTools };
   } catch (error) {
     const state = deliveryState();
-    if (/^ANTIGRAVITY_[A-Z_]+$/.test(error?.code ?? "")) finalError = failure(error.code, error.message, error.phase, state);
-    else if (diagnosticFailure()) finalError = diagnosticFailure();
+    if (/^ANTIGRAVITY_[A-Z_]+$/.test(error?.code ?? "") || state === "not_sent" && error?.phase === "preflight" && error.deliveryState === "not_sent") {
+      finalError = failure(error.code, error.message, error.phase, state);
+    } else if (diagnosticFailure()) finalError = diagnosticFailure();
     else if (["STARTUP_TIMEOUT", "TURN_TIMEOUT"].includes(error?.code)) finalError = failure("ANTIGRAVITY_WORKER_TIMEOUT", "The Antigravity worker exceeded its observation deadline. Inspect its existing receipt before further action.", "observation", state);
     else if (error?.code === "INVALID_PROTOCOL") finalError = failure("ANTIGRAVITY_WORKER_PROTOCOL_ERROR", "Antigravity CLI returned invalid or mismatched streaming data.", "protocol", state);
     else finalError = failure("ANTIGRAVITY_WORKER_FAILED", "The Antigravity CLI worker could not complete its operation. Inspect its existing receipt before further action.", state === "not_sent" ? "startup" : "execution", state);

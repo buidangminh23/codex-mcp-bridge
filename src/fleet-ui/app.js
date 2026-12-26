@@ -1146,8 +1146,9 @@ function renderOverview(hosts, jobs) {
     liveAiCount += sess.filter(item => item.status === "running" || item.status === "waiting").length;
     const act = hostActivity.get(host.id)?.value;
     if (act?.relay) {
-      const shared = (act.tasks || []).filter(task => (task.status === "running" || task.status === "queued")
-        && counted.has(host.id + "/" + task.requestId)).length;
+      const ids = act.relay.activeRequestIds ?? (act.tasks || [])
+        .filter(task => task.status === "running" || task.status === "queued").map(task => task.requestId);
+      const shared = ids.filter(id => counted.has(host.id + "/" + id)).length;
       bgActiveCount += Math.max(0, (act.relay.active || 0) + (act.relay.queued || 0) - shared);
     }
   }

@@ -315,6 +315,58 @@ test("a queued checkpoint stays bound to a clean revision across restarts", asyn
   }
 });
 
+test("local status returns every in-flight ID independently of the 50-row detail limit", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
+  const running = await box.send();
+  await until(() => box.runs.length === 1);
+  const queued = await box.send();
+  for (let i = 0; i < 50; i++) {
+    const requestId = randomUUID();
+    box.relay.jobs.set(requestId, { requestId, agent: "codex", status: "completed", createdAt: "2099-01-01T00:00:00Z" });
+  }
+  const summary = await box.call("status", { summary: true });
+  assert.equal(summary.active + summary.queued, 2);
+  assert.deepEqual(new Set(summary.activeRequestIds), new Set([running.requestId, queued.requestId]));
+  assert.equal((await box.call("list", { summary: true })).tasks.length, 50);
+  assert.equal((await box.call("status", { summary: true }, box.credentials(box.runs[0]))).activeRequestIds, undefined);
+});
+
+test("worker launch rechecks the pin, provider and project after asynchronous preparation", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const code of ["FLEET_CHECKOUT_CHANGED", "WORKER_DISABLED", "WORKER_PROJECT_REVOKED"]) {
+    let clean = true;
+    let sent = false;
+    const box = await fixture(t, {
+      limits: { checkout: async () => ({ revision: expectedRevision, clean }) },
+      run: { codex: async ({ beforeDispatch }) => {
+        if (code === "FLEET_CHECKOUT_CHANGED") clean = false;
+        if (code === "WORKER_DISABLED") box.config.providers.codex.enabled = false;
+        if (code === "WORKER_PROJECT_REVOKED") box.revoked.add(box.project);
+        await beforeDispatch();
+        sent = true;
+        return { output: "unexpected" };
+      } },
+    });
+    const receipt = await box.wait((await box.send({ agent: "codex", expectedRevision })).requestId);
+    assert.equal(receipt.diagnostic?.code, code);
+    assert.equal(receipt.deliveryState, "not_sent");
+    assert.equal(sent, false);
+  }
+});
+
+test("a late preflight error cannot make an accepted task safe to resend", async t => {
+  const box = await fixture(t, { run: { codex: async ({ onEvent }) => {
+    await onEvent({ type: "accepted" });
+    throw relayFailure("FLEET_CHECKOUT_CHANGED", "Checkout changed after acceptance");
+  } } });
+  const params = { agent: "codex", requestId: randomUUID() };
+  const receipt = await box.wait((await box.send(params)).requestId);
+  assert.equal(receipt.deliveryState, "unknown");
+  assert.equal(receipt.diagnostic.retrySafe, false);
+  assert.equal((await box.send(params)).status, "unknown");
+  assert.equal(box.runs.length, 1);
+});
+
 test("worker deduplication binds the checkpoint revision and rejects malformed pins", async t => {
   const box = await fixture(t, { limits: { maxConcurrent: 0 } });
   const requestId = randomUUID();

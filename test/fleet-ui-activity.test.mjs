@@ -47,6 +47,7 @@ async function dashboard(t, load) {
   const failed = new Set();
   for (const id of ["bg-agent-filter", "bg-status-filter"]) el(id).value = "all";
   const state = { hosts: [{ ...host }], jobs: [] };
+  const activity = { tasks: [task], processes: [], relay: { active: 1, queued: 0 } };
   const pruned = [];
   let poll;
   const globals = {
@@ -67,7 +68,7 @@ async function dashboard(t, load) {
       }
       const part = url.split("/").at(-1);
       const ok = !failed.has(part);
-      const data = part === "activity" ? { tasks: [task], processes: [], relay: { active: 1, queued: 0 } }
+      const data = part === "activity" ? activity
         : { sessions: [{ id: "local-ai", agent: "codex", status: "running" }] };
       return { ok, status: ok ? 200 : 503, json: async () => ok ? data : { error: "Unavailable" } };
     },
@@ -80,7 +81,7 @@ async function dashboard(t, load) {
   await load();
   await settle();
   assert.equal(el("connection").dataset.online, "true", el("page-error").textContent);
-  return { el, failed, state, pruned, poll: () => poll(), scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
+  return { el, failed, state, activity, pruned, poll: () => poll(), scan: async () => { el("activity-refresh").listeners.click(); await settle(); } };
 }
 
 const job = { id: "one", title: "Fixture", agent: task.agent, steps: ["step"], stepIndex: 0, status: "running", hostId: host.id,
@@ -94,6 +95,19 @@ test("the dashboard counts the same queue and relay receipt once without hiding 
   assert.equal(box.el("tab-count-live").textContent, "2");
   assert.equal(box.el("bg-task-list").children.length, 1);
   box.state.jobs[0].history = [{ hostId: host.id, requestId: "different" }];
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "2");
+});
+
+test("active counts use the relay status snapshot even when recent tasks omit a long-running receipt", async t => {
+  const box = await dashboard(t, () => import("../src/fleet-ui/app.js?long-running"));
+  box.state.jobs.push({ ...job });
+  box.activity.relay.activeRequestIds = [task.requestId];
+  box.activity.tasks = Array.from({ length: 50 }, (_, i) => ({ ...task, requestId: "recent-" + i, status: "completed" }));
+  await box.scan();
+  assert.equal(box.el("stat-active").textContent, "1");
+  box.activity.relay.activeRequestIds = ["another"];
+  box.activity.tasks = [task];
   await box.scan();
   assert.equal(box.el("stat-active").textContent, "2");
 });

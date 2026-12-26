@@ -338,6 +338,30 @@ test("process loss and write failures after dispatch remain unknown and never re
   }
 });
 
+test("a changed checkpoint after initialization prevents Antigravity input and preserves the relay diagnostic", async t => {
+  const f = fixture(t);
+  const blocked = Object.assign(new Error("Checkpoint changed"), { code: "FLEET_CHECKOUT_CHANGED", phase: "preflight", deliveryState: "not_sent" });
+  await assert.rejects(f.run({ beforeDispatch: async () => {
+    assert.deepEqual(f.events, [{ type: "session", sessionId: SESSION_ID }]);
+    throw blocked;
+  } }), { code: blocked.code, deliveryState: "not_sent", sent: false, sessionId: SESSION_ID });
+  assert.deepEqual(f.child.writes, []);
+  assert.equal(f.child.exited, true);
+});
+
+test("cancellation during pre-dispatch checks cannot send late Antigravity input", async t => {
+  const f = fixture(t);
+  const controller = new AbortController();
+  let release;
+  const pending = f.run({ signal: controller.signal, beforeDispatch: () => new Promise(resolve => { release = resolve; }) });
+  await new Promise(setImmediate);
+  controller.abort();
+  await assert.rejects(pending, { code: "ANTIGRAVITY_WORKER_ABORTED", deliveryState: "not_sent" });
+  release();
+  await new Promise(setImmediate);
+  assert.deepEqual(f.child.writes, []);
+});
+
 test("cancellation before startup sends nothing", async (t) => {
   const f = fixture(t);
   const controller = new AbortController();

@@ -151,9 +151,11 @@ export class BackgroundRelay {
 
   status(actor, summary = false) {
     const visible = [...this.jobs.values()].filter(job => this.canRead(actor, job));
+    const queued = visible.filter(job => job.status === "queued");
     return { schemaVersion: 1, version, pid: process.pid, runtimeId: this.env.AGENT_RELAY_RUNTIME_ID ?? null, startedAt: this.startedAt, transportReady: true,
       accepting: this.accepting, desktopRequired: false, opensApps: false, opensChats: false,
-      active: this.active.size, queued: visible.filter(job => job.status === "queued").length,
+      active: this.active.size, queued: queued.length,
+      ...(summary && actor.kind === "local-client" ? { activeRequestIds: [...this.active.keys(), ...queued.map(job => job.requestId)] } : {}),
       workers: BACKGROUND_AGENTS.map(agent => this.health.get(agent) ?? { agent, available: null, authenticated: null, ready: false, code: "WORKER_INSPECTION_PENDING" }),
       recentErrors: visible.filter(job => job.diagnostic).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 10).map(job => this.receipt(job, summary)) };
   }
@@ -242,27 +244,28 @@ export class BackgroundRelay {
 
   async execute(job, signal) {
     try {
-      const requireEnabled = () => {
+      const checkAccess = () => {
         if (!this.config.providers[job.agent]?.enabled) throw relayFailure("WORKER_DISABLED", "The selected worker is intentionally disabled");
+        try { this.scope.recheck(job.binding); }
+        catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The worker project was revoked before dispatch"), { cause }); }
       };
-      requireEnabled();
-      try { this.scope.recheck(job.binding); }
-      catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The queued worker project is no longer authorized"), { cause }); }
+      checkAccess();
       job.status = "running";
       job.updatedAt = this.now();
       this.persist(job);
       const provider = this.config.providers[job.agent];
       const readiness = await this.adapters[job.agent].inspect({ env: this.env, executable: provider.executable ?? undefined });
       if (!canStartBackgroundWorker(job.agent, readiness)) throw relayFailure(readiness.code ?? "WORKER_NOT_READY", readiness.reason ?? "The requested CLI worker is not ready");
-      if (job.expectedRevision) {
-        const state = await this.checkout(job.binding.path);
-        if (state?.clean !== true || state.revision !== job.expectedRevision) {
-          throw relayFailure("FLEET_CHECKOUT_CHANGED", "The worker needs a clean checkout at the checkpoint revision");
+      const beforeDispatch = async () => {
+        if (job.expectedRevision) {
+          const state = await this.checkout(job.binding.path);
+          if (state?.clean !== true || state.revision !== job.expectedRevision) {
+            throw relayFailure("FLEET_CHECKOUT_CHANGED", "The worker needs a clean checkout at the checkpoint revision");
+          }
         }
-      }
-      requireEnabled();
-      try { this.scope.recheck(job.binding); }
-      catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The worker project was revoked before dispatch"), { cause }); }
+        checkAccess();
+      };
+      await beforeDispatch();
       const capability = { token: randomBytes(32).toString("base64url"), requestId: job.requestId, rootId: job.rootId, binding: job.binding, agent: job.agent };
       this.capabilities.set(job.workerId, capability);
       const workerEnv = Object.fromEntries(Object.entries(this.env).filter(([key]) => !/^(?:AGENT_RELAY_|CODEX_THREAD_ID$|CODEX_APP_|CODEX_BRIDGE_|CLAUDE_BRIDGE_|CLAUDE_CODE_ENTRYPOINT$|ELECTRON_)/i.test(key)));
@@ -278,7 +281,7 @@ export class BackgroundRelay {
       job.updatedAt = this.now();
       this.persist(job);
       const result = await this.adapters[job.agent].run({ executable: readiness.executable ?? provider.executable ?? undefined,
-        cwd: job.binding.path, prompt, requestId: job.requestId, sessionId: job.logicalSessionId, env: workerEnv,
+        cwd: job.binding.path, prompt, requestId: job.requestId, sessionId: job.logicalSessionId, env: workerEnv, beforeDispatch,
         relayMcp: { command: process.execPath, args: [fileURLToPath(new URL("./background-relay-mcp.mjs", import.meta.url))], env: relayEnv }, signal,
         onEvent: event => {
           if (event?.sessionId && RELAY_UUID.test(event.sessionId)) job.sessionId = event.sessionId;
@@ -296,7 +299,8 @@ export class BackgroundRelay {
       this.health.set(job.agent, { agent: job.agent, available: true, authenticated: true, ready: true, canAcceptWork: true, readiness: "ready", lastSuccessfulAt: this.now(), checkedAt: this.now(), evidence: "completed-background-job" });
     } catch (error) {
       const rawState = error.deliveryState ?? (job.deliveryState === "not_sent" ? "not_sent" : "unknown");
-      const state = rawState === "not-sent" ? "not_sent" : ["not_sent", "sent", "unknown"].includes(rawState) ? rawState : "unknown";
+      const reported = rawState === "not-sent" ? "not_sent" : ["not_sent", "sent", "unknown"].includes(rawState) ? rawState : "unknown";
+      const state = reported === "not_sent" && job.deliveryState === "sent" ? "unknown" : reported;
       job.status = state === "unknown" ? "unknown" : "failed";
       job.deliveryState = state;
       job.diagnostic = bridgeDiagnostic(error, { component: `background-${job.agent}`, operation: "send_to_worker", requestId: job.requestId, deliveryState: state });

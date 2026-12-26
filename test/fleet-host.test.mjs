@@ -326,24 +326,26 @@ test("activity inventory reads background relay status, tasks and running proces
     relay: async (method, params) => {
       assert.deepEqual(params, { summary: true });
       return method === "status"
-      ? { pid: 500, version: "2.5.1", accepting: true, active: 1, queued: 0, workers: [{ agent: "codex", ready: true, canAcceptWork: true, readiness: "ready", version: "0.167" }] }
+      ? { pid: 500, version: "2.5.1", accepting: true, active: 1, queued: 0, activeRequestIds: [taskId], workers: [{ agent: "codex", ready: true, canAcceptWork: true, readiness: "ready", version: "0.167" }] }
       : { tasks: [{ requestId: taskId, agent: "codex", status: "running", deliveryState: "sent", source: { kind: "local-client" }, output: "Working", createdAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:05Z" }] };
     },
     processes: async () => ({ totalProcesses: 1, processes: [{ pid: 500, name: "node", label: "Worker Relay Daemon", agent: null, memoryBytes: 50000000, cpuPercent: null, cpuSeconds: 2.1, uptimeSeconds: 120, threads: 10, state: "running", category: "agent", background: true }] }),
   });
   assert.equal(sample.relay.online, true);
+  assert.deepEqual(sample.relay.activeRequestIds, [taskId]);
   assert.equal(sample.tasks.length, 1);
   assert.equal(sample.tasks[0].requestId, taskId);
   assert.equal(sample.processes[0].role, "worker-relay");
   assert.equal(sample.processes[0].category, "agent");
   const partial = await listFleetActivity({
     relay: async method => {
-      if (method === "status") return { active: 2 };
+      if (method === "status") return { active: 2, activeRequestIds: [taskId, taskId] };
       throw new Error("list is unavailable");
     },
     processes: async () => ({ processes: [] }),
   });
   assert.equal(partial.relay.active, 2);
+  assert.equal(partial.relay.activeRequestIds, undefined);
   assert.match(partial.note, /danh sách tác vụ/);
 
   const { client } = fixture({ activity: async () => sample });

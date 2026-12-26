@@ -665,3 +665,19 @@ test("one request ID spelled in upper and lower case runs once", async t => {
   await until(() => f.relay.jobs.get(requestId).status === "completed");
   assert.equal(f.runs.length, 1);
 });
+
+test("configureRelay validates ANTIGRAVITY_CLI_BIN and drops stale saved antigravity executable", async (t) => {
+  const box = await fixture(t);
+  const missing = path.join(box.directory, process.platform === "win32" ? "missing-agy.exe" : "missing-agy");
+  const withMissingEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: missing } });
+  assert.equal(withMissingEnv.providers.antigravity.executable, null);
+
+  const valid = path.join(box.directory, process.platform === "win32" ? "agy.exe" : "agy");
+  fs.writeFileSync(valid, "stub", { mode: 0o755 });
+  const withValidEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: valid } });
+  assert.equal(withValidEnv.providers.antigravity.executable, fs.realpathSync.native(valid));
+
+  fs.unlinkSync(valid);
+  const afterDeleted = configureRelay({ env: box.env });
+  assert.equal(afterDeleted.providers.antigravity.executable, null);
+});

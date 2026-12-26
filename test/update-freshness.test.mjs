@@ -212,7 +212,24 @@ test("bridge installs detect antigravity-sidecar processes, sidecar.json paths, 
     [{ entry: "antigravity-sidecar.mjs", version: "2.2.0" }]);
   assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true, version: "2.2.0" }) }), { state: "running", version: "2.2.0" });
   assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true }) }), { state: "running", version: null });
-  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw new Error("ENOENT"); } }), { state: "not_listening" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); } }), { state: "not_listening", code: "ENOENT" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }); } }), { state: "not_listening", code: "ECONNREFUSED" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("Timed out"), { code: "ANTIGRAVITY_IPC_TIMEOUT" }); } }), { state: "unverified", code: "ANTIGRAVITY_IPC_TIMEOUT" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("Permission denied"), { code: "EACCES" }); } }), { state: "unverified", code: "EACCES" });
+
+  let sleeps = 0;
+  const freshInstall = install(directory, "fresh-worker", "2.3.0");
+  const waited = await awaitBridgeRuntimes({
+    version: "2.3.0",
+    list: async () => [
+      `"node" "${path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")}"`,
+      `"node" "${path.join(freshInstall, "src", "background-relay-daemon.mjs")}"`,
+    ],
+    sleep: async () => { sleeps += 1; },
+    waitMs: 60000,
+  });
+  assert.equal(sleeps, 0);
+  assert.deepEqual(waited, { inspected: true, current: 1, pending: [] });
 });
 
 test("secondary CODEX_HOME falls back to primary ~/.codex/bridge-current-install.json", (t) => {

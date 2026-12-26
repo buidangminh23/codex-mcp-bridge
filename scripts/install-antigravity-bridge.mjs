@@ -18,6 +18,15 @@ const NAME = "antigravity-bridge";
 const SIDECAR = "codex-bridge";
 const OUTBOUND = "agent-bridge";
 
+const OUTBOUND_ALLOWED_POLICY_ENV = new Set(["CODEX_BRIDGE_PROJECT_POLICY", "CODEX_BRIDGE_HARDENED", "CODEX_BRIDGE_ALLOWED_ROOTS"]);
+
+function policyOverride(existingEnv, sharedPolicy) {
+  if (!sharedPolicy) return {};
+  if (existingEnv?.CODEX_BRIDGE_HARDENED === "1") return {};
+  if (typeof existingEnv?.CODEX_BRIDGE_PROJECT_POLICY === "string" && existingEnv.CODEX_BRIDGE_PROJECT_POLICY) return {};
+  return { CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy };
+}
+
 function object(value, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be a JSON object`);
   return value;
@@ -70,7 +79,7 @@ export function planOutboundCodexAccount({ home, root, node, name, codexHome, pr
   const sharedPolicy = typeof projectPolicy === "string" && projectPolicy ? projectPolicy
     : typeof value.mcpServers?.[OUTBOUND]?.env?.CODEX_BRIDGE_PROJECT_POLICY === "string" && value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY
       ? value.mcpServers[OUTBOUND].env.CODEX_BRIDGE_PROJECT_POLICY : undefined;
-  value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome, ...(sharedPolicy ? { CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : {}) } };
+  value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome, ...policyOverride(existing?.env, sharedPolicy) } };
   const edit = changed(original, value);
   return edit ? { status: "planned", edit } : { status: "unchanged", edit: null };
 }
@@ -136,7 +145,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     ownEntry(codexExisting?.transport, entry, "Codex Antigravity bridge", retarget, true, node);
     const existingCaller = codexExisting?.transport?.env?.ANTIGRAVITY_BRIDGE_CALLER;
     if (existingCaller !== undefined && existingCaller !== "codex") throw new Error("The existing Codex bridge has a conflicting caller identity");
-    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, node, entry: supervisorEntry, entryArgs: [path.basename(entry)], envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex", ...(codexAccountName(env) ? { CODEX_HOME: env.CODEX_HOME } : {}), ...(sharedPolicy ? { CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : {}) } });
+    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, node, entry: supervisorEntry, entryArgs: [path.basename(entry)], envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex", ...(codexAccountName(env) ? { CODEX_HOME: env.CODEX_HOME } : {}), ...policyOverride(codexExisting?.transport?.env, sharedPolicy) } });
     if (!remove) runtimeCaches.add(snapshotRoot({ ...env, ...codex.environment }));
   }
   if (targets.includes("claude")) {
@@ -151,7 +160,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     if (remove) { if (existing) delete value.mcpServers[NAME]; }
     else {
       value.mcpServers ??= {};
-      value.mcpServers[NAME] = { ...existing, type: "stdio", command: node, args: [supervisorEntry, path.basename(entry)], env: { ...existing?.env, ANTIGRAVITY_BRIDGE_CALLER: "claude", ...(sharedPolicy ? { CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : {}) } };
+      value.mcpServers[NAME] = { ...existing, type: "stdio", command: node, args: [supervisorEntry, path.basename(entry)], env: { ...existing?.env, ANTIGRAVITY_BRIDGE_CALLER: "claude", ...policyOverride(existing?.env, sharedPolicy) } };
       runtimeCaches.add(snapshotRoot({ ...env, ...value.mcpServers[NAME].env }));
     }
     const edit = changed(original, value);
@@ -166,7 +175,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     ownEntry(outbound, outboundEntry, "Antigravity outbound bridge", retarget, true, node);
     if (outbound?.type !== undefined && outbound.type !== "stdio" || outbound?.url !== undefined || outbound?.serverUrl !== undefined || outbound?.httpUrl !== undefined) throw new Error("The existing Antigravity outbound bridge transport is not stdio");
     if (outbound?.env !== undefined) object(outbound.env, "Antigravity outbound bridge environment");
-    if (Object.keys(outbound?.env ?? {}).some((name) => name !== "CODEX_BRIDGE_PROJECT_POLICY" && /^(?:CLAUDE|CODEX_|ANTIGRAVITY_BRIDGE_CALLER$)/i.test(name))) throw new Error("The existing Antigravity outbound bridge contains a foreign caller environment; review it before installation");
+    if (Object.keys(outbound?.env ?? {}).some((name) => !OUTBOUND_ALLOWED_POLICY_ENV.has(name) && /^(?:CLAUDE|CODEX_|ANTIGRAVITY_BRIDGE_CALLER$)/i.test(name))) throw new Error("The existing Antigravity outbound bridge contains a foreign caller environment; review it before installation");
     for (const name of ["codex-bridge", "claude-bridge"]) {
       if (Object.hasOwn(mcp.mcpServers ?? {}, name)) notices.push(`Existing Antigravity MCP entry ${name} was preserved; it is separate from the native agent-bridge sender integration.`);
     }
@@ -175,14 +184,17 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
       for (const [key, entryValue] of Object.entries(mcp.mcpServers ?? {})) {
         if (!/^agent-bridge-[a-z0-9]{1,32}$/.test(key)) continue;
         try {
-          ownEntry(entryValue, outboundEntry, `Antigravity ${key}`, true, true, node);
+          ownEntry(entryValue, outboundEntry, `Antigravity ${key}`, false, true, node);
           delete mcp.mcpServers[key];
-        } catch {}
+        } catch {
+          notices.push(`Existing Antigravity MCP entry ${key} was preserved because it is not owned by this installation.`);
+        }
       }
     }
     else {
       mcp.mcpServers ??= {};
-      const outboundEnv = sharedPolicy ? { ...outbound?.env, CODEX_BRIDGE_PROJECT_POLICY: sharedPolicy } : outbound?.env;
+      const outboundPolicy = policyOverride(outbound?.env, sharedPolicy);
+      const outboundEnv = Object.keys(outboundPolicy).length ? { ...outbound?.env, ...outboundPolicy } : outbound?.env;
       mcp.mcpServers[OUTBOUND] = { ...outbound, command: node, args: [supervisorEntry, path.basename(outboundEntry)], ...(outboundEnv !== undefined ? { env: outboundEnv } : {}) };
       runtimeCaches.add(snapshotRoot({ ...env, ...outboundEnv }));
     }

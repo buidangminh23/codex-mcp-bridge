@@ -322,6 +322,7 @@ test("legacy uppercase filenames retain one owner during retries and refresh", a
 
 test("ambiguous case variants cannot dispatch or expose a receipt", async (t) => {
   const { directory, request, store } = fixture(t);
+  const { file } = expiredReceipt(store, request);
   const original = fs.readdirSync;
   t.mock.method(fs, "readdirSync", (dir, options) => {
     if (dir !== directory || !options?.withFileTypes) return original(dir, options);
@@ -330,6 +331,9 @@ test("ambiguous case variants cannot dispatch or expose a receipt", async (t) =>
   await assert.rejects(store.dispatch(request, () => assert.fail("Ambiguous delivery was resent")), /ambiguous delivery/);
   assert.throws(() => store.read(request.requestId), /ambiguous delivery/);
   assert.deepEqual(store.list(), []);
+  store.prune(Date.now(), { force: true });
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(path.join(directory, "pruned")), false);
 });
 
 test("large escaped replies retain every alias and oversized writes preserve the previous receipt", async (t) => {
@@ -392,4 +396,249 @@ test("age-based pruning removes expired terminal receipts while keeping non-term
   assert.equal(fs.existsSync(recentDesktopTerminal), true);
   assert.equal(fs.existsSync(oldCliEarlier), false);
   assert.equal(fs.existsSync(oldCliNewest), true);
+
+  const oldDesktopId = path.basename(oldDesktopTerminal, ".json");
+  const tombstone = store.read(oldDesktopId);
+  assert.equal(tombstone?.pruned, true);
+  assert.equal(tombstone?.status, "reply_received");
+  assert.equal(tombstone?.requestId, oldDesktopId);
+  assert.equal(tombstone?.digest, base.digest);
+  assert.equal(store.list({ limit: 100 }).some((item) => item.requestId === oldDesktopId), false);
+});
+
+test("case-sensitive filesystems find pre-existing uppercase delivery receipts without resending", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const { requestId: _ignored, ...identity } = { ...request, requestId: lowerId };
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const upperFile = path.join(directory, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    requestId: upperId, digest, status: "completed", operation: "send",
+    cwd: request.cwd, sender: request.sender, conversationId: request.conversationId, surface: request.surface,
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === directory) {
+      const exact = fs.readdirSync(directory).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const found = store.read(lowerId);
+  assert.equal(found?.status, "completed");
+  assert.equal(found?.requestId, lowerId);
+
+  let dispatched = 0;
+  const retried = await store.dispatch({ ...request, requestId: lowerId }, async () => {
+    dispatched += 1;
+    return { status: "SUCCESS" };
+  });
+  assert.equal(dispatched, 0);
+  assert.equal(retried.status, "completed");
+  store.prune(Date.now() + 31 * 86400000, { force: true });
+  assert.equal(fs.existsSync(upperFile), false);
+  const replay = await new AntigravityDeliveries(directory).dispatch({ ...request, requestId: upperId }, () => assert.fail("Legacy request was resent"));
+  assert.equal(replay.requestId, lowerId);
+  assert.equal(replay.pruned, true);
+});
+
+test("pruned receipts still block duplicate dispatches and conflicting payloads", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let clock = 1_800_000_000_000;
+  const store = new AntigravityDeliveries(directory, { now: () => clock });
+  const req = {
+    requestId: crypto.randomUUID(),
+    cwd: directory,
+    sender: { provider: "antigravity", id: crypto.randomUUID() },
+    conversationId: crypto.randomUUID(),
+    surface: "codex",
+    prompt: "Original pruned prompt",
+  };
+  let sends = 0;
+  await store.dispatch(req, async () => { sends += 1; return { status: "reply_received", reply: "done" }; });
+  await delay(10);
+  assert.equal(sends, 1);
+
+  const oldDate = new Date(clock - 31 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(store.file(req.requestId), oldDate, oldDate);
+  clock += 2 * 60 * 60 * 1000;
+  store.prune(clock, { force: true });
+  assert.equal(fs.existsSync(store.file(req.requestId)), false);
+
+  const replay = await store.dispatch(req, async () => { sends += 1; return { status: "reply_received" }; });
+  assert.equal(sends, 1);
+  assert.equal(replay.pruned, true);
+  assert.equal(replay.status, "reply_received");
+
+  await assert.rejects(
+    store.dispatch({ ...req, prompt: "Different prompt reusing pruned requestId" }, async () => { sends += 1; return { status: "reply_received" }; }),
+    { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT" },
+  );
+  assert.equal(sends, 1);
+});
+
+function expiredReceipt(store, request, overrides = {}) {
+  const { requestId, ...identity } = request;
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const file = store.file(requestId);
+  const record = { ...identity, requestId, digest, status: "completed", operation: "send", ...overrides };
+  fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+  const aged = new Date(Date.now() - 31 * 86400000);
+  fs.utimesSync(file, aged, aged);
+  return { file, record };
+}
+
+test("pruned legacy Codex requests retain native account and operation evidence without reply data", async (t) => {
+  const { store, directory, request } = fixture(t);
+  const sender = { provider: "antigravity", id: crypto.randomUUID() };
+  const fingerprint = "f".repeat(64);
+  const legacy = { ...request, target: "codex", surface: "codex", sender, conversationId: crypto.randomUUID(), taskId: "local-task" };
+  const options = { operation: "send_to_agent_task" };
+  const native = { accountContext: { codex: fingerprint }, reply: "private" };
+  expiredReceipt(store, legacy, { ...options, status: "reply_received", result: native });
+  const modern = { ...legacy, requestId: crypto.randomUUID(), account: "default", accountFingerprint: fingerprint };
+  const { requestId: modernId, account, accountFingerprint, ...base } = modern;
+  const baseDigest = crypto.createHash("sha256").update(JSON.stringify(base)).digest("hex");
+  expiredReceipt(store, modern, { ...options, baseDigest, status: "reply_received", result: native });
+  const unknown = { ...legacy, requestId: crypto.randomUUID() };
+  expiredReceipt(store, unknown, { ...options, status: "reply_received", result: { reply: "private" } });
+  store.prune(Date.now(), { force: true });
+  const restarted = new AntigravityDeliveries(directory);
+  const retry = (req, accountFingerprint = fingerprint) => restarted.dispatch({ ...req, account: "default", accountFingerprint }, () => assert.fail("Replayed delivery"), options);
+  const receipt = await retry(legacy);
+  assert.equal(receipt.pruned, true);
+  assert.equal(receipt.operation, options.operation);
+  assert.equal(receipt.taskId, legacy.taskId);
+  assert.deepEqual(receipt.result, { accountContext: native.accountContext });
+  assert.doesNotMatch(JSON.stringify(receipt), /private|hello/);
+  const bound = await retry(modern);
+  assert.equal(bound.requestId, modernId);
+  assert.equal(bound.account, account);
+  assert.equal(bound.accountFingerprint, accountFingerprint);
+  assert.equal(bound.baseDigest, baseDigest);
+  await assert.rejects(retry(modern, "e".repeat(64)), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", deliveryState: "unknown" });
+  await assert.rejects(retry(legacy, "e".repeat(64)), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", deliveryState: "unknown" });
+  await assert.rejects(retry(unknown), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", deliveryState: "unknown" });
+  await assert.rejects(retry({ ...legacy, sender: { ...sender, id: crypto.randomUUID() } }), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT" });
+  assert.deepEqual(restarted.list(), []);
+  assert.equal(restarted.some(() => true), false);
+  assert.deepEqual(await restarted.refresh(legacy.requestId, () => assert.fail("Pruned receipt was observed")), receipt);
+  const { operation, taskId, ...indexed } = receipt;
+  fs.writeFileSync(path.join(directory, "pruned-index.json"), JSON.stringify({ [legacy.requestId]: indexed }));
+  fs.unlinkSync(path.join(directory, "pruned", `${legacy.requestId}.json`));
+  assert.deepEqual(await retry(legacy), indexed);
+  await assert.rejects(retry(legacy, "e".repeat(64)), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", deliveryState: "unknown" });
+});
+
+test("a failed or incomplete tombstone write never removes the full receipt or a different tombstone", async (t) => {
+  const { store, directory, request } = fixture(t);
+  const other = { ...request, requestId: crypto.randomUUID() };
+  const { file } = expiredReceipt(store, request);
+  const second = expiredReceipt(store, other);
+  const write = fs.writeFileSync;
+  const original = t.mock.method(fs, "writeFileSync", (target, bytes, options) => {
+    if (path.basename(target) === path.basename(file)) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    return write(target, bytes, options);
+  });
+  store.prune(Date.now(), { force: true });
+  original.mock.restore();
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(fs.existsSync(second.file), false);
+  const truncated = t.mock.method(fs, "writeFileSync", (target, bytes, options) => write(target, bytes.slice(0, 5), options));
+  store.prune(Date.now(), { force: true });
+  truncated.mock.restore();
+  const restarted = new AntigravityDeliveries(directory);
+  assert.equal(fs.existsSync(file), true);
+  assert.equal((await restarted.dispatch(request, () => assert.fail("Replayed first request"))).status, "completed");
+  assert.equal((await restarted.dispatch(other, () => assert.fail("Replayed second request"))).pruned, true);
+});
+
+test("pruning checks the original identity again after publishing the tombstone", (t) => {
+  const { store, directory, request } = fixture(t);
+  const { file, record } = expiredReceipt(store, request);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (target, data, options) => {
+    write(target, data, options);
+    fs.renameSync(file, path.join(directory, "previous.json"));
+    write(file, JSON.stringify({ ...record, status: "accepted" }));
+  });
+  store.prune(Date.now(), { force: true });
+  assert.equal(store.read(request.requestId).status, "accepted");
+});
+
+test("a concurrent tombstone published just before acquiring the request prevents a second send", async (t) => {
+  const { store, directory, request } = fixture(t);
+  const { file } = expiredReceipt(store, request);
+  store.prune(Date.now(), { force: true });
+  const archive = path.join(directory, "pruned", path.basename(file));
+  const staged = path.join(directory, "pending-publication");
+  fs.renameSync(archive, staged);
+  const open = fs.openSync;
+  let published = false;
+  t.mock.method(fs, "openSync", (target, flags, ...args) => {
+    if (target === file && flags === "wx") {
+      fs.renameSync(staged, archive);
+      published = true;
+    }
+    return open(target, flags, ...args);
+  });
+  let calls = 0;
+  await assert.rejects(store.dispatch(request, () => { calls++; }), { code: "ANTIGRAVITY_DELIVERY_IN_PROGRESS" });
+  assert.equal(calls, 0);
+  assert.equal(published, true);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(store.read(request.requestId).pruned, true);
+});
+
+test("corrupt or ambiguous evidence cannot replay a pruned request and tombstone reads never enumerate the archive", async (t) => {
+  const { store, directory, request } = fixture(t);
+  expiredReceipt(store, request);
+  store.prune(Date.now(), { force: true });
+  const pruned = path.join(directory, "pruned");
+  const file = path.join(pruned, `${request.requestId}.json`);
+  const valid = fs.readFileSync(file, "utf8");
+  const original = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (dir, ...args) => {
+    assert.notEqual(dir, pruned);
+    return original(dir, ...args);
+  });
+  const retry = () => store.dispatch(request, () => assert.fail("Replayed pruned request"));
+  assert.equal((await retry()).pruned, true);
+  for (const invalid of [valid + valid, " ".repeat(65536) + valid, JSON.stringify({ ...JSON.parse(valid), reply: "private" }),
+    JSON.stringify({ ...JSON.parse(valid), requestId: crypto.randomUUID() }), JSON.stringify({ ...JSON.parse(valid), status: "pending" })]) {
+    fs.writeFileSync(file, invalid);
+    await assert.rejects(retry());
+    assert.equal(fs.existsSync(store.file(request.requestId)), false);
+  }
+  fs.writeFileSync(file, valid);
+  fs.linkSync(file, path.join(directory, "copy"));
+  await assert.rejects(retry(), /Invalid delivery record/);
+});
+
+test("the old pruned index remains read-only and refuses retries when unreadable or oversized", async (t) => {
+  const { store, directory, request } = fixture(t);
+  const { requestId, ...identity } = request;
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const old = { requestId, digest, status: "completed", surface: request.surface, cwd: directory, sender: request.sender, pruned: true, prunedAt: new Date().toISOString() };
+  const index = path.join(directory, "pruned-index.json");
+  const content = JSON.stringify({ [requestId]: old });
+  fs.writeFileSync(index, content);
+  const retry = () => store.dispatch(request, () => assert.fail("Replayed legacy request"));
+  assert.deepEqual(await retry(), old);
+  expiredReceipt(store, { ...request, requestId: crypto.randomUUID() });
+  store.prune(Date.now(), { force: true });
+  assert.equal(fs.readFileSync(index, "utf8"), content);
+  fs.writeFileSync(index, JSON.stringify({ [requestId]: old, [requestId.toUpperCase()]: old }));
+  await assert.rejects(retry(), /legacy pruned delivery index/);
+  fs.writeFileSync(index, "{");
+  await assert.rejects(retry(), SyntaxError);
+  fs.truncateSync(index, 16 * 1024 * 1024 + 1);
+  await assert.rejects(retry(), /Invalid delivery record/);
+  assert.equal(fs.existsSync(store.file(requestId)), false);
 });

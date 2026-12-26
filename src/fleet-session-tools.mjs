@@ -7,7 +7,7 @@ import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS } from "./fleet-session-prot
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 
 const uuid = z.string().uuid();
-const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).describe("A fresh v4 UUID for independent work. Keep it unchanged after any uncertain delivery.");
+const requestId = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).transform((value) => value.toLowerCase()).describe("A fresh v4 UUID for independent work. Keep it unchanged after any uncertain delivery.");
 const waitSec = z.number().int().min(0).max(45).optional().describe("Seconds to observe the delivery, up to 45. Set to zero to return its current status immediately.");
 export const FLEET_SESSION_TOOLS = ["send_to_fleet_session", "read_fleet_session_delivery"];
 
@@ -54,11 +54,18 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
         const origin = { sender: original.sender, checkSender, requestId: args.requestId, signal: extra?.signal };
         await checkSender();
         checkCancellation();
+        let receipt;
         if (!readOnly && fleetHandoffHeader(original.sender, args.requestId).length + args.prompt.length > MAX_FLEET_PROMPT_CHARS) {
-          throw Object.assign(new Error(`The prompt including the fleet handoff header exceeds ${MAX_FLEET_PROMPT_CHARS} characters. Nothing was sent. Shorten it or put the details in a project file.`), { code: "FLEET_SESSION_INPUT", deliveryState: "not_sent" });
+          if (typeof readFleetSession === "function") {
+            try { receipt = await readFleetSession(origin); }
+            catch (error) { if (error?.code !== "FLEET_SESSION_MISSING") throw error; }
+          }
+          if (!receipt) {
+            throw Object.assign(new Error(`The prompt including the fleet handoff header exceeds ${MAX_FLEET_PROMPT_CHARS} characters. Nothing was sent. Shorten it or put the details in a project file.`), { code: "FLEET_SESSION_INPUT", deliveryState: "not_sent" });
+          }
         }
         started = !readOnly;
-        let receipt = readOnly ? await readFleetSession(origin) : await sendFleetSession({ ...route, ...origin });
+        receipt ??= readOnly ? await readFleetSession(origin) : await sendFleetSession({ ...route, ...origin });
         while (receipt?.requestId === args.requestId && receipt.status === "running" && Date.now() < deadline && !extra?.signal?.aborted) {
           await delay(Math.min(1500, deadline - Date.now()), undefined, { signal: extra?.signal });
           await checkSender();

@@ -29,6 +29,8 @@ const fingerprint = /^[a-f0-9]{64}$/;
 const agents = ["codex", "claude", "antigravity"];
 const REFUSAL_WAIT_MS = 5000;
 const ARRIVAL_WAIT_MS = 60000;
+const SIDECAR_STATUS_TIMEOUT_MS = 5000;
+const PERMANENT_ANTIGRAVITY_STOP_CODES = new Set(["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]);
 const unavailable = message => Object.assign(new Error(message), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
 const neverSent = error => Object.assign(new Error(String(error?.message ?? error)), { code: error?.code ?? "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent", nativeWriteStarted: false });
 
@@ -47,8 +49,8 @@ function sessionRow(agent, id, title, status, accountFingerprint, taskId, scope)
   return { agent, id, title: String(title || id).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256), status, accountFingerprint, taskId, cwd, scopeFingerprint };
 }
 
-function matchTarget(rows, target, requireIdle = false) {
-  const found = rows.filter(row => row.id === target.id && row.accountFingerprint === target.accountFingerprint && row.taskId === target.taskId
+function matchTarget(rows, target, requireIdle = false, { matchAccount = true } = {}) {
+  const found = rows.filter(row => row.id === target.id && (!matchAccount || row.accountFingerprint === target.accountFingerprint) && row.taskId === target.taskId
     && (!target.scopeFingerprint || row.scopeFingerprint === target.scopeFingerprint));
   if (found.length !== 1 || requireIdle && found[0].status !== "idle") throw unavailable("The selected native session is missing, changed, busy or waiting for user input");
   return found[0];
@@ -310,15 +312,20 @@ function claudeAdapter(cwd, deps, check) {
   };
 }
 
-function antigravityAdapter(cwd, { antigravity }, check) {
-  async function call(request) {
+function antigravityAdapter(cwd, { antigravity, now }, check) {
+  function remaining(deadline, cap = ANTIGRAVITY_IPC_TIMEOUT_MS) {
+    const left = deadline - now();
+    if (left < 1) throw unavailable("The Antigravity sidecar timed out before completing the request");
+    return Math.min(cap, left);
+  }
+  async function call(request, deadline, cap = ANTIGRAVITY_IPC_TIMEOUT_MS) {
     await check();
-    const result = await antigravity(request, { timeoutMs: ANTIGRAVITY_IPC_TIMEOUT_MS });
+    const result = await antigravity(request, { timeoutMs: remaining(deadline, cap) });
     await check();
     return result;
   }
-  async function instance() {
-    const { instanceId } = await call({ operation: "fleet-status" });
+  async function instance(deadline) {
+    const { instanceId } = await call({ operation: "fleet-status" }, deadline, SIDECAR_STATUS_TIMEOUT_MS);
     if (!uuid.test(instanceId)) throw unavailable("The Antigravity sidecar needs fleet session support");
     return instanceId;
   }
@@ -330,42 +337,55 @@ function antigravityAdapter(cwd, { antigravity }, check) {
     const binding = createHash("sha256").update(JSON.stringify(["antigravity", row.projectId])).digest("hex");
     return sessionRow("antigravity", row.conversationId, row.title, status, binding, row.projectId, scope);
   }
-  async function inspect(target, idle) {
-    const instanceId = await instance();
-    const native = await call({ operation: "read", instanceId, conversationId: target.id });
+  async function inspect(target, idle, deadline, { matchAccount = true } = {}) {
+    const instanceId = await instance(deadline);
+    const native = await call({ operation: "read", instanceId, conversationId: target.id }, deadline);
     const row = rowFor(native);
-    matchTarget(row ? [row] : [], target, idle);
+    matchTarget(row ? [row] : [], target, idle, { matchAccount });
     return instanceId;
   }
   return {
     async list() {
-      const instanceId = await instance();
-      const rows = await call({ operation: "list", instanceId });
+      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
+      const instanceId = await instance(deadline);
+      const rows = await call({ operation: "list", instanceId }, deadline);
       return rows.map(row => rowFor(row)).filter(Boolean);
     },
     async send(input, text, prepare) {
       if (text.length > MAX_FLEET_PROMPT_CHARS) throw unavailable("The prompt exceeds the Antigravity Desktop limit");
-      const instanceId = await inspect(input.target, true);
+      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
+      const instanceId = await inspect(input.target, true, deadline);
       const sender = { provider: input.sender.agent, id: input.sender.id, host: input.sender.host, accountFingerprint: input.sender.account };
       await prepare({ sender });
       try { await check(); } catch (error) { throw neverSent(error); }
       let receipt;
-      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: ANTIGRAVITY_IPC_TIMEOUT_MS }); }
+      try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: remaining(deadline) }); }
       catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
       await check();
       if (receipt?.requestId !== input.requestId || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
       return receipt.status === "failed" ? ended(receipt.reason, ANTIGRAVITY_FAILED) : { status: "running" };
     },
     async read(input, binding) {
-      const instanceId = await inspect(input.target, false);
-      const record = await call({ operation: "receipt", requestId: input.requestId, instanceId });
+      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
+      const instanceId = await inspect(input.target, false, deadline, { matchAccount: false });
+      const record = await call({ operation: "receipt", requestId: input.requestId, instanceId }, deadline);
       if (record?.requestId !== input.requestId || record.conversationId !== input.target.id || !sameProject(record.cwd, cwd)
           || !isDeepStrictEqual(record.sender, binding.sender)) throw unavailable("The Antigravity reply belongs to another delivery");
       if (record.status === "reply_received" && record.replyObservation?.status === "reply_received" && typeof record.result?.reply === "string"
           && createHash("sha256").update(record.result.reply).digest("hex") === record.replyObservation.replySha256) return { status: "completed", output: record.result.reply };
       if (["failed", "refused"].includes(record.status)) return ended(record.reason, ANTIGRAVITY_FAILED);
       const stop = record.replyObservation?.code;
-      if (DESKTOP_STOP_CODES.has(stop)) return { status: "uncertain", output: "Antigravity accepted this delivery but its reply cannot be confirmed (" + stop + "). Inspect the conversation before sending the work again.", final: true };
+      if (DESKTOP_STOP_CODES.has(stop)) {
+        const prefix = record.status === "accepted"
+          ? "Antigravity accepted this delivery but its reply cannot be confirmed ("
+          : "This Antigravity delivery outcome could not be confirmed (";
+        return {
+          status: "uncertain",
+          output: prefix + stop + "). Inspect the conversation before sending the work again.",
+          releaseSlot: true,
+          ...(PERMANENT_ANTIGRAVITY_STOP_CODES.has(stop) ? { final: true } : {}),
+        };
+      }
       return { status: record.status === "unknown" ? "uncertain" : "running" };
     },
   };
@@ -417,11 +437,12 @@ export function createSessionDestinations(overrides = {}) {
       });
       return { ...result, adapterReceipt: wrap(result.adapterReceipt) };
     },
-    async listSessionTargets(project, { sender } = {}) {
+    async listSessionTargets(project, { sender, agents: requestedAgents } = {}) {
       const cwd = fs.realpathSync.native(project);
-      const snapshots = await Promise.allSettled(agents.map(async agent => factories[agent](cwd, deps, () => {}).list(sender)));
+      const selected = Array.isArray(requestedAgents) ? agents.filter(agent => requestedAgents.includes(agent)) : agents;
+      const snapshots = await Promise.allSettled(selected.map(async agent => factories[agent](cwd, deps, () => {}).list(sender)));
       const sessions = snapshots.flatMap(result => result.status === "fulfilled" ? result.value : []);
-      const missing = agents.filter((agent, i) => snapshots[i].status === "rejected");
+      const missing = selected.filter((agent, i) => snapshots[i].status === "rejected");
       return { sessions: sessions.slice(0, 256), ...(missing.length ? { note: "Unavailable session sources: " + missing.join(", ") } : {}) };
     },
     async dispatchSession(input) {

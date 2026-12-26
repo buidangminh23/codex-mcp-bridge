@@ -951,4 +951,29 @@ test("legacy Codex retries require a matching sender and verified account while 
   const claudeRead = await call("read_agent_delivery", { requestId: legacyClaudeId });
   assert.equal(claudeRead.isError, undefined, JSON.stringify(claudeRead));
   assert.equal(claudeRead.body.reply, "legacy claude reply");
+
+  const prunedId = crypto.randomUUID();
+  const unverifiedId = crypto.randomUUID();
+  const aged = new Date(Date.now() - 35 * 24 * 60 * 60 * 1000);
+  for (const requestId of [prunedId, unverifiedId]) {
+    const accountContext = requestId === prunedId ? { codex: codexAccount.fingerprint } : undefined;
+    deliveries.write({
+      requestId, digest: "d".repeat(64), status: "reply_received", operation: "send_to_agent_task",
+      cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: convId, surface: "codex",
+      createdAt: aged.toISOString(),
+      result: { status: "reply_received", completed: true, reply: "old reply", accountContext },
+    });
+    fs.utimesSync(deliveries.file(requestId), aged, aged);
+  }
+  deliveries.prune(Date.now(), { force: true });
+  assert.equal(fs.existsSync(deliveries.file(prunedId)), false);
+  assert.equal(fs.existsSync(deliveries.file(unverifiedId)), false);
+  const prunedRead = await call("read_agent_delivery", { requestId: prunedId });
+  assert.equal(prunedRead.isError, undefined, JSON.stringify(prunedRead));
+  assert.equal(prunedRead.body.status, "reply_received");
+  assert.equal(prunedRead.body.pruned, true);
+  assert.doesNotMatch(JSON.stringify(prunedRead), /old reply/);
+  assert.equal((await call("read_agent_delivery", { requestId: unverifiedId })).body.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
+  codexAccount = { status: "verified", fingerprint: "5".repeat(64) };
+  assert.equal((await call("read_agent_delivery", { requestId: prunedId })).body.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
 });

@@ -111,8 +111,8 @@ function samePathBoundary(expected, current) {
       entry.path === current.ancestors[index].path && sameFileIdentity(entry, current.ancestors[index]));
 }
 
-function readStable(found, maxBytes, { threadId, turnId, afterOffset = 0, prefixSize, dispatchOutputs, dispatchAfterOffset = afterOffset } = {}) {
-  return readStableOnce(found, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset });
+function readStable(found, maxBytes, { threadId, turnId, afterOffset = 0, prefixSize, dispatchOutputs, dispatchAfterOffset = afterOffset, dispatchOperation = "send_message_to_thread" } = {}) {
+  return readStableOnce(found, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset, dispatchOperation });
 }
 
 function readStableRolloutSet(threadId, env, readSegments) {
@@ -151,7 +151,7 @@ function retainedTurnRecord(record) {
     ? record : null;
 }
 
-function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset }) {
+function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize, dispatchOutputs, dispatchAfterOffset, dispatchOperation = "send_message_to_thread" }) {
   const records = [];
   const dispatches = [];
   const otherTurnStarts = [];
@@ -172,7 +172,7 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
       if (record.type === "turn_context") latestContext = record.payload;
       const entry = { record, start };
       if (start >= dispatchAfterOffset && dispatchOutputs && record.type === "response_item" && record.payload.type === "function_call_output" &&
-          record.payload.namespace === "codex_app" && record.payload.name === "send_message_to_thread" && dispatchOutputs.includes(record.payload.output)) {
+          record.payload.namespace === "codex_app" && record.payload.name === dispatchOperation && dispatchOutputs.includes(record.payload.output)) {
         const metadata = record.payload.internal_chat_message_metadata_passthrough;
         const selectedTurnId = record.payload.turn_id ?? metadata?.turn_id ?? record.payload.root_turn_id ?? metadata?.root_turn_id;
         if (!UUID.test(selectedTurnId) || !recordBelongsToTurn(entry, threadId, selectedTurnId)) throw new Error("The native dispatch has no consistent turn identity");
@@ -311,6 +311,16 @@ function inspectTurnRecords(records, threadId, turnId, cwd, { requireDispatch, o
   const completions = turns.filter(({ record }) => record.type === "event_msg" && COMPLETED.has(record.payload.type));
   const failures = turns.filter(({ record }) => record.type === "event_msg" && failedEvent(record.payload));
   const lifecycleError = (check, fields) => validationError("The native turn lifecycle is missing, ambiguous, failed, or out of order", check, fields);
+  if (requireDispatch && failures.length) {
+    const dispatches = turns.filter(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
+      record.payload.namespace === "codex_app" && record.payload.name === (requireDispatch.operation ?? "send_message_to_thread") &&
+      (!requireDispatch.existingTurn || requireDispatch.outputs.includes(record.payload.output)));
+    if (dispatches.length !== 1 || !requireDispatch.outputs.includes(dispatches[0].record.payload.output) || dispatches[0].start < (requireDispatch.afterOffset ?? 0)) {
+      throw validationError("The newly observed turn is not correlated to the exact native dispatch", "dispatch_correlation", {
+        count: dispatches.length, dispatchBytes: recordOffsets(dispatches),
+      });
+    }
+  }
   if (failures.length) {
     throw validationError(failureCause(failures) ?? "The Codex turn failed without a recognized cause", "lifecycle_failure", { count: failures.length, eventBytes: recordOffsets(failures) });
   }
@@ -439,14 +449,30 @@ export function captureCodexRolloutWatermark({ threadId, expectedCwd, desktopEvi
 // Require the exact create_thread dispatch, executor and prompt rather than
 // treating any later turn in that thread as the delegated reply.
 export function readCodexNativeCreationResponse({ threadId, turnId, expectedCwd, executorThreadId, prompt, desktopEvidence }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}) {
+  let resolvedTurnId = turnId ?? null;
+  let dispatchObserved = false;
   try {
-    if (!UUID.test(threadId) || !UUID.test(turnId) || !UUID.test(executorThreadId)) throw new Error("The native creation response identity is invalid");
+    if (!UUID.test(threadId) || (resolvedTurnId !== null && !UUID.test(resolvedTurnId)) || !UUID.test(executorThreadId)) throw new Error("The native creation response identity is invalid");
     if (typeof prompt !== "string" || !prompt.length) throw new Error("The exact creation prompt is unavailable");
     const cwd = canonicalDirectory(expectedCwd, "The created native task workspace");
+    const outputs = delegationOutputs(executorThreadId, prompt);
+    if (resolvedTurnId === null) {
+      const scanSnapshots = readStableRolloutSet(threadId, env, (found) => found.map((entry) => {
+        const snapshot = readStable(entry, maxRolloutBytes, { threadId, dispatchOutputs: outputs, dispatchAfterOffset: 0, dispatchOperation: "create_thread" });
+        validateIdentity(snapshot, threadId, cwd, desktopEvidence);
+        return snapshot;
+      }));
+      const matches = scanSnapshots.flatMap((snapshot) => snapshot.dispatches.map((dispatch) => ({ snapshot, dispatch })));
+      if (!matches.length) return { status: "pending", threadId, turnId: null, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
+      if (matches.length !== 1) throw new Error("Multiple native dispatches match the creation receipt");
+      validateSession(matches[0].snapshot, threadId, cwd, desktopEvidence);
+      resolvedTurnId = matches[0].dispatch.turnId;
+      dispatchObserved = true;
+    }
     const snapshots = readStableRolloutSet(threadId, env, (found) => {
       let retainedBytes = 0;
       return found.map((entry) => {
-        const snapshot = readStable(entry, maxRolloutBytes, { threadId, turnId });
+        const snapshot = readStable(entry, maxRolloutBytes, { threadId, turnId: resolvedTurnId });
         retainedBytes += snapshot.retainedBytes;
         if (retainedBytes > maxRolloutBytes) throw new Error("The native turn exceeds the retained-record limit across segments");
         validateIdentity(snapshot, threadId, cwd, desktopEvidence);
@@ -455,11 +481,13 @@ export function readCodexNativeCreationResponse({ threadId, turnId, expectedCwd,
     });
     const selected = uniqueTurn(snapshots);
     validateSession(selected, threadId, cwd, desktopEvidence);
-    return inspectTurnRecords(selected.records, threadId, turnId, cwd, {
-      requireDispatch: { operation: "create_thread", outputs: delegationOutputs(executorThreadId, prompt) },
+    dispatchObserved = selected.records.some(({ record }) => record.type === "response_item" && record.payload.type === "function_call_output" &&
+      record.payload.namespace === "codex_app" && record.payload.name === "create_thread" && outputs.includes(record.payload.output));
+    return inspectTurnRecords(selected.records, threadId, resolvedTurnId, cwd, {
+      requireDispatch: { operation: "create_thread", outputs },
     });
   } catch (error) {
-    return { ...unavailable(error), threadId, turnId, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
+    return { ...unavailable(error), ...(dispatchObserved ? { dispatchObserved: true } : {}), threadId, turnId: resolvedTurnId, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
   }
 }
 

@@ -16,7 +16,7 @@ import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { replaceFileSync } from "../src/file-replace.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RUNTIME_ENVIRONMENT_KEYS = ["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "ANTIGRAVITY_CLI_BIN"];
+const RUNTIME_ENVIRONMENT_KEYS = ["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"];
 const TASK_SCRIPT = String.raw`$ErrorActionPreference = 'Stop'
 filter ConvertTo-RelayAscii { [regex]::Replace($_, '[^\x00-\x7F]', { param($relayMatch) '\u{0:x4}' -f [int][char]$relayMatch.Value }) }
 $relayRequest = [Console]::In.ReadToEnd() | ConvertFrom-Json

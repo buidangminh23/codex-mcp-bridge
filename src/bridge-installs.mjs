@@ -17,6 +17,7 @@ const WORKER = /[\\/]bridge-runtimes[\\/]([0-9a-f]{64})[\\/]src[\\/]([\w.-]+\.mj
 const DAEMON = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs|antigravity-sidecar\.mjs)/;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const NOT_LISTENING = new Set(["RELAY_UNREACHABLE"]);
+const SIDECAR_NOT_LISTENING = new Set(["ENOENT", "ECONNREFUSED"]);
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function installPrefix(root, platform = process.platform) {
@@ -125,7 +126,7 @@ export async function awaitBridgeRuntimes({ version, list = listProcessCommands,
   for (;;) {
     const commands = await list();
     if (!commands) return { inspected: false, current: 0, pending: [] };
-    const runtimes = classifyBridgeRuntimes(commands);
+    const runtimes = classifyBridgeRuntimes(commands).filter((runtime) => runtime.entry !== "antigravity-sidecar.mjs");
     const pending = runtimes.filter((runtime) => !runtime.version || newerVersion(version, runtime.version));
     if (!pending.length || now() >= deadline) return { inspected: true, current: runtimes.length - pending.length, pending };
     await sleep(Math.min(pollMs, Math.max(1, deadline - now())));
@@ -157,9 +158,10 @@ export async function probeAntigravitySidecar({ env = process.env, call = callAn
   try {
     const directory = antigravityBridgeDirectory(homeDir(env));
     const status = await call({ operation: "status" }, { directory, timeoutMs });
-    if (!status || status.available !== true) return { state: "not_listening" };
+    if (!status || status.available !== true) return { state: "unverified", code: "ANTIGRAVITY_SIDECAR_UNVERIFIED" };
     return { state: "running", version: typeof status.version === "string" && status.version ? status.version : null };
-  } catch {
-    return { state: "not_listening" };
+  } catch (error) {
+    if (SIDECAR_NOT_LISTENING.has(error?.code)) return { state: "not_listening", code: error.code };
+    return { state: "unverified", code: typeof error?.code === "string" && error.code ? error.code : "ANTIGRAVITY_SIDECAR_UNVERIFIED" };
   }
 }

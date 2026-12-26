@@ -191,7 +191,25 @@ test("AI session inventory lists idle Antigravity rows, matches workspacePaths, 
   const idle = inventory.sessions.filter(row => row.status === "idle");
   assert.equal(idle.length, 20);
   assert.equal(idle[0].id, multiRootId);
+  assert.equal(idle[0].targetable, false);
+  assert.equal(idle[1].targetable, undefined);
+  assert.match(inventory.note ?? "", /Desktop.*20|11/);
   assert.deepEqual(describeCodeProcess("agy", "agy.exe chat --prompt test"), { category: "agent", agent: "antigravity", label: "Antigravity CLI" });
+
+  const cliIdleRows = Array.from({ length: 25 }, (_, index) => ({
+    conversationId: randomUUID(), cwd: project, title: `CLI Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE", surface: "cli",
+  }));
+  const separated = await listFleetSessions(project, {
+    codex: () => ({ rows: [] }),
+    claude: () => ({ rows: [] }),
+    antigravity: () => [
+      ...idleRows.map(row => ({ ...row, surface: "desktop" })),
+      ...cliIdleRows,
+    ],
+  });
+  assert.equal(separated.sessions.filter(row => row.status === "idle").length, 40);
+  assert.match(separated.note ?? "", /Desktop/);
+  assert.match(separated.note ?? "", /CLI/);
 });
 
 test("AI session inventory uses the mapped project on each host and rechecks permission before returning", async () => {

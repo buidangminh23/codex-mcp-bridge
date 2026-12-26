@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_AGENTS, privateRelayDirectory, relayFailure, RELAY_UUID } from "./background-relay-config.mjs";
 import { assertPrivateRelayFile } from "./background-relay-storage.mjs";
 
@@ -99,6 +98,7 @@ export function publicResult(requestId, target, host, result) {
 
 export class SessionReceipts {
   constructor(role, directory = path.join(os.userInfo().homedir, ".config", "GptClaudeBridge", "agent-relay", "session-deliveries")) {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     this.role = role;
     privateRelayDirectory(directory);
     const file = path.join(directory, role === "source" ? "outbox.db" : "inbox.db");
@@ -253,13 +253,14 @@ export class SessionReceipts {
   }
   update(id, status, result, from = null, token = null) {
     const done = settled({ state: status, result });
+    const release = done || (status === "uncertain" && result?.releaseSlot === true);
     const data = encodeReceipt(done ? withoutPrompt(result) : result);
     const owned = token === null ? "" : " AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)";
     const pinned = this.role === "source" && result?.newSession
       ? " AND (json_extract(result,'$.target.id') IS NULL OR json_extract(result,'$.target.id')=?)" : "";
     const updated = this.db.prepare(`UPDATE deliveries SET state=?,result=?,closedAt=?,destination=CASE WHEN ? THEN NULL ELSE destination END
       WHERE id=? AND closedAt IS NULL AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)${owned}${pinned}`)
-      .run(status, data, done ? Date.now() : null, Number(done), id, from, from, ...token === null ? [] : [id, token], ...pinned ? [result.target?.id ?? null] : []);
+      .run(status, data, done ? Date.now() : null, Number(release), id, from, from, ...token === null ? [] : [id, token], ...pinned ? [result.target?.id ?? null] : []);
     if (done && updated.changes) this.prune();
     return Boolean(updated.changes);
   }

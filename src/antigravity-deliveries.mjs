@@ -2,6 +2,7 @@ import { lstatWithDeviceSync } from "./file-identity.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
@@ -14,6 +15,10 @@ const MAX_DELIVERY_BYTES = 8 * 1024 * 1024;
 const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "refused", "denied", "expired", "dropped", "interrupted", "reply_received"]);
 const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
+
+const MAX_TOMBSTONE_BYTES = 64 * 1024;
+const MAX_LEGACY_INDEX_BYTES = 16 * 1024 * 1024;
+const DIGEST = /^[a-f0-9]{64}$/;
 
 function normalizeRequestId(requestId) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
@@ -46,6 +51,111 @@ function indexedReceiptFile(directory, id, names) {
 
 export function antigravityReceiptFile(directory, requestId) {
   return indexedReceiptFile(directory, normalizeRequestId(requestId), receiptIndex(receiptEntries(directory)));
+}
+
+function sameReceiptFile(stat, opened) {
+  return opened.isFile() && opened.nlink === 1n && opened.dev === stat.dev && opened.ino === stat.ino
+    && opened.size === stat.size && opened.mtimeNs === stat.mtimeNs && opened.ctimeNs === stat.ctimeNs;
+}
+
+function readDeliveryFile(file, maxBytes) {
+  const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  let record, stat;
+  try {
+    stat = lstatWithDeviceSync(file, { bigint: true });
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > BigInt(maxBytes)) throw new Error("Invalid delivery record");
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    if (!sameReceiptFile(stat, opened)) throw new Error("Delivery record changed before reading");
+    const buffer = Buffer.alloc(Number(opened.size) + 1);
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const count = fs.readSync(descriptor, buffer, bytes, buffer.length - bytes, bytes);
+      if (!count) break;
+      bytes += count;
+    }
+    const after = fs.fstatSync(descriptor, { bigint: true });
+    if (bytes !== Number(opened.size) || !sameReceiptFile(opened, after)) throw new Error("Delivery record changed while reading");
+    record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
+  } finally { fs.closeSync(descriptor); }
+  return { record, stat };
+}
+
+function readReceipt(file, normalized) {
+  const { record, stat } = readDeliveryFile(file, MAX_DELIVERY_BYTES);
+  if (typeof record?.requestId !== "string" || record.requestId.toLowerCase() !== normalized) throw new Error("Delivery identity mismatch");
+  record.requestId = normalized;
+  return { record: restoreReply(record), stat };
+}
+
+function optionalStat(file) {
+  try { return fs.lstatSync(file); }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
+function tombstoneRecord(record, prunedAt) {
+  const { requestId, digest, status, surface, cwd, sender } = record;
+  const accountContext = record.result?.accountContext;
+  return {
+    requestId, digest, status, surface, cwd,
+    sender: {
+      provider: sender?.provider, id: sender?.id,
+      ...(sender?.cwd !== undefined ? { cwd: sender.cwd } : {}),
+      ...(sender?.accountFingerprint !== undefined ? { accountFingerprint: sender.accountFingerprint } : {}),
+    },
+    ...Object.fromEntries(["operation", "baseDigest", "account", "accountFingerprint", "conversationId", "taskId", "createdAt"]
+      .filter((key) => record[key] !== undefined).map((key) => [key, record[key]])),
+    ...(record.diagnostic?.deliveryState === "not_sent" ? { diagnostic: { deliveryState: "not_sent" } } : {}),
+    ...(accountContext ? { result: { accountContext } } : {}),
+    pruned: true, prunedAt,
+  };
+}
+
+function validateTombstone(record, id) {
+  const text = (value) => typeof value === "string" && value.length > 0;
+  const context = record?.result?.accountContext;
+  if (record?.requestId !== id || record.pruned !== true || !text(record.prunedAt) || !Number.isFinite(Date.parse(record.prunedAt))
+      || !TERMINAL_PRUNABLE.has(record.status) || !text(record.digest) || !DIGEST.test(record.digest)
+      || record.baseDigest !== undefined && (!text(record.baseDigest) || !DIGEST.test(record.baseDigest))
+      || !["cli", "desktop", "codex", "claude"].includes(record.surface) || !text(record.cwd)
+      || !text(record.sender?.provider) || !text(record.sender.id)
+      || record.conversationId != null && (!text(record.conversationId) || !UUID.test(record.conversationId))
+      || [record.operation, record.taskId, record.createdAt, record.account, record.accountFingerprint, record.sender.cwd, record.sender.accountFingerprint]
+        .some((value) => value !== undefined && !text(value))
+      || context !== undefined && (!context || typeof context !== "object" || Array.isArray(context)
+        || Object.entries(context).some(([provider, fingerprint]) => !["codex", "claude"].includes(provider) || !text(fingerprint)))
+      || !isDeepStrictEqual(record, tombstoneRecord(record, record.prunedAt))
+      || Buffer.byteLength(JSON.stringify(record)) > MAX_TOMBSTONE_BYTES) throw new Error("Invalid pruned delivery record");
+  return record;
+}
+
+function readTombstone(directory, id) {
+  const pruned = path.join(directory, "pruned");
+  if (optionalStat(pruned)) {
+    ensureBridgeDirectory(pruned);
+    const file = path.join(pruned, `${id}.json`);
+    if (optionalStat(file)) return validateTombstone(readDeliveryFile(file, MAX_TOMBSTONE_BYTES).record, id);
+  }
+  const legacy = path.join(directory, "pruned-index.json");
+  if (!optionalStat(legacy)) return null;
+  const { record: index } = readDeliveryFile(legacy, MAX_LEGACY_INDEX_BYTES);
+  if (!index || typeof index !== "object" || Array.isArray(index)
+      || Object.keys(index).some((key) => !UUID.test(key) || key !== key.toLowerCase() || index[key]?.requestId !== key)) {
+    throw new Error("Invalid legacy pruned delivery index");
+  }
+  return Object.hasOwn(index, id) ? validateTombstone(index[id], id) : null;
+}
+
+function reserveDelivery(file, record) {
+  const serialized = serializeDelivery(record);
+  const descriptor = fs.openSync(file, "wx", 0o600);
+  try {
+    if (readTombstone(path.dirname(file), record.requestId)) throw Object.assign(new Error("Request already pruned"), { code: "EEXIST" });
+    fs.writeFileSync(descriptor, serialized);
+  } catch (error) {
+    const claimed = fs.fstatSync(descriptor, { bigint: true });
+    if (sameReceiptFile(claimed, lstatWithDeviceSync(file, { bigint: true }))) fs.unlinkSync(file);
+    throw error;
+  } finally { fs.closeSync(descriptor); }
 }
 
 function assistantReply(items) {
@@ -111,29 +221,9 @@ export class AntigravityDeliveries {
   #readRaw(requestId, names) {
     const normalized = normalizeRequestId(requestId);
     const index = names ?? receiptIndex(receiptEntries(this.directory));
-    if (!index.has(normalized)) return null;
+    if (!index.has(normalized)) return names ? null : readTombstone(this.directory, normalized);
     const file = indexedReceiptFile(this.directory, normalized, index);
-    const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    let record;
-    try {
-      const stat = lstatWithDeviceSync(file, { bigint: true });
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > BigInt(MAX_DELIVERY_BYTES)) throw new Error("Invalid delivery record");
-      const opened = fs.fstatSync(descriptor, { bigint: true });
-      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) throw new Error("Delivery record changed before reading");
-      const buffer = Buffer.alloc(Number(opened.size) + 1);
-      let bytes = 0;
-      while (bytes < buffer.length) {
-        const count = fs.readSync(descriptor, buffer, bytes, buffer.length - bytes, bytes);
-        if (!count) break;
-        bytes += count;
-      }
-      const after = fs.fstatSync(descriptor, { bigint: true });
-      if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) throw new Error("Delivery record changed while reading");
-      record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
-    } finally { fs.closeSync(descriptor); }
-    if (typeof record.requestId !== "string" || record.requestId.toLowerCase() !== normalized) throw new Error("Delivery identity mismatch");
-    record.requestId = normalized;
-    return restoreReply(record);
+    return readReceipt(file, normalized).record;
   }
 
   #materialize(record) {
@@ -175,7 +265,7 @@ export class AntigravityDeliveries {
   async refresh(requestId, observe) {
     const normalized = normalizeRequestId(requestId);
     const beforeRaw = this.#readRaw(normalized);
-    if (!beforeRaw || this.active.has(normalized)) return this.#materialize(beforeRaw);
+    if (!beforeRaw || beforeRaw.pruned === true || this.active.has(normalized)) return this.#materialize(beforeRaw);
     const record = this.#materialize(beforeRaw);
     const observed = await observe(record);
     if (!observed || observed.requestId !== record.requestId || observed.digest !== record.digest || observed.cwd !== record.cwd
@@ -231,14 +321,17 @@ export class AntigravityDeliveries {
       return Number.isFinite(parsed) ? parsed : mtimeMs;
     };
     const prunable = [];
+    const prunedAt = new Date(currentMs).toISOString();
     let hasCliExpired = false;
     for (const entry of expired) {
-      let record;
-      try { record = this.#readRaw(entry.id, names); }
-      catch { continue; }
-      if (!record || !TERMINAL_PRUNABLE.has(record.status)) continue;
-      if (record.surface === "cli" && record.conversationId) hasCliExpired = true;
-      prunable.push({ ...entry, record, time: timestamp(record, entry.mtimeMs) });
+      try {
+        const file = indexedReceiptFile(this.directory, entry.id, names);
+        const { record, stat } = readReceipt(file, entry.id);
+        if (!TERMINAL_PRUNABLE.has(record.status) || currentMs - Number(stat.mtimeMs) <= this.retentionMs) continue;
+        const tombstone = validateTombstone(tombstoneRecord(record, prunedAt), entry.id);
+        if (record.surface === "cli" && record.conversationId) hasCliExpired = true;
+        prunable.push({ ...entry, stat, record: tombstone, time: timestamp(record, entry.mtimeMs) });
+      } catch { continue; }
     }
     if (!prunable.length) return;
     const newestCli = new Map();
@@ -257,9 +350,21 @@ export class AntigravityDeliveries {
         if (record?.surface === "cli" && record.conversationId) recordCli(record.conversationId, entry.id, timestamp(record, entry.mtimeMs));
       }
     }
-    for (const entry of prunable) {
-      if (entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id) continue;
-      try { fs.rmSync(entry.candidate, { force: true }); } catch {}
+    const toRemove = prunable.filter((entry) => !(entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id));
+    if (!toRemove.length) return;
+    let directory;
+    try { directory = ensureBridgeDirectory(path.join(this.directory, "pruned")); }
+    catch { return; }
+    for (const { id, candidate, stat, record } of toRemove) {
+      const file = path.join(directory, `${id}.json`);
+      try {
+        try { fs.writeFileSync(file, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true }); }
+        catch (error) { if (error.code !== "EEXIST") continue; }
+        const saved = validateTombstone(readDeliveryFile(file, MAX_TOMBSTONE_BYTES).record, id);
+        if (!isDeepStrictEqual({ ...saved, prunedAt }, record)) continue;
+        if (!sameReceiptFile(stat, lstatWithDeviceSync(candidate, { bigint: true }))) continue;
+        fs.unlinkSync(candidate);
+      } catch { continue; }
     }
   }
 
@@ -314,7 +419,8 @@ export class AntigravityDeliveries {
     const existing = this.read(requestId);
     if (existing) {
       if (outboundCodex && (existing.digest === digest || existing.digest === baseDigest || existing.baseDigest === baseDigest)) {
-        const sameRequest = existing.surface === "codex" && existing.operation === diagnosticOptions.operation
+        const sameOperation = existing.operation === (diagnosticOptions.operation ?? "send") || existing.pruned === true && existing.operation === undefined;
+        const sameRequest = existing.surface === "codex" && sameOperation
           && existing.sender?.provider === identity.sender.provider && existing.sender.id === identity.sender.id
           && existing.cwd === identity.cwd && (identity.conversationId === undefined || existing.conversationId === identity.conversationId);
         const unsent = existing.digest === digest && existing.status === "failed" && existing.diagnostic?.deliveryState === "not_sent";
@@ -344,7 +450,7 @@ export class AntigravityDeliveries {
       createdAt: new Date().toISOString(),
     };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
-    try { fs.writeFileSync(this.file(requestId), serializeDelivery(record), { flag: "wx", mode: 0o600 }); }
+    try { reserveDelivery(this.file(requestId), record); }
     catch (error) {
       if (error.code !== "EEXIST") {
         error.deliveryState = "not_sent";

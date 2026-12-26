@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, test } from "node:test";
-import { applyJsonEdits, installerArguments, planAntigravityInstallation, validateCodexExecutable } from "../scripts/install-antigravity-bridge.mjs";
+import { applyJsonEdits, installerArguments, planAntigravityInstallation, planOutboundCodexAccount, validateCodexExecutable } from "../scripts/install-antigravity-bridge.mjs";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-installer-"));
 const root = path.join(sandbox, "package");
@@ -728,4 +728,72 @@ test("allows and propagates shared CODEX_BRIDGE_PROJECT_POLICY to Antigravity en
   applyJsonEdits(sharedPlan.edits);
   assert.equal(read(path.join(fromOtherBridge.home, ".claude.json")).mcpServers["antigravity-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
   assert.equal(read(path.join(fromOtherBridge.home, ".gemini/config/mcp_config.json")).mcpServers["agent-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+});
+
+test("preserves existing per-entry project policy and does not inject policy into hardened entries", () => {
+  const narrowPolicy = path.join(sandbox, "narrow.json");
+  const broadPolicy = path.join(sandbox, "broad.json");
+  const options = fixture();
+  const claudeFile = write(options.home, ".claude.json", {
+    mcpServers: {
+      "codex-bridge": { command: node, args: ["index.mjs"], env: { CODEX_BRIDGE_PROJECT_POLICY: broadPolicy } },
+      "antigravity-bridge": { command: node, args: inboundArgs, type: "stdio", env: { ANTIGRAVITY_BRIDGE_CALLER: "claude", CODEX_BRIDGE_PROJECT_POLICY: narrowPolicy } },
+    },
+  });
+  const mcpFile = write(options.home, ".gemini/config/mcp_config.json", {
+    mcpServers: {
+      "agent-bridge": { command: node, args: outboundArgs, env: { CODEX_BRIDGE_PROJECT_POLICY: narrowPolicy } },
+      "agent-bridge-acc2": { command: node, args: outboundArgs, env: { CODEX_HOME: path.join(options.home, ".codex-acc2"), CODEX_BRIDGE_PROJECT_POLICY: narrowPolicy } },
+    },
+  });
+  const codexExisting = { transport: { type: "stdio", command: node, args: inboundArgs, env: { ANTIGRAVITY_BRIDGE_CALLER: "codex", CODEX_BRIDGE_PROJECT_POLICY: narrowPolicy } } };
+  const plan = planAntigravityInstallation({ ...options, codexExisting, env: { CODEX_BRIDGE_PROJECT_POLICY: broadPolicy } });
+  assert.equal(plan.codex.environment.CODEX_BRIDGE_PROJECT_POLICY, narrowPolicy);
+  applyJsonEdits(plan.edits);
+  assert.equal(read(claudeFile).mcpServers["antigravity-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, narrowPolicy);
+  assert.equal(read(mcpFile).mcpServers["agent-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, narrowPolicy);
+  const accPlan = planOutboundCodexAccount({ home: options.home, root, node, name: "acc2", codexHome: path.join(options.home, ".codex-acc2"), projectPolicy: broadPolicy });
+  assert.equal(accPlan.status, "unchanged");
+
+  const hardenedOpts = fixture();
+  const pinnedRoot = path.join(sandbox, "pinned");
+  const hardenedClaude = write(hardenedOpts.home, ".claude.json", {
+    mcpServers: {
+      "codex-bridge": { command: node, args: ["index.mjs"], env: { CODEX_BRIDGE_PROJECT_POLICY: broadPolicy } },
+      "antigravity-bridge": { command: node, args: inboundArgs, type: "stdio", env: { ANTIGRAVITY_BRIDGE_CALLER: "claude", CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: pinnedRoot } },
+    },
+  });
+  const hardenedMcp = write(hardenedOpts.home, ".gemini/config/mcp_config.json", {
+    mcpServers: {
+      "agent-bridge": { command: node, args: outboundArgs, env: { CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: pinnedRoot } },
+      "agent-bridge-acc2": { command: node, args: outboundArgs, env: { CODEX_HOME: path.join(hardenedOpts.home, ".codex-acc2"), CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: pinnedRoot } },
+    },
+  });
+  const hardenedCodex = { transport: { type: "stdio", command: node, args: inboundArgs, env: { ANTIGRAVITY_BRIDGE_CALLER: "codex", CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: pinnedRoot } } };
+  const hardenedPlan = planAntigravityInstallation({ ...hardenedOpts, codexExisting: hardenedCodex, env: { CODEX_BRIDGE_PROJECT_POLICY: broadPolicy } });
+  assert.equal(hardenedPlan.codex.environment.CODEX_BRIDGE_HARDENED, "1");
+  assert.equal(hardenedPlan.codex.environment.CODEX_BRIDGE_PROJECT_POLICY, undefined);
+  applyJsonEdits(hardenedPlan.edits);
+  assert.equal(read(hardenedClaude).mcpServers["antigravity-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, undefined);
+  assert.equal(read(hardenedMcp).mcpServers["agent-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, undefined);
+  const hardenedAcc = planOutboundCodexAccount({ home: hardenedOpts.home, root, node, name: "acc2", codexHome: path.join(hardenedOpts.home, ".codex-acc2"), projectPolicy: broadPolicy });
+  assert.equal(hardenedAcc.status, "unchanged");
+});
+
+test("desktop removal keeps agent-bridge-<name> entries owned by another bridge installation and reports a notice", () => {
+  const options = fixture();
+  const otherInstall = path.join(options.home, "other-bridge-install");
+  const otherSource = previousInstallation(otherInstall);
+  const otherEntry = { command: node, args: [path.join(otherSource, "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { CODEX_HOME: path.join(options.home, ".codex-other") } };
+  const file = write(options.home, ".gemini/config/mcp_config.json", {
+    mcpServers: {
+      "agent-bridge": { command: node, args: outboundArgs },
+      "agent-bridge-local": { command: node, args: outboundArgs, env: { CODEX_HOME: path.join(options.home, ".codex-local") } },
+      "agent-bridge-other": otherEntry,
+    },
+  });
+  const removePlan = planAntigravityInstallation({ ...options, targets: ["desktop"], remove: true });
+  assert.ok(removePlan.notices.some((notice) => notice.includes("agent-bridge-other")));
+  applyJsonEdits(removePlan.edits);
+  assert.deepEqual(read(file), { mcpServers: { "agent-bridge-other": otherEntry } });
 });

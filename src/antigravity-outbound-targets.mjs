@@ -240,9 +240,9 @@ export function createAntigravityOutboundTargets(options = {}) {
     if (typeof requestId !== "string" || !UUID.test(requestId)) return null;
     requestId = requestId.toLowerCase();
     const cached = codexReceipts.get(requestId);
-    if (cached) return cached;
-    if (!observationDirectory) return null;
+    if (!observationDirectory) return cached ?? null;
     const file = antigravityReceiptFile(observationDirectory, requestId);
+    if (cached) return cached;
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
     catch { return null; }
@@ -832,22 +832,23 @@ export function createAntigravityOutboundTargets(options = {}) {
         }
         const desktopEvidence = { thread: recipient.thread, latestTurnId: recipient.latestTurnId };
         if (receipt.operation === "create_thread") {
-          let activeReceipt = receipt;
-          if (!activeReceipt.turnId || !activeReceipt.executorThreadId) {
-            const resolvedTurnId = activeReceipt.turnId ?? recipient.latestTurnId ?? null;
-            const resolvedExecutor = activeReceipt.executorThreadId ?? recipient.executorThreadId ?? null;
-            if (!resolvedTurnId || !resolvedExecutor) {
-              return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: resolvedTurnId } };
-            }
-            activeReceipt = { ...activeReceipt, turnId: resolvedTurnId, executorThreadId: resolvedExecutor };
-            persistCodexReceipt(requestId, activeReceipt);
+          const resolvedExecutor = receipt.executorThreadId ?? recipient.executorThreadId ?? null;
+          if (!resolvedExecutor) {
+            return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: receipt.turnId ?? null } };
           }
+          const activeReceipt = { ...receipt, executorThreadId: resolvedExecutor };
           const seen = observeCreation({ ...activeReceipt, desktopEvidence });
-          if (["completed", "completed_no_reply"].includes(seen.status)) return completedCodexTurn(receipt, seen);
-          if (/\[check=lifecycle_failure/.test(seen.reason ?? "")) {
+          const complete = ["completed", "completed_no_reply"].includes(seen.status);
+          const resolvedTurnId = activeReceipt.turnId ?? (typeof seen.turnId === "string" && UUID.test(seen.turnId) ? seen.turnId : null);
+          const correlated = Boolean(resolvedTurnId) && (complete || seen.dispatchObserved === true);
+          if (correlated && (resolvedTurnId !== receipt.turnId || resolvedExecutor !== receipt.executorThreadId)) {
+            persistCodexReceipt(requestId, { ...activeReceipt, turnId: resolvedTurnId });
+          }
+          if (complete && resolvedTurnId) return completedCodexTurn(receipt, { ...seen, turnId: resolvedTurnId });
+          if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (activeReceipt.turnId || seen.dispatchObserved === true)) {
             return { target: "codex", threadId: receipt.threadId, status: "failed", completed: false, reason: seen.reason, replyObservation: { status: "failed", code: "CODEX_TURN_FAILED", reason: seen.reason } };
           }
-          return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: activeReceipt.turnId } };
+          return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: resolvedTurnId } };
         }
         if (receipt.watermark?.status === "available") {
           const seen = observeDispatch({ ...receipt, desktopEvidence });

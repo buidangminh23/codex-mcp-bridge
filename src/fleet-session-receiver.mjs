@@ -36,8 +36,18 @@ async function observe(record, native, store, check) {
   const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, check }));
   check();
   publicResult(record.id, target, undefined, result);
-  const updated = store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt, ...(result.final === true ? { final: true } : {}) });
-  return updated && !result.final ? result.status : undefined;
+  const updated = store.update(record.id, result.status, storedOutcome(result, record.result.adapterReceipt));
+  if (!updated || result.final) return;
+  return result.releaseSlot ? "released" : result.status;
+}
+
+function storedOutcome(result, receipt) {
+  return {
+    output: result.output,
+    adapterReceipt: result.adapterReceipt ?? receipt,
+    ...(result.final === true ? { final: true } : {}),
+    ...(result.status === "uncertain" && result.releaseSlot === true ? { releaseSlot: true } : {}),
+  };
 }
 
 async function observeIdle(record, native, store, check) {
@@ -162,7 +172,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     let record = store.get(requestId, owner, digest);
     if (!record && input.action === "read") throw fail("MISSING", "The destination has no matching receipt for the original request");
     if (!record) {
-      const { sessions } = await native.listSessionTargets(cwd, { sender });
+      const { sessions } = await native.listSessionTargets(cwd, { sender, agents: [target.agent] });
       check();
       record = store.get(requestId, owner, digest);
       if (!record && !sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
@@ -179,7 +189,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
           const result = boundedOutcome(await native.dispatchSession({ cwd, target, sender, prompt: input.prompt, requestId, check, onPrepared }));
           check();
           publicResult(requestId, target, undefined, result);
-          store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? prepared, ...(result.final === true ? { final: true } : {}) });
+          store.update(requestId, result.status, storedOutcome(result, prepared));
         } catch (error) {
           const state = error.nativeWriteStarted !== false && (prepared || error.deliveryState === "unknown") ? "uncertain" : "failed";
           store.update(requestId, state, { adapterReceipt: prepared, output: state === "failed" ? ("Nothing was sent. " + error.message).slice(0, 512) : undefined });

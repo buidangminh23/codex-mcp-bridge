@@ -635,3 +635,12 @@ test("a failed systemd registration is retried instead of being taken for a user
   assert.equal(result.enabled, true);
   assert.equal(result.started, true);
 });
+
+test("service-runtime.json omits ANTIGRAVITY_CLI_BIN to remain compatible with v2.15.2 services", async (t) => {
+  const f = fixture(t);
+  f.env.ANTIGRAVITY_CLI_BIN = process.execPath;
+  const result = await f.install();
+  assert.equal(result.configured, true);
+  const runtime = savedRuntime(f);
+  assert.equal(runtime.environment?.ANTIGRAVITY_CLI_BIN, undefined);
+});

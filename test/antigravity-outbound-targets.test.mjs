@@ -6,8 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createAntigravityOutboundTargets } from "../src/antigravity-outbound-targets.mjs";
+import { readCodexNativeCreationResponse } from "../src/codex-native-response.mjs";
 
-function fixture(t) {
+function fixture(t, { observationDirectory, captureWatermark, observeDispatch } = {}) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
   const other = path.join(cwd, "other");
   fs.mkdirSync(other);
@@ -44,6 +45,9 @@ function fixture(t) {
   };
   const backend = createAntigravityOutboundTargets({
     env: {},
+    observationDirectory,
+    captureWatermark,
+    observeDispatch,
     readAccounts: () => accounts,
     assertAccounts(identity) {
       if (state.assertAccounts) return state.assertAccounts(identity);
@@ -1475,7 +1479,8 @@ test("Codex creation saves an observation receipt when turnId is delayed and res
     pause: async (ms) => { currentMs += ms; },
     observeCreation: (input) => {
       observedInput = input;
-      return { status: "completed", text: "delayed reply", turnId: input.turnId, source: "codex_desktop_rollout", replySha256: "e".repeat(64), assistantItems: [] };
+      if (!turnReady) return { status: "pending", turnId: null, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
+      return { status: "completed", text: "delayed reply", turnId: delayedTurnId, source: "codex_desktop_rollout", replySha256: "e".repeat(64), assistantItems: [] };
     },
     relay: {
       async requestDesktop(name, args, options) {
@@ -1504,7 +1509,183 @@ test("Codex creation saves an observation receipt when turnId is delayed and res
   const replied = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
   assert.equal(replied.status, "reply_received");
   assert.equal(replied.reply, "delayed reply");
-  assert.equal(observedInput.turnId, delayedTurnId);
+  assert.equal(replied.turnId, delayedTurnId);
+  assert.equal(observedInput.turnId, null);
+});
+
+test("late Codex create_thread resolution correlates the creation turn despite completed or aborted follow-up turns", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-obs-"));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-codex-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
+  let currentMs = 1_000_000;
+  const createdThreadId = crypto.randomUUID();
+  const creationTurnId = crypto.randomUUID();
+  const completedFollowUpTurnId = crypto.randomUUID();
+  const abortedFollowUpTurnId = crypto.randomUUID();
+  const executorThreadId = crypto.randomUUID();
+  const prompt = `[From Antigravity Desktop · repo · Authorized new task handoff]\n[Source conversation: ${f.sender.id}]\n\n## Goal Correlate creation turn`;
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "26");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutFile = path.join(rolloutDir, `rollout-2026-12-26T00-00-00-${createdThreadId}.jsonl`);
+  const rolloutEnv = { ...process.env, CODEX_HOME: codexHome };
+  let latestTurnId = null;
+
+  const backend = createAntigravityOutboundTargets({
+    env: rolloutEnv,
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    now: () => currentMs,
+    pause: async (ms) => { currentMs += ms; },
+    observeCreation: (binding) => readCodexNativeCreationResponse(binding, { env: rolloutEnv }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [{ ...f.thread, id: createdThreadId }], pinnedThreads: [] } };
+        if (name === "get_creation_receipt") return { executorThreadId, result: { status: "completed", result: { threadId: createdThreadId, hostId: "local", firstTurn: { status: "accepted" } } } };
+        if (name === "read_thread") {
+          return { executorThreadId, result: { thread: { ...f.thread, id: createdThreadId, status: { type: "idle", activeFlags: [] } }, turns: latestTurnId ? [{ id: latestTurnId }] : [] } };
+        }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+
+  const requestId = crypto.randomUUID();
+  const created = await backend.create({ target: "codex", requestId, cwd: f.cwd, prompt, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.turnId, null);
+  const storedPrompt = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8")).prompt;
+
+  const outputXml = `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${storedPrompt}</input>\n</codex_delegation>`;
+  const lines = [
+    { type: "session_meta", payload: { id: createdThreadId, cwd: f.cwd, originator: "Codex Desktop", source: "vscode" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: creationTurnId } },
+    { type: "turn_context", payload: { turn_id: creationTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "create_thread", turn_id: creationTurnId, output: outputXml } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: abortedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: abortedFollowUpTurnId, cwd: f.cwd } },
+    { type: "event_msg", payload: { type: "turn_aborted", turn_id: abortedFollowUpTurnId, reason: "user_cancelled" } },
+  ];
+  fs.writeFileSync(rolloutFile, lines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = abortedFollowUpTurnId;
+
+  const whileAbortedFollowUp = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(whileAbortedFollowUp.status, "accepted");
+  assert.equal(whileAbortedFollowUp.replyObservation.status, "pending");
+  assert.equal(whileAbortedFollowUp.replyObservation.turnId, creationTurnId);
+
+  const savedAfterAborted = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8"));
+  assert.equal(savedAfterAborted.turnId, creationTurnId);
+
+  const moreLines = [
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-create-1", turn_id: creationTurnId, content: [{ type: "output_text", text: "Original creation reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: creationTurnId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: completedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: completedFollowUpTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-follow-2", turn_id: completedFollowUpTurnId, content: [{ type: "output_text", text: "Unrelated follow-up reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: completedFollowUpTurnId } },
+  ];
+  fs.appendFileSync(rolloutFile, moreLines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = completedFollowUpTurnId;
+
+  const finalRead = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(finalRead.status, "reply_received");
+  assert.equal(finalRead.turnId, creationTurnId);
+  assert.equal(finalRead.reply, "Original creation reply");
+});
+
+test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-case-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const upperFile = path.join(obsDir, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    operation: "create_thread",
+    threadId: f.thread.id,
+    turnId: crypto.randomUUID(),
+    expectedCwd: f.cwd,
+    executorThreadId: crypto.randomUUID(),
+    prompt: "Uppercase legacy observation",
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === obsDir) {
+      const exact = fs.readdirSync(obsDir).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    observeCreation: (binding) => ({ status: "completed", text: "uppercase receipt answer", turnId: binding.turnId, source: "codex_desktop_rollout", replySha256: "f".repeat(64), assistantItems: [] }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: null, result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [] } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const read = await backend.read({ target: "codex", threadId: f.thread.id, requestId: lowerId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(read.status, "reply_received");
+  assert.equal(read.reply, "uppercase receipt answer");
+  assert.deepEqual(read.accountContext, { codex: f.accounts.codex.fingerprint });
+});
+
+test("ambiguous Codex observation names block reads, dispatch and cleanup after a confirmed unsent attempt", async (t) => {
+  const observationDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-collision-"));
+  t.after(() => fs.rmSync(observationDirectory, { recursive: true, force: true }));
+  const f = fixture(t, {
+    observationDirectory,
+    captureWatermark: () => ({ status: "available" }),
+    observeDispatch: () => ({ status: "pending" }),
+  });
+  const requestId = "abcdef01-2345-4678-89ab-0123456789ab";
+  const file = path.join(observationDirectory, `${requestId}.json`);
+  const read = () => f.backend.read({ target: "codex", threadId: f.thread.id, requestId, cwd: f.cwd, sender: f.sender });
+  let duplicate = false;
+  const original = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (directory, options) => {
+    const entries = original(directory, options);
+    if (duplicate && directory === observationDirectory) {
+      const name = `${requestId.toUpperCase()}.json`;
+      entries.push(options?.withFileTypes ? { name, isFile: () => true } : name);
+    }
+    return entries;
+  });
+  f.state.beforeNative = () => {
+    duplicate = true;
+    throw Object.assign(new Error("Transport closed before send"), { sent: false });
+  };
+  await assert.rejects(f.codexSend({ requestId }), { deliveryState: "not_sent" });
+  const first = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(first).threadId, f.thread.id);
+  await assert.rejects(read(), /ambiguous delivery record/);
+  f.state.beforeNative = null;
+  await assert.rejects(f.codexSend({ requestId: requestId.toUpperCase() }), { code: "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED", deliveryState: "not_sent" });
+  assert.equal(fs.readFileSync(file, "utf8"), first);
+  assert.equal(f.state.nativeCalls.filter(({ name }) => name === "send_message_to_thread").length, 0);
+  duplicate = false;
+  assert.equal((await read()).status, "accepted");
+  duplicate = true;
+  await assert.rejects(read(), /ambiguous delivery record/);
 });
 
 test("Claude send and read derive taskId from the live session when omitted", async (t) => {

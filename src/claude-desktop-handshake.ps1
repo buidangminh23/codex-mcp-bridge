@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')][string]$Nonce,
     [Parameter(Mandatory = $true)][string]$Directory64,
     [string]$UserDataRoot64 = '',
+    [string]$PromptFile64 = '',
     [long]$WindowId = 0,
     [switch]$TrustWorkspace,
     [switch]$ResumeDraft
@@ -257,21 +258,34 @@ function Test-ElementGone($Exception) {
     return $false
 }
 
-function Get-Controls($Element) {
+function Get-AllControls($Element) {
     $Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+}
+
+function Get-Controls($Element) {
+    $conditions = @('Window', 'Edit', 'Button', 'RadioButton', 'CheckBox' | ForEach-Object {
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$_)
+    })
+    if ($null -ne $dialogProperty) { $conditions += [System.Windows.Automation.PropertyCondition]::new($dialogProperty, $true) }
+    $Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$conditions))
 }
 
 function Get-DraftText($Element) {
     $pattern = $null
     if ($Element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { return $pattern.Current.Value }
-    if ($Element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) { return $pattern.DocumentRange.GetText(256) }
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) { return $pattern.DocumentRange.GetText(40000) }
     return ''
 }
 
+function Get-PromptKey([string]$Text) {
+    return ($Text -replace '\s+', '')
+}
+
 function Get-MatchingDraft($Controls) {
+    $wanted = Get-PromptKey $handshake
     $Controls | Where-Object {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $_.Current.Name -ceq 'Prompt' -and
-        -not $_.Current.IsOffscreen -and ([string](Get-DraftText $_)).Trim() -ceq $handshake
+        -not $_.Current.IsOffscreen -and (Get-PromptKey (Get-DraftText $_)) -ceq $wanted
     }
 }
 
@@ -325,9 +339,104 @@ function Test-CodeMode($Controls) {
 
 function Get-BlockingDialogs($Controls) {
     $Controls | Where-Object {
-        -not $_.Current.IsOffscreen -and ($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -or
+        -not $_.Current.IsOffscreen -and (($_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -and $_.Current.ProcessId -eq $app.Id) -or
         ($null -ne $dialogProperty -and $_.GetCurrentPropertyValue($dialogProperty) -eq $true))
     }
+}
+
+function Initialize-FolderPanel {
+    if ('BridgeFolderPanel' -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class BridgeFolderPanel {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int length);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr count, string text, uint flags, uint wait, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr count, StringBuilder text, uint flags, uint wait, out IntPtr result);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr first, IntPtr second);
+    public static long[] Find(long owner, int process) {
+        List<long> found = new List<long>();
+        IntPtr window = IntPtr.Zero;
+        while ((window = FindWindowEx(IntPtr.Zero, window, "#32770", null)) != IntPtr.Zero) {
+            uint current;
+            GetWindowThreadProcessId(window, out current);
+            if (current == process && GetWindow(window, 4).ToInt64() == owner && IsWindowVisible(window)) found.Add(window.ToInt64());
+        }
+        return found.ToArray();
+    }
+    static IntPtr Control(long panel, int id, string kind) {
+        IntPtr control = GetDlgItem(new IntPtr(panel), id);
+        StringBuilder name = new StringBuilder(64);
+        return control != IntPtr.Zero && GetClassName(control, name, 64) > 0 && name.ToString() == kind ? control : IntPtr.Zero;
+    }
+    public static bool Ready(long panel) {
+        return Control(panel, 1152, "Edit") != IntPtr.Zero && Control(panel, 1, "Button") != IntPtr.Zero && Control(panel, 2, "Button") != IntPtr.Zero;
+    }
+    public static bool SetFolder(long panel, string folder) {
+        IntPtr edit = Control(panel, 1152, "Edit"), result;
+        StringBuilder text = new StringBuilder(32768);
+        return edit != IntPtr.Zero && SendMessageTimeout(edit, 12, IntPtr.Zero, folder, 2, 3000, out result) != IntPtr.Zero
+            && SendMessageTimeout(edit, 13, new IntPtr(text.Capacity), text, 2, 3000, out result) != IntPtr.Zero && text.ToString() == folder;
+    }
+    public static bool Press(long panel, int id) {
+        IntPtr button = Control(panel, id, "Button");
+        return button != IntPtr.Zero && PostMessage(button, 245, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+"@
+}
+
+function Get-FolderPanels {
+    @([BridgeFolderPanel]::Find($handle, $app.Id))
+}
+
+function Select-LocalFolder($Pane) {
+    Initialize-FolderPanel
+    if (@(Get-FolderPanels).Count) { return 'desktop_dialog_open' }
+    $pickers = @(Get-Controls $Pane | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and
+        $_.Current.Name -cmatch '^(?:Folder: .+|Folder|Select folder|No folder)$'
+    })
+    if ($pickers.Count -ne 1) { return 'folder_button_unavailable' }
+    $menu = $pickers[0].GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $choice = [System.Windows.Automation.AndCondition]::new(
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem),
+        [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Open a folder'))
+    $until = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        if ($menu.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) {
+            try { $menu.Expand() } catch { if (Test-ElementGone $_.Exception) { throw } }
+        }
+        Start-Sleep -Milliseconds 250
+        $items = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $choice))
+    } while ($items.Count -ne 1 -and [DateTime]::UtcNow -lt $until)
+    if ($items.Count -ne 1) { return 'folder_menu_unavailable' }
+    $items[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $until = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        Start-Sleep -Milliseconds 150
+        $panels = @(Get-FolderPanels)
+    } while (-not ($panels.Count -eq 1 -and [BridgeFolderPanel]::Ready($panels[0])) -and [DateTime]::UtcNow -lt $until)
+    if ($panels.Count -ne 1 -or -not [BridgeFolderPanel]::Ready($panels[0])) { return 'folder_panel_unavailable' }
+    if (-not [BridgeFolderPanel]::SetFolder($panels[0], $directory)) { return 'folder_panel_changed' }
+    if (-not [BridgeFolderPanel]::Press($panels[0], 1)) { return 'folder_panel_changed' }
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    while (@(Get-FolderPanels).Count) {
+        if ([DateTime]::UtcNow -ge $until) { return 'folder_panel_still_open' }
+        Start-Sleep -Milliseconds 150
+    }
+    return ''
+}
+
+function Close-FolderPanel {
+    try { foreach ($panel in @(Get-FolderPanels)) { [void][BridgeFolderPanel]::Press($panel, 2) } } catch { }
 }
 
 function Test-LocalDraft($Controls) {
@@ -345,7 +454,7 @@ function Confirm-ExactWorkspace($Dialogs) {
     if ($Dialogs.Count -ne 1 -or $Dialogs[0].Current.Name -cne 'Trust this workspace?') { return $false }
     $until = [DateTime]::UtcNow.AddSeconds(5)
     do {
-        $contents = @(Get-Controls $Dialogs[0])
+        $contents = @(Get-AllControls $Dialogs[0])
         $paths = @($contents | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and $_.Current.Name -match '^[a-z]:[\\/]' })
         $buttons = @(Get-VisibleButtons $contents 'Trust workspace')
         if ($paths.Count -gt 1 -or $buttons.Count -gt 1 -or ($paths.Count -and $paths[0].Current.Name -ine $directory)) { return $false }
@@ -379,6 +488,11 @@ try {
     }
     $leaf = [IO.Path]::GetFileName($directory)
     $handshake = "[Codex Bridge $Nonce] Reply only READY. Do not use tools or change files."
+    if ($PromptFile64) {
+        try { $handshake = [IO.File]::ReadAllText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PromptFile64)), [Text.Encoding]::UTF8) }
+        catch { Complete-Handshake 'blocked' 'prompt_unavailable' }
+        if (-not $handshake.TrimEnd().EndsWith("Bridge request $Nonce]")) { Complete-Handshake 'blocked' 'prompt_unverified' }
+    }
     $apps = @(Get-DesktopWindows)
     if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId -and (-not $hasRequestedRoot -or $wantedKey -ceq 'PRIMARY')) {
         $started = Start-InstalledDesktop
@@ -427,13 +541,15 @@ try {
                 Start-Sleep -Milliseconds 200
             }
         }
-        $url = 'claude://code/new?q=' + [Uri]::EscapeDataString($handshake) + '&folder=' + [Uri]::EscapeDataString($directory)
+        $url = 'claude://code/new?q=' + [Uri]::EscapeDataString($handshake)
         $launch = Get-ClaudeLaunchRequest $app.Path $selectedUserDataDir $url $local
         Start-Process -FilePath $launch.FilePath -ArgumentList $launch.ArgumentList -WindowStyle Hidden -ErrorAction Stop
         Complete-Handshake 'opened' 'new_code_draft_requested'
     }
     if ($WindowId -eq 0) { Complete-Handshake 'blocked' 'expected_window_required' }
-    $deadline = [DateTime]::UtcNow.AddSeconds(9)
+    $deadline = [DateTime]::UtcNow.AddSeconds(50)
+    $folderChosen = $false
+    $dialogGrace = [DateTime]::UtcNow.AddSeconds(3)
     while ($true) {
         try {
             $drafts = @()
@@ -443,6 +559,10 @@ try {
                 if ($dialogs.Count) {
                     if ($Action -ne 'Submit' -or -not $TrustWorkspace) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
                     if (-not $confirmed) {
+                        if (($dialogs.Count -ne 1 -or $dialogs[0].Current.Name -cne 'Trust this workspace?') -and [DateTime]::UtcNow -lt $dialogGrace) {
+                            Start-Sleep -Milliseconds 180
+                            continue
+                        }
                         if (-not (Confirm-ExactWorkspace $dialogs)) { Complete-Handshake 'blocked' 'trust_directory_unverified' }
                         $confirmed = $true
                     }
@@ -462,6 +582,18 @@ try {
                 if ($null -eq $pane -or $pane.Current.ClassName -match '(?:^|\s)dframe-pane-primary(?:\s|$)') { break }
             }
             if ($null -eq $pane -or $pane.Current.ClassName -notmatch '(?:^|\s)dframe-pane-primary(?:\s|$)') { Complete-Handshake 'blocked' 'code_pane_unverified' }
+            if (-not $folderChosen) {
+                $problem = Select-LocalFolder $pane
+                if ($problem) {
+                    Close-FolderPanel
+                    Complete-Handshake 'blocked' $problem
+                }
+                $folderChosen = $true
+                $deadline = [DateTime]::UtcNow.AddSeconds(20)
+                $dialogGrace = [DateTime]::UtcNow.AddSeconds(3)
+                Start-Sleep -Milliseconds 300
+                continue
+            }
             $localControls = @(Get-Controls $pane)
             $unverified = if (-not (Test-CodeMode $all)) { 'code_mode_unverified' } elseif (-not (Test-LocalDraft $localControls)) { 'local_folder_unverified' }
             if ($unverified) {
@@ -479,7 +611,7 @@ try {
             $latest = @(Get-Controls $root)
             if ($app.MainWindowHandle.ToInt64() -ne $handle -or -not (Test-CodeMode $latest) -or
                 @(Get-BlockingDialogs $latest).Count -or -not (Test-LocalDraft (Get-Controls $pane)) -or
-                ([string](Get-DraftText $drafts[0])).Trim() -cne $handshake -or $sends[0].Current.Name -cne 'Send' -or -not $sends[0].Current.IsEnabled -or $sends[0].Current.IsOffscreen) {
+                (Get-PromptKey (Get-DraftText $drafts[0])) -cne (Get-PromptKey $handshake) -or $sends[0].Current.Name -cne 'Send' -or -not $sends[0].Current.IsEnabled -or $sends[0].Current.IsOffscreen) {
                 Complete-Handshake 'blocked' 'handshake_draft_changed'
             }
             break

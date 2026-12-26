@@ -282,6 +282,49 @@ test("denied and revoked projects never reach a CLI adapter", async (t) => {
   assert.equal(box.runs.length, 0);
 });
 
+test("an explicitly disabled provider cannot resume its queued job after restart", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const { requestId } = await box.send();
+  box.config.providers.claude.enabled = false;
+  const restarted = box.makeRelay({ maxConcurrent: 1 });
+  await restarted.initialize();
+  await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+  const receipt = await restarted.handle(box.request("read", { requestId }));
+  assert.equal(receipt.diagnostic?.code, "WORKER_DISABLED");
+  assert.equal(receipt.deliveryState, "not_sent");
+  assert.equal(restarted.health.get("claude").canAcceptWork, false);
+  assert.equal(box.runs.length, 0);
+});
+
+test("a queued checkpoint stays bound to a clean revision across restarts", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const state of [{ clean: true, revision: "b".repeat(40) }, { clean: false, revision: expectedRevision }, { clean: true, revision: expectedRevision }]) {
+    const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+    const { requestId } = await box.send({ expectedRevision });
+    const restarted = box.makeRelay({ maxConcurrent: 1, checkout: async path => { assert.equal(path, box.project); return state; } });
+    await restarted.initialize();
+    await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+    const receipt = await restarted.handle(box.request("read", { requestId }));
+    const valid = state.clean && state.revision === expectedRevision;
+    assert.equal(box.runs.length, valid ? 1 : 0);
+    if (valid) assert.equal(receipt.status, "completed");
+    else {
+      assert.equal(receipt.diagnostic?.code, "FLEET_CHECKOUT_CHANGED");
+      assert.equal(receipt.deliveryState, "not_sent");
+    }
+  }
+});
+
+test("worker deduplication binds the checkpoint revision and rejects malformed pins", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const requestId = randomUUID();
+  const expectedRevision = "a".repeat(40);
+  await box.send({ requestId, expectedRevision });
+  await assert.rejects(box.send({ requestId }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ requestId, expectedRevision: "b".repeat(40) }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ expectedRevision: "bad" }), { code: "WORKER_REQUEST_INVALID" });
+});
+
 test("missing authentication fails before dispatch and persists a report readable after restart", async (t) => {
   const box = await fixture(t, { inspect: { claude: async () => ({ available: true, authenticated: false, ready: false, code: "CLAUDE_CLI_AUTH_REQUIRED", reason: "CLI login required" }) } });
   const job = await box.send();

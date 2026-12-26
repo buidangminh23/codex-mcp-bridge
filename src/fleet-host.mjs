@@ -12,6 +12,7 @@ import { repositoryIdentity } from "./remote-codex.mjs";
 import { listFleetSessions } from "./fleet-sessions.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
+import { checkoutState, validRevision } from "./checkout-state.mjs";
 
 const commands = new Map([
   ["win32", "worker-relay.cmd fleet-host"],
@@ -19,7 +20,6 @@ const commands = new Map([
   ["linux", `/bin/sh -lc 'export PATH="$PATH:/usr/local/bin:$HOME/.local/bin"; exec worker-relay fleet-host'`],
 ]);
 const runFile = promisify(execFile);
-const revisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const macWindowList = `ObjC.import("CoreGraphics");
 const list = $.CGWindowListCopyWindowInfo(17, 0);
 const rows = ObjC.deepUnwrap(ObjC.castRefToObject(list)) || [];
@@ -448,19 +448,6 @@ export async function listFleetWindows({ platform = process.platform, env = proc
     ...(note ? { note } : {}) };
 }
 
-async function checkoutState(cwd) {
-  const options = { cwd, windowsHide: true, timeout: 5000, maxBuffer: 256 * 1024, encoding: "utf8",
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))) };
-  try {
-    const [head, status] = await Promise.all([
-      runFile("git", ["--no-optional-locks", "rev-parse", "--verify", "HEAD"], options),
-      runFile("git", ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"], options),
-    ]);
-    const revision = head.stdout.trim();
-    return revisionPattern.test(revision) ? { revision, clean: status.stdout === "" } : { revision: null, clean: null };
-  } catch { return { revision: null, clean: null }; }
-}
-
 function assertLocalOperator(env) {
   if (env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_ENDPOINT) {
     throw relayFailure("FLEET_OPERATOR_REQUIRED", "A scoped background worker cannot act as a fleet operator");
@@ -487,7 +474,7 @@ function validateRequest(input, remote) {
     || typeof input.cwd !== "string" || !path.isAbsolute(input.cwd) || input.cwd.length > 4096 || /[\0\r\n]/.test(input.cwd)
     || remote && (typeof input.repository !== "string" || !input.repository || input.repository.length > 4096)
     || ["send", "read"].includes(input.action) && (!RELAY_UUID.test(input.requestId ?? "") || !BACKGROUND_AGENTS.includes(input.agent))
-    || input.expectedRevision != null && !revisionPattern.test(input.expectedRevision)
+    || input.expectedRevision != null && !validRevision(input.expectedRevision)
     || input.action === "send" && (typeof input.prompt !== "string" || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 256 * 1024)) {
     throw relayFailure("FLEET_REQUEST_INVALID", "Invalid fleet host request");
   }
@@ -548,7 +535,8 @@ export async function handleFleetHostRequest(input, { remote = true, relay = cal
     check();
   }
   const receipt = input.action === "send"
-    ? await relay("send", { cwd, agent: input.agent, requestId: input.requestId, prompt: input.prompt })
+    ? await relay("send", { cwd, agent: input.agent, requestId: input.requestId, prompt: input.prompt,
+      ...(input.expectedRevision ? { expectedRevision: input.expectedRevision } : {}) })
     : await relay("read", { requestId: input.requestId });
   if (receipt?.requestId !== input.requestId || receipt.agent !== input.agent
     || !["queued", "running", "completed", "failed", "unknown"].includes(receipt.status)) {

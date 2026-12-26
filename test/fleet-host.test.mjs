@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { Readable } from "node:stream";
 import { createFleetHostClient, describeCodeProcess, fleetSshArgs, handleFleetHostRequest, listFleetActivity, listFleetProcesses, listFleetWindows, runFleetHost } from "../src/fleet-host.mjs";
 import { listFleetSessions } from "../src/fleet-sessions.mjs";
+import { checkoutState } from "../src/checkout-state.mjs";
 
 const cwd = path.resolve(os.tmpdir(), "fleet project");
 const revision = "d".repeat(40);
@@ -46,9 +47,22 @@ test("local and SSH transports resolve the enrolled destination and use the same
     const sent = await client.send({ ...selected, cwd: "ignored", sshHost: "ignored" }, { ...job, expectedRevision: revision });
     assert.equal(sent.status, "queued");
     assert.equal((await client.read(selected, job)).status, "completed");
-    assert.deepEqual(calls, [["status", undefined], ["send", { cwd, agent: job.agent, prompt: job.prompt, requestId: job.id }],
+    assert.deepEqual(calls, [["status", undefined], ["send", { cwd, agent: job.agent, prompt: job.prompt, requestId: job.id, expectedRevision: revision }],
       ["read", { requestId: job.id }]]);
   }
+});
+
+test("the checkpoint probe reports one Git snapshot and includes untracked files", async t => {
+  const project = await mkdtemp(path.join(os.tmpdir(), "fleet-checkout-"));
+  t.after(() => rm(project, { force: true, recursive: true }));
+  const git = (...args) => promisify(execFile)("git", args, { cwd: project, windowsHide: true });
+  await git("init", "-q");
+  assert.deepEqual(await checkoutState(project), { clean: null, revision: null });
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Initial");
+  const head = (await git("rev-parse", "HEAD")).stdout.trim();
+  assert.deepEqual(await checkoutState(project), { clean: true, revision: head });
+  await writeFile(path.join(project, "new-file.txt"), "work");
+  assert.deepEqual(await checkoutState(project), { clean: false, revision: head });
 });
 
 test("probe offers an Antigravity worker that can accept work before runtime authentication", async () => {

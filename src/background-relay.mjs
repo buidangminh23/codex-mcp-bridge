@@ -9,6 +9,7 @@ import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { BACKGROUND_AGENTS, RELAY_UUID, canStartBackgroundWorker, privateRelayDirectory, relayFailure, writeRelayJson } from "./background-relay-config.mjs";
 import { RELAY_FRAME_LIMIT, RELAY_REPLY_LIMIT, validRelayHello, relayChallenge, verifyRelayOperation, relayResponse } from "./background-relay-protocol.mjs";
 import { assertPrivateRelayFile, assertPrivateRelayFiles } from "./background-relay-storage.mjs";
+import { checkoutState, validRevision } from "./checkout-state.mjs";
 
 const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const terminal = new Set(["completed", "failed", "unknown"]);
@@ -24,11 +25,12 @@ export async function backgroundAdapters() {
 }
 
 export class BackgroundRelay {
-  constructor({ config, adapters, scope, env = process.env, maxConcurrent = 6, maxQueued = 64, maxRecords = 1024, now = () => new Date().toISOString() }) {
+  constructor({ config, adapters, scope, checkout = checkoutState, env = process.env, maxConcurrent = 6, maxQueued = 64, maxRecords = 1024, now = () => new Date().toISOString() }) {
     if (!config?.enabled) throw relayFailure("WORKER_RELAY_DISABLED", "The independent relay is disabled");
     this.config = config;
     this.adapters = adapters;
     this.scope = scope ?? createProjectScope(config.projectPolicy);
+    this.checkout = checkout;
     this.env = { ...env };
     this.maxConcurrent = maxConcurrent;
     this.maxQueued = maxQueued;
@@ -63,6 +65,7 @@ export class BackgroundRelay {
       if (!job || job.schemaVersion !== 1 || !RELAY_UUID.test(job.requestId) || file !== `${job.requestId}.json`
           || !BACKGROUND_AGENTS.includes(job.agent) || !["queued", "running", ...terminal].includes(job.status)
           || typeof job.prompt !== "string" || !job.binding?.path || !RELAY_UUID.test(job.rootId)
+          || job.expectedRevision !== undefined && !validRevision(job.expectedRevision)
           || !Number.isInteger(job.depth) || job.depth < 0 || job.depth > 4) {
         throw relayFailure("WORKER_RECEIPT_INVALID", "A stored worker receipt has an unsupported schema; it has not been overwritten");
       }
@@ -181,6 +184,7 @@ export class BackgroundRelay {
 
   enqueue(actor, params) {
     if (!BACKGROUND_AGENTS.includes(params.agent) || !RELAY_UUID.test(params.requestId ?? "") || typeof params.prompt !== "string" || !params.prompt.trim()
+        || params.expectedRevision !== undefined && !validRevision(params.expectedRevision)
         || Buffer.byteLength(params.prompt) > 256 * 1024 || typeof params.cwd !== "string" || !path.isAbsolute(params.cwd)) {
       throw relayFailure("WORKER_REQUEST_INVALID", "Provide an agent, request UUID, nonempty bounded prompt and absolute project directory");
     }
@@ -192,7 +196,7 @@ export class BackgroundRelay {
       catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The worker project grant was revoked or its directory identity changed"), { cause }); }
       if (binding.path !== actor.binding.path || binding.identity !== actor.binding.identity) throw relayFailure("WORKER_PROJECT_MISMATCH", "A background worker can delegate only inside its authorized project");
     }
-    const fingerprint = digest({ agent: params.agent, cwd: binding.path, prompt: params.prompt, owner: actor.kind === "local-client" ? "local-user" : actor.rootId });
+    const fingerprint = digest({ agent: params.agent, cwd: binding.path, prompt: params.prompt, owner: actor.kind === "local-client" ? "local-user" : actor.rootId, expectedRevision: params.expectedRevision });
     const existing = this.jobs.get(jobKey(params.requestId));
     if (existing) {
       if (!this.canRead(actor, existing) || existing.fingerprint !== fingerprint) throw relayFailure("WORKER_REQUEST_CONFLICT", "This request ID already belongs to a different delivery");
@@ -211,6 +215,7 @@ export class BackgroundRelay {
     const job = { schemaVersion: 1, requestId: jobKey(params.requestId), workerId: randomUUID(), logicalSessionId: randomUUID(),
       rootId: parent?.rootId ?? jobKey(params.requestId), parentRequestId: parent?.requestId ?? null, depth,
       agent: params.agent, source: { kind: actor.kind, id: actor.id, ...(actor.agent ? { agent: actor.agent } : {}) },
+      ...(params.expectedRevision ? { expectedRevision: params.expectedRevision } : {}),
       binding, fingerprint, prompt: params.prompt, status: "queued", deliveryState: "not_sent", createdAt: this.now(), updatedAt: this.now() };
     this.persist(job);
     this.jobs.set(jobKey(job.requestId), job);
@@ -237,6 +242,10 @@ export class BackgroundRelay {
 
   async execute(job, signal) {
     try {
+      const requireEnabled = () => {
+        if (!this.config.providers[job.agent]?.enabled) throw relayFailure("WORKER_DISABLED", "The selected worker is intentionally disabled");
+      };
+      requireEnabled();
       try { this.scope.recheck(job.binding); }
       catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The queued worker project is no longer authorized"), { cause }); }
       job.status = "running";
@@ -245,6 +254,13 @@ export class BackgroundRelay {
       const provider = this.config.providers[job.agent];
       const readiness = await this.adapters[job.agent].inspect({ env: this.env, executable: provider.executable ?? undefined });
       if (!canStartBackgroundWorker(job.agent, readiness)) throw relayFailure(readiness.code ?? "WORKER_NOT_READY", readiness.reason ?? "The requested CLI worker is not ready");
+      if (job.expectedRevision) {
+        const state = await this.checkout(job.binding.path);
+        if (state?.clean !== true || state.revision !== job.expectedRevision) {
+          throw relayFailure("FLEET_CHECKOUT_CHANGED", "The worker needs a clean checkout at the checkpoint revision");
+        }
+      }
+      requireEnabled();
       try { this.scope.recheck(job.binding); }
       catch (cause) { throw Object.assign(relayFailure("WORKER_PROJECT_REVOKED", "The worker project was revoked before dispatch"), { cause }); }
       const capability = { token: randomBytes(32).toString("base64url"), requestId: job.requestId, rootId: job.rootId, binding: job.binding, agent: job.agent };

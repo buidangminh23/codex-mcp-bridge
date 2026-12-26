@@ -232,6 +232,24 @@ describe("app-server request lifecycle", () => {
     });
   });
 
+  it("only reports websocket errors from a live connection", async () => {
+    await fixture({}, async client => {
+      const messages = [];
+      client.log = message => messages.push(message);
+      await client.connect();
+      const firstError = client.ws.onerror;
+      firstError({ message: "connection lost" });
+      client.close();
+      firstError({ message: "" });
+      await client.connect();
+      firstError({ message: "late error" });
+      client.ws.onerror({ message: "", error: new Error("transport failed") });
+      assert.deepEqual(messages.filter(message => message.startsWith("websocket error")), [
+        "websocket error: connection lost", "websocket error: transport failed",
+      ]);
+    });
+  });
+
   it("does not let an obsolete socket close disconnect its replacement", async () => {
     await fixture({ onRequest(msg, { respond }) { if (msg.method === "ping") respond({ pong: true }); } }, async (client) => {
       await client.connect();

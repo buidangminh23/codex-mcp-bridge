@@ -339,7 +339,9 @@ export class CodexAppServerClient {
       if (this.ws === ws) this.#handleMessage(event.data);
     };
     ws.onclose = () => this.#disconnect(ws);
-    ws.onerror = (event) => this.log(`websocket error: ${event?.message ?? "unknown"}`);
+    ws.onerror = event => {
+      if (this.ws === ws) this.log(`websocket error: ${event?.message || event?.error?.message || "unknown"}`);
+    };
 
     try {
       this.#assertConnectionEpoch(epoch);

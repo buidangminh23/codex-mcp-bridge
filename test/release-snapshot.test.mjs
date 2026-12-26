@@ -7,6 +7,7 @@ import childProcess, { spawn, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
+import { statWithDeviceSync } from "../src/file-identity.mjs";
 import { createReleaseSnapshot, monitorSourceRevision, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
 
 function installation(t, manifest = {}) {
@@ -29,6 +30,50 @@ function dependency(modules, name, value, manifest = {}, code) {
 }
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
+
+it("rechecks every dependency on each side once when a verified runtime can be reused", t => {
+  const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(modules, "leaf", "original");
+  const first = createReleaseSnapshot(root, { cache });
+  const paths = [path.join(fs.realpathSync.native(leaf), "index.cjs"), path.join(first.directory, "node_modules", "leaf", "index.cjs")];
+  const reads = new Map(paths.map(file => [file, 0]));
+  const stat = fs.statSync;
+  t.mock.method(fs, "statSync", (file, ...args) => {
+    if (reads.has(file) && args[0]?.bigint) reads.set(file, reads.get(file) + 1);
+    return stat(file, ...args);
+  });
+  for (const file of paths) statWithDeviceSync(file, { bigint: true });
+  const singlePass = [...reads.values()];
+  assert.ok(singlePass.every(value => value > 0));
+  for (const file of paths) reads.set(file, 0);
+  const next = createReleaseSnapshot(root, { cache });
+  t.mock.restoreAll();
+  assert.equal(next.copy, "reused");
+  assert.equal(next.key, first.key);
+  assert.deepEqual([...reads.values()], singlePass);
+});
+
+it("discards the cached candidate if a dependency changes during runtime validation", t => {
+  const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(modules, "leaf", "original");
+  const first = createReleaseSnapshot(root, { cache });
+  let replaced = false;
+  const read = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (file, ...args) => {
+    if (!replaced && String(file).startsWith(first.directory + path.sep)) {
+      replaced = true;
+      fs.writeFileSync(path.join(leaf, "index.cjs"), "module.exports = 'replacement';");
+    }
+    return read(file, ...args);
+  });
+  const next = createReleaseSnapshot(root, { cache, lease: true });
+  t.after(() => next.lease.release());
+  t.mock.restoreAll();
+  assert.equal(replaced, true);
+  assert.notEqual(next.key, first.key);
+  assert.equal(runtimeRequire(next)("leaf"), "replacement");
+  assert.deepEqual(fs.readdirSync(path.dirname(next.lease.file)), [path.basename(next.lease.file)]);
+});
 
 it("keeps supervisor images outside the worker revision and runtime cache", t => {
   const { root, cache } = installation(t);

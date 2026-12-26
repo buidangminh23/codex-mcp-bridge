@@ -80,6 +80,14 @@ function digestMetadata(cache) {
     }
   };
   return {
+    previous(directory) {
+      const records = load(directory);
+      directories.set(directory, records);
+      if (dirty.has(directory)) return null;
+      const hash = createHash("sha256");
+      for (const [file, record] of records) hash.update(file).update("\0").update(record.hash).update("\0");
+      return hash.digest("hex");
+    },
     digest(directory, files, sources) {
       const previous = directories.get(directory) ?? load(directory);
       const records = new Map();
@@ -672,10 +680,20 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
 
 function prepareRuntime(root, cache, expectedRevision, lease) {
   const metadata = digestMetadata(cache);
+  const previous = metadata.previous(root);
+  if (previous) {
+    const verified = prepareCandidate(root, cache, expectedRevision, lease, metadata, previous);
+    if (verified) return verified;
+  }
   const dependencies = dependencyFiles(root);
   const dependencyRevision = metadata.digest(root, [...dependencies.keys()], dependencies);
+  return prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies);
+}
+
+function prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies) {
   const key = createHash("sha256").update(expectedRevision).update(dependencyRevision).digest("hex");
   const target = path.join(cache, key);
+  if (!dependencies && !isDirectory(target)) return null;
   const validate = (directory) => {
     if (fs.lstatSync(directory).isSymbolicLink()) throw new Error("The release directory cannot be a symbolic link");
     return sourceRevision(directory) === expectedRevision && metadata.digest(directory, inventory(directory, "node_modules").sort((left, right) => left.localeCompare(right, "en"))) === dependencyRevision;
@@ -719,6 +737,11 @@ function prepareRuntime(root, cache, expectedRevision, lease) {
     }
   };
   const held = lease ? leaseSnapshot(cache, key, target) : null;
+  const discard = () => {
+    held?.release();
+    metadata.forget(target);
+    return null;
+  };
   const finish = (copy) => {
     metadata.flush();
     touch(target);
@@ -727,6 +750,7 @@ function prepareRuntime(root, cache, expectedRevision, lease) {
   try {
     for (let attempt = 0; ; attempt++) {
       if (!fs.existsSync(target)) {
+        if (!dependencies) return discard();
         let lock;
         try {
           lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), {
@@ -741,11 +765,16 @@ function prepareRuntime(root, cache, expectedRevision, lease) {
         } finally { lock?.release(); }
       }
       try {
-        if (!validate(target)) throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
+        if (!validate(target)) {
+          if (!dependencies) return discard();
+          throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
+        }
         const currentDependencies = dependencyFiles(root);
-        if (sourceRevision(root) !== expectedRevision || metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+        if (metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+          if (!dependencies) return discard();
           throw new Error("The installation changed during snapshot verification");
         }
+        if (sourceRevision(root) !== expectedRevision) throw new Error("The installation changed during snapshot verification");
         return finish("reused");
       } catch (error) {
         if (error?.code !== "ENOENT" || attempt >= 2) throw error;

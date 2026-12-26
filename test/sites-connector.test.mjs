@@ -264,6 +264,64 @@ it("retries an upload after restart using the saved result without repeating the
   assert.deepEqual(net.requests.filter((request) => request.url.endsWith("/agent/result")).map((request) => request.body.result), [reply, reply]);
 });
 
+it("keeps the original result pending until the server confirms persistence", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const net = transport([job]);
+  let calls = 0;
+  const responses = [{ ok: false }, {}, { ok: "true" }, { ok: true }];
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, execute() { calls++; return reply; } },
+    fetchImpl: (url, options) => url.endsWith("/agent/result") ? Response.json(responses.shift()) : net.fetch(url, options) });
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(connector.step(), /confirm/i);
+    const saved = await f.journal.read(f.journal.key(job));
+    assert.equal(saved.uploaded, false);
+    assert.deepEqual(saved.result, reply);
+  }
+  assert.equal((await connector.step()).state, "idle");
+  assert.equal((await f.journal.read(f.journal.key(job))).uploaded, true);
+  assert.equal(calls, 1);
+});
+
+it("recovers a lost upload from another connector after caching the earlier receipt", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const retry = { ...job, id: randomUUID() };
+  let calls = 0;
+  const backend = { checkAccount() {}, execute() { calls++; return reply; } };
+  const net = transport([job]);
+  const first = new SitesConnector({ ...f, backend, fetchImpl: net.fetch });
+  assert.equal((await first.step()).state, "completed");
+  assert.equal((await first.step()).state, "idle");
+  const journal = new SitesOperationJournal({ directory: f.journal.directory, config: f.config });
+  const second = new SitesConnector({ ...f, journal, backend, fetchImpl: transport([retry], { failUploads: 1 }).fetch });
+  await assert.rejects(second.step(), /lost upload/);
+  const marker = path.join(journal.directory, journal.key(job) + ".pending");
+  assert.equal((await fs.stat(marker)).size, 0);
+  assert.equal((await first.step()).state, "idle");
+  await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+  const uploads = net.requests.filter(row => row.url.endsWith("/agent/result")).map(row => row.body);
+  assert.deepEqual(uploads, [{ id: job.id, result: reply }, { id: retry.id, result: reply }]);
+  assert.equal(calls, 1);
+  assert.equal((await journal.read(journal.key(job))).uploaded, true);
+  await fs.writeFile(marker, "", { mode: 0o600 });
+  assert.deepEqual(await journal.pending(), []);
+  await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+});
+
+it("expires confirmed results during continuous polling and keeps pending ones", async t => {
+  const f = await fixture(t);
+  const sent = (await f.journal.begin(jobFor())).entry;
+  const waiting = (await f.journal.begin(jobFor())).entry;
+  await f.journal.save({ ...sent, state: "finished", result: reply, uploaded: true });
+  assert.deepEqual(await f.journal.pending(), [waiting]);
+  const future = Date.now() + 31 * 86400000;
+  t.mock.method(Date, "now", () => future);
+  assert.deepEqual(await f.journal.pending(), [waiting]);
+  assert.equal(await f.journal.read(sent.key), null);
+  assert.deepEqual(await f.journal.read(waiting.key), waiting);
+});
+
 it("withholds saved replies after the original local account changes", async (t) => {
   const f = await fixture(t);
   const job = jobFor();

@@ -252,7 +252,7 @@ function canonicalJob(job) {
 export class SitesOperationJournal {
   constructor({ directory, config }) {
     this.directory = directory;
-    this.uploaded = new Set();
+    this.uploaded = new Map();
     this.binding = hash(JSON.stringify([config.siteUrl, config.connectorId, config.accountContext, config.allowedRoots]));
   }
   key(job) { return hash(JSON.stringify([this.binding, mutations.has(job.tool) ? job.arguments.requestId.toLowerCase() : job.id])); }
@@ -317,16 +317,34 @@ export class SitesOperationJournal {
   async save(entry) {
     await this.prepare();
     const temporary = path.join(this.directory, `${entry.key}.${randomUUID()}.tmp`);
+    const pending = path.join(this.directory, `${entry.key}.pending`);
+    const settled = entry.uploaded || entry.uploadConflict;
     const handle = await fs.open(temporary, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
-    await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+    try {
+      try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
+      if (!settled) {
+        try { await fs.writeFile(pending, "", { flag: "wx", mode: 0o600 }); }
+        catch (error) { if (error.code !== "EEXIST") throw error; }
+      }
+      await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+    } catch (error) {
+      await fs.rm(temporary, { force: true });
+      throw error;
+    }
     this.uploaded.delete(entry.key + ".json");
+    if (settled) await fs.rm(pending, { force: true });
   }
   async pending() {
     await this.prepare();
     const entries = [];
-    for (const filename of await fs.readdir(this.directory)) {
-      if (!/^[a-f0-9]{64}\.json$/.test(filename) || this.uploaded.has(filename)) continue;
+    const names = new Set(await fs.readdir(this.directory));
+    const now = Date.now();
+    for (const filename of this.uploaded.keys()) if (!names.has(filename)) this.uploaded.delete(filename);
+    for (const filename of names) {
+      if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
+      const marker = filename.slice(0, -5) + ".pending";
+      const expiry = this.uploaded.get(filename);
+      if (expiry === Infinity || expiry > now && !names.has(marker)) continue;
       const file = path.join(this.directory, filename);
       let entry;
       try { entry = await this.read(filename.slice(0, -5), { foreign: true }); }
@@ -335,10 +353,14 @@ export class SitesOperationJournal {
         continue;
       }
       if (!entry) continue;
-      if (entry.binding !== this.binding) { this.uploaded.add(filename); continue; }
+      if (entry.binding !== this.binding) { this.uploaded.set(filename, Infinity); continue; }
       if (!entry.uploaded && !entry.uploadConflict) { entries.push(entry); continue; }
-      if (Date.now() - (await fs.stat(file)).mtimeMs > JOURNAL_RETENTION_MS) await fs.rm(file, { force: true });
-      else this.uploaded.add(filename);
+      if (names.has(marker)) await fs.rm(path.join(this.directory, marker), { force: true });
+      const expires = (await fs.stat(file)).mtimeMs + JOURNAL_RETENTION_MS;
+      if (now >= expires) {
+        await fs.rm(file, { force: true });
+        this.uploaded.delete(filename);
+      } else this.uploaded.set(filename, expires);
     }
     return entries;
   }
@@ -375,6 +397,7 @@ export class SitesConnector {
     }
     const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (resultConflict) throw Object.assign(new Error("Sites result upload conflict"), { status: 409, code: value?.code });
+    if (route === "/agent/result" && value?.ok !== true) throw new Error("Sites did not confirm the uploaded result");
     return value;
   }
   async withHeartbeat(operation) {
@@ -464,7 +487,7 @@ export class SitesConnector {
         catch { outcome = failed(mutations.has(job.tool) ? "uncertain" : "blocked", mutations.has(job.tool) ? "The Desktop operation could not be fully verified. It may have dispatched. Inspect the original task before any further send." : "The Desktop operation is unavailable or blocked by local account/project policy."); }
       }
       if (Buffer.byteLength(JSON.stringify(outcome)) > 90000) outcome = failed("result_too_large", "The operation produced a result larger than the hosted response limit. Inspect the original Desktop task. The operation will not be replayed.");
-      const finished = { ...entry, id: job.id, fingerprint: fresh ? entry.fingerprint : this.journal.fingerprint(job), state: "finished", result: outcome, uploaded: false };
+      const finished = { ...entry, id: job.id, fingerprint: fresh ? entry.fingerprint : this.journal.fingerprint(job), state: "finished", result: outcome, uploaded: false, uploadConflict: false };
       await this.journal.save(finished);
       if (!await this.upload(finished)) return { state: "result_conflict", id: job.id };
       return { state: outcome.isError ? outcome.structuredContent?.state ?? "blocked" : "completed", id: job.id };

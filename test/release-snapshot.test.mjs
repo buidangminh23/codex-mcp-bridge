@@ -290,6 +290,48 @@ it("recovers a preparation lock when its publishing process has exited", t => {
   assert.equal(fs.existsSync(`${lock}.reap`), false);
 });
 
+function activePublisher(t) {
+  const { fixture, snapshot, cache } = realCache(t);
+  const moved = path.join(fixture.directory, "slow-publisher");
+  fs.renameSync(snapshot.directory, moved);
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  fs.writeFileSync(lock, owner, { flag: "wx" });
+  return { fixture, snapshot, cache, moved, lock, owner };
+}
+
+it("waits for a slow live publisher instead of starting a duplicate copy after 15 seconds", t => {
+  const { fixture, snapshot, cache, moved, lock, owner } = activePublisher(t);
+  let elapsed = 0;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", (_buffer, _index, _value, delay) => {
+    elapsed += delay;
+    if (elapsed >= 20000) fs.renameSync(moved, snapshot.directory);
+    return "timed-out";
+  });
+  const ready = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(ready.copy, "reused");
+  assert.equal(ready.key, snapshot.key);
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+});
+
+it("falls back to a verified private copy if a live publisher never finishes", t => {
+  const { fixture, snapshot, cache, lock, owner } = activePublisher(t);
+  let elapsed = 0;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", () => {
+    assert.equal(elapsed, 0);
+    elapsed += 61000;
+    return "timed-out";
+  });
+  const ready = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(sourceRevision(ready.directory), snapshot.revision);
+  assert.equal(ready.key, snapshot.key);
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+});
+
 it("verifies a runtime published while acquiring the preparation lock", t => {
   const { fixture, snapshot, cache } = realCache(t);
   const moved = path.join(fixture.directory, "publishing");

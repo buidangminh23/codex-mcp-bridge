@@ -29,7 +29,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 - The bridge assembles fragmented IPC messages in one pass and applies the MCP size limit to each message in a batch. Antigravity listings retain only the requested previews. Full replies remain available through individual reads.
 - The bridge reuses verified Claude task listings and avoids hashing unchanged source files on every idle poll. It still checks all source bytes every 30 seconds and whenever metadata changes.
-- Concurrent starts share a verified runtime. Dependency hashing reuses one buffer. Windows snapshots use bounded, exclusive writes.
+- Concurrent starts share a verified runtime as soon as it appears. If another process is still preparing the runtime after one minute, a waiting process can prepare and verify its own copy. Dependency hashing reuses one buffer. Windows snapshots use bounded, exclusive writes.
 - The macOS relay uses standard scheduling to keep responding when background work is heavily throttled. The installer preserves a running service and disabled settings. A running service can keep its previous scheduling policy until the next login.
 - Windows file checks work when Node.js 22.13 omits volume identifiers. Linux process discovery also recognizes Node.js 26 servers launched from paths containing spaces.
 

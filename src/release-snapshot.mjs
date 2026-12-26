@@ -297,6 +297,7 @@ const LEASE_OWNER_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_LOCK_STALE_MS = 10 * 60 * 1000;
 const TEMPORARY_GRACE_MS = 60 * 60 * 1000;
 const CLONE_TIMEOUT_MS = 120000;
+const PREPARATION_WAIT_MS = 60000;
 const PROCESS_LIST_TIMEOUT_MS = 60000;
 const MAX_DIGEST_HEADERS = 256;
 const RUNTIME_RETENTION = Object.freeze({ retain: 3, graceMs: 24 * 60 * 60 * 1000, minIntervalMs: 60 * 60 * 1000, maxRemovals: 8 });
@@ -696,7 +697,10 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
       if (!fs.existsSync(target)) {
         let lock;
         try {
-          lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), { waitMs: 15000, protectLiveOwner: true });
+          lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), {
+            waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true, skipIf: () => fs.existsSync(target),
+          });
+          if (!lock) continue;
         } catch (error) {
           if (error.code !== "EEXIST") throw error;
         }

@@ -44,11 +44,13 @@ function discard(file, { text }, protectLiveOwner) {
   } finally { fs.rmSync(reaper, { force: true }); }
 }
 
-export function acquireFileLock(file, { waitMs = 2000, protectLiveOwner = false } = {}) {
+export function acquireFileLock(file, { waitMs = 2000, protectLiveOwner = false, skipIf } = {}) {
   const content = JSON.stringify({ pid: process.pid, token: randomUUID() });
   const held = () => { try { return fs.readFileSync(file, "utf8") === content; } catch { return false; } };
   const deadline = Date.now() + waitMs;
+  let sleeper;
   for (;;) {
+    if (skipIf?.()) return null;
     let descriptor;
     try { descriptor = fs.openSync(file, "wx", 0o600); }
     catch (error) {
@@ -59,7 +61,8 @@ export function acquireFileLock(file, { waitMs = 2000, protectLiveOwner = false 
       if (Date.now() >= deadline) {
         throw Object.assign(new Error(`EEXIST: another bridge process is updating ${path.basename(file)}; retry shortly, or remove ${file} if no bridge command is running`, { cause: error }), { code: "EEXIST" });
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      sleeper ??= new Int32Array(new SharedArrayBuffer(4));
+      Atomics.wait(sleeper, 0, 0, 50);
       continue;
     }
     try { fs.writeFileSync(descriptor, content); }

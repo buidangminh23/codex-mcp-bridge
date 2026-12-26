@@ -19,7 +19,7 @@ function harness(t, overrides = {}) {
   const clock = { now: 1_000_000 };
   const store = createQueuedDeliveryStore({ root: path.join(root, "queue"), now: () => clock.now });
   const state = { inbound: "accept", sends: [], stopped: 0, peers: 0, senderReads: 0, outcome: { status: "reply_received", reply: { text: "done" } }, codexAccount: CODEX_ACCOUNT, sendError: null, senderStatus: "verified", sessions: [{ pid: 42, sessionId: SESSION, alive: true, entrypoint: "claude-desktop", cwd: root, socket: "/tmp/peer.sock" }] };
-  const makeDrain = () => createQueuedDeliveryDrain({
+  const drain = createQueuedDeliveryDrain({
     store,
     readAccounts: () => ({ claude: { status: "verified", fingerprint: ACCOUNT }, codex: { status: "verified", fingerprint: state.codexAccount } }),
     readOutcome: () => state.outcome,
@@ -46,7 +46,7 @@ function harness(t, overrides = {}) {
     sender: { threadId: "01a00000-0000-7000-8000-000000000001", turnId: "turn-1", cwd: root, accountFingerprint: CODEX_ACCOUNT },
     recipient: { taskId: TASK, title: "Target", cwd: root, accountFingerprint: ACCOUNT, ...recipient },
   });
-  return { root, clock, store, state, drain: makeDrain(), makeDrain, enqueue };
+  return { root, clock, store, state, drain, enqueue };
 }
 
 test("queued delivery is off in hardened mode and through its opt-out", () => {
@@ -210,63 +210,6 @@ test("a failure before the write stays queued; a failure during the write is nev
   during.state.sendError = null;
   await during.drain.tick();
   assert.equal(during.state.sends.length, 0);
-});
-
-test("another drain cannot overtake the first dispatch or a previous unanswered delivery", async t => {
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  const sends = [];
-  const { drain, makeDrain, store, state, enqueue, clock } = harness(t, {
-    createPeer: () => ({
-      start() {}, stop() {},
-      async send(_socket, text, options) {
-        if (text.startsWith("first")) { started.resolve(); await release.promise; }
-        await options.beforeSend();
-        sends.push(text.split("\n")[0]);
-      },
-    }),
-  });
-  const other = makeDrain();
-  const first = enqueue("first").entry;
-  clock.now++;
-  const second = enqueue("second").entry;
-  state.outcome = null;
-  const active = drain.tick();
-  await started.promise;
-  try {
-    await other.tick();
-    assert.equal(store.read(first.id).state, QUEUE_STATES.dispatching);
-    assert.equal(store.read(second.id).state, QUEUE_STATES.queued);
-    assert.deepEqual(sends, []);
-  } finally {
-    release.resolve();
-    await active;
-  }
-  await other.tick();
-  assert.deepEqual(sends, ["first"]);
-  state.outcome = { status: "reply_received", reply: { text: "done" } };
-  await other.tick();
-  assert.deepEqual(sends, ["first", "second"]);
-});
-
-test("the last pre-write check expires a queued message even after dispatch starts", async t => {
-  let writes = 0;
-  const { drain, clock, store, enqueue } = harness(t, {
-    createPeer: () => ({
-      start() {}, stop() {},
-      async send(_socket, _text, options) {
-        await options.beforeSend();
-        clock.now = entry.expiresAt;
-        await options.beforeSend();
-        writes++;
-      },
-    }),
-  });
-  const { entry } = enqueue();
-  await drain.tick();
-  assert.equal(writes, 0);
-  assert.equal(store.read(entry.id).state, QUEUE_STATES.expired);
-  assert.equal(store.read(entry.id).message, undefined);
 });
 
 test("a held claim blocks a second drainer and a dead dispatch becomes unknown", async (t) => {

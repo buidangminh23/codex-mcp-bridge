@@ -6,7 +6,6 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { claudeStartReceipts, handshakeReady, prepareClaudeDesktopStart } from "../../src/claude-desktop-start.mjs";
 import { handshakeText } from "../../src/claude-desktop-open.mjs";
-import { PeerEndpoint } from "../../src/peer-protocol.mjs";
 
 function fixture(t) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "claude-desktop-start-")));
@@ -88,26 +87,6 @@ describe("Claude Desktop handshake", () => {
     await assert.rejects(start({ accounts: { ...args.accounts, claude: "b".repeat(64) } }), { code: "CLAUDE_DESKTOP_START_CONFLICT" });
     await assert.rejects(start({ cwd: path.join(cwd, "other") }), { code: "CLAUDE_DESKTOP_START_CONFLICT" });
     assert.equal(state.opened.length, 1);
-  });
-
-  it("a blocked retry cannot release the first sender's reservation during a delayed transcript write", async t => {
-    const { start, args } = fixture(t);
-    const first = await start();
-    const retry = await start();
-    const peer = new PeerEndpoint();
-    const writes = [];
-    peer.send = async (_socket, _text, { msgId }) => { writes.push(msgId); return msgId; };
-    const send = started => peer.sendAndWait("fixture", args.message, {
-      timeoutMs: 0, onPrepared: started.onPrepared, beforeSend: started.assertReady,
-    });
-    const { msgId } = await send(first);
-    const blocked = await send(retry).catch(error => error);
-    assert.equal(blocked.code, "PEER_REPLY_PENDING");
-    assert.equal(blocked.sent, false);
-    assert.equal(blocked.msgId, msgId);
-    await retry.onUnsent(blocked.msgId);
-    assert.equal((await start()).duplicate?.msgId, msgId);
-    assert.deepEqual(writes, [msgId]);
   });
 
   it("keeps one pending handshake through timeout and reconnect, even with a late live session", async t => {

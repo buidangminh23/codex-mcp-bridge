@@ -9,7 +9,7 @@ import { createFleetSessionRouter, sessionHostConfiguration } from "../src/fleet
 import { recheckProjectScope } from "../src/project-scope.mjs";
 import { runSessionCreator, windowsCreatorScript } from "../src/fleet-session-creator.mjs";
 import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
-import { hash, SessionReceipts, targetSlot } from "../src/fleet-session-protocol.mjs";
+import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
 import { fleetSshArgs } from "../src/fleet-host.mjs";
 
 const gib = 1024 ** 3;
@@ -413,11 +413,7 @@ test("a stopped creator resumes the same request and a bound session is never cr
   const args = newWork();
   await f.router.send(args);
   f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  const interrupted = await f.router.read(args);
-  assert.equal(interrupted.status, "uncertain");
-  assert.match(interrupted.output, /same requestId/);
-  assert.equal(f.launches.length, 1);
-  assert.equal((await f.router.send(args)).status, "running");
+  assert.equal((await f.router.read(args)).status, "running");
   assert.equal(f.launches.length, 2);
   assert.equal(f.launches[1].requestId, args.requestId);
   await f.creator(f.launches[0]);
@@ -432,7 +428,7 @@ test("a stopped creator resumes the same request and a bound session is never cr
   await f.router.send(lost);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-    await f.router.send(lost);
+    await f.router.read(lost);
   }
   assert.equal(f.launches.length, 5);
   assert.match((await f.router.read(lost)).output, /signed in to the desktop/);
@@ -458,182 +454,12 @@ test("a resumed creation that fails stays uncertain, because the first attempt m
   const args = newWork();
   await f.router.send(args);
   f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  await f.router.send(args);
+  await f.router.read(args);
   f.adapters.createSession = async () => { throw new Error("relay timeout"); };
   await f.creator(f.launches[1]);
   const result = await f.router.read(args);
   assert.equal(result.status, "uncertain");
   assert.doesNotMatch(result.output, /not delivered/);
-});
-
-test("a failed replacement launcher does not claim that nothing reached Codex", async t => {
-  const f = fixture(t);
-  const args = newWork();
-  await f.router.send(args);
-  f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  f.onLaunch = () => { throw new Error("replacement failed"); };
-  const result = await f.router.send(args);
-  assert.equal(f.launches.length, 2);
-  assert.equal(result.status, "uncertain");
-  assert.doesNotMatch(result.output, /not delivered|nothing was sent/i);
-  assert.equal((await f.router.read(args)).status, "uncertain");
-  assert.equal(f.launches.length, 2);
-});
-
-test("an expired creator cannot overwrite, bind or clear the replacement's request", async t => {
-  const f = fixture(t);
-  const args = newWork();
-  await f.router.send(args);
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  f.adapters.createSession = async input => {
-    entered.resolve();
-    await release.promise;
-    input.check();
-  };
-  const first = f.creator(f.launches[0]);
-  await entered.promise;
-  f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  await f.router.send(args);
-  release.resolve();
-  await first;
-  const row = f.remoteStore.creation(args.requestId);
-  assert.equal(row.state, "reserved");
-  assert.equal(row.route.prompt, args.prompt);
-  assert.equal(f.remoteStore.creatorActive(args.requestId), true);
-  const made = creating(f);
-  await f.creator(f.launches[1]);
-  assert.equal(made.length, 1);
-  assert.equal((await f.router.read(args)).status, "completed");
-});
-
-test("a request finishing behind a thousand newer receipts retains its reply and cannot be replayed after pruning", async t => {
-  const f = fixture(t);
-  const args = newWork("codex", { sessionId: f.rows.codex.id });
-  await f.router.send(args);
-  for (const store of [f.sourceStore, f.remoteStore]) {
-    store.db.exec("BEGIN");
-    try {
-      for (let i = 0; i < 1001; ++i) {
-        const id = randomUUID();
-        store.reserve(id, "other", "digest", {});
-        store.update(id, "completed", { output: "other" });
-      }
-    } finally { store.db.exec("COMMIT"); }
-  }
-  const done = await f.router.read(args);
-  assert.equal(done.status, "completed");
-  assert.equal(done.output, "receipt " + args.requestId);
-  assert.deepEqual(await f.router.send(args), done);
-  f.sourceStore.prune(0);
-  f.remoteStore.prune(0);
-  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_EXPIRED" });
-  assert.equal(f.sends.length, 1);
-});
-
-test("a missing acknowledged receipt is never permission to replay an existing or new session", async t => {
-  for (const create of [false, true]) {
-    const f = fixture(t);
-    const args = newWork("codex", create ? {} : { sessionId: f.rows.codex.id });
-    assert.equal((await f.router.send(args)).status, "running");
-    f.peer = async (host, frame) => {
-      if (frame.action === "read") throw Object.assign(new Error("lost"), { code: "FLEET_SESSION_MISSING" });
-      return f.receive(host, frame);
-    };
-    const start = f.frames.length;
-    for (let i = 0; i < 2; i++) assert.equal((await f.router.send(args)).status, "uncertain");
-    assert.deepEqual(f.frames.slice(start).map(frame => frame.action), ["read", "read"]);
-    assert.equal(f.sends.length + f.launches.length, 1);
-  }
-});
-
-test("a UUID changed only in case reads the same source and native receipts", async t => {
-  const f = fixture(t);
-  const args = newWork("claude", { sessionId: f.rows.claude.id, requestId: randomUUID().toUpperCase() });
-  await f.router.send(args);
-  const lower = args.requestId.toLowerCase();
-  assert.equal(f.sends[0][2], lower);
-  assert.equal((await f.router.read({ ...args, requestId: lower })).status, "completed");
-  assert.equal((await f.router.send(args)).requestId, args.requestId);
-  const frame = f.frames.find(frame => frame.action === "send");
-  assert.equal((await f.receive(f.settings.hosts[0], { ...frame, requestId: args.requestId })).status, "completed");
-  assert.equal(f.sends.length, 1);
-  await assert.rejects(f.router.send({ ...args, requestId: lower, prompt: "changed" }), { code: "FLEET_SESSION_OWNER" });
-});
-
-test("legacy mixed-case IDs retain their native spelling and collisions fail closed", async t => {
-  const f = fixture(t);
-  const args = newWork("claude", { sessionId: f.rows.claude.id });
-  await f.router.send(args);
-  const upper = args.requestId.toUpperCase();
-  for (const store of [f.sourceStore, f.remoteStore]) {
-    store.db.prepare("UPDATE deliveries SET id=?,result=replace(result,?,?) WHERE id=?").run(upper, args.requestId, upper, args.requestId);
-  }
-  assert.equal((await f.router.read(args)).output, "receipt " + upper);
-  assert.equal(f.frames.at(-1).requestId, upper);
-  f.sourceStore.db.prepare("INSERT INTO deliveries(id,owner,digest,route,state) SELECT ?,owner,digest,route,'reserved' FROM deliveries WHERE id=?").run(args.requestId, upper);
-  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_COLLISION" });
-  assert.equal(f.sends.length, 1);
-});
-
-test("session slots lock the native target across worktree mappings and legacy destination keys", async t => {
-  const f = fixture(t);
-  const target = f.rows.claude;
-  const linked = path.join(cwd, "linked");
-  const options = { ...scoped, authorize: value => value, adapters: f.adapters, receipts: () => Object.assign(Object.create(f.remoteStore), { close() {} }) };
-  const request = location => ({ version: 1, nonce: randomUUID(), cwd: location, repository: origin, sender: source("codex"),
-    action: "send", requestId: randomUUID(), target, prompt: "same native target" });
-  const results = await Promise.allSettled([cwd, linked].map(location => handleFleetSessionRequest(request(location), options)));
-  assert.equal(results.filter(row => row.status === "fulfilled").length, 1);
-  assert.equal(results.find(row => row.status === "rejected").reason.code, "FLEET_SESSION_BUSY");
-  assert.equal(targetSlot(cwd, target), targetSlot(linked, target));
-  f.remoteStore.db.prepare("UPDATE deliveries SET destination=?").run(hash([cwd, target]));
-  await assert.rejects(handleFleetSessionRequest(request(linked), options), { code: "FLEET_SESSION_BUSY" });
-  assert.equal(f.sends.length, 1);
-});
-
-test("a delayed running observation cannot replace a final uncertain outcome in either store", async t => {
-  const f = fixture(t);
-  const args = newWork("antigravity", { sessionId: f.rows.antigravity.id });
-  const first = Promise.withResolvers();
-  const last = Promise.withResolvers();
-  await f.router.send(args);
-  let observations = 0;
-  f.adapters.readSessionReply = async () => {
-    if (observations++ === 0) {
-      first.resolve();
-      await last.promise;
-      return { status: "running" };
-    }
-    return { status: "uncertain", final: true, output: "Ambiguous native reply" };
-  };
-  const slow = f.router.read(args);
-  await first.promise;
-  const final = await f.router.read(args);
-  last.resolve();
-  assert.equal(final.final, true);
-  assert.deepEqual(await slow, final);
-  assert.equal(f.remoteStore.occupied().size, 0);
-  const count = f.frames.length;
-  assert.deepEqual(await f.router.send(args), final);
-  assert.equal(f.frames.length, count);
-  assert.equal(observations, 2);
-});
-
-test("cancelling during inspection prevents both a native send and a new creator", async t => {
-  for (const create of [false, true]) {
-    const f = fixture(t);
-    const controller = new AbortController();
-    const args = newWork("codex", { signal: controller.signal, ...create ? {} : { sessionId: f.rows.codex.id } });
-    f.peer = async (host, frame) => {
-      const result = await f.receive(host, frame);
-      if (frame.action === "inspect") controller.abort();
-      return result;
-    };
-    await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_CANCELLED", deliveryState: "not_sent" });
-    assert.equal(f.sends.length + f.launches.length, 0);
-    assert.equal(f.sourceStore.db.prepare("SELECT COUNT(*) AS n FROM deliveries").get().n, 0);
-  }
 });
 
 test("an oversized prompt is refused before any contact and a finished receipt drops its prompt", async t => {

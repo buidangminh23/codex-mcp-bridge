@@ -62,4 +62,9 @@ it("adds a separate Antigravity entry for the second Codex account and keeps the
   assert.deepEqual(mcpServers["agent-bridge"], first);
   assert.deepEqual(mcpServers["agent-bridge-acc2"], { ...first, env: { CODEX_HOME: path.join(directory, ".codex-acc2") } });
   assert.equal(plan(), null);
+
+  const policyFile = path.join(directory, "projects.json");
+  const withPolicy = planOutboundCodexAccount({ home: directory, root, node: process.execPath, name: "acc2", codexHome: path.join(directory, ".codex-acc2"), projectPolicy: policyFile });
+  applyJsonEdits([withPolicy]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers["agent-bridge-acc2"].env.CODEX_BRIDGE_PROJECT_POLICY, policyFile);
 });

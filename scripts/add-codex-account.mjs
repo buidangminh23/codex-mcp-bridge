@@ -46,7 +46,7 @@ if (isMainModule(process.argv[1], import.meta.url)) {
       console.log(`configured: ${script}`);
     }
     const name = process.argv[2];
-    const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex });
+    const outbound = planOutboundCodexAccount({ home: homeDir(), root, node: stableNodeBin(), name, codexHome: plan.codex, projectPolicy: plan.environment.CODEX_BRIDGE_PROJECT_POLICY });
     if (outbound) applyJsonEdits([outbound]);
     console.log(`Codex account ${name} is registered as codex-bridge-${name} in Claude Code and agent-bridge-${name} in Antigravity. Reopen that Codex window once, and start a new Claude Code session to load the new entry.`);
   } catch (error) { console.error(error.message); process.exitCode = 1; }

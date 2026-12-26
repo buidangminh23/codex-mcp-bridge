@@ -699,3 +699,28 @@ test("an empty Antigravity MCP configuration file is treated as an empty object"
     assert.equal(planAntigravityInstallation(options).edits.length, 0);
   }
 });
+
+test("allows and propagates shared CODEX_BRIDGE_PROJECT_POLICY to Antigravity entries without changing opt-in default", () => {
+  const policyPath = path.join(sandbox, "projects.json");
+  const defaultOpts = fixture();
+  const defaultPlan = planAntigravityInstallation({ ...defaultOpts, env: {} });
+  assert.equal(defaultPlan.codex.environment.CODEX_BRIDGE_PROJECT_POLICY, undefined);
+  applyJsonEdits(defaultPlan.edits);
+  assert.equal(read(path.join(defaultOpts.home, ".gemini/config/mcp_config.json")).mcpServers["agent-bridge"].env, undefined);
+
+  const fromEnv = fixture();
+  const envPlan = planAntigravityInstallation({ ...fromEnv, env: { CODEX_BRIDGE_PROJECT_POLICY: policyPath } });
+  assert.equal(envPlan.codex.environment.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+  applyJsonEdits(envPlan.edits);
+  assert.equal(read(path.join(fromEnv.home, ".claude.json")).mcpServers["antigravity-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+  assert.equal(read(path.join(fromEnv.home, ".gemini/config/mcp_config.json")).mcpServers["agent-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+  assert.equal(planAntigravityInstallation({ ...fromEnv, setup: true, env: {} }).edits.length, 0);
+
+  const fromOtherBridge = fixture();
+  write(fromOtherBridge.home, ".claude.json", { mcpServers: { "codex-bridge": { command: node, args: ["index.mjs"], env: { CODEX_BRIDGE_PROJECT_POLICY: policyPath } } } });
+  const sharedPlan = planAntigravityInstallation({ ...fromOtherBridge, env: {} });
+  assert.equal(sharedPlan.codex.environment.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+  applyJsonEdits(sharedPlan.edits);
+  assert.equal(read(path.join(fromOtherBridge.home, ".claude.json")).mcpServers["antigravity-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+  assert.equal(read(path.join(fromOtherBridge.home, ".gemini/config/mcp_config.json")).mcpServers["agent-bridge"].env.CODEX_BRIDGE_PROJECT_POLICY, policyPath);
+});

@@ -207,7 +207,7 @@ impl Direct {
         use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
         use std::os::unix::fs::FileTypeExt;
         let file = std::fs::File::from(output.as_fd().try_clone_to_owned().ok()?);
-        let socket = file.metadata().ok()?.file_type().is_socket();
+        let socket = cfg!(target_os = "linux") && file.metadata().ok()?.file_type().is_socket();
         if !socket {
             if !matches!(source, Source::Worker(_)) {
                 return None;
@@ -456,17 +456,24 @@ mod tests {
         let expected = rustix::fs::fcntl_getfl(&output).unwrap();
         let witness = output.try_clone().unwrap();
         let (writer, finished) = Writer::start("test-output", output, Source::Client, bus).unwrap();
-        assert!(writer.direct.is_some());
+        assert_eq!(writer.direct.is_some(), cfg!(target_os = "linux"));
         assert_eq!(rustix::fs::fcntl_getfl(&witness).unwrap(), expected);
-        writer.enqueue(b"start".to_vec(), 3, 1 << 24).unwrap();
-        assert_eq!(writer.queue.items.load(Ordering::Acquire), 0);
-        let body: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
-        writer.enqueue(body.clone(), 3, 1 << 24).unwrap();
-        assert_eq!(writer.queue.items.load(Ordering::Acquire), 1);
-        writer.enqueue(b"end".to_vec(), 3, 1 << 24).unwrap();
-        assert!(writer.enqueue(b"overflow".to_vec(), 2, 1 << 24).is_err());
         drop(witness);
-        drop(writer);
+        let body: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+        let (sent, queued) = sync_channel(1);
+        thread::spawn(move || {
+            writer.enqueue(b"start".to_vec(), 3, 1 << 24).unwrap();
+            if writer.direct.is_some() {
+                assert_eq!(writer.queue.items.load(Ordering::Acquire), 0);
+            }
+            writer.enqueue(body.clone(), 3, 1 << 24).unwrap();
+            assert!((1..=2).contains(&writer.queue.items.load(Ordering::Acquire)));
+            writer.enqueue(b"end".to_vec(), 3, 1 << 24).unwrap();
+            assert!(writer.enqueue(b"overflow".to_vec(), 2, 1 << 24).is_err());
+            drop(writer);
+            sent.send(body).unwrap();
+        });
+        let body = queued.recv_timeout(Duration::from_secs(5)).expect("Blocked while queueing a socket write");
         let mut received = Vec::new();
         input.read_to_end(&mut received).unwrap();
         finished.recv_timeout(Duration::from_secs(3)).unwrap();

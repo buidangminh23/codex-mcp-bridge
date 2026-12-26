@@ -11,6 +11,7 @@ import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { LengthPrefixedBuffer } from "./ipc-frames.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -309,6 +310,14 @@ export function decodeNativeToolResult(result) {
     throw new NativeRelayError("Codex Desktop rejected the requested operation", "NATIVE_DISPATCH_FAILED");
   }
   return decoded;
+}
+
+export function confirmsNativeMessage(result, threadId) {
+  if (result?.success !== true || !isConfirmedDesktopSend(result, threadId, { allowImplicitTarget: true })) return false;
+  try {
+    const decoded = decodeNativeToolResult(result);
+    return decoded === result || isConfirmedDesktopSend(decoded, threadId, { allowImplicitTarget: true });
+  } catch { return false; }
 }
 
 const execFileAsync = promisify(execFile);
@@ -892,6 +901,10 @@ export class NativeDesktopRelay {
     const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);
     if (response?.ok === true && response.v === request.v) {
       if (request.operation && response.operation !== request.operation) throw new NativeRelayError("The relay answered a different Desktop operation; do not retry this request", "RELAY_BAD_RESPONSE", { reachedCompanion: true });
+      if (!request.operation && (response.operation !== undefined || response.targetThreadId !== request.targetThreadId
+          || !confirmsNativeMessage(response.result, request.targetThreadId))) {
+        throw new NativeRelayError("The relay did not confirm the requested destination and message. Inspect the original thread before retrying.", "RELAY_DELIVERY_UNCONFIRMED", { reachedCompanion: true });
+      }
       return response;
     }
     const error = new NativeRelayError(

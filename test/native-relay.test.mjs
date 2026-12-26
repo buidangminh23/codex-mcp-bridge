@@ -512,6 +512,30 @@ describe("companion request handling", () => {
     assert.equal(dispatched, 0, "a malformed request must never reach Codex");
   });
 
+  it("rejects a contradictory native send even if the outer call succeeded", async () => {
+    const targetThreadId = "open-thread";
+    const send = result => handleRelayRequest({ targetThreadId, message: "once" }, {
+      dispatch: async () => result, resolveExecutor: executor,
+    });
+    for (const payload of [
+      { threadId: "wrong" }, { targetThreadId: "wrong" }, { threadId: targetThreadId, success: false },
+      { threadId: targetThreadId, isError: true }, { threadId: targetThreadId, status: "failed" },
+      { threadId: targetThreadId, firstTurn: { status: "rejected" } }, { threadId: null },
+      { success: "false" }, { error: { message: "not delivered" } }, false, [],
+    ]) {
+      for (const wrapper of [{ structuredContent: payload }, { contentItems: [{ type: "inputText", text: JSON.stringify(payload) }] }]) {
+        const response = await send({ success: true, ...wrapper });
+        assert.equal(response.ok, false, JSON.stringify(wrapper));
+        assert.equal(response.error.code, "NATIVE_DELIVERY_UNCONFIRMED");
+        assert.notEqual(response.error.sent, false);
+      }
+    }
+    const confirmed = { success: true, structuredContent: { threadId: targetThreadId, status: "accepted" } };
+    assert.equal((await send(confirmed)).ok, true);
+    assert.equal((await send({ ...confirmed, status: "failed" })).ok, false);
+    assert.equal((await send({ ...confirmed, threadId: "wrong" })).ok, false);
+  });
+
   /**
    * Codex accepts the relay thread as a destination like any other, so a
    * mistaken bind would deliver the message into the invisible relay thread
@@ -732,7 +756,7 @@ describe("relay socket round trip", () => {
 
   it("assembles fragmented companion responses without recopying earlier chunks", async t => {
     const text = "ế" + "x".repeat(256 * 1024);
-    const line = Buffer.from(JSON.stringify({ v: 1, ok: true, result: { text } }) + "\n");
+    const line = Buffer.from(JSON.stringify({ v: 1, ok: true, targetThreadId: "target", result: { success: true, text } }) + "\n");
     const writes = replyInChunks(t, splitResponse(line));
     const concat = t.mock.method(Buffer, "concat");
     const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
@@ -742,12 +766,23 @@ describe("relay socket round trip", () => {
   });
 
   it("counts the companion newline at the exact byte limit and ignores trailing data", async t => {
-    const response = { v: 1, ok: true, result: { text: "ế" } };
+    const response = { v: 1, ok: true, targetThreadId: "target", result: { success: true, text: "ế" } };
     response.result.text += "x".repeat(MAX_RESPONSE_FRAME_BYTES - Buffer.byteLength(JSON.stringify(response)) - 1);
     const body = Buffer.from(JSON.stringify(response));
     const writes = replyInChunks(t, [body, Buffer.from("\ntrailing data")]);
     const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
     assert.equal((await relay.sendMessage("target", "once")).result.text, response.result.text);
+    assert.equal(writes.mock.callCount(), 1);
+  });
+
+  for (const [scenario, response] of [
+    ["missing acknowledgement", {}],
+    ["different recipient", { targetThreadId: "other", result: { success: true } }],
+    ["rejected turn", { targetThreadId: "target", result: { success: true, structuredContent: { threadId: "target", firstTurn: { status: "rejected" } } } }],
+  ]) it(`checks a legacy relay response for a ${scenario} before confirming a send`, async t => {
+    const writes = replyInChunks(t, [Buffer.from(JSON.stringify({ v: 1, ok: true, ...response }) + "\n")]);
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    await assert.rejects(relay.sendMessage("target", "once"), { code: "RELAY_DELIVERY_UNCONFIRMED", reachedCompanion: true });
     assert.equal(writes.mock.callCount(), 1);
   });
 

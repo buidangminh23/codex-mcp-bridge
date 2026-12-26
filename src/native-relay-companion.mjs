@@ -27,6 +27,7 @@ import {
   desktopTasksConfigured,
   validateDesktopOperation,
   decodeNativeToolResult,
+  confirmsNativeMessage,
 } from "./native-relay.mjs";
 import { IS_WINDOWS, PLATFORM_LABEL } from "./platform.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -305,6 +306,7 @@ export async function handleRelayRequest(
       const detail = typeof result?.error === "string" ? result.error : result?.error?.message;
       return errorResponse("NATIVE_DISPATCH_FAILED", detail ?? "Codex Desktop did not confirm successful native dispatch");
     }
+    if (!confirmsNativeMessage(result, targetThreadId)) return errorResponse("NATIVE_DELIVERY_UNCONFIRMED", "Codex Desktop returned an inconsistent acknowledgement. Inspect the original thread before retrying.");
     return { ok: true, v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
     return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);

@@ -731,11 +731,10 @@ test("outbound prompt schemas document the 65536 UTF-8 byte limit alongside the 
   }
 });
 
-test("outbound waitSec polling verifies sender identity once per tick instead of twice", async (t) => {
+test("outbound waitSec polling rechecks sender after reading the transcript and withholds replies when sender changes mid-read", async (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-poll-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const identity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
-  let senderChecks = 0;
+  let currentIdentity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
   let readAttempts = 0;
   const msgId = crypto.randomUUID();
   const targets = {
@@ -743,14 +742,19 @@ test("outbound waitSec polling verifies sender identity once per tick instead of
     read: async (req) => {
       await req.beforeSend();
       readAttempts += 1;
-      if (readAttempts >= 3) return { msgId, status: "reply_received", reply: "done" };
+      if (readAttempts >= 3) {
+        currentIdentity = { ...currentIdentity, permissionFingerprint: "changed-mid-read" };
+        await req.beforeSend();
+        return { msgId, status: "reply_received", reply: "PRIVATE_MID_READ_REPLY" };
+      }
+      await req.beforeSend();
       return { msgId, status: "sent_unconfirmed" };
     },
     close: async () => {},
   };
   const bridge = createAntigravityOutboundBridge({
     targets,
-    resolveSender: async () => { senderChecks += 1; return identity; },
+    resolveSender: async () => structuredClone(currentIdentity),
     deliveries: new AntigravityDeliveries(path.join(dir, "receipts")),
     rootPolicy: { assert() {} },
     env: { HOME: dir, USERPROFILE: dir, AGENT_RELAY_DIRECTORY: path.join(dir, "relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: "0" },
@@ -764,13 +768,12 @@ test("outbound waitSec polling verifies sender identity once per tick instead of
   const reqId = crypto.randomUUID();
   await client.callTool({ name: "send_to_agent_task", arguments: { target: "claude", conversationId: crypto.randomUUID(), requestId: reqId, cwd: dir, prompt: "hello" } });
   await new Promise(setImmediate);
-  senderChecks = 0;
   readAttempts = 0;
   const waited = await client.callTool({ name: "read_agent_delivery", arguments: { requestId: reqId, waitSec: 5 } });
-  assert.equal(waited.isError, undefined);
-  assert.equal(JSON.parse(waited.content[0].text).status, "reply_received");
-  assert.equal(readAttempts, 3);
-  assert.equal(senderChecks, 4);
+  assert.equal(waited.isError, true);
+  const body = JSON.parse(waited.content[0].text);
+  assert.equal(body.code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_MID_READ_REPLY/);
 });
 
 test("create_agent_task and send_to_agent_task stay backward-compatible with v2.15.2 receipts, transient account unavailability, and legacy Claude accountContext", async (t) => {

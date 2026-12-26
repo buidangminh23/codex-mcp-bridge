@@ -201,13 +201,12 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
 
   async function readOnce(requestId, identity, extra, { verifySender = false } = {}) {
     let senderVerified = false;
-    const verifyOnce = async () => {
-      if (senderVerified) return;
-      senderVerified = true;
+    const check = async () => {
       await recheck(identity, extra)();
+      senderVerified = true;
     };
     const ensureVerified = async (value) => {
-      if (verifySender && !senderVerified) await verifyOnce();
+      if (verifySender && !senderVerified) await check();
       return value;
     };
     const record = deliveries.read(requestId);
@@ -228,7 +227,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const targetCwd = typeof record.result?.cwd === "string" ? record.result.cwd : record.cwd;
     if (record.surface === "claude" && record.result?.msgId) {
       try {
-        const nativeReceipt = await targets.read({ target: "claude", msgId: record.result.msgId, sessionId: record.conversationId, cwd: targetCwd, sender: identity, beforeSend: verifySender ? verifyOnce : recheck(identity, extra) });
+        const nativeReceipt = await targets.read({ target: "claude", msgId: record.result.msgId, sessionId: record.conversationId, cwd: targetCwd, sender: identity, beforeSend: check });
         if (nativeReceipt?.status === "reply_received" && typeof nativeReceipt.reply === "string") {
           const updated = await deliveries.refresh(requestId, () => ({
             ...record,
@@ -257,22 +256,23 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         return ensureVerified({ ...record, nativeReceipt });
       } catch (error) {
         if (error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
+        await check();
         const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, msgId: record.result.msgId, conversationId: record.conversationId });
-        return ensureVerified({ ...record, nativeReceipt: null, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic });
+        return { ...record, nativeReceipt: null, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
       }
     }
     if (record.surface === "codex" && (record.status === "unknown" || record.status === "accepted" && record.result?.codexTracked === true)) {
       let observed;
       try {
-        observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: targetCwd, sender: identity, beforeSend: verifySender ? verifyOnce : recheck(identity, extra) });
+        observed = await targets.read({ target: "codex", threadId: record.conversationId, requestId, cwd: targetCwd, sender: identity, beforeSend: check });
       } catch (error) {
         if (record.status !== "unknown" && error.code !== "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE") throw error;
+        await check();
         const diagnostic = bridgeDiagnostic(error, { component: "agent-bridge", operation: "read_agent_delivery", phase: "receipt", readOnly: true, requestId, conversationId: record.conversationId });
         if (record.status === "unknown") {
-          await (verifySender ? verifyOnce : recheck(identity, extra))();
           return { ...record, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason } };
         }
-        return ensureVerified({ ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic });
+        return { ...record, nativeReceipt: null, replyObservation: { status: "unavailable", code: diagnostic.code, reason: diagnostic.reason }, recovery: "The original native receipt is unavailable. Report the diagnostic before further action; do not resend or open a chat to load the relay.", receiptError: diagnostic.reason, diagnostic: record.diagnostic ?? diagnostic, receiptDiagnostic: diagnostic };
       }
       if (observed?.status === "reply_received") {
         return ensureVerified(await deliveries.refresh(requestId, () => ({

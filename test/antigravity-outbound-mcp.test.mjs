@@ -774,6 +774,65 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
   const body = JSON.parse(waited.content[0].text);
   assert.equal(body.code, "ANTIGRAVITY_SENDER_CHANGED");
   assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_MID_READ_REPLY/);
+
+  currentIdentity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "steady" };
+  let normalAttempts = 0;
+  let unavailableMode = null;
+  const targets2 = {
+    send: async (req) => req.target === "codex"
+      ? { status: "accepted", conversationId: req.conversationId, codexTracked: true }
+      : { status: "sent_unconfirmed", conversationId: req.conversationId, msgId },
+    read: async (req) => {
+      if (unavailableMode === req.target) {
+        currentIdentity = { ...currentIdentity, permissionFingerprint: `changed-in-${req.target}-catch` };
+        throw Object.assign(new Error("Native receipt unavailable"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
+      }
+      await req.beforeSend();
+      normalAttempts += 1;
+      if (normalAttempts >= 2) return { msgId, status: "reply_received", reply: "polled reply" };
+      return { msgId, status: "sent_unconfirmed" };
+    },
+    close: async () => {},
+  };
+  const bridge2 = createAntigravityOutboundBridge({
+    targets: targets2,
+    resolveSender: async () => structuredClone(currentIdentity),
+    deliveries: new AntigravityDeliveries(path.join(dir, "receipts-2")),
+    rootPolicy: { assert() {} },
+    env: { HOME: dir, USERPROFILE: dir, AGENT_RELAY_DIRECTORY: path.join(dir, "relay-2"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: "0" },
+    channel: { send() {}, on() {} },
+  });
+  const client2 = new Client({ name: "test-2", version: "1" });
+  const [a2, b2] = InMemoryTransport.createLinkedPair();
+  await bridge2.server.connect(a2);
+  await client2.connect(b2);
+  t.after(async () => { await client2.close(); await bridge2.close(); });
+
+  const normalReqId = crypto.randomUUID();
+  await client2.callTool({ name: "send_to_agent_task", arguments: { target: "claude", conversationId: crypto.randomUUID(), requestId: normalReqId, cwd: dir, prompt: "poll normally" } });
+  await new Promise(setImmediate);
+  normalAttempts = 0;
+  const normalReply = await client2.callTool({ name: "read_agent_delivery", arguments: { requestId: normalReqId, waitSec: 5 } });
+  assert.equal(normalReply.isError, undefined, JSON.stringify(normalReply));
+  assert.equal(JSON.parse(normalReply.content[0].text).reply, "polled reply");
+
+  const claudeCatchId = crypto.randomUUID();
+  await client2.callTool({ name: "send_to_agent_task", arguments: { target: "claude", conversationId: crypto.randomUUID(), requestId: claudeCatchId, cwd: dir, prompt: "claude catch recheck" } });
+  await new Promise(setImmediate);
+  unavailableMode = "claude";
+  const claudeCatch = await client2.callTool({ name: "read_agent_delivery", arguments: { requestId: claudeCatchId, waitSec: 0 } });
+  assert.equal(claudeCatch.isError, true);
+  assert.equal(JSON.parse(claudeCatch.content[0].text).code, "ANTIGRAVITY_SENDER_CHANGED");
+
+  currentIdentity = { ...currentIdentity, permissionFingerprint: "steady-codex" };
+  unavailableMode = null;
+  const codexCatchId = crypto.randomUUID();
+  await client2.callTool({ name: "send_to_agent_task", arguments: { target: "codex", conversationId: crypto.randomUUID(), requestId: codexCatchId, cwd: dir, prompt: "codex catch recheck" } });
+  await new Promise(setImmediate);
+  unavailableMode = "codex";
+  const codexCatch = await client2.callTool({ name: "read_agent_delivery", arguments: { requestId: codexCatchId, waitSec: 0 } });
+  assert.equal(codexCatch.isError, true);
+  assert.equal(JSON.parse(codexCatch.content[0].text).code, "ANTIGRAVITY_SENDER_CHANGED");
 });
 
 test("create_agent_task and send_to_agent_task stay backward-compatible with v2.15.2 receipts, transient account unavailability, and legacy Claude accountContext", async (t) => {

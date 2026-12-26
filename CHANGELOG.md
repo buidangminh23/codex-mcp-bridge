@@ -17,6 +17,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - `wait_codex_reply` now returns the final answer or reports the turn failure when Claude replies are relayed into the same new Codex turn. A later user message or a different instruction still prevents attribution to the original request.
 
 Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Keep one Claude Code session open in each project that receives work. If a new-session request from an earlier version is still unconfirmed, look for its session in Claude before sending that work again.
+
 ## [2.15.6] - 2026-12-26
 
 ### Changed

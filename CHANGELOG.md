@@ -2,6 +2,14 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.0.1] - 2026-12-26
+
+### Fixed
+
+- On macOS, Codex Desktop accepts messages from the bridge again. Since 2.16.0 the native relay started under the Rust supervisor, which is not signed by the app, and Codex Desktop closed the connection. The relay now uses the Node runtime inside the app, as before. Updating rewrites the saved relay command. Open any task in Codex Desktop afterwards so it starts the relay again.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. For each additional Codex account, run `codex-bridge-add-account <name>` again.
+
 ## [3.0.0] - 2026-12-26
 
 ### Removed

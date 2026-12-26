@@ -9,21 +9,28 @@ import { captureProjectScope } from "./project-scope.mjs";
 
 const liveStatus = new Map([
   ["active", "running"], ["running", "running"], ["working", "running"], ["busy", "running"],
-  ["inprogress", "running"], ["cascade_run_status_running", "running"], ["idle", "idle"],
+  ["inprogress", "running"], ["cascade_run_status_running", "running"],
+  ["idle", "idle"], ["cascade_run_status_idle", "idle"],
   ["waiting", "waiting"], ["waitingforinput", "waiting"], ["waitingforapproval", "waiting"],
   ["needsinput", "waiting"], ["blocked", "waiting"],
 ]);
+const MAX_IDLE_ANTIGRAVITY = 20;
 
-function sameProject(row, cwd, authorize) {
-  if (typeof row.cwd !== "string" || !path.isAbsolute(row.cwd)) return false;
+function matchesDirectory(candidate, cwd, authorize) {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return false;
   try {
-    const nativeCwd = fs.realpathSync.native(row.cwd);
+    const nativeCwd = fs.realpathSync.native(candidate);
     if (path.relative(cwd, nativeCwd) === "") return true;
     if (!authorize) return false;
     captureProjectScope(cwd, nativeCwd);
     return path.relative(authorize(nativeCwd), nativeCwd) === "";
   }
   catch { return false; }
+}
+
+function sameProject(row, cwd, authorize) {
+  if (matchesDirectory(row.cwd, cwd, authorize)) return true;
+  return Array.isArray(row.workspacePaths) && row.workspacePaths.some(entry => matchesDirectory(entry, cwd, authorize));
 }
 
 async function codexSnapshot() {
@@ -79,10 +86,12 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
   const seen = new Set();
   function add(agent, id, title, status) {
     const key = agent + ":" + id;
-    if (!RELAY_UUID.test(id) || !status || seen.has(key)) return;
+    if (!RELAY_UUID.test(id) || !status || seen.has(key)) return false;
     seen.add(key);
     sessions.push({ agent, id, title: String(title || id).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256), status });
+    return true;
   }
+  let antigravityIdle = 0;
   for (const [index, result] of snapshots.entries()) {
     if (result.status !== "fulfilled") continue;
     if (result.value.note) notes.push(result.value.note);
@@ -96,7 +105,8 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
         add("claude", row.id, row.title, liveStatus.get(String(row.activity).toLowerCase()) || "connected");
       } else if (index === 2) {
         const status = liveStatus.get(String(row.status).toLowerCase());
-        if (status === "running" || status === "waiting") add("antigravity", row.conversationId, row.title, status);
+        if (status === "idle" && antigravityIdle >= MAX_IDLE_ANTIGRAVITY) continue;
+        if (add("antigravity", row.conversationId, row.title, status) && status === "idle") antigravityIdle += 1;
       }
     }
   }

@@ -175,7 +175,7 @@ test("real stdio bridge advertises all tools and reads status without starting a
 test("inbound clients discover the separate outbound Desktop bridge and its limits", { timeout: 20000 }, async (t) => {
   const f = await fixture(t);
   const instructions = f.client.getInstructions();
-  assert.match(instructions, /Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and Claude Desktop Code sessions in the same project/);
+  assert.match(instructions, /Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and to already-open Claude Desktop Code sessions in the same project/);
   for (const name of ["agent-bridge", "agent_bridge_status", "list_agent_tasks", "send_to_agent_task", "create_agent_task", "read_agent_delivery", "create_antigravity_conversation"]) assert.ok(instructions.includes(name), name);
   assert.match(instructions, /Automatic App reply forwarding is not supported/);
   assert.match(instructions, /Never use Computer Use, open an old chat/);

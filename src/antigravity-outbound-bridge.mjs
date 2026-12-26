@@ -25,7 +25,7 @@ import { createReloadControl, exitWhenClientCloses } from "./reload-control.mjs"
 const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const result = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }], ...(value && typeof value === "object" && !Array.isArray(value) ? { structuredContent: value } : {}) });
 const desktopTargets = ["codex-desktop", "claude-desktop"];
-const creatableTargets = ["codex-desktop", "claude-desktop"];
+const creatableTargets = ["codex-desktop"];
 const targetSchema = { target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")) };
 const listTargetSchema = {
   target: z.enum(["all", "codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional(),
@@ -38,17 +38,16 @@ const waitSecSchema = z.number().int().min(0).max(60).optional();
 const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
 const outboundPromptSchema = z.string().min(1).max(30000).describe("Prompt to send (maximum 30000 characters and 65536 UTF-8 bytes).");
 const createSchema = {
-  target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional().describe("Destination app. Defaults to codex when omitted; pass claude or claude-desktop to create a Claude Desktop session."),
+  target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional().describe("Destination app. Defaults to codex. Claude sessions cannot be created; use send_to_agent_task for one that is already open."),
   requestId: requestIdSchema,
   cwd: z.string().min(1),
   prompt: outboundPromptSchema,
-  name: z.string().min(1).max(200).optional().describe("Title of the new Codex task. Codex only: a Claude target rejects it because Claude Desktop names its own sessions."),
-  prepareProject: z.boolean().optional().describe("Defaults to true: open and trust the project in the destination app when needed. false is accepted only for a Codex target; a Claude target always refuses it."),
+  name: z.string().min(1).max(200).optional().describe("Title of the new Codex task."),
+  prepareProject: z.boolean().optional().describe("Defaults to true: open and trust the project in the destination app when needed."),
   waitSec: waitSecSchema,
 };
 const readDeliverySchema = { requestId: requestIdSchema, waitSec: waitSecSchema };
 const TERMINAL_OUTBOUND = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
-const CLAUDE_HANDSHAKE_RETRY_CODES = ["CLAUDE_DESKTOP_HANDSHAKE_PENDING", "CLAUDE_DESKTOP_HANDSHAKE_BLOCKED"];
 const CLAUDE_TERMINAL_FAILURES = new Set(["refused", "denied", "expired", "dropped", "send_failed", "interrupted"]);
 
 function receiptFailure(error) {
@@ -96,7 +95,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     },
     activate: () => targets.activate(),
   });
-  const server = new McpServer({ name: "agent-bridge", version }, { instructions: WORK_ROUTER_GUIDANCE + "Send user-authorized work FROM the current Antigravity Desktop or Antigravity CLI conversation to an existing or newly created Codex Desktop task or Claude Desktop Code session in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop or Claude Desktop work. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
+  const server = new McpServer({ name: "agent-bridge", version }, { instructions: WORK_ROUTER_GUIDANCE + "Send user-authorized work FROM the current Antigravity Desktop or Antigravity CLI conversation to an existing or newly created Codex Desktop task, or to an already-open Claude Desktop Code session, in the same project. Use list_agent_tasks first (omit target to see all providers) to verify title, readiness, and identity, then send_to_agent_task with a fresh requestId (pass waitSec e.g. 30-60 to wait for acceptance and reply in one call), or create_agent_task for independent new Codex Desktop work. Claude sessions cannot be created: ask the user to open one when none is open. Keep requestId after uncertainty and read_agent_delivery; never automatically resend. Native permissions and sender identity are verified on every call. Do not launch a CLI substitute for a native task, impersonate Codex/Claude, or change permissions to overcome a rejection. Native acceptance is not task completion; read_agent_delivery observes correlated replies for both Codex and Claude, and read_agent_task inspects task history. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay. Report the structured diagnostic when a native relay or session is unavailable. Agent-authored handoffs must be in English and name Antigravity as the author. " + BACKGROUND_WORKER_GUIDANCE });
 
   registerBackgroundTools((name, config, handler) => server.registerTool(name, config, async (args, extra) => {
     try { return await reload.run(() => handler(args, extra)); }
@@ -432,13 +431,13 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     return targets.list({ target: "all", ...args, sender: identity, beforeSend: recheck(identity, extra) });
   });
 
-  register("create_agent_task", "Create a new Codex Desktop or Claude Desktop task in this Antigravity conversation's project for independent new work and send the initial prompt atomically. Keep requestId unchanged on retries; pass waitSec to wait for creation and reply.", createSchema, false, async (args, extra) => {
+  register("create_agent_task", "Create a new Codex Desktop task in this Antigravity conversation's project for independent new work and send the initial prompt atomically. Keep requestId unchanged on retries; pass waitSec to wait for creation and reply.", createSchema, false, async (args, extra) => {
     const identity = await sender(extra);
     const cwd = exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
     const target = args.target ?? "codex";
-    if (target === "claude" && args.name !== undefined) throw preflightFailure("ANTIGRAVITY_NAME_UNSUPPORTED", "name applies only to a Codex target; Claude Desktop names its own sessions. Omit name for a Claude target.");
-    const accountInfo = target === "codex" ? codexBinding() : null;
+    if (target === "claude") throw preflightFailure("CLAUDE_DESKTOP_START_UNAVAILABLE", "The bridge cannot create a Claude session. Use send_to_agent_task to reach a session that is already open in this project, or ask the user to open one.");
+    const accountInfo = codexBinding();
     const surfaceLabel = identity.surface === "cli" ? "CLI" : "Desktop";
     const prompt = `[From Antigravity ${surfaceLabel} · ${path.basename(cwd)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\n${args.prompt}`;
     const dispatched = await deliveries.dispatch({
@@ -458,7 +457,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await beforeSend();
       const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend });
       return { ...created, completed: false };
-    }, { component: "agent-bridge", operation: "create_agent_task" }, { retryCodes: target === "claude" ? CLAUDE_HANDSHAKE_RETRY_CODES : [] });
+    }, { component: "agent-bridge", operation: "create_agent_task" });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 

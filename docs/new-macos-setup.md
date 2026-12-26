@@ -91,30 +91,12 @@ If the bridge confirms that no creation was dispatched, keep the same
 `requestId` and prompt for the retry. If it returns a pending `deliveryId`,
 use `wait_codex_reply` to observe that delivery.
 
-For the reverse direction, grant the sending app Accessibility permission
-once in **System Settings → Privacy & Security → Accessibility**. On machines
-where Codex is installed as `/Applications/ChatGPT.app`, look for that app.
-The bridge opens a new Code draft with the first message and chooses the
-directory through Claude's **File → Open Folder** command. The native folder
-picker can appear briefly. If it opens somewhere unrelated to the project,
-the bridge uses the picker's **Go to Folder** once to reach the parent folder.
-A failed selection closes the picker the bridge opened. Claude checks the saved trust entry for that path
-before sending. Passing a new folder directly in an external link can trigger
-a separate workspace prompt even after trust has been saved.
-
-The bridge verifies the selected folder's full file URL, the local Code draft
-and the sender again before it submits the message. If Claude still asks for
-workspace trust, only a matching **Trust this workspace?** dialog for that
-exact directory can be accepted. Other dialogs and unsent messages are left
-alone. The [first message](daily-handoffs.md) is the brief itself for a sender
-with full access, or a handshake for a sender with restricted permissions.
-
-The bridge waits up to two minutes for the new Claude Code session to record
-the brief or answer the handshake. The macOS and Windows Desktop installers set `tool_timeout_sec = 360` for the
-Claude bridge when no timeout is configured, so startup and the default
-reply wait fit in one tool call. It preserves an explicit timeout. After
-an interrupted first send, keep the original `requestId` and check the
-[existing session or receipt](daily-handoffs.md).
+For the reverse direction, open a Claude Code session in the project folder
+before Codex sends work. The bridge delivers only to
+[sessions that are already open](daily-handoffs.md) and needs no Accessibility
+permission. The macOS and Windows Desktop installers set
+`tool_timeout_sec = 360` for the Claude bridge when no timeout is configured,
+so the default reply wait fits in one tool call. An explicit timeout is kept.
 
 Managed MCP supervisors adopt compatible updates when idle. An old direct MCP
 process remains stale until its host reconnects normally; setup does not open

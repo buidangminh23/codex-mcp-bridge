@@ -115,7 +115,7 @@ const LIVE_CHECKS = {
   },
   codex: {
     senderDestination: "Each Claude delivery separately verifies the Codex sender, the recipient session, its permission class and the accounts. A project grant does not replace these checks. Check claude_bridge_status in the calling task.",
-    creationTarget: "For first contact, send_to_claude_session with target auto or new can prepare the directory and start a verified Claude Desktop session. This inspection does not open or check one.",
+    creationTarget: "send_to_claude_session delivers only to a Claude Desktop session that is already open in this directory. Ask the user to open one if none is. This inspection does not check for it.",
   },
 };
 

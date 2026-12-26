@@ -366,7 +366,6 @@ export function readTranscript(sessionId, cwd, limit = 10) {
  */
 function injectedMessageRoot(entry, msgId) {
   if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return null;
-  if (isDirectFirstMessage(entry, msgId)) return "idle";
   const matchesOrigin = (origin) => origin?.kind === "peer" && origin.msg_id === msgId;
   if (entry.message?.role === "user") {
     if (entry.origin !== undefined && !matchesOrigin(entry.origin)) return null;
@@ -375,19 +374,6 @@ function injectedMessageRoot(entry, msgId) {
   const attachment = entry.type === "attachment" ? entry.attachment : null;
   if (attachment?.type === "queued_command" && matchesOrigin(attachment.origin)) return "absorbed";
   return null;
-}
-
-export const directMessageTrailer = (msgId) => `Bridge request ${msgId}]`;
-
-// A new Desktop session receives its first brief through the composer, so the
-// transcript records a human origin. The request id in the last line identifies it.
-function isDirectFirstMessage(entry, msgId) {
-  if (typeof msgId !== "string" || !msgId || entry.type !== "user" || entry.message?.role !== "user" || entry.isMeta === true
-      || entry.origin !== undefined && entry.origin?.kind !== "human") return false;
-  const content = entry.message.content;
-  const text = typeof content === "string" ? content
-    : Array.isArray(content) ? content.filter((part) => part?.type === "text").map((part) => part.text).join("\n") : "";
-  return text.trim().replace(/\s*<\/pasted_content id="[a-f0-9]+">$/i, "").endsWith(directMessageTrailer(msgId));
 }
 
 const BACKGROUND_TOOLS = new Set(["Bash", "PowerShell", "Agent", "Task", "Workflow", "SendMessage"]);
@@ -497,7 +483,7 @@ function resumableTranscriptDelivery(id, sent, receipt) {
     && hasTranscriptDeliveryRoot(session.sessionId, session.cwd, id);
 }
 
-export function hasTranscriptDeliveryRoot(sessionId, cwd, msgId) {
+function hasTranscriptDeliveryRoot(sessionId, cwd, msgId) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file) return false;
   let lines;
@@ -609,7 +595,7 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
   const summary = entriesById.get(segment.anchorUuid);
   if (!sameIdentity(summary) || summary.type !== "user" || summary.message?.role !== "user"
       || summary.isCompactSummary !== true || summary.isVisibleInTranscriptOnly !== true
-      || summary.turnOrigin !== (root.origin?.kind === "human" ? "human" : "peer") || summary.origin != null || summary.promptSource != null) return null;
+      || summary.turnOrigin !== "peer" || summary.origin != null || summary.promptSource != null) return null;
   let ancestor = entriesById.get(summary.parentUuid);
   for (let depth = 0; depth < 64 && ancestor?.type === "attachment"; depth++) {
     if (!sameIdentity(ancestor)) return null;
@@ -739,7 +725,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
     const toolResults = Array.isArray(content) && content.length > 0 && content.every((part) => part?.type === "tool_result");
     const toolCompanion = isImageToolCompanion(entry, entriesById) || isSkillCompanion(entry, entriesById)
       || isHostRecord(entry, entriesById)
-      || entry.promptSource === "system" && entry.turnOrigin === (root.origin?.kind === "human" ? "human" : "peer") && isOwnAgentHandback(entry.origin, launchedTasks);
+      || entry.promptSource === "system" && entry.turnOrigin === "peer" && isOwnAgentHandback(entry.origin, launchedTasks);
     if (role === "user" && !toolResults && !toolCompanion && !compactSummaries.has(entry.uuid)) {
       const notificationText = typeof content === "string" ? content
         : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("\n") : "";
@@ -1312,13 +1298,13 @@ export class PeerEndpoint {
     return frame.msg_id;
   }
 
-  async sendAndWait(targetSocket, text, { timeoutMs = 120000, priority = "next", transcriptSession, beforeSend, onPrepared, permissionMode = this.permissionMode, replyThreadId, senderReview, senderApprovalPolicy, recipient, accountContext, scopeBindings, submittedMsgId } = {}) {
+  async sendAndWait(targetSocket, text, { timeoutMs = 120000, priority = "next", transcriptSession, beforeSend, onPrepared, permissionMode = this.permissionMode, replyThreadId, senderReview, senderApprovalPolicy, recipient, accountContext, scopeBindings } = {}) {
     const previous = this.requestQueues.get(targetSocket) ?? Promise.resolve();
     const pending = previous.catch(() => {}).then(async () => {
       await beforeSend?.();
       this.#refreshTranscriptReplies();
       const unconfirmed = this.unconfirmedReplies.get(targetSocket) ?? 0;
-      if (unconfirmed > 0 && !submittedMsgId) {
+      if (unconfirmed > 0) {
         const error = new Error(
           `${unconfirmed} earlier message(s) to ${targetSocket} still await a reply; this message was not sent. `
           + "Inspect read_claude_delivery and wait for Claude's outstanding replies. Changing waitSec or starting another bridge must not be used to bypass a pending message.",
@@ -1331,13 +1317,13 @@ export class PeerEndpoint {
       const since = Date.now();
       const afterSequence = this.messageSequence;
       this.unconfirmedReplies.set(targetSocket, unconfirmed + 1);
-      let msgId = submittedMsgId ?? crypto.randomUUID();
+      let msgId = crypto.randomUUID();
       this.pendingMessages.set(msgId, { targetSocket, transcriptSession });
       this.sentMessages.set(msgId, { targetSocket, transcriptSession, sentAt: since, replyThreadId, permissionMode, senderApprovalPolicy, ...(senderReview ? { senderReview: { ...senderReview } } : {}), ...(recipient ? { recipient: { ...recipient } } : {}), ...(accountContext ? { accountContext: Object.freeze({ ...accountContext }) } : {}), ...(scopeBindings ? { scopeBindings: Object.freeze(structuredClone(scopeBindings)) } : {}) });
       this.#startTranscriptPolling();
       try {
         await onPrepared?.(msgId);
-        const sentId = submittedMsgId ?? await this.send(targetSocket, text, { priority, msgId, permissionMode, beforeSend });
+        const sentId = await this.send(targetSocket, text, { priority, msgId, permissionMode, beforeSend });
         if (sentId !== msgId) {
           const pendingMessage = this.pendingMessages.get(msgId);
           const earlyReply = this.sentMessages.get(msgId)?.reply;

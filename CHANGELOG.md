@@ -2,6 +2,18 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.0.0] - 2026-12-26
+
+### Removed
+
+- The bridge no longer opens new Claude Desktop sessions. Claude Desktop lets other programs start one only by filling in its composer, so that path is gone, together with the `READY` handshake, the folder selection and the macOS Accessibility requirement. `send_to_claude_session` no longer accepts `target: "new"`, `prepareProject` or `requestId`, and `create_agent_task` in Antigravity creates only Codex tasks.
+
+### Changed
+
+- Every message to Claude goes directly to a session that is already open in the exact project folder. `target: "auto"` reaches the only open one. If none is open, nothing is sent and the result asks for a Claude Code session to be opened there.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Keep one Claude Code session open in each project that receives work. If a new-session request from an earlier version is still unconfirmed, look for its session in Claude before sending that work again.
+
 ## [2.15.6] - 2026-12-26
 
 ### Changed

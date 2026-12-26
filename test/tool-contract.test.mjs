@@ -566,10 +566,10 @@ describe("Claude Desktop account switching", () => {
 });
 
 const REMOVED_CREATION_TOOLS = ["start_claude_session", "read_claude_creation", "abandon_claude_creation"];
-const REMOVED_SEND_INPUTS = ["autoSubmit", "trustProject"];
+const REMOVED_SEND_INPUTS = ["autoSubmit", "trustProject", "prepareProject", "requestId"];
 const START_UNAVAILABLE_CODE = "CLAUDE_DESKTOP_START_UNAVAILABLE";
 const TARGET_NEW_SPELLINGS = ["new", "New", "NEW", " new", "new "];
-const REMOVED_COMPOSER_FILES = ["src/claude-composer-submit.mjs", "src/claude-composer-submit.ps1", "src/claude-session-creation.mjs"];
+const REMOVED_COMPOSER_FILES = ["src/claude-composer-submit.mjs", "src/claude-composer-submit.ps1", "src/claude-session-creation.mjs", "src/claude-desktop-open.mjs", "src/claude-desktop-start.mjs", "src/claude-desktop-handshake.ps1", "src/claude-desktop-handshake.cjs"];
 
 function filesUnder(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -585,7 +585,7 @@ function assertTargetNewRefused(result) {
   assert.equal(result.structuredContent.diagnostic.code, START_UNAVAILABLE_CODE);
   assert.equal(result.structuredContent.diagnostic.sent, false);
   assert.equal(result.structuredContent.diagnostic.deliveryState, "not_sent");
-  assert.match(result.content[0].text, /cannot create a session/);
+  assert.match(result.content[0].text, /cannot create a Claude session/);
 }
 
 function refusedTargetNewArguments(cwd, target = "new") {
@@ -602,7 +602,7 @@ function claudeBridgeEnv(home, desktopTasks) {
 }
 
 describe("Claude Desktop first contact", () => {
-  it("exposes scoped creation only on send and keeps old composer tools removed", async () => {
+  it("sends only to open sessions and keeps every composer path removed", async () => {
     const { tools, instructions } = await inspectServer("claude-bridge.mjs");
     for (const name of REMOVED_CREATION_TOOLS) {
       assert.equal(tools.some((tool) => tool.name === name), false, name);
@@ -610,11 +610,7 @@ describe("Claude Desktop first contact", () => {
     }
     const send = tools.find((tool) => tool.name === "send_to_claude_session");
     for (const input of REMOVED_SEND_INPUTS) assert.equal(send.inputSchema.properties[input], undefined, input);
-    assert.match(send.description, /target new/);
-    assert.equal(send.inputSchema.properties.prepareProject.type, "boolean");
-    assert.equal(send.inputSchema.properties.requestId.type, "string");
-    assert.match(instructions, /brief is submitted there as the first message/);
-    assert.match(instructions, /restricted permissions the bridge submits only a random handshake/);
+    for (const text of [send.description, instructions]) assert.match(text, /never uses the Claude composer.*CLAUDE_SESSION_NOT_READY with sent false: ask the user to open/);
     const platform = await import("../src/platform.mjs");
     assert.equal(platform.openClaudeCodeComposer, undefined);
     assert.doesNotMatch(fs.readFileSync(path.join(root, "src", "claude-bridge.mjs"), "utf8"), /claude:\/\/|execFile|node:child_process/);
@@ -622,7 +618,7 @@ describe("Claude Desktop first contact", () => {
     const composerLinks = [...filesUnder(path.join(root, "src")), ...filesUnder(path.join(root, "scripts"))]
       .filter((file) => fs.readFileSync(file, "latin1").includes("claude://"))
       .map((file) => path.relative(root, file));
-    assert.deepEqual(composerLinks.sort(), ["claude-desktop-handshake.ps1", "claude-desktop-open.mjs"].map(file => path.join("src", file)).sort());
+    assert.deepEqual(composerLinks, []);
   });
 
   for (const desktopTasks of ["0", "1"]) {
@@ -1092,7 +1088,7 @@ describe("agent prompt guidance", async () => {
       assert.match(text, /report the exact unavailable tool or blocked reason/);
       assert.match(text, /never fall back to submitting the prompt through the UI/);
     }
-    assert.match(claude.instructions, /already-live session is sent directly without opening a composer/);
+    assert.match(claude.instructions, /every message goes directly to an already-open session/);
     assert.match(claude.instructions, /target auto.*without opening an app or chat/);
     assert.match(claude.instructions, /CLAUDE_SESSION_NOT_READY.*sent false/);
     assert.match(claude.instructions, /Never open an app or an old, new, empty or failed chat to load a relay/);

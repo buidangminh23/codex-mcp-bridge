@@ -711,4 +711,11 @@ test("list_agent_deliveries accepts all stored terminal statuses and isolates Co
     assert.equal(res.isError, undefined, status);
     assert.deepEqual(res.body, []);
   }
+  const upperId = crypto.randomUUID().toUpperCase();
+  const upperCreate = await callMain("create_agent_task", { target: "codex", requestId: upperId, cwd: dir, prompt: "Upper UUID" });
+  assert.equal(upperCreate.isError, undefined);
+  assert.equal(upperCreate.body.requestId, upperId.toLowerCase());
+  const readBack = await callMain("read_agent_delivery", { requestId: upperId });
+  assert.equal(readBack.isError, undefined);
+  assert.equal(readBack.body.requestId, upperId.toLowerCase());
 });

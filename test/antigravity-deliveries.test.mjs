@@ -282,3 +282,72 @@ test("E2: list surfaces unreadable or replaced delivery directories instead of r
   store.directory = path.join(directory, "missing-subdir");
   assert.deepEqual(store.list(), []);
 });
+
+test("requestId case is normalized to lowercase across file, read and dispatch", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const lower = crypto.randomUUID().toLowerCase();
+  const upper = lower.toUpperCase();
+  let calls = 0;
+  const first = await store.dispatch({ ...request, requestId: lower }, async () => { calls++; return { status: "SUCCESS", response: "ok" }; });
+  assert.equal(first.requestId, lower);
+  await delay(10);
+  assert.equal(store.file(upper), store.file(lower));
+  const readUpper = store.read(upper);
+  assert.equal(readUpper.requestId, lower);
+  assert.equal(readUpper.status, "completed");
+  const retried = await new AntigravityDeliveries(directory).dispatch({ ...request, requestId: upper }, async () => { calls++; return { status: "SUCCESS", response: "resent" }; });
+  assert.equal(retried.requestId, lower);
+  assert.equal(calls, 1);
+});
+
+test("denied, expired, dropped and interrupted outcomes retain their status, code and reason", async (t) => {
+  const { store, request } = fixture(t);
+  for (const status of ["denied", "expired", "dropped", "interrupted"]) {
+    const req = { ...request, requestId: crypto.randomUUID(), surface: "claude", sender: { provider: "antigravity", id: crypto.randomUUID() } };
+    await store.dispatch(req, async () => ({ status, msgId: crypto.randomUUID(), completed: false }));
+    await delay(10);
+    const saved = store.read(req.requestId);
+    assert.equal(saved.status, status);
+    assert.equal(saved.diagnostic.code, `CLAUDE_${status.toUpperCase()}`);
+    assert.match(saved.reason, new RegExp(status));
+  }
+});
+
+test("age-based pruning removes expired terminal receipts while keeping non-terminal receipts and the newest CLI receipt per conversation", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-prune-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const nowMs = Date.now();
+  const store = new AntigravityDeliveries(directory, { now: () => nowMs });
+  const writeAged = (record, ageMs) => {
+    const file = store.file(record.requestId);
+    fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const mtime = new Date(nowMs - ageMs);
+    fs.utimesSync(file, mtime, mtime);
+    return file;
+  };
+  const oldMs = 31 * 24 * 60 * 60 * 1000;
+  const recentMs = 1 * 24 * 60 * 60 * 1000;
+  const base = { digest: "a".repeat(64), cwd: directory, sender: { provider: "codex", id: "sender" } };
+  const cliConv = crypto.randomUUID();
+
+  const oldDesktopTerminal = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "reply_received", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const oldDesktopPending = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "accepted", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const recentDesktopTerminal = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "completed", createdAt: new Date(nowMs - recentMs).toISOString() }, recentMs);
+  const oldCliEarlier = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "cli", conversationId: cliConv, status: "completed", createdAt: new Date(nowMs - oldMs - 5000).toISOString() }, oldMs);
+  const oldCliNewest = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "cli", conversationId: cliConv, status: "completed", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const staleTmp = path.join(directory, `${crypto.randomUUID()}.json.${crypto.randomUUID()}.tmp`);
+  fs.writeFileSync(staleTmp, "{}");
+  const tmpMtime = new Date(nowMs - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(staleTmp, tmpMtime, tmpMtime);
+
+  const trigger = { ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "completed", createdAt: new Date(nowMs).toISOString() };
+  store.write(trigger);
+
+  assert.equal(fs.existsSync(oldDesktopTerminal), false);
+  assert.equal(fs.existsSync(staleTmp), false);
+  assert.equal(fs.existsSync(oldDesktopPending), true);
+  assert.equal(fs.existsSync(recentDesktopTerminal), true);
+  assert.equal(fs.existsSync(oldCliEarlier), false);
+  assert.equal(fs.existsSync(oldCliNewest), true);
+});

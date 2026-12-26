@@ -6,6 +6,17 @@ import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const DELIVERY_TMP_RETENTION_MS = 24 * 60 * 60 * 1000;
+const DELIVERY_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "refused", "denied", "expired", "dropped", "interrupted", "reply_received"]);
+const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
+const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
+
+function normalizeRequestId(requestId) {
+  if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
+  return requestId.toLowerCase();
+}
 
 export function antigravityDeliveryError(record) {
   if (!record || !UUID.test(record.requestId) || !["failed", "unknown"].includes(record.status)) return null;
@@ -17,18 +28,23 @@ export function antigravityDeliveryError(record) {
 }
 
 export class AntigravityDeliveries {
-  constructor(directory) {
+  constructor(directory, { now = Date.now, retentionMs = DELIVERY_RETENTION_MS, tmpRetentionMs = DELIVERY_TMP_RETENTION_MS, pruneIntervalMs = DELIVERY_PRUNE_INTERVAL_MS } = {}) {
     this.directory = ensureBridgeDirectory(directory);
     this.active = new Set();
+    this.now = now;
+    this.retentionMs = retentionMs;
+    this.tmpRetentionMs = tmpRetentionMs;
+    this.pruneIntervalMs = pruneIntervalMs;
+    this.lastPruneAt = 0;
   }
 
   file(requestId) {
-    if (!UUID.test(requestId)) throw new Error("requestId must be a UUID");
-    return path.join(this.directory, `${requestId}.json`);
+    return path.join(this.directory, `${normalizeRequestId(requestId)}.json`);
   }
 
   #readRaw(requestId) {
-    const file = this.file(requestId);
+    const normalized = normalizeRequestId(requestId);
+    const file = this.file(normalized);
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
     catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -49,13 +65,13 @@ export class AntigravityDeliveries {
       if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) throw new Error("Delivery record changed while reading");
       record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
     } finally { fs.closeSync(descriptor); }
-    if (record.requestId !== requestId) throw new Error("Delivery identity mismatch");
+    if (typeof record.requestId !== "string" || record.requestId.toLowerCase() !== normalized) throw new Error("Delivery identity mismatch");
     return record;
   }
 
   #materialize(record) {
     if (!record) return null;
-    if (record.status === "pending" && !this.active.has(record.requestId)) {
+    if (record.status === "pending" && !this.active.has(record.requestId.toLowerCase())) {
       const error = Object.assign(new Error("This process cannot observe the original worker. Inspect the original delivery receipt; do not resend or open a chat to load the relay."), { code: "ANTIGRAVITY_WORKER_UNAVAILABLE", phase: "receipt", deliveryState: "unknown" });
       const diagnostic = bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation ?? "send", requestId: record.requestId, conversationId: record.conversationId });
       return { ...record, status: "unknown", reason: diagnostic.reason, diagnostic };
@@ -64,23 +80,25 @@ export class AntigravityDeliveries {
   }
 
   read(requestId) {
-    return this.#materialize(this.#readRaw(requestId));
+    return this.#materialize(this.#readRaw(normalizeRequestId(requestId)));
   }
 
   identify(requestId, conversationId) {
-    if (!UUID.test(conversationId) || !this.active.has(requestId)) throw new Error("Cannot bind inactive delivery");
-    const record = this.read(requestId);
+    const normalized = normalizeRequestId(requestId);
+    if (!UUID.test(conversationId) || !this.active.has(normalized)) throw new Error("Cannot bind inactive delivery");
+    const record = this.read(normalized);
     record.conversationId = conversationId;
     this.write(record);
   }
 
   captureObservation(requestId, observation) {
-    if (!this.active.has(requestId)) throw new Error("Cannot prepare inactive delivery observation");
+    const normalized = normalizeRequestId(requestId);
+    if (!this.active.has(normalized)) throw new Error("Cannot prepare inactive delivery observation");
     if (observation?.version !== 1 || !["ready", "unavailable"].includes(observation.status)
         || !/^[a-f0-9]{64}$/.test(observation.promptSha256 ?? "") || typeof observation.projectId !== "string"
         || observation.workspaceSha256 !== undefined && !/^[a-f0-9]{64}$/.test(observation.workspaceSha256)
         || observation.status === "ready" && (!UUID.test(observation.trajectoryId ?? "") || !Number.isSafeInteger(observation.beforeStepIndex) || observation.beforeStepIndex < -1)) throw new Error("Invalid native observation boundary");
-    const record = this.read(requestId);
+    const record = this.read(normalized);
     record.nativeObservation = { version: 1, status: observation.status, promptSha256: observation.promptSha256, projectId: observation.projectId,
       ...(observation.workspaceSha256 ? { workspaceSha256: observation.workspaceSha256 } : {}),
       ...(observation.status === "ready" ? { trajectoryId: observation.trajectoryId, beforeStepIndex: observation.beforeStepIndex } : { code: "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE" }) };
@@ -88,8 +106,9 @@ export class AntigravityDeliveries {
   }
 
   async refresh(requestId, observe) {
-    const beforeRaw = this.#readRaw(requestId);
-    if (!beforeRaw || this.active.has(requestId)) return this.#materialize(beforeRaw);
+    const normalized = normalizeRequestId(requestId);
+    const beforeRaw = this.#readRaw(normalized);
+    if (!beforeRaw || this.active.has(normalized)) return this.#materialize(beforeRaw);
     const record = this.#materialize(beforeRaw);
     const observed = await observe(record);
     if (!observed || observed.requestId !== record.requestId || observed.digest !== record.digest || observed.cwd !== record.cwd
@@ -101,8 +120,8 @@ export class AntigravityDeliveries {
       const { reason: _reason, diagnostic: _diagnostic, ...clean } = observed;
       refreshed = clean;
     }
-    const afterRaw = this.#readRaw(requestId);
-    if (!afterRaw || this.active.has(requestId) || JSON.stringify(afterRaw) !== JSON.stringify(beforeRaw)) return this.#materialize(afterRaw);
+    const afterRaw = this.#readRaw(normalized);
+    if (!afterRaw || this.active.has(normalized) || JSON.stringify(afterRaw) !== JSON.stringify(beforeRaw)) return this.#materialize(afterRaw);
     const persistable = ["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"].includes(refreshed.status);
     if (persistable && (refreshed.status === "reply_received" || ["pending", "accepted", "sent_unconfirmed", "unknown"].includes(afterRaw.status))) {
       this.write(refreshed);
@@ -110,12 +129,80 @@ export class AntigravityDeliveries {
     return refreshed;
   }
 
+  prune(currentMs = this.now(), { force = false } = {}) {
+    if (!force && currentMs - this.lastPruneAt < this.pruneIntervalMs) return;
+    this.lastPruneAt = currentMs;
+    let names;
+    try { names = fs.readdirSync(this.directory); }
+    catch { return; }
+    const expired = [];
+    const recent = [];
+    for (const name of names) {
+      const candidate = path.join(this.directory, name);
+      let stat;
+      try { stat = fs.lstatSync(candidate); }
+      catch { continue; }
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (name.endsWith(".tmp")) {
+        if (currentMs - stat.mtimeMs > this.tmpRetentionMs) {
+          try { fs.rmSync(candidate, { force: true }); } catch {}
+        }
+        continue;
+      }
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!UUID.test(id)) continue;
+      const normalized = id.toLowerCase();
+      if (this.active.has(normalized)) continue;
+      if (currentMs - stat.mtimeMs > this.retentionMs) expired.push({ id: normalized, candidate, mtimeMs: stat.mtimeMs });
+      else recent.push({ id: normalized, candidate, mtimeMs: stat.mtimeMs });
+    }
+    if (!expired.length) return;
+    const timestamp = (record, mtimeMs) => {
+      const parsed = Date.parse(record?.createdAt ?? "");
+      return Number.isFinite(parsed) ? parsed : mtimeMs;
+    };
+    const prunable = [];
+    let hasCliExpired = false;
+    for (const entry of expired) {
+      let record;
+      try { record = this.#readRaw(entry.id); }
+      catch { continue; }
+      if (!record || !TERMINAL_PRUNABLE.has(record.status)) continue;
+      if (record.surface === "cli" && record.conversationId) hasCliExpired = true;
+      prunable.push({ ...entry, record, time: timestamp(record, entry.mtimeMs) });
+    }
+    if (!prunable.length) return;
+    const newestCli = new Map();
+    if (hasCliExpired) {
+      const recordCli = (conversationId, id, time) => {
+        const current = newestCli.get(conversationId);
+        if (!current || time > current.time || time === current.time && id > current.id) newestCli.set(conversationId, { id, time });
+      };
+      for (const entry of prunable) {
+        if (entry.record.surface === "cli" && entry.record.conversationId) recordCli(entry.record.conversationId, entry.id, entry.time);
+      }
+      for (const entry of recent) {
+        let record;
+        try { record = this.#readRaw(entry.id); }
+        catch { continue; }
+        if (record?.surface === "cli" && record.conversationId) recordCli(record.conversationId, entry.id, timestamp(record, entry.mtimeMs));
+      }
+    }
+    for (const entry of prunable) {
+      if (entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id) continue;
+      try { fs.rmSync(entry.candidate, { force: true }); } catch {}
+    }
+  }
+
   write(record) {
-    const temporary = `${this.file(record.requestId)}.${crypto.randomUUID()}.tmp`;
+    const file = this.file(record.requestId);
+    const temporary = `${file}.${crypto.randomUUID()}.tmp`;
     try {
       fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-      replaceFileSync(temporary, this.file(record.requestId));
+      replaceFileSync(temporary, file);
     } finally { fs.rmSync(temporary, { force: true }); }
+    this.prune();
   }
 
   list({ filter, limit = 20 } = {}) {
@@ -165,7 +252,8 @@ export class AntigravityDeliveries {
   }
 
   async dispatch(request, operation, diagnosticOptions = {}) {
-    const { requestId, ...identity } = request;
+    const { requestId: rawRequestId, ...identity } = request;
+    const requestId = normalizeRequestId(rawRequestId);
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
     const existing = this.read(requestId);
     if (existing) {
@@ -201,11 +289,16 @@ export class AntigravityDeliveries {
     }
     this.active.add(requestId);
     void Promise.resolve().then(operation).then((result) => {
-      record.status = ["accepted", "sent_unconfirmed", "held", "refused", "reply_received"].includes(result?.status) ? result.status : result?.status && result.status !== "SUCCESS" ? "failed" : "completed";
+      record.status = PRESERVED_STATUSES.has(result?.status) ? result.status : result?.status && result.status !== "SUCCESS" ? "failed" : "completed";
       record.result = result;
       record.conversationId = result?.conversationId ?? result?.conversation_id ?? record.conversationId;
       if (record.status === "failed") {
         record.diagnostic = diagnose(Object.assign(new Error(typeof result.error === "string" ? result.error : "The native Antigravity delivery failed"), { code: result.status, deliveryState: result.deliveryState, sent: result.sent }));
+        record.reason = record.diagnostic.reason;
+      } else if (TERMINAL_FAILURE_STATUSES.has(record.status)) {
+        const code = result.reasonCode ?? (record.surface === "claude" ? `CLAUDE_${String(record.status).toUpperCase()}` : `ANTIGRAVITY_${String(record.status).toUpperCase()}`);
+        const reason = typeof result.reason === "string" && result.reason ? result.reason : typeof result.error === "string" && result.error ? result.error : (record.surface === "claude" ? `Claude delivery ended with status ${record.status}` : `Delivery ended with status ${record.status}`);
+        record.diagnostic = diagnose(Object.assign(new Error(reason), { code, deliveryState: result.deliveryState ?? "unknown", sent: result.sent, msgId: result.msgId }));
         record.reason = record.diagnostic.reason;
       }
     }, (error) => {

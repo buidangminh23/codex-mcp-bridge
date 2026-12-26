@@ -35,16 +35,17 @@ const listTargetSchema = {
 };
 const taskSchema = { ...targetSchema, conversationId: z.string().uuid(), taskId: z.string().min(1).max(256).optional() };
 const waitSecSchema = z.number().int().min(0).max(60).optional();
+const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
 const createSchema = {
   target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional(),
-  requestId: z.string().uuid(),
+  requestId: requestIdSchema,
   cwd: z.string().min(1),
   prompt: z.string().min(1).max(30000),
   name: z.string().min(1).max(200).optional(),
   prepareProject: z.boolean().optional(),
   waitSec: waitSecSchema,
 };
-const readDeliverySchema = { requestId: z.string().uuid(), waitSec: waitSecSchema };
+const readDeliverySchema = { requestId: requestIdSchema, waitSec: waitSecSchema };
 const TERMINAL_OUTBOUND = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 const CLAUDE_TERMINAL_FAILURES = new Set(["refused", "denied", "expired", "dropped", "send_failed", "interrupted"]);
 
@@ -413,7 +414,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 
-  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task with authorized work. Omit conversationId only when a single ready compatible task exists for that target. Pass waitSec to wait for acceptance and reply in one call; otherwise preserve requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: z.string().uuid(), cwd: z.string().min(1), prompt: z.string().min(1).max(30000), waitSec: waitSecSchema }, false, async (args, extra) => {
+  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task with authorized work. Omit conversationId only when a single ready compatible task exists for that target. Pass waitSec to wait for acceptance and reply in one call; otherwise preserve requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: requestIdSchema, cwd: z.string().min(1), prompt: z.string().min(1).max(30000), waitSec: waitSecSchema }, false, async (args, extra) => {
     const identity = await sender(extra);
     const cwd = args.conversationId ? projectScope(identity.cwd, args.cwd) : exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");

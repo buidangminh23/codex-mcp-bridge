@@ -39,7 +39,8 @@ const waitSecSchema = z.number().int().min(0).max(60).optional();
 const modelSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional();
 const titleSchema = z.string().min(1).max(200).optional();
 const effortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional();
-const baseSchema = { requestId: z.string().uuid(), cwd: z.string().min(1) };
+const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
+const baseSchema = { requestId: requestIdSchema, cwd: z.string().min(1) };
 const createPromptSchema = z.string().min(1).max(30000).describe("Initial prompt for the new Antigravity Desktop conversation (maximum 30000 characters including the bridge handoff header).");
 const sendPromptSchema = z.string().min(1).max(65536).describe("Prompt to send. Antigravity Desktop accepts up to 30000 characters including the bridge handoff header; CLI sessions accept up to 65536 characters.");
 const schema = { ...baseSchema, prompt: z.string().min(1).max(65536) };
@@ -790,7 +791,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 
-register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: z.string().uuid(), waitSec: waitSecSchema }, true, async (args, extra) => {
+register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: requestIdSchema, waitSec: waitSecSchema }, true, async (args, extra) => {
   const identity = await sender(extra);
   const initial = await readOwnedReceipt(args.surface, args.requestId, identity, extra);
   return waitForDelivery(initial, { surface: args.surface, requestId: args.requestId, identity, waitSec: args.waitSec, extra });

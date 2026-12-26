@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { fleetSender, registerFleetSessionTools } from "../src/fleet-session-tools.mjs";
+import { createFleetSessionRouter } from "../src/fleet-session-routing.mjs";
+import { hash, senderIdentity, SessionReceipts } from "../src/fleet-session-protocol.mjs";
 
 const id = randomUUID();
 const requestId = randomUUID();
@@ -93,4 +98,105 @@ test("the same Codex chat can recover its receipt in a new turn, unknown caller 
   assert.throws(() => fleetSender("claude", { ...verified, sessionId: id, mode: null }, account), { code: "FLEET_SENDER_UNVERIFIED" });
   assert.throws(() => fleetSender("codex", identity, undefined), { code: "FLEET_SENDER_UNVERIFIED" });
   assert.throws(() => fleetSender("antigravity", { ...verified, id }, undefined), { code: "FLEET_SENDER_UNVERIFIED" });
+});
+
+test("send_to_fleet_session checks prompt length including handoff header at sender and documents limit", async () => {
+  const definitions = new Map();
+  const handlers = new Map();
+  let routed = 0;
+  registerFleetSessionTools((name, definition, run) => { definitions.set(name, definition); handlers.set(name, run); }, {
+    identify: () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account),
+    loadRouter: async () => ({ async sendFleetSession() { routed++; return { requestId, status: "completed", output: "ok" }; } }),
+  });
+  assert.match(definitions.get("send_to_fleet_session").description, /30000/);
+  assert.match(definitions.get("send_to_fleet_session").description, /header/i);
+  const response = await handlers.get("send_to_fleet_session")({ requestId, agent: "antigravity", sessionId: id, prompt: "a".repeat(29990), waitSec: 0 });
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.diagnostic.code, "FLEET_SESSION_INPUT");
+  assert.equal(response.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(routed, 0);
+
+  let readCalls = 0;
+  const retryHandlers = new Map();
+  registerFleetSessionTools((name, _def, run) => retryHandlers.set(name, run), {
+    identify: () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account),
+    loadRouter: async () => ({
+      async sendFleetSession() { assert.fail("Must not resend when a receipt already exists"); },
+      async readFleetSession() { readCalls += 1; return { requestId, status: "completed", output: "pre-upgrade answer" }; },
+    }),
+  });
+  const retried = await retryHandlers.get("send_to_fleet_session")({ requestId, agent: "antigravity", sessionId: id, prompt: "a".repeat(29990), waitSec: 0 });
+  assert.equal(retried.isError, undefined);
+  assert.equal(retried.structuredContent.output, "pre-upgrade answer");
+  assert.equal(readCalls, 1);
+
+  const upperId = randomUUID().toUpperCase();
+  assert.equal(definitions.get("send_to_fleet_session").inputSchema.requestId.parse(upperId), upperId.toLowerCase());
+  assert.equal(definitions.get("read_fleet_session_delivery").inputSchema.requestId.parse(upperId), upperId.toLowerCase());
+});
+
+test("over-long prompt reusing requestId checks send digest and lowercased IDs match pre-upgrade uppercase SQLite receipts", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-tools-digest-case-"));
+  const cwd = fs.realpathSync.native(dir);
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-tools-db-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const targetSessionId = randomUUID();
+  const callerIdentity = { ...verified, cwd, threadId: id, turnId: id };
+  const built = fleetSender("codex", callerIdentity, account);
+  const repo = "origin/test";
+  const hostObj = { id: "mac", sshHost: "mac-ssh", cwd: "/remote/project", platform: "darwin" };
+  const target = { agent: "antigravity", id: targetSessionId, accountFingerprint: "a".repeat(64), taskId: "proj-1" };
+  const owner = hash([senderIdentity(built.sender), repo]);
+
+  const shortReqId = randomUUID();
+  const longReqId = randomUUID();
+  const upperPreUpgradeId = randomUUID().toUpperCase();
+  const longPrompt = "x".repeat(29990);
+  const seed = new SessionReceipts("source", receiptDir);
+  seed.reserve(shortReqId, owner, hash([owner, "short original prompt", "mac", "antigravity", targetSessionId]), { host: hostObj, target });
+  seed.update(shortReqId, "completed", { requestId: shortReqId, host: "mac", target: { agent: "antigravity", id: targetSessionId }, status: "completed", output: "short answer" });
+  seed.reserve(longReqId, owner, hash([owner, longPrompt, "mac", "antigravity", targetSessionId]), { host: hostObj, target });
+  seed.update(longReqId, "completed", { requestId: longReqId, host: "mac", target: { agent: "antigravity", id: targetSessionId }, status: "completed", output: "long pre-upgrade answer" });
+  seed.reserve(upperPreUpgradeId, owner, hash([owner, "pre-upgrade uppercase prompt", "mac", "antigravity", targetSessionId]), { host: hostObj, target });
+  seed.update(upperPreUpgradeId, "completed", { requestId: upperPreUpgradeId, host: "mac", target: { agent: "antigravity", id: targetSessionId }, status: "completed", output: "uppercase answer" });
+  seed.close();
+
+  let contacts = 0;
+  const router = createFleetSessionRouter({
+    config: () => ({ hosts: [hostObj] }),
+    authorize: () => cwd,
+    identify: () => repo,
+    contact: async () => { contacts += 1; throw new Error("must not contact remote"); },
+    receipts: () => new SessionReceipts("source", receiptDir),
+    env: {},
+  });
+  const handlers = new Map();
+  registerFleetSessionTools((name, _def, run) => handlers.set(name, run), {
+    identify: () => built,
+    loadRouter: async () => ({ sendFleetSession: router.send, readFleetSession: router.read }),
+  });
+
+  const mismatchedLong = await handlers.get("send_to_fleet_session")({
+    requestId: shortReqId, host: "mac", agent: "antigravity", sessionId: targetSessionId, prompt: longPrompt, waitSec: 0,
+  });
+  assert.equal(mismatchedLong.isError, true);
+  assert.equal(mismatchedLong.structuredContent.diagnostic.code, "FLEET_SESSION_OWNER");
+
+  const matchedLong = await handlers.get("send_to_fleet_session")({
+    requestId: longReqId, host: "mac", agent: "antigravity", sessionId: targetSessionId, prompt: longPrompt, waitSec: 0,
+  });
+  assert.equal(matchedLong.isError, undefined);
+  assert.equal(matchedLong.structuredContent.output, "long pre-upgrade answer");
+
+  const readUpperLower = await handlers.get("read_fleet_session_delivery")({ requestId: upperPreUpgradeId.toLowerCase(), waitSec: 0 });
+  assert.equal(readUpperLower.isError, undefined);
+  assert.equal(readUpperLower.structuredContent.output, "uppercase answer");
+
+  const retryUpperLower = await handlers.get("send_to_fleet_session")({
+    requestId: upperPreUpgradeId.toLowerCase(), host: "mac", agent: "antigravity", sessionId: targetSessionId, prompt: "pre-upgrade uppercase prompt", waitSec: 0,
+  });
+  assert.equal(retryUpperLower.isError, undefined);
+  assert.equal(retryUpperLower.structuredContent.output, "uppercase answer");
+  assert.equal(contacts, 0);
 });

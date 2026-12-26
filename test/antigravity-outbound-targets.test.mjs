@@ -9,6 +9,7 @@ import { createAntigravityOutboundTargets } from "../src/antigravity-outbound-ta
 import { NativeRelayError } from "../src/native-relay.mjs";
 import { PeerEndpoint } from "../src/peer-protocol.mjs";
 import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
+import { readCodexNativeCreationResponse } from "../src/codex-native-response.mjs";
 
 function fixture(t) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
@@ -195,7 +196,7 @@ test("Claude uses Antigravity peer identity, native sender mode and no Codex rep
   const receipt = await f.claudeSend();
   assert.equal(receipt.status, "sent_unconfirmed");
   assert.equal(receipt.msgId, "fixture-message");
-  assert.deepEqual(receipt.accountContext, { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint });
+  assert.deepEqual(receipt.accountContext, { claude: f.accounts.claude.fingerprint });
   assert.match(f.state.peerSettings.name, /^antigravity-/);
   const call = f.state.peerCalls[0];
   assert.equal(call.options.permissionMode, "prompting");
@@ -376,7 +377,7 @@ test("uncertain Claude delivery retains original account binding and native mess
     await assert.rejects(f.claudeSend(), {
       deliveryState: "unknown",
       msgId: "fixture-message",
-      accountContext: { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint },
+      accountContext: { claude: f.accounts.claude.fingerprint },
     });
   }
 });
@@ -404,7 +405,7 @@ test("quiescent target reload preserves native receipts, sender scope and accoun
   await assert.rejects(previous.codexSend(), /quiesced/);
   const state = previous.backend.exportReloadState();
   assert.deepEqual(state.receipts[0][1].sender, previous.sender);
-  assert.deepEqual(state.receipts[0][1].accountContext, { codex: previous.accounts.codex.fingerprint, claude: previous.accounts.claude.fingerprint });
+  assert.deepEqual(state.receipts[0][1].accountContext, { claude: previous.accounts.claude.fingerprint });
   const next = fixture(t);
   next.backend.restoreReloadState(state);
   assert.equal(next.state.peerStarted, 0);
@@ -818,7 +819,7 @@ test("Claude sessions of a second signed-in account are listed, read and sent to
   assert.deepEqual(rows.map((row) => row.title).sort(), ["Fixture Claude", "Second account"]);
   const { taskId } = contexts.get(other.sessionId).value;
   const sent = await f.backend.send({ target: "claude", sessionId: other.sessionId, taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender });
-  assert.deepEqual(sent.accountContext, { claude: second.fingerprint, codex: f.accounts.codex.fingerprint });
+  assert.deepEqual(sent.accountContext, { claude: second.fingerprint });
   assert.equal(f.state.peerCalls[0].socket, "second-socket");
   assert.equal((await f.backend.read({ target: "claude", sessionId: other.sessionId, taskId, sender: f.sender })).title, "Second account");
   await assert.rejects(f.backend.send({ target: "claude", sessionId: other.sessionId, taskId: f.desktop.taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender }), /identity or current account does not match/);
@@ -1393,4 +1394,246 @@ test("a Codex lookup timeout before dispatch is not sent while an unanswered cre
   assert.equal(await outcome("create", "get_creation_receipt"), "unknown");
   assert.equal(await outcome("send", "send_message_to_thread"), "unknown");
   assert.equal(calls.includes("create_thread"), false);
+});
+
+test("Claude target receipts bind only the Claude account and stay readable after Codex switches", async (t) => {
+  const f = fixture(t);
+  let activeCodex = f.accounts.codex.fingerprint;
+  f.state.assertAccounts = (expected) => {
+    if (expected.codex && expected.codex !== activeCodex) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+    if (expected.claude && expected.claude !== f.accounts.claude.fingerprint) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+  };
+  const receipt = await f.claudeSend();
+  assert.deepEqual(receipt.accountContext, { claude: f.accounts.claude.fingerprint });
+  activeCodex = "d".repeat(64);
+  const read = await f.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender });
+  assert.equal(read.reply, "fixture reply");
+
+  const reloaded = fixture(t);
+  reloaded.state.assertAccounts = (expected) => {
+    if (expected.codex && expected.codex !== activeCodex) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+    if (expected.claude && expected.claude !== f.accounts.claude.fingerprint) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+  };
+  await f.backend.quiesce();
+  const state = f.backend.exportReloadState();
+  state.receipts[0][1].accountContext = { claude: f.accounts.claude.fingerprint, codex: f.accounts.codex.fingerprint };
+  reloaded.backend.restoreReloadState(state);
+  await reloaded.backend.activate();
+  assert.equal((await reloaded.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender })).reply, "fixture reply");
+});
+
+test("Codex creation saves an observation receipt when turnId is delayed and resolves it on read", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-delayed-turn-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  let currentMs = 1_000_000;
+  let turnReady = false;
+  const createdThreadId = crypto.randomUUID();
+  const delayedTurnId = crypto.randomUUID();
+  const executorThreadId = crypto.randomUUID();
+  let observedInput = null;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    now: () => currentMs,
+    pause: async (ms) => { currentMs += ms; },
+    observeCreation: (input) => {
+      observedInput = input;
+      if (!turnReady) return { status: "pending", turnId: null, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
+      return { status: "completed", text: "delayed reply", turnId: delayedTurnId, source: "codex_desktop_rollout", replySha256: "e".repeat(64), assistantItems: [] };
+    },
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [{ ...f.thread, id: createdThreadId }], pinnedThreads: [] } };
+        if (name === "get_creation_receipt") return { executorThreadId, result: { status: "completed", result: { threadId: createdThreadId, hostId: "local", firstTurn: { status: "accepted" } } } };
+        if (name === "read_thread") {
+          return { executorThreadId, result: { thread: { ...f.thread, id: createdThreadId, status: { type: "idle", activeFlags: [] } }, turns: turnReady ? [{ id: delayedTurnId }] : [] } };
+        }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const requestId = crypto.randomUUID();
+  const created = await backend.create({ target: "codex", requestId, cwd: f.cwd, prompt: "[From Antigravity Desktop · repo · Authorized new task handoff]\n[Source conversation: " + f.sender.id + "]\n\n## Goal Fix delayed turn", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.codexTracked, true);
+  assert.equal(created.turnId, null);
+  assert.equal(created.title, "Fix delayed turn");
+  const pending = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(pending.status, "accepted");
+  assert.equal(pending.replyObservation.status, "pending");
+  assert.equal(pending.replyObservation.turnId, null);
+  turnReady = true;
+  const replied = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(replied.status, "reply_received");
+  assert.equal(replied.reply, "delayed reply");
+  assert.equal(replied.turnId, delayedTurnId);
+  assert.equal(observedInput.turnId, null);
+});
+
+test("late Codex create_thread resolution correlates the creation turn despite completed or aborted follow-up turns", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-obs-"));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-codex-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
+  let currentMs = 1_000_000;
+  const createdThreadId = crypto.randomUUID();
+  const creationTurnId = crypto.randomUUID();
+  const completedFollowUpTurnId = crypto.randomUUID();
+  const abortedFollowUpTurnId = crypto.randomUUID();
+  const executorThreadId = crypto.randomUUID();
+  const prompt = `[From Antigravity Desktop · repo · Authorized new task handoff]\n[Source conversation: ${f.sender.id}]\n\n## Goal Correlate creation turn`;
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "26");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutFile = path.join(rolloutDir, `rollout-2026-12-26T00-00-00-${createdThreadId}.jsonl`);
+  const rolloutEnv = { ...process.env, CODEX_HOME: codexHome };
+  let latestTurnId = null;
+
+  const backend = createAntigravityOutboundTargets({
+    env: rolloutEnv,
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    now: () => currentMs,
+    pause: async (ms) => { currentMs += ms; },
+    observeCreation: (binding) => readCodexNativeCreationResponse(binding, { env: rolloutEnv }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [{ ...f.thread, id: createdThreadId }], pinnedThreads: [] } };
+        if (name === "get_creation_receipt") return { executorThreadId, result: { status: "completed", result: { threadId: createdThreadId, hostId: "local", firstTurn: { status: "accepted" } } } };
+        if (name === "read_thread") {
+          return { executorThreadId, result: { thread: { ...f.thread, id: createdThreadId, status: { type: "idle", activeFlags: [] } }, turns: latestTurnId ? [{ id: latestTurnId }] : [] } };
+        }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+
+  const requestId = crypto.randomUUID();
+  const created = await backend.create({ target: "codex", requestId, cwd: f.cwd, prompt, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.turnId, null);
+  const storedPrompt = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8")).prompt;
+
+  const outputXml = `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${storedPrompt}</input>\n</codex_delegation>`;
+  const lines = [
+    { type: "session_meta", payload: { id: createdThreadId, cwd: f.cwd, originator: "Codex Desktop", source: "vscode" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: creationTurnId } },
+    { type: "turn_context", payload: { turn_id: creationTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "create_thread", turn_id: creationTurnId, output: outputXml } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: abortedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: abortedFollowUpTurnId, cwd: f.cwd } },
+    { type: "event_msg", payload: { type: "turn_aborted", turn_id: abortedFollowUpTurnId, reason: "user_cancelled" } },
+  ];
+  fs.writeFileSync(rolloutFile, lines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = abortedFollowUpTurnId;
+
+  const whileAbortedFollowUp = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(whileAbortedFollowUp.status, "accepted");
+  assert.equal(whileAbortedFollowUp.replyObservation.status, "pending");
+  assert.equal(whileAbortedFollowUp.replyObservation.turnId, creationTurnId);
+
+  const savedAfterAborted = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8"));
+  assert.equal(savedAfterAborted.turnId, creationTurnId);
+
+  const moreLines = [
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-create-1", turn_id: creationTurnId, content: [{ type: "output_text", text: "Original creation reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: creationTurnId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: completedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: completedFollowUpTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-follow-2", turn_id: completedFollowUpTurnId, content: [{ type: "output_text", text: "Unrelated follow-up reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: completedFollowUpTurnId } },
+  ];
+  fs.appendFileSync(rolloutFile, moreLines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = completedFollowUpTurnId;
+
+  const finalRead = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(finalRead.status, "reply_received");
+  assert.equal(finalRead.turnId, creationTurnId);
+  assert.equal(finalRead.reply, "Original creation reply");
+
+  const wrongBoundReqId = crypto.randomUUID();
+  fs.writeFileSync(path.join(obsDir, `${wrongBoundReqId}.json`), JSON.stringify({
+    operation: "create_thread",
+    threadId: createdThreadId,
+    turnId: completedFollowUpTurnId,
+    expectedCwd: f.cwd,
+    executorThreadId,
+    prompt: storedPrompt,
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+  const rescannedRead = await backend.read({ target: "codex", threadId: createdThreadId, requestId: wrongBoundReqId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(rescannedRead.status, "reply_received");
+  assert.equal(rescannedRead.turnId, creationTurnId);
+  assert.equal(rescannedRead.reply, "Original creation reply");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(obsDir, `${wrongBoundReqId}.json`), "utf8")).turnId, creationTurnId);
+});
+
+test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-case-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const upperFile = path.join(obsDir, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    operation: "create_thread",
+    threadId: f.thread.id,
+    turnId: crypto.randomUUID(),
+    expectedCwd: f.cwd,
+    executorThreadId: crypto.randomUUID(),
+    prompt: "Uppercase legacy observation",
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === obsDir) {
+      const exact = fs.readdirSync(obsDir).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    observeCreation: (binding) => ({ status: "completed", text: "uppercase receipt answer", turnId: binding.turnId, source: "codex_desktop_rollout", replySha256: "f".repeat(64), assistantItems: [] }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: null, result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [] } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const read = await backend.read({ target: "codex", threadId: f.thread.id, requestId: lowerId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(read.status, "reply_received");
+  assert.equal(read.reply, "uppercase receipt answer");
+});
+
+test("Claude send and read derive taskId from the live session when omitted", async (t) => {
+  const f = fixture(t);
+  const read = await f.backend.read({ target: "claude", sessionId: f.session.sessionId, sender: f.sender });
+  assert.equal(read.taskId, f.desktop.taskId);
+  assert.equal(read.title, "Fixture Claude");
+  const sent = await f.backend.send({ target: "claude", sessionId: f.session.sessionId, cwd: f.cwd, prompt: "No explicit taskId", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(sent.taskId, f.desktop.taskId);
+  assert.equal(sent.sessionId, f.session.sessionId);
 });

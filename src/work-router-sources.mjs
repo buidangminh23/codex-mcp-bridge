@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
+import { readTomlStringArray, scanTomlStatements } from "./codex-mcp-toml.mjs";
 import { resolveAntigravityCliBinary } from "./antigravity-cli.mjs";
 import { claudeAccounts, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
@@ -101,7 +102,30 @@ export function registeredServers(config, entry, home) {
 }
 
 function codexRunsAntigravityBridge(root) {
-  return /^\s*args\s*=[^#\r\n]*antigravity-bridge\.mjs["']/m.test(readText(path.join(root, "config.toml")));
+  const text = readText(path.join(root, "config.toml"));
+  if (!text) return false;
+  let statements;
+  try { statements = scanTomlStatements(text); }
+  catch { return false; }
+  const servers = new Map();
+  let currentTable = [];
+  for (const statement of statements) {
+    if (statement.kind === "table") { currentTable = statement.path; continue; }
+    if (statement.kind === "array-table") { currentTable = []; continue; }
+    const full = [...currentTable, ...statement.path];
+    if (full.length !== 3 || full[0] !== "mcp_servers") continue;
+    const entry = servers.get(full[1]) ?? { enabled: true, args: null };
+    if (full[2] === "enabled") {
+      const raw = text.slice(statement.valueStart, statement.valueEnd).trim();
+      if (raw === "false") entry.enabled = false;
+      else if (raw === "true") entry.enabled = true;
+    } else if (full[2] === "args") {
+      entry.args = readTomlStringArray(text, statement);
+    }
+    servers.set(full[1], entry);
+  }
+  return [...servers.values()].some((server) => server.enabled && Array.isArray(server.args)
+    && server.args.some((argument) => typeof argument === "string" && path.posix.basename(argument.replaceAll("\\", "/")) === "antigravity-bridge.mjs"));
 }
 
 function codexHomes(home, own) {

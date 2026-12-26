@@ -346,3 +346,204 @@ test("a retry lock left by a dead process is cleared before the retry runs", asy
   assert.equal(store.read(request.requestId).status, "accepted");
   assert.equal(fs.existsSync(lock), false);
 });
+
+test("requestId case is normalized to lowercase across file, read and dispatch", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const lower = crypto.randomUUID().toLowerCase();
+  const upper = lower.toUpperCase();
+  let calls = 0;
+  const first = await store.dispatch({ ...request, requestId: lower }, async () => { calls++; return { status: "SUCCESS", response: "ok" }; });
+  assert.equal(first.requestId, lower);
+  await delay(10);
+  assert.equal(store.file(upper), store.file(lower));
+  const readUpper = store.read(upper);
+  assert.equal(readUpper.requestId, lower);
+  assert.equal(readUpper.status, "completed");
+  const retried = await new AntigravityDeliveries(directory).dispatch({ ...request, requestId: upper }, async () => { calls++; return { status: "SUCCESS", response: "resent" }; });
+  assert.equal(retried.requestId, lower);
+  assert.equal(calls, 1);
+});
+
+test("denied, expired, dropped and interrupted outcomes retain their status, code and reason", async (t) => {
+  const { store, request } = fixture(t);
+  for (const status of ["denied", "expired", "dropped", "interrupted"]) {
+    const req = { ...request, requestId: crypto.randomUUID(), surface: "claude", sender: { provider: "antigravity", id: crypto.randomUUID() } };
+    await store.dispatch(req, async () => ({ status, msgId: crypto.randomUUID(), completed: false }));
+    await delay(10);
+    const saved = store.read(req.requestId);
+    assert.equal(saved.status, status);
+    assert.equal(saved.diagnostic.code, `CLAUDE_${status.toUpperCase()}`);
+    assert.match(saved.reason, new RegExp(status));
+  }
+});
+
+test("age-based pruning removes expired terminal receipts while keeping non-terminal receipts and the newest CLI receipt per conversation", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-prune-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const nowMs = Date.now();
+  const store = new AntigravityDeliveries(directory, { now: () => nowMs });
+  const writeAged = (record, ageMs) => {
+    const file = store.file(record.requestId);
+    fs.writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const mtime = new Date(nowMs - ageMs);
+    fs.utimesSync(file, mtime, mtime);
+    return file;
+  };
+  const oldMs = 31 * 24 * 60 * 60 * 1000;
+  const recentMs = 1 * 24 * 60 * 60 * 1000;
+  const base = { digest: "a".repeat(64), cwd: directory, sender: { provider: "codex", id: "sender" } };
+  const cliConv = crypto.randomUUID();
+
+  const oldDesktopTerminal = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "reply_received", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const oldDesktopPending = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "accepted", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const recentDesktopTerminal = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "completed", createdAt: new Date(nowMs - recentMs).toISOString() }, recentMs);
+  const oldCliEarlier = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "cli", conversationId: cliConv, status: "completed", createdAt: new Date(nowMs - oldMs - 5000).toISOString() }, oldMs);
+  const oldCliNewest = writeAged({ ...base, requestId: crypto.randomUUID(), surface: "cli", conversationId: cliConv, status: "completed", createdAt: new Date(nowMs - oldMs).toISOString() }, oldMs);
+  const staleTmp = path.join(directory, `${crypto.randomUUID()}.json.${crypto.randomUUID()}.tmp`);
+  fs.writeFileSync(staleTmp, "{}");
+  const tmpMtime = new Date(nowMs - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(staleTmp, tmpMtime, tmpMtime);
+
+  const trigger = { ...base, requestId: crypto.randomUUID(), surface: "desktop", status: "completed", createdAt: new Date(nowMs).toISOString() };
+  store.write(trigger);
+
+  assert.equal(fs.existsSync(oldDesktopTerminal), false);
+  assert.equal(fs.existsSync(staleTmp), false);
+  assert.equal(fs.existsSync(oldDesktopPending), true);
+  assert.equal(fs.existsSync(recentDesktopTerminal), true);
+  assert.equal(fs.existsSync(oldCliEarlier), false);
+  assert.equal(fs.existsSync(oldCliNewest), true);
+
+  const oldDesktopId = path.basename(oldDesktopTerminal, ".json");
+  const tombstone = store.read(oldDesktopId);
+  assert.equal(tombstone?.pruned, true);
+  assert.equal(tombstone?.status, "reply_received");
+  assert.equal(tombstone?.requestId, oldDesktopId);
+  assert.equal(tombstone?.digest, base.digest);
+  assert.equal(store.list({ limit: 100 }).some((item) => item.requestId === oldDesktopId), false);
+});
+
+test("case-sensitive filesystems find pre-existing uppercase delivery receipts without resending", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const { requestId: _ignored, ...identity } = { ...request, requestId: lowerId };
+  const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  const upperFile = path.join(directory, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    requestId: upperId, digest, status: "completed", operation: "send",
+    cwd: request.cwd, sender: request.sender, conversationId: request.conversationId, surface: request.surface,
+    createdAt: new Date().toISOString(),
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === directory) {
+      const exact = fs.readdirSync(directory).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const found = store.read(lowerId);
+  assert.equal(found?.status, "completed");
+  assert.equal(found?.requestId, upperId);
+
+  let dispatched = 0;
+  const retried = await store.dispatch({ ...request, requestId: lowerId }, async () => {
+    dispatched += 1;
+    return { status: "SUCCESS" };
+  });
+  assert.equal(dispatched, 0);
+  assert.equal(retried.status, "completed");
+});
+
+test("pruned receipts still block duplicate dispatches and conflicting payloads", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  let clock = 1_800_000_000_000;
+  const store = new AntigravityDeliveries(directory, { now: () => clock });
+  const req = {
+    requestId: crypto.randomUUID(),
+    cwd: directory,
+    sender: { provider: "antigravity", id: crypto.randomUUID() },
+    conversationId: crypto.randomUUID(),
+    surface: "codex",
+    prompt: "Original pruned prompt",
+  };
+  let sends = 0;
+  await store.dispatch(req, async () => { sends += 1; return { status: "reply_received", reply: "done" }; });
+  await delay(10);
+  assert.equal(sends, 1);
+
+  const oldDate = new Date(clock - 31 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(store.file(req.requestId), oldDate, oldDate);
+  clock += 2 * 60 * 60 * 1000;
+  store.prune(clock, { force: true });
+  assert.equal(fs.existsSync(store.file(req.requestId)), false);
+
+  const replay = await store.dispatch(req, async () => { sends += 1; return { status: "reply_received" }; });
+  assert.equal(sends, 1);
+  assert.equal(replay.pruned, true);
+  assert.equal(replay.status, "reply_received");
+
+  await assert.rejects(
+    store.dispatch({ ...req, prompt: "Different prompt reusing pruned requestId" }, async () => { sends += 1; return { status: "reply_received" }; }),
+    (error) => error.code === "ANTIGRAVITY_REQUEST_ID_CONFLICT" && error.deliveryState === "unknown",
+  );
+  assert.equal(sends, 1);
+
+  fs.writeFileSync(store.tombstoneFile(req.requestId), "{truncated");
+  await assert.rejects(
+    store.dispatch(req, async () => { sends += 1; return { status: "reply_received" }; }),
+    (error) => error.code === "ANTIGRAVITY_TOMBSTONE_INVALID" && error.deliveryState === "unknown",
+  );
+  assert.equal(sends, 1);
+});
+
+test("per-request tombstones survive concurrent pruning and migrate legacy pruned-index.json without failing open", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-migrate-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const nowMs = 1_800_000_000_000;
+  const oldDate = new Date(nowMs - 31 * 24 * 60 * 60 * 1000);
+  const storeA = new AntigravityDeliveries(directory, { now: () => nowMs });
+  const storeB = new AntigravityDeliveries(directory, { now: () => nowMs });
+
+  const idA = crypto.randomUUID();
+  const idB = crypto.randomUUID();
+  const legacyId = crypto.randomUUID();
+  const reqA = { requestId: idA, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_a", prompt: "A" };
+  const reqB = { requestId: idB, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_b", prompt: "B" };
+  const { requestId: _l, ...legacyIdentity } = { ...reqA, requestId: legacyId, prompt: "Legacy" };
+  const legacyDigest = crypto.createHash("sha256").update(JSON.stringify(legacyIdentity)).digest("hex");
+  const legacyIndexFile = path.join(directory, "pruned-index.json");
+  fs.writeFileSync(legacyIndexFile, "{truncated-legacy");
+  await assert.rejects(
+    storeA.dispatch({ ...reqA, requestId: legacyId, prompt: "Legacy" }, async () => assert.fail("Corrupt legacy index must fail closed")),
+    (error) => error.code === "ANTIGRAVITY_TOMBSTONE_INVALID" && error.deliveryState === "unknown",
+  );
+
+  fs.writeFileSync(legacyIndexFile, JSON.stringify({
+    [legacyId]: { requestId: legacyId, digest: legacyDigest, status: "reply_received", surface: "claude", cwd: directory, sender: reqA.sender, conversationId: reqA.conversationId, taskId: reqA.taskId, pruned: true },
+  }));
+
+  await storeA.dispatch(reqA, async () => ({ status: "reply_received", taskId: reqA.taskId }));
+  await storeB.dispatch(reqB, async () => ({ status: "reply_received", taskId: reqB.taskId }));
+  await delay(10);
+  fs.utimesSync(storeA.file(idA), oldDate, oldDate);
+  fs.utimesSync(storeB.file(idB), oldDate, oldDate);
+
+  storeA.prune(nowMs, { force: true });
+  storeB.prune(nowMs, { force: true });
+
+  assert.equal(fs.existsSync(legacyIndexFile), false);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(legacyId)), true);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(idA)), true);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(idB)), true);
+  assert.equal(storeA.read(idA)?.taskId, "local_task_a");
+  assert.equal(storeA.read(idB)?.taskId, "local_task_b");
+  assert.equal(storeA.read(legacyId)?.status, "reply_received");
+});

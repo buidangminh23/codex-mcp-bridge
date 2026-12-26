@@ -59,6 +59,42 @@ for (const [name, reply] of [["throws", async () => { throw new Error("The recei
   });
 }
 
+it("frees the session at once when the destination reports a final uncertain outcome", async (t) => {
+  let settled = false;
+  let reads = 0;
+  const f = receiver(t, async () => {
+    reads += 1;
+    return settled ? { status: "uncertain", output: "Reply cannot be confirmed", final: true } : { status: "running" };
+  });
+  const requestId = randomUUID();
+  assert.equal((await f.send(requestId)).status, "running");
+  assert.equal(await f.inspect(), 0);
+  settled = true;
+  const read = await f.read(requestId);
+  assert.deepEqual([read.status, read.output], ["uncertain", "Reply cannot be confirmed"]);
+  assert.equal(await f.inspect(), 1);
+  const again = await f.read(requestId);
+  assert.deepEqual([again.status, again.output], ["uncertain", "Reply cannot be confirmed"]);
+  assert.equal(reads, 2);
+});
+
+it("releases the slot on a recoverable stop code while still recovering a later reply on explicit read", async (t) => {
+  let phase = "running";
+  const f = receiver(t, async () => {
+    if (phase === "running") return { status: "running" };
+    if (phase === "stopped") return { status: "uncertain", output: "Could not be confirmed", releaseSlot: true };
+    return { status: "completed", output: "late reply arrived" };
+  });
+  const requestId = randomUUID();
+  assert.equal((await f.send(requestId)).status, "running");
+  assert.equal(await f.inspect(), 0);
+  phase = "stopped";
+  assert.equal((await f.read(requestId)).status, "uncertain");
+  assert.equal(await f.inspect(), 1);
+  phase = "completed";
+  assert.deepEqual(await f.read(requestId), { requestId, host: undefined, target: { agent: "claude", id: (await f.read(requestId)).target.id }, status: "completed", output: "late reply arrived" });
+});
+
 it("ends a handoff that never started and frees its session", async (t) => {
   const f = receiver(t, async () => ({ status: "running" }), Object.assign(new Error("Session changed"), { deliveryState: "not_sent", nativeWriteStarted: false }));
   const requestId = randomUUID();

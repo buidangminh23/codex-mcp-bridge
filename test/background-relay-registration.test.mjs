@@ -113,7 +113,11 @@ test("an existing relay entry with an embedded capability is preserved and rejec
   mcp.mcpServers["worker-relay"].env = { AGENT_RELAY_TOKEN: "old-private-capability" };
   f.write("mcp", mcp);
   const before = fs.readFileSync(f.files.mcp, "utf8");
-  assert.throws(() => f.configure(), { code: "WORKER_MCP_COLLISION" });
+  assert.throws(() => f.configure(), (error) => {
+    assert.equal(error.code, "WORKER_MCP_ENV_UNSUPPORTED");
+    assert.match(error.message, /environment variables/i);
+    return true;
+  });
   assert.equal(fs.readFileSync(f.files.mcp, "utf8"), before);
 });
 

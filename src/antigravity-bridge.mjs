@@ -13,7 +13,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
-import { antigravityDesktopDeliveryDigest, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -39,12 +39,12 @@ const waitSecSchema = z.number().int().min(0).max(60).optional();
 const modelSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional();
 const titleSchema = z.string().min(1).max(200).optional();
 const effortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional();
-const baseSchema = { requestId: z.string().uuid(), cwd: z.string().min(1) };
+const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
+const baseSchema = { requestId: requestIdSchema, cwd: z.string().min(1) };
 const createPromptSchema = z.string().min(1).max(30000).describe("Initial prompt for the new Antigravity Desktop conversation (maximum 30000 characters including the bridge handoff header).");
 const sendPromptSchema = z.string().min(1).max(65536).describe("Prompt to send. Antigravity Desktop accepts up to 30000 characters including the bridge handoff header; CLI sessions accept up to 65536 characters.");
 const schema = { ...baseSchema, prompt: z.string().min(1).max(65536) };
 const TERMINAL_DELIVERY_STATUSES = new Set(["reply_received", "completed", "failed", "refused", "held"]);
-const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
 const openSessionCount = () => [...sessions.values()].filter(({ session }) => !session.exited).length;
 const reloadReason = () => startingSessions ? "Antigravity CLI sessions are still starting"
   : deliveries.active.size ? "Antigravity deliveries are still active"
@@ -333,9 +333,13 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
       throw error;
     }
     try {
-      const latestIdentity = await sender(extra);
-      if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
-      current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      if (surface === "desktop") {
+        current = await readOwnedReceipt(surface, requestId, identity, extra);
+      } else {
+        const latestIdentity = await sender(extra);
+        if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
+        current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      }
     } catch (error) {
       if (error?.code !== "ANTIGRAVITY_PARENT_UNVERIFIED") throw unsettledDeliveryError(error);
     }
@@ -816,7 +820,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 
-register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: z.string().uuid(), waitSec: waitSecSchema }, true, async (args, extra) => {
+register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: requestIdSchema, waitSec: waitSecSchema }, true, async (args, extra) => {
   const identity = await sender(extra);
   const initial = await readOwnedReceipt(args.surface, args.requestId, identity, extra);
   return waitForDelivery(initial, { surface: args.surface, requestId: args.requestId, identity, waitSec: args.waitSec, extra });

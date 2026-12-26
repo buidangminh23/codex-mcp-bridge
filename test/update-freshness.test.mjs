@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeNativeRelay } from "../src/bridge-installs.mjs";
+import { awaitBridgeRuntimes, classifyBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { activeClaudeDataRoot, claudeDataPinUsable, relayClaudeDataPin, repairClaudeDataPin } from "../src/claude-data-pin.mjs";
-import { isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
+import { currentInstallFiles, isManagedInstall, newerVersion, readCurrentInstall, writeCurrentInstall } from "../src/current-install.mjs";
 
 const ACCOUNT = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
@@ -199,4 +199,47 @@ test("an installation under a path with an apostrophe is found in every client c
   assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }), [first]);
   fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), `args = ['${path.join(directory, "other")}','${entry(second)}']\n`);
   assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }).sort(), [first, second].sort());
+});
+
+test("bridge installs detect antigravity-sidecar processes, sidecar.json paths, and live sidecar version", async (t) => {
+  const { directory, env } = sandbox(t);
+  const sidecarInstall = install(directory, "sidecar-install", "2.2.0");
+  const sidecarDir = path.join(directory, ".gemini", "config", "sidecars", "codex-bridge");
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  fs.writeFileSync(path.join(sidecarDir, "sidecar.json"), JSON.stringify({ command: "node", args: [path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")] }));
+  assert.deepEqual(discoverBridgeInstalls({ env, platform: process.platform }), [sidecarInstall]);
+  assert.deepEqual(classifyBridgeRuntimes([`"node" "${path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")}"`]),
+    [{ entry: "antigravity-sidecar.mjs", version: "2.2.0" }]);
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true, version: "2.2.0" }) }), { state: "running", version: "2.2.0" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => ({ available: true }) }), { state: "running", version: null });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); } }), { state: "not_listening", code: "ENOENT" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" }); } }), { state: "not_listening", code: "ECONNREFUSED" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("Timed out"), { code: "ANTIGRAVITY_IPC_TIMEOUT" }); } }), { state: "unverified", code: "ANTIGRAVITY_IPC_TIMEOUT" });
+  assert.deepEqual(await probeAntigravitySidecar({ env, call: async () => { throw Object.assign(new Error("Permission denied"), { code: "EACCES" }); } }), { state: "unverified", code: "EACCES" });
+
+  let sleeps = 0;
+  const freshInstall = install(directory, "fresh-worker", "2.3.0");
+  const waited = await awaitBridgeRuntimes({
+    version: "2.3.0",
+    list: async () => [
+      `"node" "${path.join(sidecarInstall, "src", "antigravity-sidecar.mjs")}"`,
+      `"node" "${path.join(freshInstall, "src", "background-relay-daemon.mjs")}"`,
+    ],
+    sleep: async () => { sleeps += 1; },
+    waitMs: 60000,
+  });
+  assert.equal(sleeps, 0);
+  assert.deepEqual(waited, { inspected: true, current: 1, pending: [] });
+});
+
+test("secondary CODEX_HOME falls back to primary ~/.codex/bridge-current-install.json", (t) => {
+  const { directory, env } = sandbox(t);
+  const own = install(directory, "machine", "2.2.0");
+  const newer = install(directory, "user", "2.3.0");
+  const secondaryHome = path.join(directory, ".codex-acc2");
+  fs.mkdirSync(secondaryHome);
+  assert.equal(writeCurrentInstall({ env, root: newer }), true);
+  const secondaryEnv = { ...env, CODEX_HOME: secondaryHome };
+  assert.equal(currentInstallFiles(secondaryEnv).length, 2);
+  assert.deepEqual(readCurrentInstall({ env: secondaryEnv, ownRoot: own }), { packageRoot: newer, version: "2.3.0", claudeDataRoot: null });
 });

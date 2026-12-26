@@ -66,7 +66,7 @@ public static class FleetWindowList {
 ConvertTo-Json -InputObject @([FleetWindowList]::Read()) -Compress
 `;
 
-const trackedExecutables = ["node", "codex", "claude", "antigravity", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
+const trackedExecutables = ["node", "codex", "claude", "antigravity", "agy", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
 const windowsProcessList = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -146,6 +146,7 @@ export function describeCodeProcess(rawName, rawCmd = "") {
     if (mcp) return { category: "mcp", agent: "antigravity", label: mcp };
     return null;
   }
+  if (lower === "agy") return { category: "agent", agent: "antigravity", label: "Antigravity CLI" };
   if (lower === "claude" && (!cmd.trim() || claudeDesktopPattern.test(cmd) && !/\s(?:-p|--print|--output-format|mcp|serve|exec)\b/i.test(cmd))) {
     return null;
   }
@@ -531,7 +532,7 @@ export async function handleFleetHostRequest(input, { remote = true, relay = cal
       Object.assign(metrics, state);
       if (health.error) return { ...metrics, agents: [], reason: health.error.message };
       const status = health.status;
-      const ready = status.workers.filter(worker => worker.ready === true && worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
+      const ready = status.workers.filter(worker => worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
       return { ...metrics, agents: status.accepting ? ready.map(worker => worker.agent) : [],
         ...(status.accepting ? {} : { reason: "The relay is draining existing work" }) };
     } catch (error) {

@@ -9,6 +9,7 @@ import { releasePrivateSocketLinks, relayFileIdentity, removeRelayFile, staleSoc
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 
 const LIMIT = 2 * 1024 * 1024;
+export const ANTIGRAVITY_IPC_TIMEOUT_MS = 30000;
 
 async function socketRefused(socketPath) {
   return new Promise((resolve) => {
@@ -44,7 +45,7 @@ export function ensureBridgeDirectory(directory) {
   return directory;
 }
 
-export function callAntigravityDesktop(request, { directory = antigravityBridgeDirectory(), timeoutMs = 30000 } = {}) {
+export function callAntigravityDesktop(request, { directory = antigravityBridgeDirectory(), timeoutMs = ANTIGRAVITY_IPC_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(antigravitySocket(directory));
     let buffer = Buffer.alloc(0);

@@ -10,6 +10,7 @@ import { NativeCreationReceipts, creationIdValid, creationRequestHash } from "./
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { homeDir } from "./platform.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 const LIMIT = 128 * 1024;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -262,7 +263,10 @@ export async function handleRemoteRequest(request, {
   if (request.threadId === executorId) throw remoteFailure("REMOTE_THREAD_MISMATCH", "The relay executor cannot be a handoff destination");
   const hash = creationRequestHash(request);
   const existing = receipts.read(request.requestId, accounts, hash);
-  if (existing) return { requestId: request.requestId, threadId: request.threadId, status: existing.state === "completed" ? "submitted" : "unconfirmed", result: existing.result ?? null, duplicate: true };
+  if (existing) {
+    const confirmed = existing.state === "completed" && isConfirmedDesktopSend(existing.result, request.threadId);
+    return { requestId: request.requestId, threadId: request.threadId, status: confirmed ? "submitted" : "unconfirmed", result: confirmed ? existing.result : null, duplicate: true };
+  }
   let row;
   try { row = receipts.reserve(request.requestId, request, accounts, executorId); }
   catch (error) {
@@ -274,6 +278,7 @@ export async function handleRemoteRequest(request, {
     await inspect();
     const prompt = `[From Codex on ${request.sender.host} · task ${request.sender.threadId}]\n\n${request.message}`;
     const result = await call("send_message_to_thread", { threadId: request.threadId, prompt }, async () => { await inspect(); check(); });
+    if (!isConfirmedDesktopSend(result, request.threadId)) throw remoteFailure("REMOTE_DELIVERY_UNCONFIRMED", "Desktop did not confirm the requested thread and turn");
     await inspect();
     receipts.write({ ...row, state: "completed", result });
     return { requestId: request.requestId, threadId: request.threadId, status: "submitted", result, duplicate: false };

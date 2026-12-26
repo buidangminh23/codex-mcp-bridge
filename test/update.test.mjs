@@ -756,3 +756,30 @@ test("a bridge inside another project is not reported as updated", async t => {
   assert.deepEqual(result.otherInstalls, [{ root: local, version: "1.26.1", updated: false, code: "UPDATE_NOT_GLOBAL" }]);
   assert.equal(f.calls.some(({ args }) => args?.includes(project)), false);
 });
+
+test("the update asks to restart Antigravity when the live sidecar runs an older version", async t => {
+  const f = fixture(t, VERSION);
+  const stale = await runUpdate({ ...f.options,
+    verifyRuntimes: async () => ({ inspected: true, current: 2, pending: [] }),
+    verifySidecar: async () => ({ state: "running", version: "1.26.1" }),
+  });
+  const summary = updateSummary(stale);
+  assert.match(summary, /restart Antigravity/i);
+  assert.doesNotMatch(summary, /All 2 running bridge process\(es\) loaded/);
+
+  const current = await runUpdate({ ...f.options,
+    verifyRuntimes: async () => ({ inspected: true, current: 2, pending: [] }),
+    verifySidecar: async () => ({ state: "running", version: VERSION }),
+  });
+  assert.doesNotMatch(updateSummary(current), /restart Antigravity/i);
+  assert.match(updateSummary(current), /All 2 running bridge process\(es\) loaded/);
+
+  const unverified = await runUpdate({ ...f.options,
+    verifyRuntimes: async () => ({ inspected: true, current: 2, pending: [] }),
+    verifySidecar: async () => ({ state: "unverified", code: "ANTIGRAVITY_IPC_TIMEOUT" }),
+  });
+  const unverifiedSummary = updateSummary(unverified);
+  assert.match(unverifiedSummary, /could not be verified \(ANTIGRAVITY_IPC_TIMEOUT\)/);
+  assert.match(unverifiedSummary, /restart Antigravity/i);
+  assert.doesNotMatch(unverifiedSummary, /All 2 running bridge process\(es\) loaded/);
+});

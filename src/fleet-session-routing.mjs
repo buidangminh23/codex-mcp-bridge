@@ -129,7 +129,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
     const repository = identify(cwd);
     const scope = capture(cwd, cwd);
     const owner = hash([sender, repository]);
-    const digest = action === "send" ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
+    const digest = action === "send" || prompt !== undefined ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
     const check = async route => {
       await checkSender();
       recheck(scope);
@@ -157,7 +157,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         if (createAgent && hosts.length > 1) throw fail("AMBIGUOUS", "Choose the receiving computer for a new session with host: " + hosts.map(h => h.id).join(", "));
         const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, {
           version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: false,
-          ...(createAgent ? { create: true } : { sessionId }),
+          ...(createAgent ? { create: true } : { sessionId, ...(agent !== "auto" ? { agent } : {}) }),
         }) })));
         const viable = samples.flatMap(s => s.status === "fulfilled" ? [s.value] : []);
         if (!viable.length) throw fail("INSPECTION", "Could not inspect configured session hosts: " + samples.map((s,i) => hosts[i].id + " (" + (s.reason?.code ?? "unavailable") + ")").join(", "));
@@ -181,8 +181,9 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       const known = route.create && row.result?.target?.id ? row.result.target : null;
       if (terminal(row.state)) return describe(requestId, route, row.result);
       const creating = route.create && action === "send";
+      const wireId = row.id;
       const frame = { version: 1, nonce: randomUUID(), action: creating ? "create" : dispatch ? "send" : "read", cwd: route.host.cwd, repository,
-        sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId, ...(dispatch || creating ? sendFields : {}) };
+        sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId: wireId, ...(dispatch || creating ? sendFields : {}) };
       let result, resent = false;
       try {
         try { result = await contact(route.host, frame); }
@@ -217,7 +218,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       }
       await check(route);
       const expected = route.target ?? { agent: route.create.agent, id: known?.id };
-      if (result?.requestId !== requestId || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
+      if (typeof result?.requestId !== "string" || result.requestId.toLowerCase() !== requestId.toLowerCase() || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
         || route.create && result.target.id !== null && !RELAY_UUID.test(result.target.id ?? "")) throw fail("RECEIPT", "The destination returned a different session receipt");
       const reply = describe(requestId, route, result);
       store.update(requestId, reply.status, reply);

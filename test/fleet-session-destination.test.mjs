@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createSessionDestinations } from "../src/fleet-session-destination.mjs";
+import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
+import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const providers = ["codex", "claude", "antigravity"];
@@ -158,6 +160,139 @@ test("a failed Antigravity delivery carries its reason", async t => {
   assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Conversation is busy" });
   controls.sidecarFailure = { status: "refused" };
   assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Antigravity did not complete this delivery" });
+});
+
+test("an Antigravity reply the bridge stops observing ends as a final uncertain outcome", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  const input = await inputFor("claude", "antigravity");
+  const sent = await api.dispatchSession(input);
+  const read = { ...input, receipt: sent.adapterReceipt };
+  for (const code of ["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]) {
+    controls.sidecarFailure = { status: "accepted", replyObservation: { status: "ambiguous", code } };
+    const result = await api.readSessionReply(read);
+    assert.equal(result.status, "uncertain", code);
+    assert.equal(result.final, true, code);
+    assert.equal(result.releaseSlot, true, code);
+    assert.ok(result.output.includes(code));
+  }
+  for (const code of ["ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", "ANTIGRAVITY_REPLY_SCOPE_CHANGED"]) {
+    controls.sidecarFailure = { status: "unknown", replyObservation: { status: "unavailable", code } };
+    const result = await api.readSessionReply(read);
+    assert.equal(result.status, "uncertain", code);
+    assert.equal(result.final, undefined, code);
+    assert.equal(result.releaseSlot, true, code);
+    assert.doesNotMatch(result.output, /accepted this delivery/i);
+  }
+  controls.sidecarFailure = { status: "accepted", replyObservation: { status: "pending", code: "ANTIGRAVITY_REPLY_NOT_OBSERVED" } };
+  assert.deepEqual(await api.readSessionReply(read), { status: "running" });
+});
+
+test("Antigravity replies stay readable after a sidecar restart, share one deadline, accept legacy v2.15.2 target fingerprints, and isolate provider listing", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-ag-restart-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const conversationId = randomUUID();
+  let currentInstance = randomUUID();
+  let savedReceipt;
+  let clock = 1_000_000;
+  const timeouts = [];
+  const row = () => ({ conversationId, projectId: "project", cwd, surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", title: "Existing task" });
+  const api = createSessionDestinations({
+    now: () => clock,
+    antigravity: async (request, options) => {
+      timeouts.push([request.operation, options?.timeoutMs]);
+      if (request.operation === "fleet-status") { clock += 2000; return { instanceId: currentInstance }; }
+      assert.equal(request.instanceId, currentInstance);
+      if (request.operation === "list") return [row()];
+      if (request.operation === "read") { clock += 4000; return row(); }
+      if (request.operation === "send") {
+        savedReceipt = { requestId: request.requestId, conversationId, cwd, sender: request.sender, status: "accepted" };
+        return savedReceipt;
+      }
+      return { ...savedReceipt, status: "reply_received", result: { reply: "after restart" }, replyObservation: { status: "reply_received", replySha256: digest("after restart") } };
+    },
+  });
+  const { sessions } = await api.listSessionTargets(cwd, { agents: ["antigravity"] });
+  const target = sessions.find(item => item.agent === "antigravity");
+  const input = { cwd, target, requestId: randomUUID(), prompt: "Check restart.", sender: { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source") }, check() {}, onPrepared() {} };
+  timeouts.length = 0;
+  const sent = await api.dispatchSession(input);
+  const sendPhase = timeouts.slice(-3);
+  assert.deepEqual(sendPhase, [["fleet-status", 5000], ["read", 28000], ["send", 24000]]);
+  currentInstance = randomUUID();
+  const after = (await api.listSessionTargets(cwd, { agents: ["antigravity"] })).sessions.find(item => item.agent === "antigravity");
+  assert.equal(after.accountFingerprint, target.accountFingerprint);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "completed", output: "after restart" });
+
+  const legacyTarget = { ...target, accountFingerprint: createHash("sha256").update(JSON.stringify([randomUUID(), "project"])).digest("hex") };
+  assert.deepEqual(await api.readSessionReply({ ...input, target: legacyTarget, receipt: sent.adapterReceipt }), { status: "completed", output: "after restart" });
+
+  timeouts.length = 0;
+  await api.listSessionTargets(cwd, { agents: ["claude"] });
+  assert.deepEqual(timeouts, []);
+});
+
+test("receiver shares one sub-45s deadline across every call of a send and passes requested agent on inspect", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-receiver-budget-")));
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-receiver-db-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const conversationId = randomUUID();
+  const instanceId = randomUUID();
+  let clock = 1_000_000;
+  let sendCalls = 0;
+  const seenOps = [];
+  const row = () => ({ conversationId, projectId: "project", cwd, surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", title: "Slow sidecar" });
+  const adapters = createSessionDestinations({
+    now: () => clock,
+    antigravity: async (request, options) => {
+      seenOps.push([request.operation, options?.timeoutMs, clock - 1_000_000]);
+      if (request.operation === "fleet-status") { clock += 2000; return { instanceId }; }
+      if (request.operation === "list") { clock += 14000; return [row()]; }
+      if (request.operation === "read") { clock += 8000; return row(); }
+      if (request.operation === "send") { sendCalls += 1; clock += 3000; return { requestId: request.requestId, conversationId, cwd, sender: request.sender, status: "accepted" }; }
+      return null;
+    },
+  });
+  const sender = { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source"), cwd };
+  const target = {
+    agent: "antigravity",
+    id: conversationId,
+    accountFingerprint: createHash("sha256").update(JSON.stringify(["antigravity", "project"])).digest("hex"),
+    taskId: "project",
+  };
+  const sendOutcome = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "send", cwd, repository: "origin/repo", sender, target, requestId: randomUUID(), prompt: "Timed work",
+  }, {
+    authorize: () => cwd,
+    identify: () => "origin/repo",
+    adapters,
+    now: () => clock,
+    receipts: () => new SessionReceipts("receiver", receiptDir),
+    env: {},
+  });
+  assert.equal(sendOutcome.status, "failed");
+  assert.equal(sendCalls, 0);
+  assert.ok(clock - 1_000_000 < 45000, `elapsed ${clock - 1_000_000}ms exceeded 45000ms`);
+  assert.ok(seenOps.length >= 4);
+
+  let inspectArgs = null;
+  const inspected = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "inspect", cwd, repository: "origin/repo", sender, agent: "antigravity", sessionId: conversationId,
+  }, {
+    authorize: () => cwd,
+    identify: () => "origin/repo",
+    adapters: {
+      async listSessionTargets(_cwd, opts) {
+        inspectArgs = opts;
+        return { sessions: [] };
+      },
+    },
+    receipts: () => new SessionReceipts("receiver", receiptDir),
+    env: {},
+  });
+  assert.deepEqual(inspectArgs.agents, ["antigravity"]);
+  assert.equal(typeof inspectArgs.deadline, "number");
+  assert.deepEqual(inspected.targets, []);
 });
 
 for (const source of providers) {

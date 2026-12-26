@@ -36,6 +36,11 @@ const CREATOR_ATTEMPTS = 3;
 const RETAINED_RECEIPTS = 1000;
 const UNREADABLE_RELEASE_MS = 120000;
 export const MAX_PROMPT_BYTES = 65536;
+export const MAX_FLEET_PROMPT_CHARS = 30000;
+
+export function fleetHandoffHeader(sender, requestId) {
+  return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n";
+}
 
 export const targetSlot = (cwd, target) => {
   const { scopeFingerprint, ...identity } = targetIdentity(target);
@@ -75,57 +80,81 @@ export class SessionReceipts {
     this.db.exec("PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT); CREATE UNIQUE INDEX IF NOT EXISTS occupied ON deliveries(destination) WHERE state NOT IN ('completed','failed');");
     if (role !== "source") this.db.exec("CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, checked INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS unreadable (id TEXT PRIMARY KEY, since INTEGER NOT NULL)");
   }
+  resolveId(id) {
+    if (typeof id !== "string") return null;
+    const exact = this.db.prepare("SELECT id FROM deliveries WHERE id=?").get(id);
+    if (exact) return exact.id;
+    const matches = this.db.prepare("SELECT id FROM deliveries WHERE lower(id)=lower(?)").all(id);
+    if (matches.length > 1) throw fail("RECEIPT", "Multiple session receipts match this request ID with different casing");
+    return matches[0]?.id ?? null;
+  }
   get(id, owner, digest) {
-    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(id);
+    const storedId = this.resolveId(id);
+    if (!storedId) return null;
+    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(storedId);
     if (!row) return null;
     if (row.owner !== owner || digest !== undefined && row.digest !== digest) throw fail("OWNER", "The session or request content differs from the original receipt");
     return { ...row, route: JSON.parse(row.route), result: JSON.parse(row.result ?? "null") };
   }
   creation(id) {
-    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(id);
+    const storedId = this.resolveId(id);
+    if (!storedId) return null;
+    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(storedId);
     if (!row) return null;
     const route = JSON.parse(row.route);
     return route.create ? { ...row, route, result: JSON.parse(row.result ?? "null") } : null;
   }
   creatorActive(id, now = Date.now()) {
-    const row = this.db.prepare("SELECT token,beat FROM creators WHERE id=?").get(id);
+    const key = this.resolveId(id) ?? id;
+    const row = this.db.prepare("SELECT token,beat FROM creators WHERE id=?").get(key);
     return Boolean(row?.token && now - row.beat < CREATOR_STALE_MS);
   }
   claimCreator(id, now = Date.now()) {
+    const key = this.resolveId(id) ?? id;
     const token = randomUUID();
-    this.db.prepare("INSERT OR IGNORE INTO creators VALUES(?,NULL,0,0)").run(id);
+    this.db.prepare("INSERT OR IGNORE INTO creators VALUES(?,NULL,0,0)").run(key);
     return this.db.prepare("UPDATE creators SET token=?,beat=?,attempts=attempts+1 WHERE id=? AND beat<? AND attempts<?")
-      .run(token, now, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
+      .run(token, now, key, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
   }
   creatorAttempts(id) {
-    return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(id)?.attempts ?? 0;
+    const key = this.resolveId(id) ?? id;
+    return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(key)?.attempts ?? 0;
   }
   beat(id, token, now = Date.now()) {
-    return Boolean(this.db.prepare("UPDATE creators SET beat=? WHERE id=? AND token=?").run(now, id, token).changes);
+    const key = this.resolveId(id) ?? id;
+    return Boolean(this.db.prepare("UPDATE creators SET beat=? WHERE id=? AND token=?").run(now, key, token).changes);
   }
   releaseCreation(id, token) {
-    this.db.prepare("UPDATE creators SET token=NULL WHERE id=? AND token=?").run(id, token);
-    const row = this.creation(id);
+    const key = this.resolveId(id) ?? id;
+    this.db.prepare("UPDATE creators SET token=NULL WHERE id=? AND token=?").run(key, token);
+    const row = this.creation(key);
     if (!row || row.state === "reserved" || row.route.prompt === undefined) return;
     const { prompt, ...route } = row.route;
-    this.db.prepare("UPDATE deliveries SET route=? WHERE id=?").run(JSON.stringify(route), id);
+    this.db.prepare("UPDATE deliveries SET route=? WHERE id=?").run(JSON.stringify(route), key);
   }
   bindCreation(id, target, result, destination = null) {
     const row = this.creation(id);
     if (!row || terminal(row.state) || row.route.target) throw fail("RECEIPT", "The session creation receipt was already bound");
     const { prompt, ...route } = row.route;
-    this.db.prepare("UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=?").run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, id);
+    this.db.prepare("UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=?").run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, row.id);
   }
   occupied() {
     return new Set(this.db.prepare("SELECT destination FROM deliveries WHERE destination IS NOT NULL AND state NOT IN ('completed','failed')").all().map(row => row.destination));
   }
   readable(id) {
-    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
+    const key = this.resolveId(id) ?? id;
+    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(key);
   }
   releaseUnreadable(id, now = Date.now()) {
-    this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(id, now);
-    if (now - this.db.prepare("SELECT since FROM unreadable WHERE id=?").get(id).since < UNREADABLE_RELEASE_MS) return;
-    this.db.prepare("UPDATE deliveries SET destination=NULL WHERE id=? AND state NOT IN ('completed','failed')").run(id);
+    const key = this.resolveId(id) ?? id;
+    this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(key, now);
+    if (now - this.db.prepare("SELECT since FROM unreadable WHERE id=?").get(key).since < UNREADABLE_RELEASE_MS) return;
+    this.release(key);
+  }
+  release(id) {
+    const key = this.resolveId(id) ?? id;
+    this.db.prepare("UPDATE deliveries SET destination=NULL WHERE id=? AND state NOT IN ('completed','failed')").run(key);
+    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(key);
   }
   claimIdleChecks(destinations) {
     if (!destinations.length) return [];
@@ -136,14 +165,16 @@ export class SessionReceipts {
     return due.filter(row => claim.run(row.id, now, now - 15000).changes).map(row => this.get(row.id, row.owner));
   }
   reserve(id, owner, digest, route, destination = null) {
+    if (this.get(id, owner, digest)) return false;
     const inserted = this.db.prepare("INSERT OR IGNORE INTO deliveries(id,owner,digest,route,destination,state) VALUES(?,?,?,?,?,'reserved')").run(id, owner, digest, JSON.stringify(route), destination);
     if (!inserted.changes && !this.get(id, owner, digest)) throw fail("BUSY", "Another outstanding handoff already owns this receiving AI session");
     return Boolean(inserted.changes);
   }
   update(id, status, result, from = null) {
+    const key = this.resolveId(id) ?? id;
     const data = JSON.stringify(terminal(status) ? withoutPrompt(result) : result);
     if (Buffer.byteLength(data) > 1024 * 1024) throw fail("RECEIPT", "The session receipt exceeds its size limit");
-    this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)").run(status, data, id, from, from);
+    this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)").run(status, data, key, from, from);
     if (terminal(status)) this.prune();
   }
   prune(keep = RETAINED_RECEIPTS) {

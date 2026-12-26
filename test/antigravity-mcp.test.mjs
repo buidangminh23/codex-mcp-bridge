@@ -1243,7 +1243,7 @@ readline.createInterface({ input: process.stdin }).on("line", () => {
   }, f.metadata);
   assert.equal(conflict.isError, true);
   assert.equal(conflict.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
-  assert.equal(conflict.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(conflict.structuredContent.diagnostic.deliveryState, "unknown");
 });
 
 function gitExec(cwd, ...args) {

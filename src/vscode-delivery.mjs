@@ -1,5 +1,25 @@
 const BLOCKED = new Set(["held", "refused", "denied", "expired", "dropped"]);
 
+export function createVSCodeClaudeDelivery(peer) {
+  const owns = (threadId, msgId) => Boolean(threadId) && peer.sentMessages.get(msgId)?.replyThreadId === threadId;
+  return {
+    async send(sender, socket, message, options) {
+      const receipt = await peer.sendAndWait(socket, message, { ...options, permissionMode: sender.mode, replyThreadId: sender.threadId }).catch((error) => {
+        if (error.msgId && !owns(sender.threadId, error.msgId)) {
+          if (error.code === "PEER_REPLY_PENDING") throw Object.assign(new Error("An earlier message to this Claude session still awaits a reply. This message was not sent."), { code: error.code, sent: false });
+          throw new Error("Could not verify Claude delivery for this task. Inspect the destination before retrying.");
+        }
+        throw error;
+      });
+      return classifyClaudeDelivery(receipt, sender.mode);
+    },
+    read(sender, msgId) {
+      if (!owns(sender.threadId, msgId)) throw new Error("This receipt does not belong to the calling task");
+      return peer.readDelivery(msgId) ?? { status: "unknown" };
+    },
+  };
+}
+
 export function classifyClaudeDelivery(receipt, senderMode) {
   if (receipt.reply) return { ...receipt, status: "reply_received" };
   const status = receipt.delivery?.status ?? "sent_unconfirmed";

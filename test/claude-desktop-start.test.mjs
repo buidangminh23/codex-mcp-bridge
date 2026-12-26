@@ -87,3 +87,23 @@ test("a desktop that could not be opened leaves the request retryable", async t 
   await prepareClaudeDesktopStart(f.input, { ...f.dependencies, open }).catch(() => {});
   assert.equal(attempts, 2);
 });
+
+test("prepareClaudeDesktopStart forwards the selected Windows account root to open", async t => {
+  const f = fixture(t);
+  const roots = [
+    "C:\\Users\\<user>\\AppData\\Local\\Claude-Data\\claude_pzs8sxrjxfjjc",
+    "C:\\Users\\<user>\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude-Acc2",
+  ];
+  for (const root of roots) {
+    const received = [];
+    const open = async (input) => {
+      received.push(input.root);
+      return { status: "blocked", reason: "account_window_closed" };
+    };
+    await assert.rejects(
+      prepareClaudeDesktopStart({ ...f.input, requestId: randomUUID(), account: { root } }, { ...f.dependencies, open }),
+      { code: "CLAUDE_DESKTOP_HANDSHAKE_BLOCKED" }
+    );
+    assert.deepEqual(received, [root]);
+  }
+});

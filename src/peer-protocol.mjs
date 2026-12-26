@@ -392,7 +392,15 @@ function runningAgentMessage(result, agentTools) {
   return toolUseId ? { taskId: agentId, tools: ["SendMessage"], toolUseId } : null;
 }
 
-function indexBackgroundLaunches(entriesById) {
+function indexBackgroundLaunches(entriesById, orderedEntries) {
+  const fragments = new Map();
+  for (const entry of orderedEntries) {
+    const messageId = entry.message?.id;
+    if (entry.message?.role !== "assistant" || typeof messageId !== "string" || !messageId || typeof entry.parentUuid !== "string") continue;
+    const parent = entriesById.get(entry.parentUuid);
+    const group = parent?.message?.id === messageId ? fragments.get(parent) : undefined;
+    fragments.set(entry, group ?? JSON.stringify([entry.parentUuid, messageId]));
+  }
   const launches = new Map();
   const agentTools = new Map();
   for (const entry of entriesById.values()) {
@@ -409,10 +417,11 @@ function indexBackgroundLaunches(entriesById) {
     if (matches.length !== 1) continue;
     const toolUseId = launch.toolUseId ?? matches[0].tool_use_id;
     if (launch.tools.includes("Agent") || launch.tools.includes("SendMessage")) agentTools.set(launch.taskId, toolUseId);
-    if (!launches.has(parent)) launches.set(parent, new Map());
-    launches.get(parent).set(entry.uuid, { taskId: launch.taskId, toolUseId });
+    const key = fragments.get(parent) ?? parent;
+    if (!launches.has(key)) launches.set(key, new Map());
+    launches.get(key).set(entry.uuid, { taskId: launch.taskId, toolUseId });
   }
-  return launches;
+  return entry => launches.get(fragments.get(entry) ?? entry);
 }
 
 function isNativeTaskNotification(origin) {
@@ -652,7 +661,8 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
   }
   const descendants = new Map();
   const monitorTasksByEntry = new Map();
-  const launches = indexBackgroundLaunches(entriesById);
+  const launchesFor = indexBackgroundLaunches(entriesById, orderedEntries);
+  const startedGroups = new Set();
   const stoppedTasks = new Set();
   const openLeaves = new Set();
   const launchedTasks = new Set();
@@ -766,15 +776,14 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
       else if (role === "user" && !monitorProgress && !(finished && taskId)) continue;
     }
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) continue;
-    const parallel = launches.get(entry);
+    const parallel = launchesFor(entry);
     if (parallel) {
-      const reached = parallelContinuations(entry);
       for (const { taskId, toolUseId } of parallel.values()) {
         outstanding.set(taskId, toolUseId);
         launchedTasks.add(taskId);
-        stoppedTasks.delete(taskId);
-        for (const id of reached) descendants.get(id).set(taskId, toolUseId);
+        if (!startedGroups.has(parallel)) stoppedTasks.delete(taskId);
       }
+      startedGroups.add(parallel);
     }
     const stoppedTask = entry.toolUseResult?.task_id;
     if (role === "user" && toolResults && content.length === 1 && outstanding.has(stoppedTask)
@@ -787,7 +796,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
     // Parallel tool results and hook records can be leaf siblings of the real
     // continuation. They are completed observations, not separate reply turns.
     const parentEntry = entriesById.get(entry.parentUuid);
-    const launch = launches.get(parentEntry)?.has(entry.uuid);
+    const launch = launchesFor(parentEntry)?.has(entry.uuid);
     if (launch && parallelContinuations(parentEntry).size > 1) passiveLeaves.add(entry.uuid);
     const monitorTaskId = entry.toolUseResult?.taskId;
     if (role === "user" && toolResults && content.length === 1 && typeof monitorTaskId === "string" && /^[\w-]{1,128}$/.test(monitorTaskId)

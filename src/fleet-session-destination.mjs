@@ -114,10 +114,10 @@ function codexAdapter(cwd, deps, check) {
         || idle && thread.status !== undefined && codexStatus(thread) !== "idle") throw unavailable("Codex Desktop no longer confirms the selected session");
     return { thread, latestTurnId: result.turns?.[0]?.id ?? null, executorThreadId };
   }
-  async function savedProject(deadline) {
+  async function savedProject(deadline, recoverOnly) {
     const read = async () => classifyDesktopProject((await call("list_projects", {})).result.projects, cwd);
     let match = await read();
-    if (match.status === "absent") {
+    if (match.status === "absent" && !recoverOnly) {
       await deps.openProject(cwd, { timeoutMs: 15000, beforeOpen: async () => {
         await guard();
         deps.trust(cwd, { app: "codex", recheck: check });
@@ -133,19 +133,21 @@ function codexAdapter(cwd, deps, check) {
   async function create(input, prepare) {
     if (input.sender.mode !== "bypass") throw unavailable("Remote Codex creation requires a verified full-access sender");
     const text = creationText(input);
-    const project = await savedProject(deps.now() + 30000);
+    const project = await savedProject(deps.now() + 30000, input.recoverOnly);
     const args = { prompt: text, title: creationTitle(input.prompt), target: { type: "project", projectId: project.projectId, environment: { type: "local" } } };
     const receiptId = input.requestId.toLowerCase();
     const probe = () => call("get_creation_receipt", { receiptId, requestHash: creationRequestHash(args) });
-    let receipt = await probe();
+    let receipt;
     let failure;
     let probeFailure;
     const reprobe = async () => {
       try { receipt = await probe(); probeFailure = undefined; }
       catch (error) { probeFailure = error; }
     };
+    if (input.recoverOnly) await reprobe();
+    else receipt = await probe();
     const deadline = deps.now() + 90000;
-    if (receipt.result?.status === "missing" && !input.recoverOnly) {
+    if (!input.recoverOnly && receipt.result?.status === "missing") {
       try { await call("create_thread", args, guard, { creationReceiptId: receiptId, timeoutMs: 40000, beforeWrite: input.beforeWrite }); }
       catch (error) { failure = error; }
       await reprobe();
@@ -157,6 +159,7 @@ function codexAdapter(cwd, deps, check) {
       await reprobe();
     }
     if (probeFailure) throw unconfirmed(probeFailure.message);
+    if (receipt.result?.status === "failed") throw Object.assign(unconfirmed(receipt.result.error?.message ?? "native creation failed"), { creationFinal: true });
     const created = receipt.result?.status === "completed" ? receipt.result.result : null;
     if (!uuid.test(created?.threadId) || created.hostId !== "local" || created.status === "outcome-unknown"
         || created.firstTurn && created.firstTurn.status !== "accepted") throw unconfirmed(receipt.result?.error?.message ?? failure?.message ?? "unknown outcome");

@@ -37,6 +37,7 @@ const CREATOR_STALE_MS = 45000;
 const CREATOR_ATTEMPTS = 3;
 const RETAINED_RECEIPTS = 1000;
 const UNREADABLE_RELEASE_MS = 120000;
+const MAX_RECEIPT_BYTES = 1024 * 1024;
 export const MAX_PROMPT_BYTES = 65536;
 export const MAX_FLEET_PROMPT_CHARS = 30000;
 
@@ -56,6 +57,26 @@ function withoutPrompt(result) {
   if (result?.adapterReceipt?.prompt === undefined) return result;
   const { prompt, ...adapterReceipt } = result.adapterReceipt;
   return { ...result, adapterReceipt };
+}
+
+function encodeReceipt(result) {
+  const data = JSON.stringify(result);
+  if (Buffer.byteLength(data) <= MAX_RECEIPT_BYTES) return data;
+  if (typeof result.output === "string") {
+    const suffix = "\n[Reply truncated to fit the receipt]";
+    const remaining = MAX_RECEIPT_BYTES - Buffer.byteLength(JSON.stringify({ ...result, output: suffix }));
+    if (remaining >= 0) {
+      let lower = 0, upper = result.output.length;
+      while (lower < upper) {
+        const middle = Math.ceil((lower + upper) / 2);
+        if (Buffer.byteLength(JSON.stringify(result.output.slice(0, middle))) - 2 <= remaining) lower = middle;
+        else upper = middle - 1;
+      }
+      const prefix = result.output.slice(0, lower).replace(/[\ud800-\udbff]$/, "");
+      return JSON.stringify({ ...result, output: prefix + suffix });
+    }
+  }
+  throw fail("RECEIPT", "The session receipt exceeds its size limit");
 }
 
 export function creationRequest(create) {
@@ -142,7 +163,7 @@ export class SessionReceipts {
   claimCreator(id, now = Date.now()) {
     const token = randomUUID();
     return this.db.prepare(`INSERT INTO creators SELECT id,?,?,1 FROM deliveries WHERE id=? AND state='reserved'
-      ON CONFLICT(id) DO UPDATE SET token=excluded.token,beat=excluded.beat,attempts=attempts+1 WHERE beat<=? AND attempts<?`)
+      ON CONFLICT(id) DO UPDATE SET token=excluded.token,beat=excluded.beat,attempts=attempts+1 WHERE (creators.token IS NULL OR beat<=?) AND attempts<?`)
       .run(token, now, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
   }
   creatorAttempts(id) {
@@ -153,6 +174,21 @@ export class SessionReceipts {
       WHERE id=? AND state='reserved' AND COALESCE(json_extract(route,'$.nativeAttempted'),0)=0
       AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`).run(id, id, token);
     if (!marked.changes) throw fail("BUSY", "The session creator changed or a native attempt was already recorded");
+  }
+  failUnstartedCreator(id, token, output, retry) {
+    const changed = this.db.prepare(`UPDATE deliveries SET state=?,result=?,closedAt=?,route=json_remove(route,'$.prompt')
+      WHERE id=? AND state='reserved' AND json_extract(route,'$.nativeAttempted')=0
+      AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`)
+      .run(retry ? "uncertain" : "failed", JSON.stringify({ output, ...(retry ? { final: true } : {}) }), Date.now(), id, id, token);
+    if (changed.changes) {
+      this.releaseCreation(id, token);
+      this.prune();
+    }
+  }
+  deferCreation(id, token, output) {
+    return Boolean(this.db.prepare(`UPDATE deliveries SET route=json_set(route,'$.nativeAttempted',json('true')),result=?
+      WHERE id=? AND state='reserved' AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=? AND attempts<?)`)
+      .run(JSON.stringify({ output }), id, id, token, CREATOR_ATTEMPTS).changes);
   }
   exhaustCreator(id, output, now = Date.now()) {
     const changed = this.db.prepare(`UPDATE deliveries SET state='uncertain',result=?,closedAt=?,route=json_remove(route,'$.prompt')
@@ -217,12 +253,13 @@ export class SessionReceipts {
   }
   update(id, status, result, from = null, token = null) {
     const done = settled({ state: status, result });
-    const data = JSON.stringify(done ? withoutPrompt(result) : result);
-    if (Buffer.byteLength(data) > 1024 * 1024) throw fail("RECEIPT", "The session receipt exceeds its size limit");
+    const data = encodeReceipt(done ? withoutPrompt(result) : result);
     const owned = token === null ? "" : " AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)";
+    const pinned = this.role === "source" && result?.newSession
+      ? " AND (json_extract(result,'$.target.id') IS NULL OR json_extract(result,'$.target.id')=?)" : "";
     const updated = this.db.prepare(`UPDATE deliveries SET state=?,result=?,closedAt=?,destination=CASE WHEN ? THEN NULL ELSE destination END
-      WHERE id=? AND closedAt IS NULL AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)${owned}`)
-      .run(status, data, done ? Date.now() : null, Number(done), id, from, from, ...token === null ? [] : [id, token]);
+      WHERE id=? AND closedAt IS NULL AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)${owned}${pinned}`)
+      .run(status, data, done ? Date.now() : null, Number(done), id, from, from, ...token === null ? [] : [id, token], ...pinned ? [result.target?.id ?? null] : []);
     if (done && updated.changes) this.prune();
     return Boolean(updated.changes);
   }

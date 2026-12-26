@@ -325,7 +325,7 @@ test("an idle target is released by exact completion evidence after its first ca
   const f = fixture(t);
   const a = { sender: source("codex"), checkSender: () => {}, requestId: randomUUID(), prompt: "first", host: "mac", agent: "claude", sessionId: f.rows.claude.id };
   assert.equal((await f.router.send(a)).status, "running");
-  f.output = "a".repeat(300 * 1024);
+  f.output = "a" + "🚀".repeat(75 * 1024);
   const b = { ...a, sender: source("antigravity"), requestId: randomUUID(), prompt: "second" };
   const next = await f.router.send(b);
   assert.equal(next.status, "running");
@@ -335,6 +335,22 @@ test("an idle target is released by exact completion evidence after its first ca
   const answer = await f.router.read(a);
   assert.equal(answer.status, "completed");
   assert.match(answer.output, /truncated at 240 KiB/);
+  assert.ok(!answer.output.includes("\ufffd"));
+});
+
+test("large escaped replies fit the persisted JSON receipt without losing the completion", async t => {
+  const f = fixture(t);
+  const args = newWork("codex", { sessionId: f.rows.codex.id });
+  await f.router.send(args);
+  f.output = ("ế" + "\u001b".repeat(8)).repeat(21500);
+  const done = await f.router.read(args);
+  assert.equal(done.status, "completed");
+  assert.match(done.output, /truncated/);
+  assert.ok(!done.output.includes("\ufffd"));
+  assert.ok(f.output.startsWith(done.output.split("\n")[0]));
+  assert.ok(Buffer.byteLength(f.remoteStore.lookup(args.requestId).result) <= 1024 * 1024);
+  assert.deepEqual(await f.router.send(args), done);
+  assert.equal(f.sends.length, 1);
 });
 
 const newWork = (agent = "codex", extra = {}) => ({ sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "independent work", host: "mac", agent, ...extra });
@@ -407,6 +423,109 @@ test("lost replies, retries and duplicate requests launch one creator", async t 
   assert.equal((await f.router.read(args)).status, "completed");
   await f.creator(f.launches[0]);
   assert.equal(created.length, 1);
+});
+
+test("a delayed unbound or conflicting response cannot replace the verified creation target", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  const pending = Promise.withResolvers(), release = Promise.withResolvers();
+  const bound = randomUUID();
+  let reported = bound;
+  f.peer = async (host, frame) => {
+    if (frame.action === "inspect") return f.receive(host, frame);
+    if (frame.action === "create") {
+      pending.resolve();
+      await release.promise;
+      return { requestId: frame.requestId, status: "running", target: { agent: "codex", id: null } };
+    }
+    return { requestId: frame.requestId, status: "running", target: { agent: "codex", id: reported } };
+  };
+  const slow = f.router.send(args);
+  await pending.promise;
+  const observed = await f.router.read(args);
+  release.resolve();
+  assert.equal(observed.target.id, bound);
+  assert.deepEqual(await slow, observed);
+  reported = randomUUID();
+  await assert.rejects(f.router.read(args), { code: "FLEET_SESSION_RECEIPT" });
+  assert.equal(JSON.parse(f.sourceStore.lookup(args.requestId).result).target.id, bound);
+});
+
+test("a launcher timeout after the native write fence keeps the active creator and its receipt", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  const finish = Promise.withResolvers(), started = Promise.withResolvers();
+  let worker;
+  f.adapters.createSession = async input => {
+    input.beforeWrite();
+    started.resolve();
+    await finish.promise;
+    input.onPrepared(f.rows.codex, { turn: input.requestId });
+    return { status: "running", adapterReceipt: { turn: input.requestId } };
+  };
+  f.onLaunch = async job => {
+    worker = f.creator(job);
+    await started.promise;
+    throw new Error("Launcher timed out");
+  };
+  const receipt = await f.router.send(args);
+  finish.resolve();
+  await worker;
+  assert.equal(receipt.status, "running");
+  const done = await f.router.read(args);
+  assert.equal(done.status, "completed");
+  assert.equal(done.target.id, f.rows.codex.id);
+  assert.equal(f.launches.length, 1);
+});
+
+test("a delayed native creation receipt can bind on explicit recovery without another write", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  let writes = 0;
+  f.onLaunch = job => f.creator(job);
+  f.adapters.createSession = async input => {
+    if (!input.recoverOnly) {
+      input.beforeWrite();
+      writes++;
+      throw Object.assign(new Error("Native receipt still pending"), { deliveryState: "unknown" });
+    }
+    assert.equal(input.prompt, args.prompt);
+    input.onPrepared(f.rows.codex, { turn: input.requestId });
+    return { status: "running", adapterReceipt: { turn: input.requestId } };
+  };
+  const first = await f.router.send(args);
+  assert.equal(first.status, "uncertain");
+  assert.equal(first.resumeRequired, true);
+  assert.equal((await f.router.read(args)).resumeRequired, true);
+  assert.equal(f.launches.length, 1);
+  await assert.rejects(f.router.send({ ...args, prompt: "changed" }), { code: "FLEET_SESSION_OWNER" });
+  const recovered = await f.router.send(args);
+  assert.equal(recovered.target.id, f.rows.codex.id);
+  assert.equal((await f.router.read(args)).status, "completed");
+  assert.equal(f.remoteStore.creation(args.requestId).route.prompt, undefined);
+  assert.equal(writes, 1);
+  assert.equal(f.launches.length, 2);
+});
+
+test("exhausting native receipt lookups closes the uncertain creation without replay", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  let writes = 0;
+  f.onLaunch = job => f.creator(job);
+  f.adapters.createSession = async input => {
+    if (!input.recoverOnly) { input.beforeWrite(); writes++; }
+    throw Object.assign(new Error("No response from native relay"), { deliveryState: "unknown" });
+  };
+  for (let i = 0; i < 2; i++) assert.equal((await f.router.send(args)).resumeRequired, true);
+  const last = await f.router.send(args);
+  assert.equal(last.status, "uncertain");
+  assert.equal(last.final, true);
+  assert.equal(last.resumeRequired, undefined);
+  assert.deepEqual(await f.router.send(args), last);
+  assert.equal(f.launches.length, 3);
+  assert.equal(writes, 1);
+  assert.ok(f.remoteStore.creation(args.requestId).closedAt);
+  assert.equal(f.remoteStore.creation(args.requestId).route.prompt, undefined);
 });
 
 test("a stopped creator resumes the same request and a bound session is never created twice", async t => {

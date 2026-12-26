@@ -71,7 +71,8 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
     if (record?.state !== "reserved") return;
     const { create, sender, repository, prompt } = record.route;
     const resumed = store.creatorAttempts(requestId) > 1;
-    let attempted = record.route.nativeAttempted ?? resumed;
+    const recoverOnly = record.route.nativeAttempted ?? resumed;
+    let attempted = recoverOnly;
     let prepared = false;
     try {
       const cwd = authorize(record.route.cwd);
@@ -88,7 +89,7 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
         attempted = true;
       };
       const result = await native.createSession({ cwd, agent: create.agent, previous: create.previous, sender, requestId, prompt, check,
-        beforeWrite, recoverOnly: attempted, onPrepared(target, adapterReceipt) {
+        beforeWrite, recoverOnly, onPrepared(target, adapterReceipt) {
         check();
         store.bindCreation(requestId, target, { adapterReceipt }, token);
         prepared = true;
@@ -96,8 +97,11 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
       store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt }, null, token);
     } catch (error) {
       const uncertain = attempted || prepared || error.deliveryState === "unknown" || resumed;
+      const output = (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024);
+      if (!prepared && !error.creationFinal && (attempted && !recoverOnly || error.deliveryState === "unknown")
+          && store.deferCreation(requestId, token, output)) return;
       store.update(requestId, uncertain ? "uncertain" : "failed", { ...store.creation(requestId)?.result,
-        output: (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024) }, null, token);
+        output, ...(uncertain && !prepared ? { final: true } : {}) }, null, token);
     }
   } finally {
     clearInterval(beat);

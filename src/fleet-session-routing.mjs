@@ -237,8 +237,12 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       if (result?.requestId !== row.id || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
         || route.create && result.target.id !== null && !RELAY_UUID.test(result.target.id ?? "")) throw fail("RECEIPT", "The destination returned a different session receipt");
       const reply = describe(requestId, route, result);
-      store.update(row.id, reply.status, reply);
-      return describe(requestId, route, store.get(requestId, owner).result);
+      const updated = store.update(row.id, reply.status, reply);
+      const latest = store.get(requestId, owner).result;
+      if (!updated && route.create && reply.target.id && latest.target?.id && reply.target.id !== latest.target.id) {
+        throw fail("RECEIPT", "The destination returned a different session receipt");
+      }
+      return describe(requestId, route, latest);
     } finally { store.close(); }
   }
   return { send: input => run("send", input), read: input => run("read", input) };

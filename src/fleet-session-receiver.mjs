@@ -15,7 +15,10 @@ const sameTarget = (row, target) => row.agent === target.agent && row.id === tar
 
 function boundedOutcome(result) {
   if (typeof result?.output !== "string" || Buffer.byteLength(result.output) <= 240 * 1024) return result;
-  return { ...result, output: Buffer.from(result.output).subarray(0, 240 * 1024).toString("utf8") + "\n[Reply truncated at 240 KiB]" };
+  const bytes = Buffer.from(result.output);
+  let end = 240 * 1024;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return { ...result, output: bytes.toString("utf8", 0, end) + "\n[Reply truncated at 240 KiB]" };
 }
 
 async function observe(record, native, store, check) {
@@ -62,6 +65,7 @@ async function handleCreation(input, { cwd, sender, check, native, store, launch
   const requestId = record.id;
   if (!settled(record) && !store.creatorActive(requestId)) {
     if (record.route.target) await observe(record, native, store, check);
+    else if (record.state === "uncertain") store.update(requestId, "uncertain", { ...record.result, final: true }, "uncertain");
     else if (record.state === "reserved" && input.action === "create") {
       const token = store.claimCreator(requestId);
       if (token) {
@@ -70,8 +74,7 @@ async function handleCreation(input, { cwd, sender, check, native, store, launch
           const retry = store.creatorAttempts(requestId) > 1;
           const output = retry ? "The replacement session creator could not start. The first attempt may have reached Codex. Inspect the receiving desktop before sending anything else."
             : "The session creator could not start in the signed-in desktop session. The work was not delivered.";
-          store.update(requestId, retry ? "uncertain" : "failed", { output, ...(retry ? { final: true } : {}) }, "reserved", token);
-          store.releaseCreation(requestId, token);
+          store.failUnstartedCreator(requestId, token, output, retry);
         }
       } else store.exhaustCreator(requestId, "The session creator stopped before confirming a new session. Check that a user is signed in to the desktop of the receiving computer, then inspect its newest session before sending this work again.");
     }
@@ -82,7 +85,7 @@ async function handleCreation(input, { cwd, sender, check, native, store, launch
   const target = { agent: create.agent, id: record.route.target?.id ?? null };
   if (record.state === "reserved" && !active) return publicResult(suppliedId, target, undefined, {
     status: "uncertain", resumeRequired: true,
-    output: "The session creator stopped before confirmation. Repeat the original send with the same requestId and unchanged arguments to recover this request.",
+    output: (record.result?.output ?? "The session creator stopped before confirmation.") + " Repeat the original send with the same requestId and unchanged arguments to recover this request.",
   });
   return publicResult(suppliedId, target, undefined, { status: active ? "running" : record.state, output: active ? undefined : record.result?.output, final: record.result?.final });
 }

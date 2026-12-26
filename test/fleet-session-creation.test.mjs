@@ -84,10 +84,16 @@ test("a recovered native attempt reads its receipt even if it is missing and nev
   request.beforeWrite = () => { writes++; };
   await api.createSession(request);
   request.recoverOnly = true;
+  state.probeFailures = 1;
   assert.equal((await api.createSession(request)).status, "running");
   state.native = null;
   await assert.rejects(api.createSession(request), { deliveryState: "unknown" });
   assert.equal(writes, 1);
+  assert.equal(state.creations.length, 1);
+  state.saved = false;
+  await assert.rejects(api.createSession(request), /saved local project/);
+  assert.deepEqual(state.opened, []);
+  assert.deepEqual(state.trusted, []);
   assert.equal(state.creations.length, 1);
 });
 
@@ -108,7 +114,7 @@ test("Codex creation refuses a restricted sender and leaves an unconfirmed creat
   state.mode = "bypass";
   state.native = { status: "failed", error: { message: "native failure" } };
   const request = input("codex");
-  await assert.rejects(createWithFailure(api, state, request), error => error.deliveryState === "unknown" && /native failure/.test(error.message));
+  await assert.rejects(createWithFailure(api, state, request), error => error.deliveryState === "unknown" && error.creationFinal === true && /native failure/.test(error.message));
 });
 
 test("a failed receipt check after dispatch never reports the task as undelivered", async t => {

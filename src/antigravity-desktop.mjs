@@ -14,10 +14,11 @@ const MODEL_SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const LOOPBACK_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})$/i;
 const TRANSCRIPT_ROW_LIMIT = 4096;
 const TRANSCRIPT_BYTE_LIMIT = 32 * 1024 * 1024;
+const IDLE_WITHOUT_REPLY_GRACE_MS = 5000;
 const LAUNCH_STEP_TYPE = 132;
 const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1,300}? with id ")([a-f0-9-]{36})["\]]/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
-export const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
+export const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY"]);
 const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
 
 function transcriptFailure(code = "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED") {
@@ -29,28 +30,31 @@ function protobufFields(value) {
   const buffer = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   const fields = [];
   let offset = 0;
-  const integer = () => {
+  const varint = () => {
     let result = 0n;
     for (let shift = 0n; shift < 70n; shift += 7n) {
       if (offset >= buffer.length) throw transcriptFailure();
       const byte = buffer[offset++];
       result |= BigInt(byte & 127) << shift;
-      if (!(byte & 128)) {
-        if (result > BigInt(Number.MAX_SAFE_INTEGER)) throw transcriptFailure();
-        return Number(result);
-      }
+      if (!(byte & 128)) return result;
     }
     throw transcriptFailure();
   };
+  const safeInteger = (raw) => {
+    if (raw > BigInt(Number.MAX_SAFE_INTEGER)) throw transcriptFailure();
+    return Number(raw);
+  };
   while (offset < buffer.length) {
     if (fields.length >= 4096) throw transcriptFailure();
-    const tag = integer();
+    const tag = safeInteger(varint());
     const field = Math.floor(tag / 8);
     const wire = tag % 8;
     if (!field || field > 536870911) throw transcriptFailure();
-    if (wire === 0) fields.push({ field, wire, value: integer() });
-    else {
-      const length = wire === 2 ? integer() : wire === 1 ? 8 : wire === 5 ? 4 : -1;
+    if (wire === 0) {
+      const raw = varint();
+      fields.push({ field, wire, value: raw <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(raw) : raw });
+    } else {
+      const length = wire === 2 ? safeInteger(varint()) : wire === 1 ? 8 : wire === 5 ? 4 : -1;
       if (length < 0 || length > buffer.length - offset) throw transcriptFailure();
       fields.push({ field, wire, value: buffer.subarray(offset, offset + length) });
       offset += length;
@@ -65,6 +69,13 @@ function protobufField(fields, number, wire) {
   return matches[0]?.value;
 }
 
+function protobufInt(fields, number) {
+  const value = protobufField(fields, number, 0);
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) throw transcriptFailure();
+  return value;
+}
+
 function protobufText(fields, number) {
   const value = protobufField(fields, number, 2);
   return value === undefined ? "" : utf8.decode(value);
@@ -74,16 +85,22 @@ function protobufTime(fields, number) {
   const value = protobufField(fields, number, 2);
   if (!value) return null;
   const timestamp = protobufFields(value);
-  const seconds = protobufField(timestamp, 1, 0) ?? 0;
-  const nanos = protobufField(timestamp, 2, 0) ?? 0;
+  const seconds = protobufInt(timestamp, 1) ?? 0;
+  const nanos = protobufInt(timestamp, 2) ?? 0;
   if (nanos >= 1e9 || seconds > 253402300799) throw transcriptFailure();
   return seconds * 1000 + nanos / 1e6;
+}
+
+function decodeNativeStepMetadata(row) {
+  if (!Number.isSafeInteger(row.idx) || row.idx < 0 || row.step_format !== 0) throw transcriptFailure();
+  const metadata = protobufFields(row.metadata);
+  return { index: row.idx, type: row.step_type, status: row.status, executionId: protobufText(metadata, 12), createdAt: protobufTime(metadata, 1), completedAt: protobufTime(metadata, 8) };
 }
 
 function decodeNativeStep(row) {
   if (!Number.isSafeInteger(row.idx) || row.idx < 0 || row.step_format !== 0) throw transcriptFailure();
   const fields = protobufFields(row.step_payload);
-  if (protobufField(fields, 1, 0) !== row.step_type || protobufField(fields, 4, 0) !== row.status) throw transcriptFailure();
+  if (protobufInt(fields, 1) !== row.step_type || protobufInt(fields, 4) !== row.status) throw transcriptFailure();
   const rawMetadata = protobufField(fields, 5, 2);
   if (!rawMetadata || !Buffer.from(row.metadata ?? []).equals(rawMetadata)) throw transcriptFailure();
   const metadata = protobufFields(rawMetadata);
@@ -101,14 +118,14 @@ function decodeNativeStep(row) {
     const rawAgent = protobufField(system, 4, 2);
     if (rawAgent) {
       const agent = protobufFields(rawAgent);
-      step.message = { id: protobufText(agent, 1), recipient: protobufText(agent, 2), sender: protobufText(agent, 3), content: protobufText(agent, 4), hidden: protobufField(agent, 11, 0) === 1 };
+      step.message = { id: protobufText(agent, 1), recipient: protobufText(agent, 2), sender: protobufText(agent, 3), content: protobufText(agent, 4), hidden: protobufInt(agent, 11) === 1 };
     }
   }
   if (step.type === 15) {
     const response = protobufFields(protobufField(fields, 20, 2));
     step.response = protobufText(response, 8) || protobufText(response, 1);
     step.hasTools = response.some((field) => field.field === 7);
-    step.stopReason = protobufField(response, 12, 0);
+    step.stopReason = protobufInt(response, 12);
     step.finishedAt = protobufTime(metadata, 7);
   }
   return step;
@@ -188,16 +205,95 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
     if (trajectory.length !== 1 || trajectory[0].cascade_id !== conversationId || !UUID.test(trajectory[0].trajectory_id ?? "")) throw transcriptFailure();
     const maximum = db.prepare("SELECT MAX(idx) AS lastStepIndex FROM steps").get().lastStepIndex ?? -1;
     if (!Number.isSafeInteger(maximum) || maximum < -1) throw transcriptFailure();
-    const readSteps = (lowerBound, rootsOnly = false) => {
-      const selector = rootsOnly ? `step_type = ${rootStepType}` : "idx > ?";
-      const parameters = rootsOnly ? [] : [lowerBound];
-      const rows = db.prepare(`SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE ${selector} ORDER BY idx LIMIT ?`).all(...parameters, TRANSCRIPT_ROW_LIMIT + 1);
+    const readRoots = (lowerBound) => {
+      const rows = db.prepare(`SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE idx > ? AND step_type = ${rootStepType} ORDER BY idx LIMIT ?`).all(lowerBound, TRANSCRIPT_ROW_LIMIT + 1);
       if (rows.length > TRANSCRIPT_ROW_LIMIT || rows.some((row) => row.metadata_bytes > 2 * 1024 * 1024 || row.payload_bytes > 2 * 1024 * 1024)
           || rows.reduce((sum, row) => sum + row.metadata_bytes + row.payload_bytes, 0) > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
-      return rows.length ? db.prepare(`SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx >= ? AND idx <= ?${rootsOnly ? ` AND step_type = ${rootStepType}` : ""} ORDER BY idx`).all(rows[0].idx, rows.at(-1).idx).map(decodeNativeStep) : [];
+      return rows.length ? db.prepare(`SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx >= ? AND idx <= ? AND step_type = ${rootStepType} ORDER BY idx`).all(rows[0].idx, rows.at(-1).idx).map(decodeNativeStep) : [];
+    };
+    const scanDelivery = (root) => {
+      const headerStmt = db.prepare("SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE idx > ? ORDER BY idx");
+      const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
+      const metaStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata FROM steps WHERE idx = ?");
+      const executions = new Set([root.executionId]);
+      const earlier = [];
+      let reply = null;
+      let ended = false;
+      let hasTurnActivity = false;
+      let hasBackgroundCandidate = false;
+      let lastStepAt = root.createdAt;
+      let scannedRows = 0;
+      let loadedBytes = 0;
+      const iter = headerStmt.iterate(root.index);
+      try {
+        for (const header of iter) {
+          if (ended) {
+            if (!hasBackgroundCandidate) break;
+            if (header.step_type !== 101) continue;
+          }
+          scannedRows += 1;
+          if (scannedRows > TRANSCRIPT_ROW_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+          if (header.metadata_bytes > 2 * 1024 * 1024) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+          let step;
+          if (header.step_type === 14 || header.step_type === 15 || header.step_type === 101) {
+            if (header.payload_bytes > 2 * 1024 * 1024) {
+              if (!ended && (header.step_type === 14 || header.step_type === 15)) {
+                const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
+                if (header.step_type === 14 || !executions.has(meta.executionId)) {
+                  ended = true;
+                  if (!hasBackgroundCandidate) break;
+                  continue;
+                }
+              }
+              throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+            }
+            if (loadedBytes + header.metadata_bytes + header.payload_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+            loadedBytes += header.metadata_bytes + header.payload_bytes;
+            step = decodeNativeStep(fullStmt.get(header.idx));
+          } else if (header.payload_bytes > 2 * 1024 * 1024) {
+            if (loadedBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+            loadedBytes += header.metadata_bytes;
+            step = decodeNativeStepMetadata(metaStmt.get(header.idx));
+          } else {
+            if (loadedBytes + header.metadata_bytes + header.payload_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
+            loadedBytes += header.metadata_bytes + header.payload_bytes;
+            step = decodeNativeStep(fullStmt.get(header.idx));
+          }
+          const notice = backgroundNotice(step, earlier, conversationId);
+          if (ended) {
+            if (notice?.startsTurn) return { interleaved: true };
+            continue;
+          }
+          if (notice) {
+            if (step.executionId) executions.add(step.executionId);
+            if (notice.startsTurn) {
+              reply = null;
+              hasTurnActivity = false;
+              if (step.createdAt !== null) lastStepAt = Math.max(lastStepAt ?? 0, step.createdAt);
+            }
+            continue;
+          }
+          if (step.type === 101 && !reply && executions.has(step.executionId)) return { interleaved: true };
+          if (step.type === 14 || step.type === 101 || !executions.has(step.executionId)) {
+            ended = true;
+            if (!hasBackgroundCandidate) break;
+            continue;
+          }
+          earlier.push(step);
+          hasTurnActivity = true;
+          if (step.type === LAUNCH_STEP_TYPE || step.type === 15 && step.hasTools) hasBackgroundCandidate = true;
+          const stepTime = step.completedAt ?? step.finishedAt ?? step.createdAt;
+          if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
+          const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
+            && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt;
+          reply = finished ? step : null;
+        }
+      } finally { iter.return?.(); }
+      return { reply, executions, ended, hasTurnActivity, lastStepAt };
     };
     let steps = [];
     let roots;
+    let delivery;
     let messages;
     let models;
     if (!boundaryOnly) {
@@ -223,16 +319,16 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
         }
         messages = messages.slice(-transcriptLimit);
       } else if (findRoot) {
-        roots = readSteps(-1, true).filter(findRoot);
+        roots = readRoots(afterStepIndex).filter(findRoot);
         if (roots.length === 1) {
-          steps = readSteps(roots[0].index - 1);
+          delivery = scanDelivery(roots[0]);
           if (withModels) models = readExecutionModels(db);
         }
-      } else steps = readSteps(afterStepIndex);
+      }
     }
     const after = fs.lstatSync(filename, { bigint: true });
     if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino || before.birthtimeNs !== after.birthtimeNs) throw transcriptFailure();
-    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}), ...(messages ? { messages } : {}), ...(models ? { models } : {}) };
+    return { trajectoryId: trajectory[0].trajectory_id, lastStepIndex: maximum, steps, ...(roots ? { roots } : {}), ...(delivery ? { delivery } : {}), ...(messages ? { messages } : {}), ...(models ? { models } : {}) };
   } finally { db.close(); }
 }
 
@@ -338,35 +434,6 @@ function backgroundNotice(step, earlier, conversationId) {
   return subagent && earlier.some(({ payload }) => payload && Buffer.from(payload).includes(subagent)) ? { startsTurn: true } : null;
 }
 
-function followDelivery(root, steps, conversationId) {
-  const executions = new Set([root.executionId]);
-  const earlier = [];
-  let reply = null;
-  let ended = false;
-  for (const step of steps) {
-    const notice = backgroundNotice(step, earlier, conversationId);
-    if (ended) {
-      if (notice?.startsTurn) return { interleaved: true };
-      continue;
-    }
-    if (notice) {
-      if (step.executionId) executions.add(step.executionId);
-      if (notice.startsTurn) reply = null;
-      continue;
-    }
-    if (step.type === 101 && !reply && executions.has(step.executionId)) return { interleaved: true };
-    if (step.type === 14 || step.type === 101 || !executions.has(step.executionId)) {
-      ended = true;
-      continue;
-    }
-    earlier.push(step);
-    const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
-      && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt;
-    reply = finished ? step : null;
-  }
-  return { reply, executions };
-}
-
 export async function observeAntigravityDelivery(record, { home = os.homedir(), list = listAntigravityConversations, now = Date.now() } = {}) {
   if (record?.surface !== "desktop" || !["accepted", "unknown", "sent_unconfirmed"].includes(record.status)) return record;
   const observation = (status, code) => ({ ...record, replyObservation: { status, code, source: "native-transcript", retrySafe: false } });
@@ -414,15 +481,25 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
       return false;
     };
     const rootStepType = record.operation === "create" ? 14 : 101;
-    const snapshot = await readNativeSteps({ home, conversationId: record.conversationId, ...(boundary?.status === "ready" ? { afterStepIndex: boundary.beforeStepIndex } : { findRoot: matchesRoot, rootStepType, withModels: typeof record.result?.modelRequested === "string" }) });
+    const snapshot = await readNativeSteps({ home, conversationId: record.conversationId, afterStepIndex: boundary?.status === "ready" ? boundary.beforeStepIndex : -1, findRoot: matchesRoot, rootStepType, withModels: typeof record.result?.modelRequested === "string" });
     if (boundary?.status === "ready" && (boundary.trajectoryId !== snapshot.trajectoryId || snapshot.lastStepIndex < boundary.beforeStepIndex)) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
-    const roots = snapshot.roots ?? snapshot.steps.filter(matchesRoot);
+    const roots = snapshot.roots ?? [];
     if (!roots.length) return observation("pending", "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
     if (roots.length !== 1) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     const root = roots[0];
-    const { reply, executions, interleaved } = followDelivery(root, snapshot.steps.filter((step) => step.index > root.index), record.conversationId);
+    const { reply, executions, interleaved, ended, hasTurnActivity, lastStepAt } = snapshot.delivery;
     if (interleaved) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
-    if (!reply) return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+    if (!reply) {
+      if (ended || hasTurnActivity) {
+        const current = await lookup();
+        if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
+        const referenceTime = Math.max(lastStepAt ?? 0, createdAt, Number.isFinite(finishedAt) ? finishedAt : 0);
+        if (current.status === "CASCADE_RUN_STATUS_IDLE" && (ended || now - referenceTime >= IDLE_WITHOUT_REPLY_GRACE_MS)) {
+          return observation("unavailable", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+        }
+      }
+      return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+    }
     const current = await lookup();
     if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
     if (current.status !== "CASCADE_RUN_STATUS_IDLE") return observation("pending", "ANTIGRAVITY_REPLY_STILL_RUNNING");

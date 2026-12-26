@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
+import { captureAntigravityObservation, DESKTOP_STOP_CODES, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
@@ -501,4 +501,54 @@ test("readAntigravityTranscript extracts public user, handoff, and assistant mes
   const capped = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
   assert.match(capped.messages.at(-1).content, /\[Message truncated\]$/);
   assert.ok(Buffer.byteLength(capped.messages.at(-1).content, "utf8") < 34000);
+});
+
+test("idle turn ended without a final reply settles after the grace period with a stop code", async (t) => {
+  assert.equal(DESKTOP_STOP_CODES.has("ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY"), true);
+  for (const variant of [{ stopReason: 11 }, { stopReason: 18 }, { response: "" }, { tools: true }]) {
+    const f = transcriptFixture(t);
+    const stepTime = 1793706601000;
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, time: stepTime, ...variant }));
+    const withinGrace = await observeAntigravityDelivery(f.record, { home: f.home, list: async () => [f.row], now: stepTime + 2000 });
+    assert.equal(withinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED", JSON.stringify(variant));
+    const afterGrace = await observeAntigravityDelivery(f.record, { home: f.home, list: async () => [f.row], now: stepTime + 6000 });
+    assert.equal(afterGrace.status, "accepted", JSON.stringify(variant));
+    assert.equal(afterGrace.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", JSON.stringify(variant));
+  }
+});
+
+test("oversized non-message steps and oversized later turns do not break reply observation", async (t) => {
+  const f = transcriptFixture(t);
+  const laterExecution = crypto.randomUUID();
+  f.insert(nativeStep({ index: 1, type: 101 }));
+  const hugeTool = nativeStep({ index: 2, type: 25 });
+  f.insert({ ...hugeTool, step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 7) });
+  f.insert(nativeStep({ index: 3, response: "reply after huge tool" }));
+  const laterReply = nativeStep({ index: 4, type: 15, executionId: laterExecution });
+  f.insert({ ...laterReply, step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 9) });
+  const observed = await f.observe();
+  assert.equal(observed.status, "reply_received");
+  assert.equal(observed.result.response, "reply after huge tool");
+});
+
+test("varints above MAX_SAFE_INTEGER are tolerated in unconsumed fields and rejected in consumed integer fields", async (t) => {
+  const f = transcriptFixture(t);
+  const bigVarint = (number, value) => Buffer.concat([varint(number * 8), varint(value)]);
+  const maxPlus = BigInt(Number.MAX_SAFE_INTEGER) + 99n;
+  const root = nativeStep({ index: 1, type: 101 });
+  const reply = nativeStep({ index: 2, response: "bigint tolerant reply" });
+  f.insert(root);
+  f.insert({ ...reply, step_payload: Buffer.concat([reply.step_payload, bigVarint(99, 0xffffffffffffffffn)]) });
+  const ok = await f.observe();
+  assert.equal(ok.status, "reply_received");
+  assert.equal(ok.result.response, "bigint tolerant reply");
+
+  const timestamp = Buffer.concat([field(1, Math.floor(1793706600000 / 1000)), field(2, 0)]);
+  const metadata = Buffer.concat([field(1, timestamp), field(7, timestamp), field(8, timestamp), field(12, OTHER_ID)]);
+  const badResponse = field(20, Buffer.concat([field(1, "bad"), bigVarint(12, maxPlus)]));
+  f.insert({ idx: 2, step_type: 15, status: 3, step_format: 0, metadata, step_payload: Buffer.concat([field(1, 15), field(4, 3), field(5, metadata), badResponse]) });
+  const bad = await f.observe();
+  assert.equal(bad.status, "accepted");
+  assert.equal(bad.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED");
 });

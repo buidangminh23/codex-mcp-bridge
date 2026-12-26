@@ -670,18 +670,21 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
   const ownNotifications = new Set();
   const passiveLeaves = new Set();
   const interruptions = [];
+  const interruptedAncestors = new Set();
+  const interruptedGroups = new Set();
   const compactSummaries = new Set();
-  const parallelContinuations = (launcher) => {
-    const messageId = launcher?.message?.id;
-    const reached = new Set();
-    for (const id of descendants.keys()) {
-      const current = entriesById.get(id);
-      if (current === launcher || messageId && current?.message?.id === messageId || reached.has(current?.parentUuid)) reached.add(id);
-    }
-    return reached;
-  };
   const interrupt = (entry, outstanding) => {
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return;
+    let ancestor = entriesById.get(entry.parentUuid);
+    while (ancestor && ancestor !== root && !interruptedAncestors.has(ancestor)) {
+      interruptedAncestors.add(ancestor);
+      const group = launchesFor(ancestor);
+      if (group && !interruptedGroups.has(group)) {
+        interruptedGroups.add(group);
+        for (const id of group.keys()) passiveLeaves.add(id);
+      }
+      ancestor = entriesById.get(ancestor.parentUuid ?? ancestor.compactMetadata?.preservedSegment?.tailUuid);
+    }
     openLeaves.delete(entry.parentUuid);
     interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()].filter((id) => !stoppedTasks.has(id)) });
   };
@@ -797,7 +800,6 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
     // continuation. They are completed observations, not separate reply turns.
     const parentEntry = entriesById.get(entry.parentUuid);
     const launch = launchesFor(parentEntry)?.has(entry.uuid);
-    if (launch && parallelContinuations(parentEntry).size > 1) passiveLeaves.add(entry.uuid);
     const monitorTaskId = entry.toolUseResult?.taskId;
     if (role === "user" && toolResults && content.length === 1 && typeof monitorTaskId === "string" && /^[\w-]{1,128}$/.test(monitorTaskId)
       && entry.sourceToolAssistantUUID === parentEntry?.uuid
@@ -807,10 +809,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
       const matches = content.filter(part => !part.is_error && typeof part.tool_use_id === "string" && part.tool_use_id
         && Array.isArray(parentEntry.message.content)
         && parentEntry.message.content.filter(call => call.type === "tool_use" && call.name === "Monitor" && call.id === part.tool_use_id).length === 1);
-      if (matches.length === 1) {
-        monitorTasks.add(monitorTaskId);
-        if (!descendants.has(entry.uuid)) for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
-      }
+      if (matches.length === 1) monitorTasks.add(monitorTaskId);
     }
     monitorTasksByEntry.set(entry.uuid, monitorTasks);
     const matchedResults = toolResults && !launch && !backgroundLaunch(entry.toolUseResult)

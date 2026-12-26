@@ -616,6 +616,15 @@ describe("peer endpoint", () => {
     const other = { ...bash, message: { ...bash.message, id: "different" } };
     assert.equal(reply([root, other, read, launched, readResult, interim]), "started", "different assistant messages stay separate");
     assert.equal(reply([root, { ...bash, parentUuid: "unrelated" }, read, launched, readResult, interim]), "started", "separate roots stay separate");
+    const next = { ...session, uuid: "next", parentUuid: "read", type: "user", message: { role: "user", content: "something else" } };
+    for (const results of [[launched, readResult, next], [readResult, next, launched]]) {
+      reply([root, other, read, ...results]);
+      assert.equal(readTranscriptOutcome("parallel-task", "unused", "request"), null, "an interruption in another message cannot close the background branch");
+      reply([root, bash, read, ...results]);
+      const interrupted = readTranscriptOutcome("parallel-task", "unused", "request");
+      assert.equal(interrupted?.status, "interrupted", "the continuation of the same message can interrupt its background branch");
+      assert.deepEqual(interrupted.backgroundTaskIds, ["bg-1"]);
+    }
     for (const [name, rows] of Object.entries(layouts)) {
       assert.equal(reply(rows), null, name);
       assert.equal(reply([...rows, notification]), null, name);

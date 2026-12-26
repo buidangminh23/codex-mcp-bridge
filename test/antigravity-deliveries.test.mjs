@@ -439,8 +439,8 @@ test("pruned receipts still block duplicate dispatches and conflicting payloads"
   assert.equal(sends, 1);
 });
 
-test("per-request tombstones survive concurrent pruning and migrate legacy pruned-index.json without failing open", async (t) => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-migrate-"));
+test("per-request tombstones survive interleaved concurrent pruning without relying on a shared index", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-interleave-"));
   fs.chmodSync(directory, 0o700);
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const nowMs = 1_800_000_000_000;
@@ -450,21 +450,8 @@ test("per-request tombstones survive concurrent pruning and migrate legacy prune
 
   const idA = crypto.randomUUID();
   const idB = crypto.randomUUID();
-  const legacyId = crypto.randomUUID();
   const reqA = { requestId: idA, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_a", prompt: "A" };
   const reqB = { requestId: idB, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_b", prompt: "B" };
-  const { requestId: _l, ...legacyIdentity } = { ...reqA, requestId: legacyId, prompt: "Legacy" };
-  const legacyDigest = crypto.createHash("sha256").update(JSON.stringify(legacyIdentity)).digest("hex");
-  const legacyIndexFile = path.join(directory, "pruned-index.json");
-  fs.writeFileSync(legacyIndexFile, "{truncated-legacy");
-  await assert.rejects(
-    storeA.dispatch({ ...reqA, requestId: legacyId, prompt: "Legacy" }, async () => assert.fail("Corrupt legacy index must fail closed")),
-    (error) => error.code === "ANTIGRAVITY_TOMBSTONE_INVALID" && error.deliveryState === "unknown",
-  );
-
-  fs.writeFileSync(legacyIndexFile, JSON.stringify({
-    [legacyId]: { requestId: legacyId, digest: legacyDigest, status: "reply_received", surface: "claude", cwd: directory, sender: reqA.sender, conversationId: reqA.conversationId, taskId: reqA.taskId, pruned: true },
-  }));
 
   await storeA.dispatch(reqA, async () => ({ status: "reply_received", taskId: reqA.taskId }));
   await storeB.dispatch(reqB, async () => ({ status: "reply_received", taskId: reqB.taskId }));
@@ -472,14 +459,31 @@ test("per-request tombstones survive concurrent pruning and migrate legacy prune
   fs.utimesSync(storeA.file(idA), oldDate, oldDate);
   fs.utimesSync(storeB.file(idB), oldDate, oldDate);
 
-  storeA.prune(nowMs, { force: true });
-  storeB.prune(nowMs, { force: true });
+  let interleaved = false;
+  const originalWrite = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", function (target, ...rest) {
+    const result = originalWrite.call(fs, target, ...rest);
+    if (!interleaved && typeof target === "string" && target.includes("tombstones") && target.endsWith(".tmp")) {
+      interleaved = true;
+      storeB.prune(nowMs, { force: true });
+    }
+    return result;
+  });
 
-  assert.equal(fs.existsSync(legacyIndexFile), false);
-  assert.equal(fs.existsSync(storeA.tombstoneFile(legacyId)), true);
+  storeA.prune(nowMs, { force: true });
+
+  assert.equal(interleaved, true);
   assert.equal(fs.existsSync(storeA.tombstoneFile(idA)), true);
   assert.equal(fs.existsSync(storeA.tombstoneFile(idB)), true);
   assert.equal(storeA.read(idA)?.taskId, "local_task_a");
   assert.equal(storeA.read(idB)?.taskId, "local_task_b");
-  assert.equal(storeA.read(legacyId)?.status, "reply_received");
+  assert.equal(fs.existsSync(path.join(directory, "pruned-index.json")), false);
+
+  let resent = 0;
+  assert.equal((await storeA.dispatch(reqA, async () => { resent += 1; return {}; })).pruned, true);
+  assert.equal((await storeB.dispatch(reqB, async () => { resent += 1; return {}; })).pruned, true);
+  assert.equal(resent, 0);
+
+  fs.writeFileSync(path.join(directory, "pruned-index.json"), "{ignored-unreleased-artifact");
+  assert.equal(storeA.read(crypto.randomUUID()), null);
 });

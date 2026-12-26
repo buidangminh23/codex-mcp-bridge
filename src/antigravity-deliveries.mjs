@@ -14,7 +14,6 @@ const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "inte
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 
 const TOMBSTONES_DIR = "tombstones";
-const LEGACY_PRUNED_INDEX_FILE = "pruned-index.json";
 
 function normalizeRequestId(requestId) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
@@ -51,10 +50,6 @@ export class AntigravityDeliveries {
 
   tombstoneFile(requestId) {
     return path.join(this.#tombstonesDirectory(), `${normalizeRequestId(requestId)}.json`);
-  }
-
-  #prunedIndexPath() {
-    return path.join(this.directory, LEGACY_PRUNED_INDEX_FILE);
   }
 
   #tombstoneError(message, cause) {
@@ -111,54 +106,15 @@ export class AntigravityDeliveries {
     } finally { fs.rmSync(temporary, { force: true }); }
   }
 
-  #migrateLegacyPrunedIndex() {
-    const parsed = this.#readSafeJson(this.#prunedIndexPath(), 16n * 1024n * 1024n, true);
-    if (parsed === null) return;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw this.#tombstoneError("Legacy delivery tombstone index is invalid; do not resend");
-    }
-    const ids = [];
-    for (const [id, entry] of Object.entries(parsed)) {
-      if (!UUID.test(id) || !entry || typeof entry !== "object" || Array.isArray(entry)
-          || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== id.toLowerCase()
-          || typeof entry.digest !== "string") {
-        throw this.#tombstoneError("Legacy delivery tombstone index contains an invalid entry; do not resend");
-      }
-      const normalized = id.toLowerCase();
-      ids.push(normalized);
-      if (!fs.existsSync(this.tombstoneFile(normalized))) {
-        this.#writeTombstone(normalized, entry);
-      }
-    }
-    for (const normalized of ids) {
-      if (!fs.existsSync(this.tombstoneFile(normalized))) return;
-    }
-    try { fs.rmSync(this.#prunedIndexPath(), { force: true }); } catch {}
-  }
-
   #readTombstone(normalized) {
     const fileEntry = this.#readSafeJson(this.tombstoneFile(normalized), 256n * 1024n, true);
-    if (fileEntry !== null) {
-      if (!fileEntry || typeof fileEntry !== "object" || Array.isArray(fileEntry)
-          || typeof fileEntry.requestId !== "string" || fileEntry.requestId.toLowerCase() !== normalized
-          || typeof fileEntry.digest !== "string") {
-        throw this.#tombstoneError("Delivery tombstone identity is invalid; do not resend");
-      }
-      return fileEntry;
+    if (fileEntry === null) return null;
+    if (!fileEntry || typeof fileEntry !== "object" || Array.isArray(fileEntry)
+        || typeof fileEntry.requestId !== "string" || fileEntry.requestId.toLowerCase() !== normalized
+        || typeof fileEntry.digest !== "string") {
+      throw this.#tombstoneError("Delivery tombstone identity is invalid; do not resend");
     }
-    const legacy = this.#readSafeJson(this.#prunedIndexPath(), 16n * 1024n * 1024n, true);
-    if (legacy === null) return null;
-    if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) {
-      throw this.#tombstoneError("Legacy delivery tombstone index is invalid; do not resend");
-    }
-    if (!Object.hasOwn(legacy, normalized)) return null;
-    const entry = legacy[normalized];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)
-        || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== normalized
-        || typeof entry.digest !== "string") {
-      throw this.#tombstoneError("Legacy delivery tombstone entry is invalid; do not resend");
-    }
-    return entry;
+    return fileEntry;
   }
 
   #resolveExistingPath(normalized) {
@@ -274,7 +230,6 @@ export class AntigravityDeliveries {
   prune(currentMs = this.now(), { force = false } = {}) {
     if (!force && currentMs - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = currentMs;
-    try { this.#migrateLegacyPrunedIndex(); } catch {}
     try {
       for (const name of fs.readdirSync(this.#tombstonesDirectory())) {
         if (!name.endsWith(".tmp")) continue;

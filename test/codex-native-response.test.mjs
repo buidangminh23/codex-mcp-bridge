@@ -296,6 +296,36 @@ describe("native Codex response observation", () => {
     assert.match(read().reason, /exact native dispatch/);
   });
 
+  it("resolves a late create_thread turn from the rollout and ignores aborted follow-up turns", (t) => {
+    const f = fixture(t);
+    const createdTurnId = TURN_ID;
+    const followUpTurnId = crypto.randomUUID();
+    const abortedFollowUpTurnId = crypto.randomUUID();
+    const creationRecords = f.turn({ turnId: createdTurnId, content: [{ type: "output_text", text: "Creation answer" }] });
+    creationRecords[2].payload.name = "create_thread";
+    const followUpRecords = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: followUpTurnId } },
+      { type: "turn_context", payload: { turn_id: followUpTurnId, cwd: f.cwd } },
+      { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-f1", turn_id: followUpTurnId, content: [{ type: "output_text", text: "Later follow-up" }] } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: followUpTurnId } },
+    ];
+    const abortedRecords = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: abortedFollowUpTurnId } },
+      { type: "turn_context", payload: { turn_id: abortedFollowUpTurnId, cwd: f.cwd } },
+      { type: "event_msg", payload: { type: "turn_aborted", turn_id: abortedFollowUpTurnId, reason: "user_cancelled" } },
+    ];
+    f.append([...creationRecords, ...followUpRecords, ...abortedRecords]);
+    const resolved = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: null, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(resolved.status, "completed", resolved.reason);
+    assert.equal(resolved.turnId, createdTurnId);
+    assert.equal(resolved.text, "Creation answer");
+
+    const wrongTurn = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: abortedFollowUpTurnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(wrongTurn.status, "unavailable");
+    assert.match(wrongTurn.reason, /check=dispatch_correlation/);
+    assert.doesNotMatch(wrongTurn.reason, /check=lifecycle_failure/);
+  });
+
   it("follows a new continuation after dispatch and verifies every old segment prefix", (t) => {
     const f = fixture(t);
     f.append(f.turn({ turnId: PREVIOUS_TURN_ID }));
@@ -821,7 +851,10 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     assert.equal(watermark.status, "available", watermark.reason);
-    const exact = fs.lstatSync(f.file, { bigint: true });
+    const fd = fs.openSync(f.file, "r");
+    let exact;
+    try { exact = fs.fstatSync(fd, { bigint: true }); }
+    finally { fs.closeSync(fd); }
     assert.deepEqual(watermark.identity, { dev: String(exact.dev), ino: String(exact.ino) });
     const stored = JSON.parse(JSON.stringify(watermark));
     f.append(f.turn());
@@ -868,7 +901,7 @@ describe("native Codex response observation", () => {
   });
 });
 
-describe("compressed cold Codex rollouts", () => {
+describe("compressed cold Codex rollouts", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, () => {
   function compress(f) {
     const zst = `${f.file}.zst`;
     const bytes = fs.readFileSync(f.file);

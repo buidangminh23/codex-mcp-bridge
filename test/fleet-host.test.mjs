@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { Readable } from "node:stream";
 import { createFleetHostClient, describeCodeProcess, fleetSshArgs, handleFleetHostRequest, listFleetActivity, listFleetProcesses, listFleetWindows, runFleetHost } from "../src/fleet-host.mjs";
 import { listFleetSessions } from "../src/fleet-sessions.mjs";
+import { checkoutState } from "../src/checkout-state.mjs";
 
 const cwd = path.resolve(os.tmpdir(), "fleet project");
 const revision = "d".repeat(40);
@@ -46,9 +47,36 @@ test("local and SSH transports resolve the enrolled destination and use the same
     const sent = await client.send({ ...selected, cwd: "ignored", sshHost: "ignored" }, { ...job, expectedRevision: revision });
     assert.equal(sent.status, "queued");
     assert.equal((await client.read(selected, job)).status, "completed");
-    assert.deepEqual(calls, [["status", undefined], ["send", { cwd, agent: job.agent, prompt: job.prompt, requestId: job.id }],
+    assert.deepEqual(calls, [["status", undefined], ["send", { cwd, agent: job.agent, prompt: job.prompt, requestId: job.id, expectedRevision: revision }],
       ["read", { requestId: job.id }]]);
   }
+});
+
+test("the checkpoint probe reports one Git snapshot and includes untracked files", async t => {
+  const project = await mkdtemp(path.join(os.tmpdir(), "fleet-checkout-"));
+  t.after(() => rm(project, { force: true, recursive: true }));
+  const git = (...args) => promisify(execFile)("git", args, { cwd: project, windowsHide: true });
+  await git("init", "-q");
+  assert.deepEqual(await checkoutState(project), { clean: null, revision: null });
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Initial");
+  const head = (await git("rev-parse", "HEAD")).stdout.trim();
+  assert.deepEqual(await checkoutState(project), { clean: true, revision: head });
+  await writeFile(path.join(project, "new-file.txt"), "work");
+  assert.deepEqual(await checkoutState(project), { clean: false, revision: head });
+});
+
+test("probe offers an Antigravity worker that can accept work before runtime authentication", async () => {
+  const relay = async method => {
+    assert.equal(method, "status");
+    return { accepting: true, workers: [
+      { agent: "codex", ready: true, canAcceptWork: true },
+      { agent: "antigravity", ready: false, canAcceptWork: true, readiness: "ANTIGRAVITY_AUTH_UNVERIFIED" },
+      { agent: "claude", ready: false, canAcceptWork: false },
+    ] };
+  };
+  const probe = await handleFleetHostRequest({ version: 1, nonce: randomUUID(), action: "probe", cwd, repository }, { authorize, identity, env: {}, relay,
+    checkout: async () => ({ clean: true, revision }) });
+  assert.deepEqual(probe.agents, ["codex", "antigravity"]);
 });
 
 test("receiver blocks a changed mapping, stale clean revision, unexpected receipts and scoped worker identities", async () => {
@@ -139,7 +167,57 @@ test("AI session inventory excludes dormant, foreign and duplicate sessions and 
     },
   });
   assert.equal(antigravityArgs, undefined);
-  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running" }]);
+  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running", targetable: false }]);
+});
+
+test("AI session inventory lists idle Antigravity rows, matches workspacePaths, caps idle history, and tracks agy CLI", async () => {
+  const project = process.cwd();
+  const multiRootId = randomUUID();
+  const missingProjectId = randomUUID();
+  const runningId = randomUUID();
+  const idleRows = Array.from({ length: 29 }, (_, index) => ({
+    conversationId: randomUUID(), cwd: project, projectId: "proj-1", surface: "desktop", title: `Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE",
+  }));
+  const inventory = await listFleetSessions(project, {
+    codex: () => ({ rows: [] }),
+    claude: () => ({ rows: [] }),
+    antigravity: () => [
+      { conversationId: multiRootId, cwd: os.tmpdir(), workspacePaths: [os.tmpdir(), project], projectId: "proj-1", surface: "desktop", title: "Multi-root idle", status: "CASCADE_RUN_STATUS_IDLE" },
+      { conversationId: missingProjectId, cwd: project, surface: "desktop", title: "No projectId idle", status: "CASCADE_RUN_STATUS_IDLE" },
+      ...idleRows,
+      { conversationId: runningId, cwd: project, projectId: "proj-1", surface: "desktop", title: "Active Antigravity", status: "CASCADE_RUN_STATUS_RUNNING" },
+    ],
+  });
+  assert.equal(inventory.sessions[0].id, runningId);
+  assert.equal(inventory.sessions[0].status, "running");
+  assert.equal(inventory.sessions[0].targetable, undefined);
+  const idle = inventory.sessions.filter(row => row.status === "idle");
+  assert.equal(idle.length, 20);
+  assert.equal(idle[0].id, multiRootId);
+  assert.equal(idle[0].targetable, false);
+  assert.equal(idle[1].id, missingProjectId);
+  assert.equal(idle[1].targetable, false);
+  assert.equal(idle[2].targetable, undefined);
+  assert.match(inventory.note ?? "", /Đã ẩn 11 phiên Antigravity Desktop đang rảnh \(giới hạn 20\)\./);
+  assert.deepEqual(describeCodeProcess("agy", "agy.exe chat --prompt test"), { category: "agent", agent: "antigravity", label: "Antigravity CLI" });
+
+  const cliIdleRows = Array.from({ length: 25 }, (_, index) => ({
+    conversationId: randomUUID(), cwd: project, projectId: "proj-1", title: `CLI Idle ${index}`, status: "CASCADE_RUN_STATUS_IDLE", surface: "cli",
+  }));
+  const separated = await listFleetSessions(project, {
+    codex: () => ({ rows: [] }),
+    claude: () => ({ rows: [] }),
+    antigravity: () => [
+      ...idleRows,
+      ...cliIdleRows,
+    ],
+  });
+  assert.equal(separated.sessions.filter(row => row.status === "idle").length, 40);
+  const cliReturned = separated.sessions.filter(row => row.title.startsWith("CLI Idle"));
+  assert.equal(cliReturned.length, 20);
+  assert.equal(cliReturned.every(row => row.targetable === false), true);
+  assert.match(separated.note ?? "", /Đã ẩn 9 phiên Antigravity Desktop đang rảnh \(giới hạn 20\)\./);
+  assert.match(separated.note ?? "", /Đã ẩn 5 phiên Antigravity CLI đang rảnh \(giới hạn 20\)\./);
 });
 
 test("AI session inventory uses the mapped project on each host and rechecks permission before returning", async () => {
@@ -250,6 +328,16 @@ test("process inventory keeps only agent, CI, dev-server and hidden code runs wi
   assert.equal(win.processes[0].uptimeSeconds, 90);
 });
 
+test("Linux process inventory verifies both Node main thread names against the executable", { skip: process.platform !== "linux" }, async () => {
+  for (const name of ["MainThread", "node-MainThread"]) {
+    const inventory = await listFleetProcesses({ run: async () => ({ stdout: [
+      `${process.pid} 1.0 50000 00:10 S ${name} /opt/Test Runtime/node /opt/Test Project/server.js`,
+      `2147483647 1.0 50000 00:10 S ${name} node server.js`,
+    ].join("\n") }) });
+    assert.deepEqual(inventory.processes.map(p => [p.pid, p.name, p.label]), [[process.pid, "node", "node server.js"]], name);
+  }
+});
+
 test("native ps identifies a runtime and script launched from paths containing spaces", { skip: !["linux", "darwin"].includes(process.platform) }, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "fleet test "));
   const runtime = path.join(directory, "node");
@@ -268,30 +356,56 @@ test("native ps identifies a runtime and script launched from paths containing s
   assert.deepEqual(inventory.processes.map(p => [p.pid, p.name, p.label]), [[child.pid, "node", "node server.js"]]);
 });
 
+test("activity snapshots retain more than 50 active workers independently of recent history", async () => {
+  const activeRequestIds = Array.from({ length: 55 }, () => randomUUID());
+  const activeTasks = activeRequestIds.map((requestId, i) => ({ requestId, agent: "claude", status: i === 0 ? "running" : "queued", prompt: "private" }));
+  const calls = [];
+  const snapshot = async tasks => listFleetActivity({
+    relay: async method => {
+      calls.push(method);
+      if (method === "status") return { active: 1, queued: 54, activeRequestIds, activeTasks: tasks };
+      return { tasks: [{ requestId: [randomUUID()], agent: "codex", status: "running" },
+        ...Array.from({ length: 50 }, () => ({ requestId: randomUUID(), agent: "codex", status: "completed" }))] };
+    },
+    processes: async () => ({ processes: [] }),
+  });
+  const view = await snapshot(activeTasks);
+  assert.deepEqual(calls, ["status", "list"]);
+  assert.equal(view.tasks.length, 50);
+  assert.equal(view.tasks.every(item => typeof item.requestId === "string"), true);
+  assert.deepEqual(view.relay.activeTasks.map(task => task.requestId), activeRequestIds);
+  assert.equal(view.relay.activeTasks.some(task => "prompt" in task), false);
+  const mismatch = await snapshot(activeTasks.with(0, { ...activeTasks[0], requestId: randomUUID() }));
+  assert.equal(mismatch.relay.activeTasks, undefined);
+  assert.deepEqual(mismatch.relay.activeRequestIds, activeRequestIds);
+});
+
 test("activity inventory reads background relay status, tasks and running processes with permission recheck", async () => {
   const taskId = randomUUID();
   const sample = await listFleetActivity({
     relay: async (method, params) => {
-      assert.deepEqual(params, { summary: true });
+      assert.deepEqual(params, method === "status" ? { summary: true, includeActiveTasks: true } : { summary: true });
       return method === "status"
-      ? { pid: 500, version: "2.5.1", accepting: true, active: 1, queued: 0, workers: [{ agent: "codex", ready: true, canAcceptWork: true, readiness: "ready", version: "0.167" }] }
+      ? { pid: 500, version: "2.5.1", accepting: true, active: 1, queued: 0, activeRequestIds: [taskId], workers: [{ agent: "codex", ready: true, canAcceptWork: true, readiness: "ready", version: "0.167" }] }
       : { tasks: [{ requestId: taskId, agent: "codex", status: "running", deliveryState: "sent", source: { kind: "local-client" }, output: "Working", createdAt: "2026-11-20T00:00:00Z", updatedAt: "2026-11-20T00:00:05Z" }] };
     },
     processes: async () => ({ totalProcesses: 1, processes: [{ pid: 500, name: "node", label: "Worker Relay Daemon", agent: null, memoryBytes: 50000000, cpuPercent: null, cpuSeconds: 2.1, uptimeSeconds: 120, threads: 10, state: "running", category: "agent", background: true }] }),
   });
   assert.equal(sample.relay.online, true);
+  assert.deepEqual(sample.relay.activeRequestIds, [taskId]);
   assert.equal(sample.tasks.length, 1);
   assert.equal(sample.tasks[0].requestId, taskId);
   assert.equal(sample.processes[0].role, "worker-relay");
   assert.equal(sample.processes[0].category, "agent");
   const partial = await listFleetActivity({
     relay: async method => {
-      if (method === "status") return { active: 2 };
+      if (method === "status") return { active: 2, activeRequestIds: [taskId, taskId] };
       throw new Error("list is unavailable");
     },
     processes: async () => ({ processes: [] }),
   });
   assert.equal(partial.relay.active, 2);
+  assert.equal(partial.relay.activeRequestIds, undefined);
   assert.match(partial.note, /danh sách tác vụ/);
 
   const { client } = fixture({ activity: async () => sample });

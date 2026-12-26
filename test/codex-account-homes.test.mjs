@@ -52,14 +52,22 @@ it("adds a separate Antigravity entry for the second Codex account and keeps the
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const root = path.resolve(import.meta.dirname, "..");
   const plan = () => planOutboundCodexAccount({ home: directory, root, node: process.execPath, name: "acc2", codexHome: path.join(directory, ".codex-acc2") });
-  assert.equal(plan(), null);
+  assert.deepEqual(plan(), { status: "missing", edit: null });
   const file = path.join(directory, ".gemini", "config", "mcp_config.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const first = { command: process.execPath, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"] };
   fs.writeFileSync(file, JSON.stringify({ mcpServers: { "agent-bridge": first } }));
-  applyJsonEdits([plan()]);
+  const planned = plan();
+  assert.equal(planned.status, "planned");
+  applyJsonEdits([planned.edit]);
   const { mcpServers } = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.deepEqual(mcpServers["agent-bridge"], first);
   assert.deepEqual(mcpServers["agent-bridge-acc2"], { ...first, env: { CODEX_HOME: path.join(directory, ".codex-acc2") } });
-  assert.equal(plan(), null);
+  assert.deepEqual(plan(), { status: "unchanged", edit: null });
+
+  const policyFile = path.join(directory, "projects.json");
+  const withPolicy = planOutboundCodexAccount({ home: directory, root, node: process.execPath, name: "acc2", codexHome: path.join(directory, ".codex-acc2"), projectPolicy: policyFile });
+  assert.equal(withPolicy.status, "planned");
+  applyJsonEdits([withPolicy.edit]);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers["agent-bridge-acc2"].env.CODEX_BRIDGE_PROJECT_POLICY, policyFile);
 });

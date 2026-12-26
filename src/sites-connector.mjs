@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatWithDevice, storagePath } from "./file-identity.mjs";
 import * as fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -16,6 +17,7 @@ import { createNativeScopeAuthorizer } from "./native-relay-companion.mjs";
 import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { replaceFile } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -50,7 +52,7 @@ export function validateSitesConfig(value, { allowLoopback = false } = {}) {
 }
 
 async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
-  const info = await fs.lstat(file, { bigint: true });
+  const info = await lstatWithDevice(file, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > BigInt(maxBytes)) throw new Error("Private connector file is unsafe or oversized");
   const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
@@ -66,7 +68,7 @@ async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
       offset += bytesRead;
     }
     const after = await handle.stat({ bigint: true });
-    const entry = await fs.lstat(file, { bigint: true });
+    const entry = await lstatWithDevice(file, { bigint: true });
     if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1n || !matches(current, after) || !matches(after, entry)) throw new Error("Private connector file changed during access");
     return JSON.parse(data.toString("utf8"));
   } catch (error) {
@@ -81,7 +83,7 @@ export async function loadSitesConfig(file, options) {
 }
 
 export function defaultSitesConfigPath(env = process.env) {
-  return path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "sites-bridge", "connector.json");
+  return storagePath("sites-bridge/connector.json", env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
 }
 
 async function protectPrivatePath(target, directory = false) {
@@ -241,20 +243,53 @@ export function createSitesDesktopBackend(config, {
 
 const JOURNAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+function canonicalJob(job) {
+  if (!mutations.has(job.tool)) return job;
+  const requestId = job.arguments.requestId.toLowerCase();
+  return { ...job, requestId, arguments: { ...job.arguments, requestId } };
+}
+
+function checkJournalKey(key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+}
+
 export class SitesOperationJournal {
   constructor({ directory, config }) {
-    this.directory = directory;
-    this.uploaded = new Set();
+    if (typeof directory !== "string" || !path.isAbsolute(directory)) throw new Error("Connector journal requires an absolute directory");
+    const root = storagePath(directory);
+    if (root === path.parse(root).root) throw new Error("Connector journal requires a dedicated directory");
+    this.directory = root;
+    this.uploaded = new Map();
     this.binding = hash(JSON.stringify([config.siteUrl, config.connectorId, config.accountContext, config.allowedRoots]));
   }
   key(job) { return hash(JSON.stringify([this.binding, mutations.has(job.tool) ? job.arguments.requestId.toLowerCase() : job.id])); }
-  fingerprint(job) { return hash(JSON.stringify([job.tool, job.arguments])); }
+  fingerprint(job) { return hash(JSON.stringify([job.tool, canonicalJob(job).arguments])); }
+  matches(entry, job) {
+    if (entry.fingerprint === this.fingerprint(job)) return true;
+    if (!mutations.has(job.tool)) return false;
+    const original = job.arguments.requestId;
+    const aliases = new Set([job.requestId, original, original.toUpperCase()]);
+    aliases.delete(original.toLowerCase());
+    for (const requestId of aliases) {
+      if (requestId && entry.fingerprint === hash(JSON.stringify([job.tool, { ...job.arguments, requestId }]))) return true;
+    }
+    return false;
+  }
   async prepare() {
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const info = await fs.lstat(this.directory);
+    if (!this.identity) await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const info = await fs.lstat(this.directory, { bigint: true });
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Connector journal directory is unsafe");
+    this.identity ??= info;
+    if (this.identity.dev !== info.dev || this.identity.ino !== info.ino || this.identity.birthtimeNs !== info.birthtimeNs) {
+      throw new Error("Connector journal directory changed");
+    }
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
+  }
+  async acquire() {
+    await this.prepare();
+    try { return acquireFileLock(path.join(this.directory, this.binding + ".lock"), { waitMs: 0, protectLiveOwner: true }); }
+    catch (error) { if (error.code === "EEXIST") return null; throw error; }
   }
   async dropLeftoverLink(key) {
     const entry = await fs.lstat(path.join(this.directory, `${key}.json`), { bigint: true });
@@ -267,7 +302,7 @@ export class SitesOperationJournal {
     }
   }
   async read(key, { foreign = false } = {}) {
-    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+    checkJournalKey(key);
     try {
       await this.dropLeftoverLink(key);
       const entry = await readPrivateJson(path.join(this.directory, `${key}.json`));
@@ -291,17 +326,38 @@ export class SitesOperationJournal {
     return { entry: await this.read(key), fresh: false };
   }
   async save(entry) {
+    checkJournalKey(entry.key);
+    if (entry.binding !== this.binding) throw new Error("Connector journal identity is invalid");
     await this.prepare();
     const temporary = path.join(this.directory, `${entry.key}.${randomUUID()}.tmp`);
+    const pending = path.join(this.directory, `${entry.key}.pending`);
+    const settled = entry.uploaded || entry.uploadConflict;
     const handle = await fs.open(temporary, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
-    await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+    try {
+      try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
+      if (!settled) {
+        try { await fs.writeFile(pending, "", { flag: "wx", mode: 0o600 }); }
+        catch (error) { if (error.code !== "EEXIST") throw error; }
+      }
+      await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+    } catch (error) {
+      await fs.rm(temporary, { force: true });
+      throw error;
+    }
+    this.uploaded.delete(entry.key + ".json");
+    if (settled) await fs.rm(pending, { force: true });
   }
   async pending() {
     await this.prepare();
     const entries = [];
-    for (const filename of await fs.readdir(this.directory)) {
-      if (!/^[a-f0-9]{64}\.json$/.test(filename) || this.uploaded.has(filename)) continue;
+    const names = new Set(await fs.readdir(this.directory));
+    const now = Date.now();
+    for (const filename of this.uploaded.keys()) if (!names.has(filename)) this.uploaded.delete(filename);
+    for (const filename of names) {
+      if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
+      const marker = filename.slice(0, -5) + ".pending";
+      const expiry = this.uploaded.get(filename);
+      if (expiry === Infinity || expiry > now && !names.has(marker)) continue;
       const file = path.join(this.directory, filename);
       let entry;
       try { entry = await this.read(filename.slice(0, -5), { foreign: true }); }
@@ -310,10 +366,14 @@ export class SitesOperationJournal {
         continue;
       }
       if (!entry) continue;
-      if (entry.binding !== this.binding) { this.uploaded.add(filename); continue; }
-      if (!entry.uploaded) { entries.push(entry); continue; }
-      if (Date.now() - (await fs.stat(file)).mtimeMs > JOURNAL_RETENTION_MS) await fs.rm(file, { force: true });
-      else this.uploaded.add(filename);
+      if (entry.binding !== this.binding) { this.uploaded.set(filename, Infinity); continue; }
+      if (!entry.uploaded && !entry.uploadConflict) { entries.push(entry); continue; }
+      if (names.has(marker)) await fs.rm(path.join(this.directory, marker), { force: true });
+      const expires = (await fs.stat(file)).mtimeMs + JOURNAL_RETENTION_MS;
+      if (now >= expires) {
+        await fs.rm(file, { force: true });
+        this.uploaded.delete(filename);
+      } else this.uploaded.set(filename, expires);
     }
     return entries;
   }
@@ -332,7 +392,8 @@ export class SitesConnector {
       headers: { "Content-Type": "application/json", ...(this.config.serviceToken ? { "OAI-Sites-Authorization": `Bearer ${this.config.serviceToken}` } : {}), Authorization: `Bearer ${this.config.connectorToken}`, "X-Codex-Connector-ID": this.config.connectorId },
       body: encoded,
     });
-    if (!response.ok) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
+    const resultConflict = route === "/agent/result" && response.status === 409;
+    if (!response.ok && !resultConflict) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
     const chunks = [];
     let bytes = 0;
     if (response.body) {
@@ -347,7 +408,10 @@ export class SitesConnector {
         }
       } finally { reader.releaseLock(); }
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (resultConflict) throw Object.assign(new Error("Sites result upload conflict"), { status: 409, code: value?.code });
+    if (route === "/agent/result" && value?.ok !== true) throw new Error("Sites did not confirm the uploaded result");
+    return value;
   }
   async withHeartbeat(operation) {
     const controller = new AbortController();
@@ -378,8 +442,15 @@ export class SitesConnector {
   }
   async upload(entry) {
     this.backend.checkAccount();
-    await this.post("/agent/result", { id: entry.id, result: entry.result });
-    await this.journal.save({ ...entry, uploaded: true });
+    try { await this.post("/agent/result", { id: entry.id, result: entry.result }); }
+    catch (error) {
+      if (error.status !== 409 || error.code !== "RESULT_CONFLICT") throw error;
+      await this.journal.save({ ...entry, uploaded: false, uploadConflict: true });
+      this.log({ state: "result_conflict", id: entry.id, message: "A different result is already confirmed. Inspect the saved local outcome." });
+      return false;
+    }
+    await this.journal.save({ ...entry, uploaded: true, uploadConflict: false });
+    return true;
   }
   async recover() {
     for (let entry of await this.journal.pending()) {
@@ -391,6 +462,13 @@ export class SitesConnector {
     }
   }
   async step() {
+    this.backend.checkAccount();
+    const owner = await this.journal.acquire();
+    if (!owner) return { state: "busy" };
+    try { return await this.#poll(owner); }
+    finally { owner.release(); }
+  }
+  async #poll(owner) {
     this.backend.checkAccount();
     await this.recover();
     const response = await this.post("/agent/poll", {});
@@ -406,21 +484,25 @@ export class SitesConnector {
       return { state: "blocked" };
     }
     const { entry, fresh } = await this.journal.begin(job);
-    if (!fresh && entry.fingerprint !== this.journal.fingerprint(job)) {
+    if (!fresh && !this.journal.matches(entry, job)) {
       await this.post("/agent/result", { id: job.id, result: failed("blocked", "The requestId belongs to a different operation. No prompt was sent.") });
       return { state: "blocked" };
     }
     return this.withHeartbeat(async (verifyPairing) => {
+      const beforeDispatch = async () => {
+        await verifyPairing();
+        if (!owner.held()) throw new Error("The connector no longer owns the journal");
+      };
       let outcome;
       if (!fresh) outcome = entry.result ?? failed("uncertain", "An earlier connector claimed this request; it will not be replayed.");
       else {
-        try { this.backend.checkAccount(); outcome = await this.backend.execute(job, { beforeDispatch: verifyPairing }); this.backend.checkAccount(); }
+        try { this.backend.checkAccount(); outcome = await this.backend.execute(canonicalJob(job), { beforeDispatch }); this.backend.checkAccount(); }
         catch { outcome = failed(mutations.has(job.tool) ? "uncertain" : "blocked", mutations.has(job.tool) ? "The Desktop operation could not be fully verified. It may have dispatched. Inspect the original task before any further send." : "The Desktop operation is unavailable or blocked by local account/project policy."); }
       }
       if (Buffer.byteLength(JSON.stringify(outcome)) > 90000) outcome = failed("result_too_large", "The operation produced a result larger than the hosted response limit. Inspect the original Desktop task. The operation will not be replayed.");
-      const finished = { ...entry, id: job.id, state: "finished", result: outcome, uploaded: false };
+      const finished = { ...entry, id: job.id, fingerprint: fresh ? entry.fingerprint : this.journal.fingerprint(job), state: "finished", result: outcome, uploaded: false, uploadConflict: false };
       await this.journal.save(finished);
-      await this.upload(finished);
+      if (!await this.upload(finished)) return { state: "result_conflict", id: job.id };
       return { state: outcome.isError ? outcome.structuredContent?.state ?? "blocked" : "completed", id: job.id };
     });
   }
@@ -436,7 +518,7 @@ export class SitesConnector {
 
 export async function runSitesConnector({ configFile, once = false, signal, ...dependencies }) {
   const config = await loadSitesConfig(configFile);
-  const directory = path.dirname(configFile);
+  const directory = await fs.realpath(path.dirname(configFile));
   const receiptDirectory = path.join(directory, "sites-task-receipts");
   await fs.mkdir(receiptDirectory, { recursive: true, mode: 0o700 });
   if ((await fs.lstat(receiptDirectory)).isSymbolicLink()) throw new Error("Sites task receipt directory is unsafe");

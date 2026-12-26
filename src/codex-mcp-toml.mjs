@@ -192,6 +192,11 @@ function parseStringArray(text, statement) {
   return { values, lastEnd, trailingComma, close: statement.valueStart + cursor };
 }
 
+export function readTomlStringArray(text, statement) {
+  try { return parseStringArray(text, statement).values; }
+  catch { return null; }
+}
+
 function appendToStringArray(contents, statement, array, missing, newline) {
   const lineStart = contents.lastIndexOf("\n", array.close - 1) + 1;
   const closeOwnsLine = lineStart > statement.valueStart && !contents.slice(lineStart, array.close).trim();

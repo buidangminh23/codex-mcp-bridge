@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import zlib from "node:zlib";
-import { fileIdentity } from "./file-identity.mjs";
+import { fileIdentity, lstatWithDeviceSync } from "./file-identity.mjs";
 
 const CHUNK_BYTES = 256 * 1024;
 const COMPRESSED_SUFFIX = ".zst";
 const VERSION_FIELDS = ["size", "mtimeNs", "ctimeNs", "ino", "dev"];
 const sameVersion = (a, b) => VERSION_FIELDS.every((key) => a[key] === b[key]);
 const versionKey = (version) => VERSION_FIELDS.map((key) => String(version[key])).join(":");
-const VANISHED_CODES = new Set(["ENOENT", "ENOTDIR"]);
+const VANISHED_CODES = new Set(["ENOENT", "ENOTDIR", "ESTALE"]);
 const COMPRESSED_SCAN_CACHE_ENTRIES = 16;
 const compressedScans = new Map();
 
@@ -143,7 +143,7 @@ export function scanRollout(file, options) {
 export function memoizeCompressedScan(file, key, scan, { keep = () => true } = {}) {
   if (!isCompressedRollout(file)) return scan();
   let named;
-  try { named = fs.lstatSync(file, { bigint: true }); }
+  try { named = lstatWithDeviceSync(file, { bigint: true }); }
   catch (error) { throw asRolloutChange(error); }
   const entry = `${file}\0${key}`;
   const cached = compressedScans.get(entry);
@@ -165,7 +165,7 @@ function scanRolloutOnce(file, { maxRecordBytes, onRecord, onChunk = () => {}, z
   if (!Number.isSafeInteger(maxDecompressedBytes) || maxDecompressedBytes < 1) throw new Error("The rollout decompression limit is invalid");
   const compressed = isCompressedRollout(file);
   if (compressed && typeof zstdDecompress !== "function") throw zstdUnsupported();
-  const named = fs.lstatSync(file, { bigint: true });
+  const named = lstatWithDeviceSync(file, { bigint: true });
   if (!named.isFile() || named.isSymbolicLink()) throw new Error("The rollout is not a regular file");
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
@@ -186,7 +186,7 @@ function scanRolloutOnce(file, { maxRecordBytes, onRecord, onChunk = () => {}, z
     }
     parser.finish();
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || !sameVersion(before, after) || !sameVersion(after, current)) {
       throw new Error("The rollout changed while reading");
     }

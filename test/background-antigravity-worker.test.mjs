@@ -111,6 +111,27 @@ test("inspection rejects invalid version output and explicit nonzero status", as
   }
 });
 
+test("inspection falls back to PATH when no explicit executable is configured and inherited ANTIGRAVITY_CLI_BIN is missing", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-worker-fallback-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const binName = process.platform === "win32" ? "agy.exe" : "agy";
+  const pathBin = path.join(binDir, binName);
+  fs.writeFileSync(pathBin, "stub", { mode: 0o755 });
+  const missingBin = path.join(dir, "missing", binName);
+  const env = { HOME: dir, USERPROFILE: dir, LOCALAPPDATA: path.join(dir, "local"), PATH: binDir, ANTIGRAVITY_CLI_BIN: missingBin };
+
+  const serviceFallback = await inspectAntigravityWorker({ env, executable: undefined, run: async () => ({ stdout: "1.5.0\n", stderr: "" }) });
+  assert.equal(serviceFallback.available, true);
+  assert.equal(serviceFallback.executable, fs.realpathSync.native(pathBin));
+  assert.equal(serviceFallback.code, "ANTIGRAVITY_AUTH_UNVERIFIED");
+
+  const explicitMissing = await inspectAntigravityWorker({ env, executable: missingBin, run: async () => ({ stdout: "1.5.0\n", stderr: "" }) });
+  assert.equal(explicitMissing.available, false);
+  assert.equal(explicitMissing.code, "ANTIGRAVITY_CLI_UNAVAILABLE");
+});
+
 test("runs a fresh hidden CLI with literal input and isolated relay identity", async (t) => {
   const f = fixture(t);
   const prompt = "literal ` $(echo unsafe) & \"quoted\"\nTiếng Việt";
@@ -275,9 +296,20 @@ test("excessive diagnostics fail with a bounded safe report instead of hiding la
     return true;
   });
   await new Promise(setImmediate);
-  f.child.stderr.write("private-output".repeat(6000));
+  f.child.stderr.write("private-output".repeat(20000));
   f.child.result();
   await pending;
+});
+
+test("diagnostics up to 256 KiB are accepted without failing on overflow", async (t) => {
+  const f = fixture(t);
+  const pending = f.run();
+  await new Promise(setImmediate);
+  f.child.stderr.write("diagnostic-line\n".repeat(6000));
+  f.child.accept();
+  f.child.result();
+  const result = await pending;
+  assert.equal(result.output, "worker answer");
 });
 
 test("permission tool events reject success while unrelated tool errors remain recoverable", async (t) => {
@@ -325,6 +357,30 @@ test("process loss and write failures after dispatch remain unknown and never re
     assert.equal(f.child.writes.length, 1);
     assert.equal(f.launches.length, 1);
   }
+});
+
+test("a changed checkpoint after initialization prevents Antigravity input and preserves the relay diagnostic", async t => {
+  const f = fixture(t);
+  const blocked = Object.assign(new Error("Checkpoint changed"), { code: "FLEET_CHECKOUT_CHANGED", phase: "preflight", deliveryState: "not_sent" });
+  await assert.rejects(f.run({ beforeDispatch: async () => {
+    assert.deepEqual(f.events, [{ type: "session", sessionId: SESSION_ID }]);
+    throw blocked;
+  } }), { code: blocked.code, deliveryState: "not_sent", sent: false, sessionId: SESSION_ID });
+  assert.deepEqual(f.child.writes, []);
+  assert.equal(f.child.exited, true);
+});
+
+test("cancellation during pre-dispatch checks cannot send late Antigravity input", async t => {
+  const f = fixture(t);
+  const controller = new AbortController();
+  let release;
+  const pending = f.run({ signal: controller.signal, beforeDispatch: () => new Promise(resolve => { release = resolve; }) });
+  await new Promise(setImmediate);
+  controller.abort();
+  await assert.rejects(pending, { code: "ANTIGRAVITY_WORKER_ABORTED", deliveryState: "not_sent" });
+  release();
+  await new Promise(setImmediate);
+  assert.deepEqual(f.child.writes, []);
 });
 
 test("cancellation before startup sends nothing", async (t) => {

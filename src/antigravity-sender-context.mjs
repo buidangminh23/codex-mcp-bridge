@@ -1,3 +1,4 @@
+import { lstatWithDevice } from "./file-identity.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
@@ -21,7 +22,7 @@ export async function readAntigravityConfigurationJson(file, { filesystem = fs }
   const handle = await filesystem.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const opened = await handle.stat({ bigint: true });
-    const linked = await filesystem.lstat(file, { bigint: true });
+    const linked = await lstatWithDevice(file, { bigint: true }, filesystem);
     if (!valid(opened) || !valid(linked)) fail("Native configuration must be a bounded regular file with one link");
     if (!same(opened, linked)) fail("Native configuration changed while opening");
     const buffer = Buffer.alloc(Number(opened.size) + 1);
@@ -32,7 +33,7 @@ export async function readAntigravityConfigurationJson(file, { filesystem = fs }
       length += bytesRead;
     }
     const after = await handle.stat({ bigint: true });
-    const current = await filesystem.lstat(file, { bigint: true });
+    const current = await lstatWithDevice(file, { bigint: true }, filesystem);
     if (length !== Number(opened.size) || !valid(after) || !valid(current) || !same(opened, after) || !same(after, current)) fail("Native configuration changed while reading");
     return JSON.parse(buffer.subarray(0, length).toString("utf8"));
   } finally { await handle.close(); }

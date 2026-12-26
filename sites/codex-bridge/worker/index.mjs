@@ -32,37 +32,52 @@ export function validate(name, args) {
   return Object.fromEntries(Object.entries(args).sort(([a], [b]) => a.localeCompare(b)));
 }
 
+const requestMatch = "owner_id = ? AND request_id = ? COLLATE NOCASE";
+const requestConflict = `EXISTS (SELECT 1 FROM bridge_jobs AS other
+  WHERE other.owner_id = job.owner_id AND other.request_id = job.request_id COLLATE NOCASE AND other.id <> job.id)`;
+const selectJob = `SELECT job.*, ${requestConflict} AS request_conflict FROM bridge_jobs AS job`;
+const canonicalArgs = args => args.requestId ? { ...args, requestId: args.requestId.toLowerCase() } : args;
+
 export class Queue {
   constructor(db, now = Date.now) { this.db = db; this.now = now; }
-  async get(id) { return this.db.prepare("SELECT * FROM bridge_jobs WHERE id = ?").bind(id).first(); }
+  async get(id) { return this.db.prepare(`${selectJob} WHERE id = ?`).bind(id).first(); }
   async connector(ownerId) { return this.db.prepare("SELECT * FROM bridge_connector WHERE owner_id = ? AND status = 'active'").bind(ownerId).first(); }
   async status(ownerId) {
     const state = await this.connector(ownerId);
     return { paired: Boolean(state), connected: Boolean(state && this.now() - state.last_seen < 15000), lastSeen: state?.last_seen || null };
   }
   async enqueue(ownerId, tool, args) {
-    const identity = args.requestId ?? crypto.randomUUID();
-    const bytes = new TextEncoder().encode(`${ownerId}:${identity}`);
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const id = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    const existing = await this.get(id);
-    const serialized = JSON.stringify(args);
-    if (existing) {
-      if (existing.tool !== tool || existing.arguments !== serialized) throw new Error("This requestId is already bound to different work. Inspect the original operation.");
-      return this.describe(existing);
+    const normalized = canonicalArgs(args);
+    const requestId = normalized.requestId ?? null;
+    const serialized = JSON.stringify(normalized);
+    const id = await tokenHash(`${ownerId}:${requestId ?? crypto.randomUUID()}`);
+    const now = this.now();
+    const saved = await this.db.prepare(`INSERT OR IGNORE INTO bridge_jobs (id, owner_id, connector_id, request_id, tool, arguments, status, created_at, expires_at)
+      SELECT ?, device.owner_id, device.id, ?, ?, ?, 'queued', ?, ? FROM bridge_connector AS device
+      WHERE device.owner_id = ? AND device.status = 'active' AND device.last_seen > ?
+        AND NOT EXISTS (SELECT 1 FROM bridge_jobs WHERE ${requestMatch})
+        AND (SELECT COUNT(*) FROM bridge_jobs AS job WHERE job.connector_id = device.id AND job.status IN ('queued', 'claimed')
+          AND job.expires_at > ? AND (job.status = 'claimed' OR NOT ${requestConflict})) < 10
+      RETURNING id, request_id, status, expires_at`)
+      .bind(id, requestId, tool, serialized, now, now + TTL, ownerId, now - 15000, ownerId, requestId, now).first();
+    if (saved) return this.describe(saved);
+    if (requestId) {
+      const existing = await this.db.prepare(`${selectJob} WHERE ${requestMatch} LIMIT 1`).bind(ownerId, requestId).first();
+      if (existing?.request_conflict) throw new Error("Multiple operations share this requestId. Inspect the original receipts before proceeding.");
+      if (existing) {
+        if (existing.tool !== tool || existing.arguments !== serialized && JSON.stringify(canonicalArgs(JSON.parse(existing.arguments))) !== serialized) {
+          throw new Error("This requestId is already bound to different work. Inspect the original operation.");
+        }
+        return this.describe(existing);
+      }
     }
     const connection = await this.connector(ownerId);
-    if (!connection || this.now() - connection.last_seen >= 15000) throw new Error("The paired computer is offline. No operation was queued.");
-    const pending = await this.db.prepare("SELECT COUNT(*) AS count FROM bridge_jobs WHERE connector_id = ? AND status IN ('queued', 'claimed') AND expires_at > ?").bind(connection.id, this.now()).first();
-    if (pending.count >= 10) throw new Error("The bridge queue is full. Read existing operation results first.");
-    const now = this.now();
-    await this.db.prepare("INSERT OR IGNORE INTO bridge_jobs (id, owner_id, connector_id, request_id, tool, arguments, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)").bind(id, ownerId, connection.id, args.requestId ?? null, tool, serialized, now, now + TTL).run();
-    const saved = await this.get(id);
-    if (saved.tool !== tool || saved.arguments !== serialized) throw new Error("requestId conflict");
-    return this.describe(saved);
+    if (!connection || now - connection.last_seen >= 15000) throw new Error("The paired computer is offline. No operation was queued.");
+    throw new Error("The bridge queue is full. Read existing operation results first.");
   }
   describe(job) {
     let status = job.status;
+    if (status === "queued" && job.request_conflict) status = "conflict_not_dispatched";
     if (job.expires_at <= this.now() && status === "queued") status = "expired_not_dispatched";
     if (job.expires_at <= this.now() && status === "claimed") status = "uncertain";
     return { id: job.id, status, requestId: job.request_id, ...(job.result ? { result: JSON.parse(job.result) } : {}), ...(status === "uncertain" ? { instruction: "Inspect the original Desktop task; this operation will never be automatically resent." } : {}) };
@@ -71,16 +86,20 @@ export class Queue {
     const now = this.now();
     if (connector.status !== "active") return { paired: false, job: null };
     await this.db.prepare("UPDATE bridge_connector SET last_seen = ? WHERE id = ? AND status = 'active'").bind(now, connector.id).run();
-    const job = await this.db.prepare("UPDATE bridge_jobs SET status = 'claimed', claimed_at = ? WHERE id = (SELECT id FROM bridge_jobs WHERE connector_id = ? AND owner_id = ? AND status = 'queued' AND expires_at > ? ORDER BY created_at LIMIT 1) AND status = 'queued' RETURNING *").bind(now, connector.id, connector.owner_id, now).first();
+    const job = await this.db.prepare(`UPDATE bridge_jobs SET status = 'claimed', claimed_at = ?
+      WHERE id = (SELECT id FROM bridge_jobs AS job WHERE connector_id = ? AND owner_id = ? AND status = 'queued'
+        AND expires_at > ? AND NOT ${requestConflict} ORDER BY created_at LIMIT 1) AND status = 'queued' RETURNING *`)
+      .bind(now, connector.id, connector.owner_id, now).first();
     return { paired: true, job: job ? { id: job.id, tool: job.tool, arguments: JSON.parse(job.arguments), requestId: job.request_id, expiresAt: job.expires_at } : null };
   }
   async complete(connector, id, result) {
     const job = await this.get(id);
     if (!job || connector.status !== "active" || job.connector_id !== connector.id || job.owner_id !== connector.owner_id || !["claimed", "completed"].includes(job.status)) throw new Error("Job was not claimed by this connector");
     const serialized = JSON.stringify(result);
-    if (job.result && job.result !== serialized) throw new Error("A confirmed result cannot be replaced");
+    if (job.result && job.result !== serialized) return { ok: false, code: "RESULT_CONFLICT" };
     await this.db.prepare("UPDATE bridge_jobs SET status = 'completed', result = ? WHERE id = ? AND status = 'claimed'").bind(serialized, id).run();
     const confirmed = await this.get(id);
+    if (confirmed?.status === "completed" && confirmed.result !== serialized) return { ok: false, code: "RESULT_CONFLICT" };
     if (confirmed.status !== "completed" || confirmed.result !== serialized) throw new Error("The result was not persisted; inspect the original operation");
     return { ok: true };
   }
@@ -158,7 +177,8 @@ export function createWorker({ now = Date.now } = {}) {
         if (url.pathname === "/agent/poll") return json(await queue.poll(connector));
         if (url.pathname === "/agent/result") {
           if (typeof input.id !== "string" || !Array.isArray(input.result?.content) || input.result.content.some((item) => item.type !== "text" || typeof item.text !== "string")) throw new Error("Invalid result");
-          return json(await queue.complete(connector, input.id, input.result));
+          const outcome = await queue.complete(connector, input.id, input.result);
+          return json(outcome, outcome.code === "RESULT_CONFLICT" ? 409 : 200);
         }
         return json({ error: "Not found" }, 404);
       }

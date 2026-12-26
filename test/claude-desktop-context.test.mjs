@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 
-import { readClaudeDesktopContext, readClaudeDesktopTasks } from "../src/claude-desktop-context.mjs";
+import { createClaudeDesktopDiscovery, readClaudeDesktopContext, readClaudeDesktopTasks } from "../src/claude-desktop-context.mjs";
 
 const ORG = "11111111-1111-4111-8111-111111111111";
 const USER = "22222222-2222-4222-8222-222222222222";
@@ -54,6 +54,43 @@ afterEach(() => {
 });
 
 describe("Claude Desktop task identity", () => {
+  it("verifies a 100-task snapshot once for ten live sessions and refreshes it on the next operation", () => {
+    const account = { status: "verified", accountId: USER, root: sandbox, fingerprint: "main" };
+    const directory = path.join(sandbox, "claude-code-sessions");
+    const sessions = [];
+    for (let i = 0; i < 100; i++) {
+      const taskId = `local_88888888-8888-4888-8888-${String(i).padStart(12, "0")}`;
+      const cliSessionId = `session-${i}`;
+      writeTask({ cliSessionId, bridgeSessionIds: [] }, { directory, taskId });
+      if (i < 10) sessions.push({ cwd, sessionId: cliSessionId, taskId });
+    }
+    const reads = mock.method(fs, "readSync");
+    const snapshot = createClaudeDesktopDiscovery();
+    for (const live of sessions) assert.equal(snapshot.readContext(live, account).taskId, live.taskId);
+    assert.equal(snapshot.readTasks(account).length, 100);
+    assert.equal(reads.mock.callCount(), 200);
+    writeTask({ cliSessionId: sessions[0].sessionId, bridgeSessionIds: [], isArchived: true }, { directory, taskId: sessions[0].taskId });
+    assert.equal(snapshot.readContext(sessions[0], account).status, "matched");
+    assert.equal(readClaudeDesktopContext(sessions[0], { account }).status, "mismatch");
+    assert.equal(createClaudeDesktopDiscovery().readContext(sessions[0], account).status, "mismatch");
+  });
+
+  it("keeps account metadata and failed reads isolated within a listing", () => {
+    const directory = path.join(sandbox, "claude-code-sessions");
+    const main = { status: "verified", accountId: USER, root: sandbox, fingerprint: "main" };
+    const other = { ...main, accountId: OTHER_USER, fingerprint: "other" };
+    writeTask({}, { directory });
+    const invalid = writeTask({}, { directory, account: OTHER_USER, taskId: OTHER_TASK });
+    fs.writeFileSync(invalid, "{");
+    const snapshot = createClaudeDesktopDiscovery();
+    assert.equal(snapshot.readContext(session, main).taskId, TASK);
+    assert.equal(snapshot.readContext(session, other).diagnostic.code, "UNREADABLE_METADATA");
+    assert.deepEqual(snapshot.readTasks(other), []);
+    writeTask({}, { directory, account: OTHER_USER, taskId: OTHER_TASK });
+    assert.equal(snapshot.readContext(session, other).status, "mismatch");
+    assert.equal(createClaudeDesktopDiscovery().readContext(session, other).taskId, OTHER_TASK);
+  });
+
   it("discovers exact live identities when task history exceeds 32 MiB", () => {
     writeTask();
     const padding = "x".repeat(1024 * 1024);
@@ -202,6 +239,19 @@ describe("Claude Desktop task identity", () => {
       assert.equal(actual.status, "mismatch");
       assert.equal(actual.title, null);
     }
+  });
+
+  it("distinguishes absent metadata from an inaccessible session directory", t => {
+    writeTask();
+    const stat = fs.lstatSync;
+    t.mock.method(fs, "existsSync", () => false);
+    t.mock.method(fs, "lstatSync", (file, ...args) => {
+      if (file === root) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return stat(file, ...args);
+    });
+    const context = resolve();
+    assert.equal(context.status, "mismatch");
+    assert.equal(context.diagnostic.code, "UNREADABLE_METADATA");
   });
 
   it("returns a clear missing result when no metadata or live ID exists", () => {

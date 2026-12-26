@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
 import { SitesConnector, SitesOperationJournal, createSitesDesktopBackend, loadSitesConfig, pairSitesConnector, sitesHardenedEnv, validateSitesConfig, validateSitesJob } from "../src/sites-connector.mjs";
 
@@ -135,6 +135,40 @@ it("journals a mutation before dispatch and never executes duplicate requests tw
   assert.deepEqual(net.requests.filter((request) => request.url.endsWith("/agent/result")).map((request) => request.body.result), [reply, reply]);
 });
 
+it("matches mixed-case request UUIDs once and still rejects edited prompts", async t => {
+  const f = await fixture(t);
+  const id = "aa234567-89AB-4cde-8f01-23456789ABCD";
+  const job = jobFor(id);
+  const edited = jobFor(id.toUpperCase());
+  edited.arguments.prompt = "Edited";
+  const net = transport([job, jobFor(id.toLowerCase()), edited]);
+  const calls = [];
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, async execute(value) { calls.push(value.arguments.requestId); return reply; } }, fetchImpl: net.fetch });
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "blocked");
+  assert.deepEqual(calls, [id.toLowerCase()]);
+  assert.deepEqual((await f.journal.read(f.journal.key(job))).result, reply);
+});
+
+it("recognizes earlier journal fingerprints without replaying or replacing unrelated evidence", async t => {
+  const f = await fixture(t);
+  const id = "AA234567-89AB-4CDE-8F01-23456789ABCD";
+  const job = jobFor(id);
+  const { entry } = await f.journal.begin(job);
+  const fingerprint = createHash("sha256").update(JSON.stringify([job.tool, job.arguments])).digest("hex");
+  await f.journal.save({ ...entry, state: "finished", uploaded: true, result: reply, fingerprint });
+  const edited = jobFor(id.toLowerCase());
+  edited.arguments.threadId = "another";
+  const net = transport([edited, jobFor(id.toLowerCase())]);
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, execute: () => assert.fail("Duplicate dispatch") }, fetchImpl: net.fetch });
+  assert.equal((await connector.step()).state, "blocked");
+  assert.equal((await f.journal.read(entry.key)).fingerprint, fingerprint);
+  assert.equal((await connector.step()).state, "completed");
+  assert.deepEqual(net.requests.at(-1).body.result, reply);
+  assert.equal((await f.journal.read(entry.key)).fingerprint, f.journal.fingerprint(jobFor(id.toLowerCase())));
+});
+
 it("blocks edited duplicate request IDs while preserving their original result", async (t) => {
   const f = await fixture(t);
   const job = jobFor();
@@ -145,6 +179,65 @@ it("blocks edited duplicate request IDs while preserving their original result",
   assert.equal((await connector.step()).state, "blocked");
   assert.equal(calls, 1);
   assert.deepEqual((await f.journal.read(f.journal.key(job))).result, reply);
+});
+
+it("a second connector sharing the journal cannot recover a live operation", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const net = transport([job]);
+  const other = new SitesOperationJournal({ directory: f.journal.directory, config: f.config });
+  let entered, resume;
+  const started = new Promise(resolve => { entered = resolve; });
+  const release = new Promise(resolve => { resume = resolve; });
+  const backend = { checkAccount() {}, async execute() { entered(); await release; return reply; } };
+  const first = new SitesConnector({ ...f, backend, fetchImpl: net.fetch });
+  const second = new SitesConnector({ ...f, journal: other, backend, fetchImpl: net.fetch });
+  const one = first.step();
+  await started;
+  try {
+    const old = new Date(Date.now() - 20 * 60 * 1000);
+    const lock = path.join(f.journal.directory, f.journal.binding + ".lock");
+    await fs.utimes(lock, old, old);
+    assert.equal((await second.step()).state, "busy");
+    assert.equal((await other.read(other.key(job))).state, "started");
+    assert.equal(net.requests.filter(row => row.url.endsWith("/agent/result")).length, 0);
+  } finally { resume(); await one; }
+  assert.equal((await second.step()).state, "idle");
+  assert.deepEqual(net.requests.filter(row => row.url.endsWith("/agent/result")).map(row => row.body.result), [reply]);
+});
+
+it("a dead journal owner cannot block crash recovery", async t => {
+  const f = await fixture(t);
+  await f.journal.prepare();
+  const lock = path.join(f.journal.directory, f.journal.binding + ".lock");
+  await fs.writeFile(lock, JSON.stringify({ pid: 2147483647, token: randomUUID() }));
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {} }, fetchImpl: transport([]).fetch });
+  assert.equal((await connector.step()).state, "idle");
+  await assert.rejects(fs.stat(lock), { code: "ENOENT" });
+});
+
+it("a confirmed result conflict retains local evidence and cannot block subsequent polls", async t => {
+  const f = await fixture(t);
+  const { entry } = await f.journal.begin(jobFor());
+  await f.journal.save({ ...entry, state: "finished", result: reply });
+  const net = transport([jobFor()]);
+  let calls = 0, conflicts = 0;
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, async execute() { calls++; return reply; } },
+    fetchImpl: async (url, options) => {
+      if (url.endsWith("/agent/result") && JSON.parse(options.body).id === entry.id) {
+        conflicts++;
+        return Response.json({ code: "RESULT_CONFLICT" }, { status: 409 });
+      }
+      return net.fetch(url, options);
+    } });
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "idle");
+  const saved = await f.journal.read(entry.key);
+  assert.deepEqual(saved.result, reply);
+  assert.equal(saved.uploadConflict, true);
+  assert.equal(saved.uploaded, false);
+  assert.equal(calls, 1);
+  assert.equal(conflicts, 1);
 });
 
 it("recovers a crash after claiming a mutation as uncertain without redispatching", async (t) => {
@@ -169,6 +262,89 @@ it("retries an upload after restart using the saved result without repeating the
   assert.equal((await new SitesConnector({ ...f, journal, backend, fetchImpl: net.fetch }).step()).state, "idle");
   assert.equal(calls, 1);
   assert.deepEqual(net.requests.filter((request) => request.url.endsWith("/agent/result")).map((request) => request.body.result), [reply, reply]);
+});
+
+it("keeps the original result pending until the server confirms persistence", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const net = transport([job]);
+  let calls = 0;
+  const responses = [{ ok: false }, {}, { ok: "true" }, { ok: true }];
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, execute() { calls++; return reply; } },
+    fetchImpl: (url, options) => url.endsWith("/agent/result") ? Response.json(responses.shift()) : net.fetch(url, options) });
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(connector.step(), /confirm/i);
+    const saved = await f.journal.read(f.journal.key(job));
+    assert.equal(saved.uploaded, false);
+    assert.deepEqual(saved.result, reply);
+  }
+  assert.equal((await connector.step()).state, "idle");
+  assert.equal((await f.journal.read(f.journal.key(job))).uploaded, true);
+  assert.equal(calls, 1);
+});
+
+it("recovers a lost upload from another connector after caching the earlier receipt", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const retry = { ...job, id: randomUUID() };
+  let calls = 0;
+  const backend = { checkAccount() {}, execute() { calls++; return reply; } };
+  const net = transport([job]);
+  const first = new SitesConnector({ ...f, backend, fetchImpl: net.fetch });
+  assert.equal((await first.step()).state, "completed");
+  assert.equal((await first.step()).state, "idle");
+  const journal = new SitesOperationJournal({ directory: f.journal.directory, config: f.config });
+  const second = new SitesConnector({ ...f, journal, backend, fetchImpl: transport([retry], { failUploads: 1 }).fetch });
+  await assert.rejects(second.step(), /lost upload/);
+  const marker = path.join(journal.directory, journal.key(job) + ".pending");
+  assert.equal((await fs.stat(marker)).size, 0);
+  assert.equal((await first.step()).state, "idle");
+  await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+  const uploads = net.requests.filter(row => row.url.endsWith("/agent/result")).map(row => row.body);
+  assert.deepEqual(uploads, [{ id: job.id, result: reply }, { id: retry.id, result: reply }]);
+  assert.equal(calls, 1);
+  assert.equal((await journal.read(journal.key(job))).uploaded, true);
+});
+
+it("cleans a stale pending marker left after confirming an upload", async t => {
+  const { journal } = await fixture(t);
+  const { entry } = await journal.begin(jobFor());
+  await journal.save({ ...entry, state: "finished", uploaded: true, result: reply });
+  const marker = path.join(journal.directory, entry.key + ".pending");
+  await fs.writeFile(marker, "", { mode: 0o600, flag: "wx" });
+  assert.deepEqual(await journal.pending(), []);
+  await assert.rejects(fs.stat(marker), { code: "ENOENT" });
+});
+
+it("pins each operation journal to a dedicated directory and its original binding", async t => {
+  const { config, directory, journal } = await fixture(t);
+  const make = directory => new SitesOperationJournal({ directory, config });
+  assert.throws(() => make("relative"), /directory/);
+  assert.throws(() => make(path.parse(directory).root), /directory/);
+  const { entry } = await journal.begin(jobFor());
+  const original = await fs.readdir(journal.directory);
+  await assert.rejects(journal.read([entry.key]), /journal key/);
+  await assert.rejects(journal.save({ ...entry, key: "invalid" }), /journal key/);
+  await assert.rejects(journal.save({ ...entry, binding: "foreign" }), /journal identity/);
+  assert.deepEqual(await fs.readdir(journal.directory), original);
+  await fs.rename(journal.directory, path.join(directory, "previous"));
+  await fs.mkdir(journal.directory);
+  await assert.rejects(journal.pending(), /directory changed/);
+  await assert.rejects(journal.save(entry), /directory changed/);
+  assert.deepEqual(await fs.readdir(journal.directory), []);
+});
+
+it("expires confirmed results during continuous polling and keeps pending ones", async t => {
+  const f = await fixture(t);
+  const sent = (await f.journal.begin(jobFor())).entry;
+  const waiting = (await f.journal.begin(jobFor())).entry;
+  await f.journal.save({ ...sent, state: "finished", result: reply, uploaded: true });
+  assert.deepEqual(await f.journal.pending(), [waiting]);
+  const future = Date.now() + 31 * 86400000;
+  t.mock.method(Date, "now", () => future);
+  assert.deepEqual(await f.journal.pending(), [waiting]);
+  assert.equal(await f.journal.read(sent.key), null);
+  assert.deepEqual(await f.journal.read(waiting.key), waiting);
 });
 
 it("withholds saved replies after the original local account changes", async (t) => {

@@ -114,6 +114,39 @@ test("an unconfirmed send survives restart and only reads its original machine a
   assert.equal(resumed.snapshot().jobs[0].status, "completed");
 });
 
+test("queued explicit destinations require confirmation when the machine changes or a legacy pin is missing", async () => {
+  for (const legacy of [false, true]) {
+    const { queue, config, sends } = fixture();
+    const { id } = queue.submit({ ...input, target: "worker" });
+    if (legacy) {
+      const old = config.load();
+      delete old.jobs[0].targetBinding;
+      config.save(old);
+    }
+    const target = legacy ? hosts[1] : { ...hosts[1], sshHost: "other-machine" };
+    const reloaded = createFleetQueue({ ...config, hosts: [hosts[0], target] });
+    await reloaded.tick();
+    assert.equal(sends.length, 0);
+    assert.equal(reloaded.snapshot().jobs[0].needsTargetConfirmation, true);
+    reloaded.retarget(id, "worker");
+    await reloaded.tick();
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].host, "worker");
+  }
+});
+
+test("pruning a confirmed set retains later completions even after a queue refresh", async () => {
+  const { queue } = fixture();
+  const first = queue.submit(input);
+  const second = queue.submit(input);
+  queue.cancel(first.id);
+  const selected = [first.id];
+  queue.cancel(second.id);
+  assert.deepEqual(queue.prune(selected), { removed: 1 });
+  assert.deepEqual(queue.snapshot().jobs.map(job => job.id), [second.id]);
+  assert.throws(() => queue.prune(["no-such-id"]), { statusCode: 400 });
+});
+
 test("a changed host binding and a mismatched receipt both block advancement", async () => {
   const { config, queue, client, reads, sends } = fixture();
   queue.submit(input);

@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { PLATFORM_LABEL, resolveCodexBin, spawnEnv } from "./platform.mjs";
 import { assertAllowedAppServerUrl } from "./security-policy.mjs";
 import { enableCodexFullAccess, fullAccessEnabled } from "./codex-full-access.mjs";
+import { notificationTurnId } from "./turn.mjs";
 
 const DEFAULT_URL = "ws://127.0.0.1:8791";
 const CONNECT_ATTEMPTS = 2;
@@ -94,6 +95,12 @@ export function writerLockWarning(threadId) {
 }
 
 const LATE_START_MS = 60000;
+
+function markUnansweredStart(active) {
+  active.awaitingStartResponse = false;
+  active.needsReconcile = true;
+  active.unansweredUntil = Date.now() + LATE_START_MS;
+}
 
 export class AppServerError extends Error {
   constructor(message, code) {
@@ -279,7 +286,10 @@ export class CodexAppServerClient {
     this.threadCwds.clear();
     this.attachingThreads.clear();
     this.lateStarts.clear();
-    for (const active of this.activeTurns.values()) active.needsReconcile = true;
+    for (const active of this.activeTurns.values()) {
+      if (active.awaitingStartResponse) markUnansweredStart(active);
+      else active.needsReconcile = true;
+    }
     const pending = [...this.pending.values()];
     this.pending.clear();
     for (const entry of pending) entry.reject(error);
@@ -339,7 +349,9 @@ export class CodexAppServerClient {
       if (this.ws === ws) this.#handleMessage(event.data);
     };
     ws.onclose = () => this.#disconnect(ws);
-    ws.onerror = (event) => this.log(`websocket error: ${event?.message ?? "unknown"}`);
+    ws.onerror = event => {
+      if (this.ws === ws) this.log(`websocket error: ${event?.message || event?.error?.message || "unknown"}`);
+    };
 
     try {
       this.#assertConnectionEpoch(epoch);
@@ -401,10 +413,16 @@ export class CodexAppServerClient {
     this.lateStarts.delete(msg.id);
     if (this.activeTurns.get(late.threadId) !== late.active) return;
     const turn = msg.result?.turn;
-    late.active.turnId ??= turn?.id ?? null;
-    if (msg.error || late.active.completedIds.has(late.active.turnId) || ["completed", "interrupted", "failed"].includes(turn?.status)) {
-      this.activeTurns.delete(late.threadId);
-    }
+    if (msg.error) this.activeTurns.delete(late.threadId);
+    else if (typeof turn?.id === "string" && turn.id.trim()) this.#acceptStart(late.threadId, late.active, turn);
+  }
+
+  #acceptStart(threadId, active, turn) {
+    active.turnId = turn.id;
+    active.awaitingStartResponse = false;
+    active.needsReconcile = !this.ws;
+    if (active.completedIds.has(turn.id) || ["completed", "interrupted", "failed"].includes(turn.status)) this.activeTurns.delete(threadId);
+    active.completedIds.clear();
   }
 
   #dispatchNotification(msg) {
@@ -414,17 +432,17 @@ export class CodexAppServerClient {
       this.attachedThreads.delete(threadId);
       this.unsubscribedThreads.delete(threadId);
       this.threadCwds.delete(threadId);
+      this.lateStarts.delete(this.activeTurns.get(threadId)?.lateRequestId);
       this.activeTurns.delete(threadId);
     }
     const active = this.activeTurns.get(threadId);
-    if (active && msg.method === "turn/started" && msg.params?.turn?.id && !active.turnId) {
-      active.turnId = msg.params.turn.id;
+    const turnId = active && notificationTurnId(msg.params);
+    if (turnId && msg.method === "turn/started" && !active.turnId && !active.awaitingStartResponse && !active.needsReconcile) {
+      active.turnId = turnId;
     }
-    if (active && msg.method === "turn/completed" && msg.params?.turn?.id &&
-        ["completed", "interrupted", "failed"].includes(msg.params.turn.status)) {
-      const completedId = msg.params.turn.id;
-      if (!active.turnId) active.completedIds.add(completedId);
-      if (active.turnId === completedId || (!active.turnId && !active.awaitingStartResponse && !active.needsReconcile)) {
+    if (turnId && msg.method === "turn/completed" && ["completed", "interrupted", "failed"].includes(msg.params.turn?.status)) {
+      if (!active.turnId) active.completedIds.add(turnId);
+      if (active.turnId === turnId || (!active.turnId && !active.awaitingStartResponse && !active.needsReconcile)) {
         this.activeTurns.delete(threadId);
       }
     }
@@ -544,23 +562,20 @@ export class CodexAppServerClient {
     });
     try {
       const result = await promise;
-      if (active && this.activeTurns.get(threadId) === active) {
-        active.turnId = result?.turn?.id ?? null;
-        active.awaitingStartResponse = false;
-        if (active.completedIds.has(active.turnId) || ["completed", "interrupted", "failed"].includes(result?.turn?.status)) {
-          this.activeTurns.delete(threadId);
-        }
+      if (active && (typeof result?.turn?.id !== "string" || !result.turn.id.trim())) {
+        throw new AppServerError("Codex app-server did not return a turn id for turn/start", "THREAD_STATE_UNCONFIRMED");
       }
+      if (active && this.activeTurns.get(threadId) === active) this.#acceptStart(threadId, active, result.turn);
       return result;
     } catch (err) {
-      if (active && !["REQUEST_TIMEOUT", "CONNECTION_CLOSED"].includes(err.code) && this.activeTurns.get(threadId) === active) {
-        this.activeTurns.delete(threadId);
-      }
-      if (active && err.code === "REQUEST_TIMEOUT") {
-        active.awaitingStartResponse = false;
-        active.needsReconcile = true;
-        active.unansweredUntil = Date.now() + LATE_START_MS;
-        this.lateStarts.set(id, { threadId, active });
+      if (active && this.activeTurns.get(threadId) === active) {
+        if (["REQUEST_TIMEOUT", "CONNECTION_CLOSED", "THREAD_STATE_UNCONFIRMED"].includes(err.code)) {
+          markUnansweredStart(active);
+          if (err.code === "REQUEST_TIMEOUT") {
+            active.lateRequestId = id;
+            this.lateStarts.set(id, { threadId, active });
+          }
+        } else this.activeTurns.delete(threadId);
       }
       throw err;
     }
@@ -635,7 +650,10 @@ export class CodexAppServerClient {
       const turns = Array.isArray(snapshot.turns) ? snapshot.turns : [];
       const running = turns.find((turn) => turn?.status === "inProgress");
       const active = this.activeTurns.get(threadId);
+      if (active?.awaitingStartResponse) return true;
+      if (active && !active.turnId && active.unansweredUntil > Date.now()) return false;
       if (running || status === "active") {
+        this.lateStarts.delete(active?.lateRequestId);
         this.activeTurns.set(threadId, {
           turnId: running?.id ?? null,
           completedIds: new Set(),
@@ -644,9 +662,9 @@ export class CodexAppServerClient {
         });
         return true;
       }
-      const unanswered = active && !active.turnId && active.unansweredUntil > Date.now();
-      if (!unanswered && (status === "idle" || status === "notLoaded") || (active?.turnId && turns.some((turn) =>
+      if (status === "idle" || status === "notLoaded" || (active?.turnId && turns.some((turn) =>
         turn?.id === active.turnId && ["completed", "interrupted", "failed"].includes(turn.status)))) {
+        this.lateStarts.delete(active?.lateRequestId);
         this.activeTurns.delete(threadId);
         return true;
       }
@@ -660,6 +678,7 @@ export class CodexAppServerClient {
     if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
       throw new AppServerError("Connection closed while reconciling the thread", "CONNECTION_CLOSED");
     }
+    if (this.activeTurns.get(threadId) !== active || !active.needsReconcile) return;
     if (!inspect(result?.thread)) {
       throw new AppServerError(
         `Cannot confirm whether thread ${threadId} still has its previous turn running; refusing to start another turn`,

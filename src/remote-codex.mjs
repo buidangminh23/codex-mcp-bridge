@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { NativeCreationReceipts, creationIdValid, creationRequestHash } from "./
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { homeDir } from "./platform.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 const LIMIT = 128 * 1024;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -37,11 +39,32 @@ export function remoteNativeAdapter(nativeTools, env = process.env) {
   } };
 }
 
+function parseRemoteResponse(output, request, uncertain) {
+  let response;
+  try { response = JSON.parse(output); }
+  catch { throw uncertain(); }
+  if (response?.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
+  if (response.ok === false && ownObject(response.error) && response.result == null) {
+    throw remoteFailure(response.error.code ?? "REMOTE_FAILED", response.error.message ?? "Remote Codex refused the request");
+  }
+  const { result } = response;
+  if (response.ok !== true || response.error != null || !ownObject(result)) throw uncertain();
+  if (request.action === "send") {
+    if (result.requestId !== request.requestId || result.threadId !== request.threadId) throw uncertain();
+    if (result.status === "unconfirmed" && result.result == null) return result;
+    if (result.status !== "submitted" || !isConfirmedDesktopSend(result.result, request.threadId)) throw uncertain();
+  } else if (request.action === "read" ? result.thread?.id !== request.threadId : !Array.isArray(result.threads)) {
+    throw uncertain();
+  }
+  return result;
+}
+
 export function forwardRemoteRequest(request, { env = process.env, timeoutMs = 30000, socketPath = remoteCodexSocketPath(env) } = {}) {
   validateRemoteRequest(request);
   return new Promise((resolve, reject) => {
     const socket = net.connect({ path: socketPath });
-    let output = Buffer.alloc(0), settled = false;
+    const chunks = [];
+    let size = 0, settled = false;
     const finish = (error, result) => {
       if (settled) return;
       settled = true;
@@ -54,15 +77,16 @@ export function forwardRemoteRequest(request, { env = process.env, timeoutMs = 3
     socket.on("close", () => { if (!settled) finish(uncertain()); });
     socket.on("connect", () => socket.write(JSON.stringify(request) + "\n"));
     socket.on("data", (chunk) => {
-      output = Buffer.concat([output, chunk]);
-      if (output.length > 4 * 1024 * 1024) return finish(uncertain());
-      const end = output.indexOf(10);
+      if (settled) return;
+      const end = chunk.indexOf(10);
+      const part = end < 0 ? chunk : chunk.subarray(0, end);
+      size += part.length;
+      if (size > 4 * 1024 * 1024) return finish(uncertain());
+      chunks.push(part);
       if (end < 0) return;
       try {
-        const response = JSON.parse(output.subarray(0, end).toString("utf8"));
-        if (response.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
-        if (!response.ok) throw remoteFailure(response.error?.code ?? "REMOTE_FAILED", response.error?.message ?? "Remote Codex refused the request");
-        finish(null, response.result);
+        const output = chunks.length === 1 ? part : Buffer.concat(chunks, size);
+        finish(null, parseRemoteResponse(output.toString("utf8"), request, uncertain));
       } catch (error) { finish(error); }
     });
   });
@@ -106,7 +130,7 @@ export function readRemoteHostsConfig({ env = process.env } = {}) {
   let config;
   try {
     const opened = fs.fstatSync(descriptor, { bigint: true });
-    const stat = fs.lstatSync(file, { bigint: true });
+    const stat = lstatWithDeviceSync(file, { bigint: true });
     if (!safe(opened) || !safe(stat)) throw remoteFailure("REMOTE_CONFIG_UNSAFE", "Remote host configuration must be a private regular file");
     if (!same(stat, opened)) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed after opening");
     const data = Buffer.alloc(Number(opened.size));
@@ -116,7 +140,7 @@ export function readRemoteHostsConfig({ env = process.env } = {}) {
       if (!count) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed during reading");
       offset += count;
     }
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!safe(current) || !same(opened, fs.fstatSync(descriptor, { bigint: true })) || !same(opened, current)
         || fs.realpathSync.native(root) !== directory) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed during reading");
     config = JSON.parse(data.toString("utf8"));
@@ -184,12 +208,8 @@ export function exchangeRemoteRequest(profile, request, { spawnProcess = spawn, 
     child.stderr.resume();
     child.on("close", (code) => {
       if (code !== 0) return finish(uncertain());
-      try {
-        const response = JSON.parse(output);
-        if (response.version !== 1 || response.action !== request.action || response.requestId !== (request.requestId ?? null)) throw uncertain();
-        if (!response.ok) return finish(remoteFailure(response.error?.code ?? "REMOTE_FAILED", response.error?.message ?? "Remote Codex refused the request"));
-        finish(null, response.result);
-      } catch (error) { finish(error); }
+      try { finish(null, parseRemoteResponse(output, request, uncertain)); }
+      catch (error) { finish(error); }
     });
     child.stdin.end(input + "\n");
   });
@@ -262,7 +282,10 @@ export async function handleRemoteRequest(request, {
   if (request.threadId === executorId) throw remoteFailure("REMOTE_THREAD_MISMATCH", "The relay executor cannot be a handoff destination");
   const hash = creationRequestHash(request);
   const existing = receipts.read(request.requestId, accounts, hash);
-  if (existing) return { requestId: request.requestId, threadId: request.threadId, status: existing.state === "completed" ? "submitted" : "unconfirmed", result: existing.result ?? null, duplicate: true };
+  if (existing) {
+    const confirmed = existing.state === "completed" && isConfirmedDesktopSend(existing.result, request.threadId);
+    return { requestId: request.requestId, threadId: request.threadId, status: confirmed ? "submitted" : "unconfirmed", result: confirmed ? existing.result : null, duplicate: true };
+  }
   let row;
   try { row = receipts.reserve(request.requestId, request, accounts, executorId); }
   catch (error) {
@@ -274,6 +297,7 @@ export async function handleRemoteRequest(request, {
     await inspect();
     const prompt = `[From Codex on ${request.sender.host} · task ${request.sender.threadId}]\n\n${request.message}`;
     const result = await call("send_message_to_thread", { threadId: request.threadId, prompt }, async () => { await inspect(); check(); });
+    if (!isConfirmedDesktopSend(result, request.threadId)) throw remoteFailure("REMOTE_DELIVERY_UNCONFIRMED", "Desktop did not confirm the requested thread and turn");
     await inspect();
     receipts.write({ ...row, state: "completed", result });
     return { requestId: request.requestId, threadId: request.threadId, status: "submitted", result, duplicate: false };

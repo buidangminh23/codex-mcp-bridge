@@ -595,21 +595,49 @@ describe("peer endpoint", () => {
     const background = { toolUseResult: { backgroundTaskId: "bg-1" } };
     const root = { uuid: "request", message: { role: "user", content: "run it" } };
     const notification = { uuid: "notification", parentUuid: "interim", type: "user", origin: { kind: "task-notification", producer: "session-task" }, promptSource: "system", turnOrigin: "task_notification", message: { role: "user", content: "<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>tool-1</tool-use-id>\n<status>completed</status>\n</task-notification>" } };
+    const bash = call("one", "request", "tool-1", "Bash");
+    const read = call("two", "request", "tool-2", "Read");
+    const launched = answer("bg", "one", "tool-1", "one", background);
+    const readResult = answer("read", "two", "tool-2", "two");
+    const interim = text("interim", "read", "started");
+    const completed = text("final", "notification", "build finished");
     const layouts = {
-      "background call first": [root, call("one", "request", "tool-1", "Bash"), call("two", "one", "tool-2", "Read"), answer("bg", "one", "tool-1", "one", background), answer("read", "two", "tool-2", "two"), text("interim", "read", "started")],
-      "background result last": [root, call("one", "request", "tool-1", "Bash"), call("two", "one", "tool-2", "Read"), answer("read", "two", "tool-2", "two"), answer("bg", "one", "tool-1", "one", background), text("interim", "read", "started")],
-      "background call after the continuing one": [root, call("two", "request", "tool-2", "Read"), call("one", "two", "tool-1", "Bash"), answer("read", "two", "tool-2", "two"), answer("bg", "one", "tool-1", "one", background), text("interim", "read", "started")],
+      "sibling calls with background result first": [root, bash, read, launched, readResult, interim],
+      "sibling calls with background result last": [root, bash, read, readResult, launched, interim],
+      "background call first": [root, bash, { ...read, parentUuid: "one" }, launched, readResult, interim],
+      "background result last": [root, bash, { ...read, parentUuid: "one" }, readResult, launched, interim],
+      "background call after the continuing one": [root, read, { ...bash, parentUuid: "two" }, readResult, launched, interim],
     };
+    const reply = (values) => {
+      fs.writeFileSync(file, values.map(JSON.stringify).join("\n") + "\n");
+      return readTranscriptReply("parallel-task", "unused", "request")?.text ?? null;
+    };
+    assert.equal(reply([root, read, readResult, interim, notification, bash, launched, completed]), "build finished", "a late sibling cannot reopen a completed task");
+    const other = { ...bash, message: { ...bash.message, id: "different" } };
+    assert.equal(reply([root, other, read, launched, readResult, interim]), "started", "different assistant messages stay separate");
+    assert.equal(reply([root, { ...bash, parentUuid: "unrelated" }, read, launched, readResult, interim]), "started", "separate roots stay separate");
+    const next = { ...session, uuid: "next", parentUuid: "read", type: "user", message: { role: "user", content: "something else" } };
+    for (const results of [[launched, readResult, next], [readResult, next, launched]]) {
+      reply([root, other, read, ...results]);
+      assert.equal(readTranscriptOutcome("parallel-task", "unused", "request"), null, "an interruption in another message cannot close the background branch");
+      reply([root, bash, read, ...results]);
+      const interrupted = readTranscriptOutcome("parallel-task", "unused", "request");
+      assert.equal(interrupted?.status, "interrupted", "the continuation of the same message can interrupt its background branch");
+      assert.deepEqual(interrupted.backgroundTaskIds, ["bg-1"]);
+    }
     for (const [name, rows] of Object.entries(layouts)) {
-      const reply = (values) => {
-        fs.writeFileSync(file, values.map(JSON.stringify).join("\n") + "\n");
-        return readTranscriptReply("parallel-task", "unused", "request")?.text ?? null;
-      };
       assert.equal(reply(rows), null, name);
       assert.equal(reply([...rows, notification]), null, name);
-      assert.equal(reply([...rows, notification, text("final", "notification", "build finished")]), "build finished", name);
+      assert.equal(reply([...rows, notification, completed]), "build finished", name);
+      const delayed = rows.find(row => row.uuid === "bg");
+      const withoutResult = rows.filter(row => row !== delayed);
+      assert.equal(reply([...withoutResult, delayed]), null, `${name}: late parallel result still blocks the progress reply`);
+      assert.equal(reply([...withoutResult, delayed, notification, completed]), "build finished", name);
+      assert.equal(reply([...withoutResult, notification, delayed, completed]), "build finished", `${name}: a late result does not restart a completed task`);
+      assert.equal(reply([...withoutResult, notification, completed, delayed]), "build finished", name);
+      assert.equal(reply([...withoutResult, { ...delayed, parentUuid: "unrelated" }]), "started", name);
       assert.equal(reply(rows.map((row) => row.uuid === "bg" ? { ...row, toolUseResult: undefined } : row)), "started", name);
-      const finished = [...rows, notification, text("final", "notification", "build finished")];
+      const finished = [...rows, notification, completed];
       assert.equal(reply([...finished.slice(0, -1), rows.find((row) => row.uuid === "bg"), finished.at(-1)]), "build finished", `${name}: a repeated result row does not restart a finished task`);
       const stopped = { ...notification, message: { ...notification.message, content: notification.message.content.replace("completed", "stopped") } };
       assert.equal(reply([...rows, stopped, finished.at(-1)]), "build finished", `${name}: a stopped task is over`);
@@ -1066,6 +1094,22 @@ describe("peer endpoint", () => {
     assert.equal(readTranscriptOutcome("interrupted", "unused", "wrong-id"), null);
     write([root, call, result, interim, { ...next, origin: { kind: "human" }, promptSource: "sdk", turnOrigin: "human" }, answer]);
     assert.equal(readTranscriptOutcome("interrupted", "unused", "request")?.status, "interrupted", "measured Desktop SDK human input ends old reply observation");
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } };
+    const human = { ...next, origin: { kind: "human" }, promptSource: "sdk", turnOrigin: "human",
+      message: { role: "user", content: [image, { type: "text", text: "check this screenshot" }] } };
+    write([root, call, result, interim, human, answer]);
+    assert.deepEqual(readTranscriptOutcome("interrupted", "unused", "request"), outcome);
+    for (const change of [
+      { isMeta: true }, { origin: { kind: "unknown" } }, { promptSource: "system" },
+      { message: { role: "user", content: [image, { type: "tool_result", content: "done" }] } },
+    ]) {
+      write([root, call, result, interim, { ...human, ...change }, answer]);
+      assert.equal(readTranscriptOutcome("interrupted", "unused", "request"), null);
+    }
+    write([root, call, result, { ...interim, isApiErrorMessage: true }]);
+    const apiFailure = readTranscriptOutcome("interrupted", "unused", "request");
+    assert.equal(apiFailure?.reasonCode, "CLAUDE_RECIPIENT_API_ERROR");
+    assert.deepEqual(apiFailure.backgroundTaskIds, ["bg-1"]);
     write([root, call, result, interim, { ...next, parentUuid: "unrelated" }, answer]);
     assert.equal(readTranscriptOutcome("interrupted", "unused", "request"), null);
     write([root, call, result, interim, next, { uuid: "other-branch", parentUuid: "interim", message: { role: "assistant", stop_reason: "tool_use", content: [] } }]);

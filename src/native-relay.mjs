@@ -10,6 +10,8 @@ import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { LengthPrefixedBuffer } from "./ipc-frames.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -308,6 +310,14 @@ export function decodeNativeToolResult(result) {
     throw new NativeRelayError("Codex Desktop rejected the requested operation", "NATIVE_DISPATCH_FAILED");
   }
   return decoded;
+}
+
+export function confirmsNativeMessage(result, threadId) {
+  if (result?.success !== true || !isConfirmedDesktopSend(result, threadId, { allowImplicitTarget: true })) return false;
+  try {
+    const decoded = decodeNativeToolResult(result);
+    return decoded === result || isConfirmedDesktopSend(decoded, threadId, { allowImplicitTarget: true });
+  } catch { return false; }
 }
 
 const execFileAsync = promisify(execFile);
@@ -624,7 +634,7 @@ export class NativeToolsClient {
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });
       this.connectingSocket = socket;
-      let buffer = Buffer.alloc(0);
+      const frames = new LengthPrefixedBuffer(MAX_RESPONSE_FRAME_BYTES);
       let connected = false;
       let failed = false;
       const timer = globalThis.setTimeout(() => {
@@ -651,26 +661,25 @@ export class NativeToolsClient {
         resolve();
       });
       socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (buffer.length >= 4) {
-          const length = buffer.readUInt32LE(0);
-          if (length > MAX_RESPONSE_FRAME_BYTES) {
-            fail(responseTooLargeError("native-pipe", length));
+        let offset = 0;
+        while (offset < chunk.length && !failed) {
+          let frame;
+          try { frame = frames.read(chunk, offset); }
+          catch (error) {
+            fail(error.frameBytes > MAX_RESPONSE_FRAME_BYTES
+              ? responseTooLargeError("native-pipe", error.frameBytes)
+              : new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
             return;
           }
-          if (!length) {
-            fail(new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
-            return;
-          }
-          if (buffer.length < length + 4) return;
+          if (!frame) return;
+          offset = frame.next;
           let response;
           try {
-            response = JSON.parse(buffer.subarray(4, length + 4).toString("utf8"));
+            response = JSON.parse(frame.body.toString("utf8"));
           } catch {
             fail(new NativeRelayError("Malformed Codex Desktop native response", "NATIVE_BAD_RESPONSE"));
             return;
           }
-          buffer = buffer.subarray(length + 4);
           if (!response || typeof response !== "object" || response.jsonrpc !== "2.0") {
             fail(new NativeRelayError("Invalid Codex Desktop JSON-RPC response", "NATIVE_BAD_RESPONSE"));
             return;
@@ -892,6 +901,10 @@ export class NativeDesktopRelay {
     const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);
     if (response?.ok === true && response.v === request.v) {
       if (request.operation && response.operation !== request.operation) throw new NativeRelayError("The relay answered a different Desktop operation; do not retry this request", "RELAY_BAD_RESPONSE", { reachedCompanion: true });
+      if (!request.operation && (response.operation !== undefined || response.targetThreadId !== request.targetThreadId
+          || !confirmsNativeMessage(response.result, request.targetThreadId))) {
+        throw new NativeRelayError("The relay did not confirm the requested destination and message. Inspect the original thread before retrying.", "RELAY_DELIVERY_UNCONFIRMED", { reachedCompanion: true });
+      }
       return response;
     }
     const error = new NativeRelayError(
@@ -905,7 +918,8 @@ export class NativeDesktopRelay {
 
   #roundTrip(line, timeoutMs, beforeSend, socketPath, beforeWrite, ackTimeoutMs) {
     return new Promise((resolve, reject) => {
-      let buffer = Buffer.alloc(0);
+      const chunks = [];
+      let bytes = 0;
       let settled = false;
       let dispatched = false;
       let ackTimer;
@@ -959,15 +973,16 @@ export class NativeDesktopRelay {
         if (settled) return;
         const newline = chunk.indexOf(10);
         const frameChunk = newline < 0 ? chunk : chunk.subarray(0, newline + 1);
-        if (buffer.length + frameChunk.length > MAX_RESPONSE_FRAME_BYTES) {
-          finish(reject, responseTooLargeError("companion-to-bridge", buffer.length + frameChunk.length));
+        bytes += frameChunk.length;
+        if (bytes > MAX_RESPONSE_FRAME_BYTES) {
+          finish(reject, responseTooLargeError("companion-to-bridge", bytes));
           return;
         }
-        buffer = Buffer.concat([buffer, frameChunk]);
-        const index = buffer.indexOf(10);
-        if (index < 0) return;
+        chunks.push(frameChunk);
+        if (newline < 0) return;
         try {
-          finish(resolve, JSON.parse(buffer.subarray(0, index).toString("utf8")));
+          const buffer = chunks.length === 1 ? frameChunk : Buffer.concat(chunks, bytes);
+          finish(resolve, JSON.parse(buffer.toString("utf8", 0, bytes - 1)));
         } catch (err) {
           finish(
             reject,

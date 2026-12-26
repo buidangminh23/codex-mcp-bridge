@@ -66,6 +66,16 @@ function fixture(t) {
   return { state, options };
 }
 
+async function settledReceipt(state, request) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const receipt = await state.handler({ operation: "receipt", ...request });
+    if (receipt.status !== "pending") return receipt;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("Native delivery did not finish");
+}
+
 test("multi-root Desktop conversations support verified senders and automatic delivery to the primary folder", async (t) => {
   let db;
   t.after(() => db?.close());
@@ -121,12 +131,7 @@ test("multi-root Desktop conversations support verified senders and automatic de
   const send = async (cwd = paths[0]) => {
     const requestId = crypto.randomUUID();
     await state.handler({ operation: "send", requestId, conversationId, cwd, prompt: "test the native route", sender: { provider: "codex", id: "source" } });
-    for (let attempt = 0; attempt < 200; attempt++) {
-      const receipt = await state.handler({ operation: "receipt", requestId });
-      if (receipt.status !== "pending") return receipt;
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
-    assert.fail("Native delivery did not finish");
+    return settledReceipt(state, { requestId });
   };
   assert.equal((await send()).status, "failed");
   db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0");
@@ -184,6 +189,33 @@ test("sidecar closes on parent death while idle and stops monitoring after close
   assert.equal(state.checks, checks);
 });
 
+test("sidecar lists bounded reply previews after ownership filtering and preserves complete receipts", async (t) => {
+  const { state, options } = fixture(t);
+  options.observeDelivery = async (record) => record;
+  const sidecar = await startAntigravitySidecar(options);
+  t.after(() => sidecar.close());
+  const sender = { provider: "codex", id: crypto.randomUUID(), accountFingerprint: "a".repeat(64) };
+  const reply = "Preview ".repeat(8192);
+  const requestId = crypto.randomUUID();
+  const record = {
+    requestId, sender, surface: "desktop", cwd: options.directory, conversationId: crypto.randomUUID(), status: "reply_received",
+    createdAt: "2026-12-24T09:00:00Z", reply, response: reply, nativeObservation: { status: "ready" },
+    result: { status: "reply_received", completed: true, reply, response: reply, assistantItems: [{ text: reply }] },
+  };
+  const save = (row) => fs.writeFileSync(path.join(options.directory, "desktop-deliveries", `${row.requestId}.json`), JSON.stringify(row));
+  save(record);
+  save({ ...record, requestId: crypto.randomUUID(), createdAt: "2026-12-24T10:00:00Z", sender: { ...sender, accountFingerprint: "b".repeat(64) } });
+  const listed = await state.handler({ operation: "list-receipts", sender, limit: 1 });
+  const preview = reply.slice(0, 256);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].requestId, requestId);
+  assert.equal(listed[0].reply, preview);
+  assert.equal(listed[0].response, preview);
+  assert.equal(listed[0].nativeObservation, undefined);
+  assert.deepEqual(listed[0].result, { status: "reply_received", completed: true, reply: preview, response: preview });
+  assert.deepEqual(await state.handler({ operation: "receipt", requestId }), record);
+});
+
 test("sidecar persists the pre-send boundary and refreshes native replies without resending", async (t) => {
   const { state, options } = fixture(t);
   const requestId = crypto.randomUUID();
@@ -233,12 +265,8 @@ test("fleet sidecar binds the native instance and project before dispatching an 
   await assert.rejects(state.handler({ ...request, instanceId: crypto.randomUUID() }), /sidecar changed/);
   async function submit(expectedProjectId) {
     const requestId = crypto.randomUUID();
-    let result = await state.handler({ ...request, requestId, expectedProjectId });
-    for (let i = 0; i < 30 && result.status === "pending"; i++) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-      result = await state.handler({ operation: "receipt", requestId, instanceId });
-    }
-    return result;
+    const result = await state.handler({ ...request, requestId, expectedProjectId });
+    return result.status === "pending" ? settledReceipt(state, { requestId, instanceId }) : result;
   }
   assert.equal((await submit("different")).status, "failed");
   assert.equal(writes, 0);
@@ -556,12 +584,7 @@ test("sidecar creates a Desktop conversation on a requested model and never send
     prompt: "Build the feature",
     sender: { provider: "claude", id: "session-1", accountFingerprint: "a".repeat(64) },
   });
-  let createdReceipt;
-  for (let i = 0; i < 50; i++) {
-    createdReceipt = await state.handler({ operation: "receipt", requestId: createReqId });
-    if (createdReceipt.status !== "pending") break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const createdReceipt = await settledReceipt(state, { requestId: createReqId });
   assert.equal(createdReceipt.status, "accepted");
   assert.equal(createdReceipt.conversationId, createdConversationId);
   assert.equal(createdReceipt.result.modelRequested, "gemini-4-neon-high");
@@ -587,14 +610,22 @@ test("sidecar creates a Desktop conversation on a requested model and never send
     prompt: "Continue on pro",
     sender: { provider: "claude", id: "session-1", accountFingerprint: "a".repeat(64) },
   });
-  let sendReceipt;
-  for (let i = 0; i < 50; i++) {
-    sendReceipt = await state.handler({ operation: "receipt", requestId: sendReqId });
-    if (sendReceipt.status !== "pending") break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const sendReceipt = await settledReceipt(state, { requestId: sendReqId });
   assert.equal(sendReceipt.status, "accepted");
   assert.deepEqual(nativeArgs, [["agentapi", "send-message", "--title=Follow-up turn", existingConversationId, "Continue on pro"]]);
+});
+
+test("sidecar runs as the main module when launched through a linked directory", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sidecar-link-"));
+  const link = path.join(directory, "src");
+  t.after(() => {
+    fs.unlinkSync(link);
+    fs.rmdirSync(directory);
+  });
+  fs.symlinkSync(fileURLToPath(new URL("../src", import.meta.url)), link, "junction");
+  const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const output = execFileSync(process.execPath, [path.join(link, "antigravity-sidecar.mjs"), "--version"], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+  assert.equal(output, `${version}\n`);
 });
 
 test("real sidecar main process exits with code 1 after repeated parent inspection failures and code 0 on parent loss", { timeout: 20000 }, async (t) => {
@@ -809,12 +840,7 @@ test("sidecar Desktop send with a title observes native reply_received", async (
     prompt: promptText,
     sender: { provider: "codex", id: crypto.randomUUID(), accountFingerprint: "b".repeat(64) },
   });
-  let receipt;
-  for (let i = 0; i < 50; i++) {
-    receipt = await state.handler({ operation: "receipt", requestId });
-    if (receipt.status !== "pending") break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
+  const receipt = await settledReceipt(state, { requestId });
   assert.equal(receipt.status, "reply_received");
   assert.equal(receipt.result.reply, "titled reply");
 });
@@ -1063,15 +1089,20 @@ test("sidecar refuses create and send before dispatch when projectScope changes"
     fs.rmSync(wtGit, { force: true });
     fs.writeFileSync(wtGit, originalGit);
     await state.handler(request);
-    let receipt;
-    for (let attempt = 0; attempt < 200; attempt++) {
-      receipt = await state.handler({ operation: "receipt", requestId: request.requestId });
-      if (receipt.status !== "pending") break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    const receipt = await settledReceipt(state, { requestId: request.requestId });
     assert.equal(receipt.status, "failed");
     assert.equal(receipt.diagnostic.code, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
     assert.equal(receipt.diagnostic.deliveryState, "not_sent");
   }
   assert.equal(dispatched, 0);
+});
+
+test("sidecar status reports the running bridge package version", async (t) => {
+  const { state, options } = fixture(t);
+  const server = await startAntigravitySidecar(options);
+  t.after(() => server.close());
+  const status = await state.handler({ operation: "status" });
+  const expected = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  assert.equal(status.available, true);
+  assert.equal(status.version, expected);
 });

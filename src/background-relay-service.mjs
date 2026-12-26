@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -119,7 +120,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
     if (current.path !== binding.path || current.identity !== binding.identity) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
   };
   const sameFile = (expected) => {
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     return current.isFile() && !current.isSymbolicLink() && current.nlink === 1n
       && ["dev", "ino", "birthtimeNs"].every((field) => current[field] === expected[field]);
   };
@@ -158,7 +159,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
       let before;
       try {
         assertDirectory();
-        before = fs.lstatSync(file, { bigint: true });
+        before = lstatWithDeviceSync(file, { bigint: true });
         raw = readRegularConfigFile(file, { maxBytes: 4096 });
         if (raw === "" && sameFile(before) && Date.now() - Number(before.mtimeMs) > EMPTY_LOCK_MS) { fs.unlinkSync(file); continue; }
         existing = JSON.parse(raw);

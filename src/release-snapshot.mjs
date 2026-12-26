@@ -1,3 +1,5 @@
+import { lstatWithDeviceSync, statWithDeviceSync } from "./file-identity.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -26,6 +28,7 @@ function safeRelativePath(file) {
 function digestMetadata(cache) {
   const directories = new Map();
   const dirty = new Set();
+  let buffer;
   const metadataPath = (directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
   const signature = (stat) => Object.fromEntries(DIGEST_FIELDS.map((field) => [field, String(stat[field])]));
   const matches = (left, right) => left && DIGEST_FIELDS.every((field) => left[field] === right[field]);
@@ -34,7 +37,7 @@ function digestMetadata(cache) {
     let descriptor;
     try {
       const file = metadataPath(directory);
-      const info = fs.lstatSync(file, { bigint: true });
+      const info = lstatWithDeviceSync(file, { bigint: true });
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > 32n * 1024n * 1024n) return new Map();
       descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       const opened = fs.fstatSync(descriptor, { bigint: true });
@@ -47,7 +50,7 @@ function digestMetadata(cache) {
         offset += count;
       }
       const after = fs.fstatSync(descriptor, { bigint: true });
-      const current = fs.lstatSync(file, { bigint: true });
+      const current = lstatWithDeviceSync(file, { bigint: true });
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(signature(opened), signature(after)) || !matches(signature(after), signature(current))) return new Map();
       const metadata = JSON.parse(data.toString("utf8"));
       if (metadata?.schema !== 1 || metadata.directory !== directory || !metadata.files || typeof metadata.files !== "object" || Array.isArray(metadata.files)) return new Map();
@@ -72,7 +75,7 @@ function digestMetadata(cache) {
       for (const file of files) {
         if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
         const fullPath = sources?.get(file) ?? path.join(directory, file);
-        const before = fs.statSync(fullPath, { bigint: true });
+        const before = statWithDeviceSync(fullPath, { bigint: true });
         if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
         const current = signature(before);
         let record = previous.get(file);
@@ -84,7 +87,7 @@ function digestMetadata(cache) {
             const opened = fs.fstatSync(descriptor, { bigint: true });
             if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
             const content = createHash("sha256");
-            const buffer = Buffer.alloc(64 * 1024);
+            buffer ??= Buffer.alloc(64 * 1024);
             let remaining = opened.size;
             while (remaining > 0n) {
               const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
@@ -93,7 +96,7 @@ function digestMetadata(cache) {
               remaining -= BigInt(count);
             }
             const after = fs.fstatSync(descriptor, { bigint: true });
-            const resolved = fs.statSync(fullPath, { bigint: true });
+            const resolved = statWithDeviceSync(fullPath, { bigint: true });
             if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
             record = { ...current, hash: content.digest("hex") };
           } finally { fs.closeSync(descriptor); }
@@ -152,17 +155,23 @@ function inventory(root, prefix = "", omitModules = false) {
 const INSTALLATION_LOCKS = ".bridge-installation-locks.json";
 const dependencySearchPaths = (root, name) => createRequire(path.join(root, "package.json")).resolve.paths(name) ?? [];
 
-function installationLocks(root) {
+function installationLockFiles(root) {
   const saved = path.join(root, INSTALLATION_LOCKS);
-  if (fs.existsSync(saved)) return fs.readFileSync(saved, "utf8");
+  if (fs.existsSync(saved)) return { saved, files: [saved] };
   const local = path.join(root, "node_modules");
-  const hashes = [];
+  const files = [];
   for (const directory of dependencySearchPaths(root, "bridge-dependency-lock")) {
     if (directory === local) continue;
     const lock = path.join(directory, ".package-lock.json");
-    if (fs.existsSync(lock)) hashes.push(createHash("sha256").update(fs.readFileSync(lock)).digest("hex"));
+    if (fs.existsSync(lock)) files.push(lock);
   }
-  return JSON.stringify(hashes);
+  return { files };
+}
+
+function installationLocks(root) {
+  const { saved, files } = installationLockFiles(root);
+  if (saved) return fs.readFileSync(saved, "utf8");
+  return JSON.stringify(files.map(file => createHash("sha256").update(fs.readFileSync(file)).digest("hex")));
 }
 
 function dependencyFiles(root) {
@@ -224,12 +233,43 @@ function dependencyFiles(root) {
   return new Map([...files].sort(([left], [right]) => left.localeCompare(right, "en")));
 }
 
-export function sourceRevision(root) {
+function sourceFiles(root) {
   const files = ["package.json", ...inventory(root, "src")];
   for (const file of ["package-lock.json", "node_modules/.package-lock.json"]) {
     if (fs.existsSync(path.join(root, file))) files.push(file);
   }
-  return createHash("sha256").update(digestFiles(root, files)).update(installationLocks(root)).digest("hex");
+  return files;
+}
+
+export function sourceRevision(root) {
+  return createHash("sha256").update(digestFiles(root, sourceFiles(root))).update(installationLocks(root)).digest("hex");
+}
+
+function sourceMetadata(root) {
+  const files = sourceFiles(root).map(file => path.join(root, file));
+  files.push(...installationLockFiles(root).files);
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const info = fs.statSync(file, { bigint: true });
+    hash.update([file, info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs].join("\0")).update("\0");
+  }
+  return hash.digest("hex");
+}
+
+export function monitorSourceRevision(root, now = () => performance.now()) {
+  const initial = sourceMetadata(root);
+  const revision = sourceRevision(root);
+  let verified = initial === sourceMetadata(root) ? initial : null;
+  let checkedAt = now();
+  return () => {
+    const current = sourceMetadata(root);
+    const time = now();
+    if (current === verified && time - checkedAt < 30000) return false;
+    if (sourceRevision(root) !== revision) return true;
+    verified = current === sourceMetadata(root) ? current : null;
+    checkedAt = time;
+    return false;
+  };
 }
 
 export function snapshotRoot(env = process.env) {
@@ -257,6 +297,7 @@ const LEASE_OWNER_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_LOCK_STALE_MS = 10 * 60 * 1000;
 const TEMPORARY_GRACE_MS = 60 * 60 * 1000;
 const CLONE_TIMEOUT_MS = 120000;
+const PREPARATION_WAIT_MS = 60000;
 const PROCESS_LIST_TIMEOUT_MS = 60000;
 const MAX_DIGEST_HEADERS = 256;
 const RUNTIME_RETENTION = Object.freeze({ retain: 3, graceMs: 24 * 60 * 60 * 1000, minIntervalMs: 60 * 60 * 1000, maxRemovals: 8 });
@@ -368,7 +409,7 @@ function createPruneLock(cache, lock) {
 }
 
 function takeOverStalePruneLock(cache, lock, now) {
-  const info = fs.lstatSync(lock, { bigint: true });
+  const info = lstatWithDeviceSync(lock, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink()) return false;
   const text = fs.readFileSync(lock, "utf8").trim();
   const owner = /^\d+$/.test(text) ? Number(text) : null;
@@ -547,6 +588,32 @@ function cloneRelease(entries, temporary, cache) {
   }
 }
 
+function copyRuntimeFiles(sources, directory) {
+  const buffer = process.platform === "win32" ? Buffer.allocUnsafe(256 * 1024) : null;
+  for (const [file, source] of sources) {
+    const target = path.join(directory, file);
+    if (!buffer || /\.(?:exe|dll|node)$/i.test(file)) {
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
+      continue;
+    }
+    const input = fs.openSync(source, "r");
+    try {
+      const info = fs.fstatSync(input);
+      if (!info.isFile() || !Number.isSafeInteger(info.size)) throw new Error(`Unsupported release file: ${file}`);
+      const output = fs.openSync(target, "wx", info.mode & 0o777);
+      try {
+        let remaining = info.size;
+        while (remaining > 0) {
+          const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), null);
+          if (!count) throw new Error("A release file changed while being copied");
+          fs.writeFileSync(output, buffer.subarray(0, count));
+          remaining -= count;
+        }
+      } finally { fs.closeSync(output); }
+    } finally { fs.closeSync(input); }
+  }
+}
+
 function renamePrepared(from, to) {
   for (let attempt = 1; ; attempt += 1) {
     try { return fs.renameSync(from, to); }
@@ -597,7 +664,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
       if (!cloneSupported() || !cloneRelease(sources, temporary, cache)) {
         copy = "copyfile";
         if (cloneSupported()) { removeOwned(temporary, cache); layout(); }
-        for (const [file, source] of sources) fs.copyFileSync(source, path.join(temporary, file), fs.constants.COPYFILE_FICLONE);
+        copyRuntimeFiles(sources, temporary);
       }
       fs.writeFileSync(path.join(temporary, INSTALLATION_LOCKS), installationLocks(root), { flag: "wx", mode: 0o600 });
       const currentDependencies = dependencyFiles(root);
@@ -626,7 +693,21 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
     return { directory: target, revision: expectedRevision, key, copy, ...(held ? { lease: held } : {}) };
   };
   try {
-    for (let attempt = 0; fs.existsSync(target); attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      if (!fs.existsSync(target)) {
+        let lock;
+        try {
+          lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), {
+            waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true, skipIf: () => fs.existsSync(target),
+          });
+          if (!lock) continue;
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+        }
+        try {
+          if (!fs.existsSync(target)) return finish(prepare());
+        } finally { lock?.release(); }
+      }
       try {
         if (!validate(target)) throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
         const currentDependencies = dependencyFiles(root);
@@ -638,7 +719,6 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
         if (error?.code !== "ENOENT" || attempt >= 2) throw error;
       }
     }
-    return finish(prepare());
   } catch (error) {
     held?.release();
     throw error;

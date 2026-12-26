@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createReleaseSnapshot } from "../src/release-snapshot.mjs";
 import { createProcessReaper } from "./helpers/process-reaper.mjs";
+import { copyTestInstallation } from "./helpers/runtime-installation.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -184,9 +185,7 @@ describe("package launcher routing", () => {
         assert.deepEqual(leaked, [], stderr);
       }
     });
-    await fs.promises.cp(path.join(root, "src"), path.join(installation, "src"), { recursive: true });
-    fs.copyFileSync(path.join(root, "package.json"), path.join(installation, "package.json"));
-    await fs.promises.cp(path.join(root, "node_modules"), path.join(installation, "node_modules"), { recursive: true });
+    await copyTestInstallation(root, installation);
     createReleaseSnapshot(installation, { cache });
     client = new Client({ name: "piped-package-launcher-test", version: "1" });
     transport = new StdioClientTransport({

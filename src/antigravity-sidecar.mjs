@@ -1,15 +1,18 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { isMainModule } from "./install-paths.mjs";
 import { homeDir } from "./platform.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
 import { HUMAN_SENDER, humanDeliveryInput, humanReceipt, humanWorkspace } from "./antigravity-human.mjs";
+
+const { version: SIDECAR_VERSION } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 function publicConversation({ workspacePaths, ...record }) {
   return record;
@@ -155,7 +158,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (!request || typeof request !== "object") throw new Error("Invalid sidecar request");
     if (request.instanceId !== undefined && request.instanceId !== instanceId) throw Object.assign(new Error("The selected Antigravity sidecar changed"), { deliveryState: "not_sent" });
     if (request.operation === "fleet-status") return { instanceId };
-    if (request.operation === "status") return { available: true, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1, createsConversations: true, modelSelectionSupported: true };
+    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1, createsConversations: true, modelSelectionSupported: true };
     if (["human-inspect", "human-send", "human-receipt"].includes(request.operation)) {
       const operation = request.operation.slice("human-".length);
       const target = humanDeliveryInput(request, operation);
@@ -196,12 +199,21 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       if (!includeMessages) return { ...record, ...native };
       const transcript = await readTranscript({ home: homeDir(env), conversationId, limit });
       await checkParent();
-      return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages } : { transcriptUnavailable: transcript.code, messages: [] }) };
+      return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages, ...(transcript.truncated ? { truncated: true } : {}) } : { transcriptUnavailable: transcript.code, messages: [] }) };
     }
     if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
     if (request.operation === "list-receipts") {
       return deliveries.list({
         limit: request.limit ?? 50,
+        project: ({ nativeObservation: _obs, replyObservation: _replyObs, result, reply, response, ...summary }) => {
+          const preview = deliveryReplyPreview(result?.reply, 256) ?? deliveryReplyPreview(result?.response, 256);
+          return {
+            ...summary,
+            ...(reply !== undefined ? { reply: deliveryReplyPreview(reply, 256) } : {}),
+            ...(response !== undefined ? { response: deliveryReplyPreview(response, 256) } : {}),
+            ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}),
+          };
+        },
         filter: (record) => {
           if (request.status && request.status !== "all" && record.status !== request.status) return false;
           if (request.sender) {
@@ -210,9 +222,6 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
           }
           return true;
         },
-      }).map(({ nativeObservation: _obs, replyObservation: _replyObs, result, ...summary }) => {
-        const preview = typeof result?.reply === "string" ? result.reply.slice(0, 256) : typeof result?.response === "string" ? result.response.slice(0, 256) : undefined;
-        return { ...summary, ...(preview !== undefined ? { result: { status: result.status, completed: result.completed, reply: preview, response: preview } } : {}) };
       });
     }
     if (request.operation === "create") {
@@ -294,7 +303,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
   return { ...sidecar, close };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   exitForVersionRequest(import.meta.url);
   const sidecar = await startAntigravitySidecar({ onParentLost: () => process.exit(0), onInspectionFailure: () => process.exit(1) });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void sidecar.close().then(() => process.exit(0)); });

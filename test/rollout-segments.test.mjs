@@ -97,7 +97,7 @@ it("discovers compressed segments and prefers the plain file of a segment that e
   assert.deepEqual(findRolloutSegments(f.root, ID), [plain, continuedCompressed]);
 });
 
-it("treats a compressed segment rematerialized as plain JSONL as a transient set change", (t) => {
+it("treats a compressed segment rematerialized as plain JSONL as a transient set change", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const f = fixture(t);
   const bytes = Buffer.from(JSON.stringify({ type: "session_meta", payload: { id: ID } }) + "\n");
   const compressed = path.join(f.date, `${f.base}.jsonl.zst`);
@@ -123,7 +123,7 @@ it("reports a segment removed during the stability check as a pathless transient
     isTransientRolloutRead(error) && error.message === "A rollout segment changed while reading");
 });
 
-it("lists each rollout head once, including compressed-only tasks", async (t) => {
+it("lists each rollout head once, including compressed-only tasks", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, async (t) => {
   const f = fixture(t);
   const head = (id) => JSON.stringify({ type: "session_meta", payload: { id } }) + "\n";
   const plainId = "01a0b001-0000-7000-8000-000000000001", compressedId = "01a0b001-0000-7000-8000-000000000002", bothId = "01a0b001-0000-7000-8000-000000000003";

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { sourceRevision } from "./release-snapshot.mjs";
+import { monitorSourceRevision } from "./release-snapshot.mjs";
 import { fileURLToPath } from "node:url";
 import { isMainModule } from "./install-paths.mjs";
 import { readRelayConfiguration, relayFailure, writeRelayJson } from "./background-relay-config.mjs";
@@ -35,7 +35,7 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
   if (!config.enabled) throw relayFailure("WORKER_RELAY_DISABLED", "The independent background relay is disabled");
   const configuration = JSON.stringify(config);
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const revision = sourceRevision(root);
+  const sourceChanged = monitorSourceRevision(root);
   const relay = new BackgroundRelay({ config, env, adapters: await backgroundAdapters() });
   let transport;
   try { transport = await serveBackgroundRelay(relay); }
@@ -61,7 +61,7 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
   const poll = setInterval(() => {
     if (stopping) return;
     try {
-      if (requestedExit === null && (sourceRevision(root) !== revision || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
+      if (requestedExit === null && (sourceChanged() || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
       if (!relay.accepting && requestedExit === null) requestedExit = 75;
       if (requestedExit === null) desktopRelay?.refresh();
       if (requestedExit !== null && relay.active.size === 0) void stop(requestedExit);

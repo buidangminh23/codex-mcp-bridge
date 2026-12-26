@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -26,6 +27,7 @@ import {
   desktopTasksConfigured,
   validateDesktopOperation,
   decodeNativeToolResult,
+  confirmsNativeMessage,
 } from "./native-relay.mjs";
 import { IS_WINDOWS, PLATFORM_LABEL } from "./platform.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -43,7 +45,7 @@ import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } fro
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.15.2";
+const VERSION = "2.15.3";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function errorResponse(code, message, sent, details) {
@@ -304,6 +306,7 @@ export async function handleRelayRequest(
       const detail = typeof result?.error === "string" ? result.error : result?.error?.message;
       return errorResponse("NATIVE_DISPATCH_FAILED", detail ?? "Codex Desktop did not confirm successful native dispatch");
     }
+    if (!confirmsNativeMessage(result, targetThreadId)) return errorResponse("NATIVE_DELIVERY_UNCONFIRMED", "Codex Desktop returned an inconsistent acknowledgement. Inspect the original thread before retrying.");
     return { ok: true, v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
     return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
@@ -652,7 +655,7 @@ export class RelaySocketServer {
       socket.end(`${JSON.stringify(errorResponse(this.refusal.code, this.refusal.message, false))}\n`);
       return;
     }
-    let buffer = Buffer.alloc(0);
+    const buffer = new LineBuffer();
     let handled = false;
     this.connections.add(socket);
     socket.on("close", () => this.connections.delete(socket));
@@ -660,23 +663,21 @@ export class RelaySocketServer {
     socket.on("error", (err) => this.log(`relay socket error: ${err.message}`));
     socket.on("data", (chunk) => {
       if (handled) return;
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > MAX_REQUEST_FRAME_BYTES) {
+      if (buffer.byteLength + chunk.length > MAX_REQUEST_FRAME_BYTES) {
         handled = true;
         this.#reply(socket, errorResponse("RELAY_MESSAGE_TOO_LARGE", `a relay frame may not exceed ${MAX_REQUEST_FRAME_BYTES} bytes`));
         return;
       }
-      const index = buffer.indexOf(10);
-      if (index < 0) return;
+      const incoming = buffer.read(chunk);
+      if (!incoming) return;
       handled = true;
       socket.setTimeout(0);
-      const handler = this.#handleLine(socket, buffer.subarray(0, index).toString("utf8"));
+      const handler = this.#handleLine(socket, incoming.line);
       this.handlers.add(handler);
       void handler.catch((error) => {
         this.log(`relay request failed: ${error.message}`);
         this.#reply(socket, errorResponse("NATIVE_DISPATCH_FAILED", "The native relay request failed before delivery was confirmed"));
       }).finally(() => this.handlers.delete(handler));
-      buffer = Buffer.alloc(0);
     });
   }
 

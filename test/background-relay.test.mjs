@@ -282,6 +282,110 @@ test("denied and revoked projects never reach a CLI adapter", async (t) => {
   assert.equal(box.runs.length, 0);
 });
 
+test("an explicitly disabled provider cannot resume its queued job after restart", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const { requestId } = await box.send();
+  box.config.providers.claude.enabled = false;
+  const restarted = box.makeRelay({ maxConcurrent: 1 });
+  await restarted.initialize();
+  await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+  const receipt = await restarted.handle(box.request("read", { requestId }));
+  assert.equal(receipt.diagnostic?.code, "WORKER_DISABLED");
+  assert.equal(receipt.deliveryState, "not_sent");
+  assert.equal(restarted.health.get("claude").canAcceptWork, false);
+  assert.equal(box.runs.length, 0);
+});
+
+test("a queued checkpoint stays bound to a clean revision across restarts", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const state of [{ clean: true, revision: "b".repeat(40) }, { clean: false, revision: expectedRevision }, { clean: true, revision: expectedRevision }]) {
+    const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+    const { requestId } = await box.send({ expectedRevision });
+    const restarted = box.makeRelay({ maxConcurrent: 1, checkout: async path => { assert.equal(path, box.project); return state; } });
+    await restarted.initialize();
+    await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+    const receipt = await restarted.handle(box.request("read", { requestId }));
+    const valid = state.clean && state.revision === expectedRevision;
+    assert.equal(box.runs.length, valid ? 1 : 0);
+    if (valid) assert.equal(receipt.status, "completed");
+    else {
+      assert.equal(receipt.diagnostic?.code, "FLEET_CHECKOUT_CHANGED");
+      assert.equal(receipt.deliveryState, "not_sent");
+    }
+  }
+});
+
+test("local status returns every in-flight ID independently of the 50-row detail limit", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
+  const running = await box.send();
+  await until(() => box.runs.length === 1);
+  const queued = await box.send();
+  for (let i = 0; i < 50; i++) {
+    const requestId = randomUUID();
+    box.relay.jobs.set(requestId, { requestId, agent: "codex", status: "completed", createdAt: "2099-01-01T00:00:00Z" });
+  }
+  const summary = await box.call("status", { summary: true });
+  assert.equal(summary.active + summary.queued, 2);
+  assert.deepEqual(new Set(summary.activeRequestIds), new Set([running.requestId, queued.requestId]));
+  assert.equal(summary.activeTasks, undefined);
+  const options = { summary: true, includeActiveTasks: true };
+  const dashboard = await box.call("status", options);
+  assert.deepEqual(dashboard.activeTasks.map(row => [row.requestId, row.status]), [[running.requestId, "running"], [queued.requestId, "queued"]]);
+  assert.equal(dashboard.activeTasks.some(row => "prompt" in row || "binding" in row || "output" in row), false);
+  const recent = await box.call("list", options);
+  assert.equal(recent.tasks.length, 50);
+  assert.equal(recent.tasks.every(row => row.status === "completed"), true);
+  const scoped = await box.call("status", options, box.credentials(box.runs[0]));
+  assert.equal(scoped.activeRequestIds, undefined);
+  assert.equal(scoped.activeTasks, undefined);
+});
+
+test("worker launch rechecks the pin, provider and project after asynchronous preparation", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const code of ["FLEET_CHECKOUT_CHANGED", "WORKER_DISABLED", "WORKER_PROJECT_REVOKED"]) {
+    let clean = true;
+    let sent = false;
+    const box = await fixture(t, {
+      limits: { checkout: async () => ({ revision: expectedRevision, clean }) },
+      run: { codex: async ({ beforeDispatch }) => {
+        if (code === "FLEET_CHECKOUT_CHANGED") clean = false;
+        if (code === "WORKER_DISABLED") box.config.providers.codex.enabled = false;
+        if (code === "WORKER_PROJECT_REVOKED") box.revoked.add(box.project);
+        await beforeDispatch();
+        sent = true;
+        return { output: "unexpected" };
+      } },
+    });
+    const receipt = await box.wait((await box.send({ agent: "codex", expectedRevision })).requestId);
+    assert.equal(receipt.diagnostic?.code, code);
+    assert.equal(receipt.deliveryState, "not_sent");
+    assert.equal(sent, false);
+  }
+});
+
+test("a late preflight error cannot make an accepted task safe to resend", async t => {
+  const box = await fixture(t, { run: { codex: async ({ onEvent }) => {
+    await onEvent({ type: "accepted" });
+    throw relayFailure("FLEET_CHECKOUT_CHANGED", "Checkout changed after acceptance");
+  } } });
+  const params = { agent: "codex", requestId: randomUUID() };
+  const receipt = await box.wait((await box.send(params)).requestId);
+  assert.equal(receipt.deliveryState, "unknown");
+  assert.equal(receipt.diagnostic.retrySafe, false);
+  assert.equal((await box.send(params)).status, "unknown");
+  assert.equal(box.runs.length, 1);
+});
+
+test("worker deduplication binds the checkpoint revision and rejects malformed pins", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const requestId = randomUUID();
+  const expectedRevision = "a".repeat(40);
+  await box.send({ requestId, expectedRevision });
+  await assert.rejects(box.send({ requestId }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ requestId, expectedRevision: "b".repeat(40) }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ expectedRevision: "bad" }), { code: "WORKER_REQUEST_INVALID" });
+});
+
 test("missing authentication fails before dispatch and persists a report readable after restart", async (t) => {
   const box = await fixture(t, { inspect: { claude: async () => ({ available: true, authenticated: false, ready: false, code: "CLAUDE_CLI_AUTH_REQUIRED", reason: "CLI login required" }) } });
   const job = await box.send();
@@ -557,6 +661,118 @@ test("old finished receipts make room for new work and never block a restart", a
   assert.ok(restarted.jobs.size <= 2);
 });
 
+test("retired worker receipts block replay before and after restart without retaining project or payload", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 1 } });
+  const params = { requestId: randomUUID(), prompt: "private retired prompt" };
+  const original = await box.send(params);
+  await box.wait(original.requestId);
+  const fresh = await box.send();
+  await box.wait(fresh.requestId);
+  const retry = { ...params, requestId: params.requestId.toUpperCase() };
+  const expired = { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "sent" };
+  await assert.rejects(box.send(retry), expired);
+  await assert.rejects(box.send({ ...params, requestId: [params.requestId] }), { code: "WORKER_REQUEST_INVALID" });
+  const marker = path.join(box.config.paths.jobs, "retired", params.requestId + ".json");
+  const raw = fs.readFileSync(marker, "utf8");
+  assert.doesNotMatch(raw, /private retired prompt|claude completed|worker-relay-|Authorized fixture task/);
+  if (process.platform !== "win32") assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
+  const restarted = box.makeRelay({ maxRecords: 8 });
+  await restarted.initialize();
+  const send = extra => restarted.handle(box.request("send", { agent: "claude", cwd: box.project, ...retry, ...extra }));
+  await assert.rejects(send({}), expired);
+  await assert.rejects(send({ prompt: "changed" }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(send({ cwd: box.otherProject }), { code: "WORKER_REQUEST_CONFLICT" });
+  const receipt = await restarted.handle(box.request("read", { requestId: retry.requestId }));
+  assert.equal(receipt.workerId, original.workerId);
+  assert.equal(receipt.status, "unknown");
+  assert.equal(receipt.sent, true);
+  assert.equal(receipt.diagnostic.code, expired.code);
+  assert.equal(receipt.diagnostic.deliveryState, "sent");
+  assert.equal(fs.readFileSync(marker, "utf8"), raw);
+  assert.equal(box.runs.length, 2);
+});
+
+test("expired uncertain receipts stay scoped to their original delegation tree", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxRecords: 1 } });
+  const previous = await box.send();
+  await until(() => box.runs.length === 1);
+  box.runs[0].reject(relayFailure("FIXTURE_LOST", "No reply", "unknown"));
+  await box.wait(previous.requestId);
+  await box.send();
+  await until(() => box.runs.length === 2);
+  const id = { requestId: previous.requestId };
+  const credentials = box.credentials(box.runs[1]);
+  await assert.rejects(box.call("read", id, credentials), { code: "WORKER_RECEIPT_NOT_FOUND" });
+  await assert.rejects(box.send(id, credentials), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send(id), { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "unknown" });
+  assert.equal((await box.call("read", id)).sent, null);
+  assert.equal(box.runs.length, 2);
+});
+
+test("a failed retirement batch preserves every full receipt and interrupted cleanup cannot restart a queued alias", async t => {
+  const box = await fixture(t);
+  const first = await box.send();
+  await box.wait(first.requestId);
+  const second = await box.send();
+  await box.wait(second.requestId);
+  const jobs = box.config.paths.jobs;
+  const files = [first, second].map(job => path.join(jobs, job.requestId + ".json"));
+  const original = files.map(file => fs.readFileSync(file, "utf8"));
+  const retired = path.join(jobs, "retired");
+  box.relay.maxRecords = 1;
+  let writes = 0;
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    if (path.dirname(to) === retired && ++writes === 2) throw Object.assign(new Error("No space"), { code: "ENOSPC" });
+    return rename(from, to);
+  });
+  try { assert.throws(() => box.relay.prune()); }
+  finally { mock.mock.restore(); }
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  const marker = path.join(retired, fs.readdirSync(retired)[0]);
+  const saved = fs.readFileSync(marker, "utf8");
+  fs.writeFileSync(marker, "{}");
+  assert.throws(() => box.relay.prune(), { code: "WORKER_RECEIPT_INVALID" });
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  assert.equal(fs.readFileSync(marker, "utf8"), "{}");
+  fs.writeFileSync(marker, saved);
+  const restarted = box.makeRelay();
+  await restarted.initialize();
+  const index = files.findIndex(file => path.basename(file) === path.basename(marker));
+  assert.equal(fs.existsSync(files[index]), false);
+  assert.equal(fs.existsSync(files[1 - index]), true);
+  const queued = { ...JSON.parse(original[index]), status: "queued", deliveryState: "not_sent" };
+  writeRelayJson(files[index], queued);
+  await assert.rejects(box.makeRelay().initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+  await next();
+  assert.equal(box.runs.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(files[index], "utf8")).status, "queued");
+});
+
+test("a legacy uppercase worker receipt retains its identity and a duplicate case alias stops recovery", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const first = await box.send();
+  const lower = path.join(box.config.paths.jobs, first.requestId + ".json");
+  const requestId = first.requestId.toUpperCase();
+  const upper = path.join(box.config.paths.jobs, requestId + ".json");
+  const queued = JSON.parse(fs.readFileSync(lower, "utf8"));
+  fs.unlinkSync(lower);
+  writeRelayJson(upper, { ...queued, requestId, rootId: requestId, status: "completed", deliveryState: "sent" });
+  const single = box.makeRelay({ maxConcurrent: 1 });
+  await single.initialize();
+  const duplicate = await single.handle(box.request("send", { agent: "claude", cwd: box.project, requestId: first.requestId, prompt: queued.prompt }));
+  assert.equal(duplicate.workerId, first.workerId);
+  assert.equal(duplicate.requestId, requestId);
+  assert.equal(duplicate.status, "completed");
+  if (!fs.existsSync(lower)) {
+    writeRelayJson(lower, queued);
+    await assert.rejects(box.makeRelay({ maxConcurrent: 1 }).initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+    assert.equal(JSON.parse(fs.readFileSync(lower, "utf8")).status, "queued");
+  }
+  await next();
+  assert.equal(box.runs.length, 0);
+});
+
 test("one request ID spelled in upper and lower case runs once", async t => {
   const f = await fixture(t);
   await f.relay.initialize();
@@ -565,8 +781,25 @@ test("one request ID spelled in upper and lower case runs once", async t => {
   const input = { agent: "codex", cwd: f.project, prompt: "once" };
   const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
   const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.throws(() => f.relay.enqueue(actor, { ...input, requestId: [requestId] }), { code: "WORKER_REQUEST_INVALID" });
   assert.equal(first.requestId, requestId);
   assert.equal(second.workerId, first.workerId);
   await until(() => f.relay.jobs.get(requestId).status === "completed");
   assert.equal(f.runs.length, 1);
+});
+
+test("configureRelay validates ANTIGRAVITY_CLI_BIN and drops stale saved antigravity executable", async (t) => {
+  const box = await fixture(t);
+  const missing = path.join(box.directory, process.platform === "win32" ? "missing-agy.exe" : "missing-agy");
+  const withMissingEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: missing } });
+  assert.equal(withMissingEnv.providers.antigravity.executable, null);
+
+  const valid = path.join(box.directory, process.platform === "win32" ? "agy.exe" : "agy");
+  fs.writeFileSync(valid, "stub", { mode: 0o755 });
+  const withValidEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: valid } });
+  assert.equal(withValidEnv.providers.antigravity.executable, fs.realpathSync.native(valid));
+
+  fs.unlinkSync(valid);
+  const afterDeleted = configureRelay({ env: box.env });
+  assert.equal(afterDeleted.providers.antigravity.executable, null);
 });

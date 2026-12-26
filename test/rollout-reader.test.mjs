@@ -118,7 +118,21 @@ function collect(file, options = {}) {
   return { result, records, sha256: digest.digest("hex") };
 }
 
-it("scans a .jsonl.zst rollout with the offsets, size and bytes of its decompressed JSONL", (t) => {
+it("supports plain rollouts and reports the missing codec when zstd is unavailable", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rollout-no-codec-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const record = { type: "session_meta", payload: { id: "test" } };
+  fs.writeFileSync(file, JSON.stringify(record) + "\n");
+  fs.writeFileSync(file + ".zst", Buffer.from([0x28, 0xb5, 0x2f, 0xfd]));
+  const options = zlib.zstdDecompressSync ? { zstdDecompress: null, createZstdDecompress: null } : {};
+  assert.deepEqual(await readRolloutFirstRecord(file, options), record);
+  assert.deepEqual(collect(file, options).records[0].record, record);
+  assert.throws(() => collect(file + ".zst", options), /check=rollout_zstd_unsupported/);
+  await assert.rejects(readRolloutFirstRecord(file + ".zst", options), /check=rollout_zstd_unsupported/);
+});
+
+it("scans a .jsonl.zst rollout with the offsets, size and bytes of its decompressed JSONL", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const row = (index) => JSON.stringify({ type: "response_item", payload: { index, text: "\u6d4b".repeat(50000) } }) + "\n";
   const text = Array.from({ length: 12 }, (_, index) => row(index)).join("");
   const f = compressedFixture(t, text);
@@ -133,7 +147,7 @@ it("scans a .jsonl.zst rollout with the offsets, size and bytes of its decompres
   assert.equal(plain.result.compressed, false);
 });
 
-it("explains compressed rollout failures with distinct check codes", (t) => {
+it("explains compressed rollout failures with distinct check codes", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const f = compressedFixture(t, JSON.stringify({ type: "session_meta", payload: { id: "test", text: "x".repeat(4000) } }) + "\n");
   assert.throws(() => collect(f.file, { zstdDecompress: null }), /requires Node\.js with zstd support.*check=rollout_zstd_unsupported/);
   assert.throws(() => collect(f.file, { maxDecompressedBytes: 1000 }), /expands beyond the 1000-byte decompression limit \[check=rollout_zstd_limit\]/);
@@ -145,7 +159,7 @@ it("explains compressed rollout failures with distinct check codes", (t) => {
   assert.equal(MAX_DECOMPRESSED_ROLLOUT_BYTES, 256 * 1024 * 1024);
 });
 
-it("reads only the first record of plain and compressed rollouts", async (t) => {
+it("reads only the first record of plain and compressed rollouts", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, async (t) => {
   const first = { type: "session_meta", payload: { id: "test", originator: "codex_vscode" } };
   const text = JSON.stringify(first) + "\n" + (JSON.stringify({ type: "response_item", payload: { text: "x".repeat(4096) } }) + "\n").repeat(512);
   const f = compressedFixture(t, text);
@@ -155,7 +169,7 @@ it("reads only the first record of plain and compressed rollouts", async (t) => 
   await assert.rejects(readRolloutFirstRecord(f.file, { maxBytes: 16 }), /first record is incomplete/);
 });
 
-it("reports a compressed rollout removed during the scan as a pathless transient change", (t) => {
+it("reports a compressed rollout removed during the scan as a pathless transient change", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const f = compressedFixture(t, JSON.stringify({ type: "session_meta", payload: { id: "test" } }) + "\n");
   assert.throws(() => collect(f.file, { zstdDecompress: (stored, options) => {
     fs.unlinkSync(f.file);
@@ -168,7 +182,7 @@ it("reports a compressed rollout removed during the scan as a pathless transient
   assert.throws(() => collect(f.file), /^Error: The rollout changed while reading$/);
 });
 
-it("rejects without an uncaught exception when the compressed rollout disappears before it is opened", { timeout: 5000 }, async (t) => {
+it("rejects without an uncaught exception when the compressed rollout disappears before it is opened", { timeout: 5000, skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, async (t) => {
   const f = compressedFixture(t, JSON.stringify({ type: "session_meta", payload: { id: "test" } }) + "\n");
   const lstat = fs.lstatSync;
   t.mock.method(fs, "lstatSync", (file, ...rest) => {
@@ -185,7 +199,7 @@ it("rejects without an uncaught exception when the compressed rollout disappears
   assert.deepEqual(uncaught, []);
 });
 
-it("reuses the scan of an unchanged compressed rollout and rescans after it changes", (t) => {
+it("reuses the scan of an unchanged compressed rollout and rescans after it changes", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const f = compressedFixture(t, JSON.stringify({ type: "session_meta", payload: { id: "test" } }) + "\n");
   let scans = 0;
   const scan = () => { scans++; return collect(f.file).result; };
@@ -208,7 +222,7 @@ it("reuses the scan of an unchanged compressed rollout and rescans after it chan
   assert.throws(() => memoizeCompressedScan(f.file, "test", scan), /^Error: The rollout changed while reading$/);
 });
 
-it("does not leak a descriptor or crash when the zstd decompressor cannot be created", async (t) => {
+it("does not leak a descriptor or crash when the zstd decompressor cannot be created", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, async (t) => {
   if (process.platform === "win32" || !fs.existsSync("/dev/fd")) return t.skip("needs /dev/fd");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rollout-head-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

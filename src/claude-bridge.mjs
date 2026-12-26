@@ -10,7 +10,7 @@ import { createThreadDelivery } from "./thread-delivery.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { desktopTasksConfigured, NativeDesktopRelay, desktopTaskSocketPath, accountRelaySocketPath } from "./native-relay.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
-import { readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
+import { createClaudeDesktopDiscovery, readClaudeDesktopContext, readClaudeDesktopTasks } from "./claude-desktop-context.mjs";
 import { prepareClaudeDesktopStart } from "./claude-desktop-start.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { assertRecipientClass, preflightFailure, withBridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.15.2";
+const VERSION = "2.15.3";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -155,11 +155,16 @@ async function queueDormantDelivery(error, { message, expectedCwd, sender, bindi
     sender: { threadId: active.threadId, turnId: active.turnId, cwd: active.cwd, accountFingerprint: accounts.codex.fingerprint },
     recipient: { taskId: error.taskId, title: error.title ?? null, cwd: expectedCwd, accountFingerprint: accounts.claude.fingerprint },
   });
+  if (duplicate) {
+    const existing = readQueuedReceipt(entry.id, { duplicate });
+    if (!existing) throw preflightFailure("CLAUDE_QUEUE_RECEIPT_UNAVAILABLE", "The original queued receipt cannot be verified. Inspect the original task before any follow-up.");
+    return existing;
+  }
   const receipt = { ...publicQueueReceipt(entry), duplicate, nextAction: "read_claude_delivery" };
   return { ...textResult(`Queued for Claude Desktop task "${entry.recipient.title ?? entry.recipient.taskId}" because its session is not running. Nothing was opened and nothing has been sent yet.\nThe codex-bridge inside that session delivers this when the user next opens the session, if it can verify the session and the recipient's crossSessionInbound setting is still accept. It expires at ${new Date(entry.expiresAt).toISOString()}.\nQueue id: ${entry.id}\nDo not resend. Inspect read_claude_delivery with this queue id.`), structuredContent: { receipt } };
 }
 
-function readQueuedReceipt(id) {
+function readQueuedReceipt(id, { duplicate = false } = {}) {
   if (!desktopOnly || queueBlockedByRoots()) return null;
   const entry = queuedDeliveries.peek(id);
   if (!entry || !sameAccountIdentity({ claude: entry.recipient.accountFingerprint, codex: entry.sender.accountFingerprint }, readBridgeAccounts())) return null;
@@ -167,14 +172,16 @@ function readQueuedReceipt(id) {
   const outcome = entry.state === QUEUE_STATES.sentUnconfirmed ? readTranscriptOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId) : null;
   const receipt = {
     ...publicQueueReceipt(entry),
+    ...(duplicate ? { duplicate, nextAction: "read_claude_delivery" } : {}),
     ...(outcome?.reply ? { status: "reply_received", reply: outcome.reply.text, source: outcome.reply.source, ...(outcome.reply.absorbed ? { replyAbsorbed: true } : {}) } : {}),
     ...(outcome?.status === "interrupted" ? { status: "interrupted", outcome: "unknown", reasonCode: outcome.reasonCode, reason: outcome.reason } : {}),
   };
-  const result = { ...textResult(JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
-  if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown].includes(entry.state)) return result;
-  return withBridgeDiagnostic({ ...result, isError: true }, new Error(entry.reason ?? `Queued delivery status: ${entry.state}`), {
-    component: "claude-bridge", operation: "read_claude_delivery", code: entry.reasonCode ?? `CLAUDE_QUEUE_${entry.state.toUpperCase()}`,
-    deliveryState: entry.state === QUEUE_STATES.unknown ? "unknown" : "not_sent", msgId: entry.id,
+  const prefix = duplicate ? "Existing Claude queue receipt. No additional message was queued or sent. Do not resend.\n" : "";
+  const result = { ...textResult(prefix + JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
+  if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown, "interrupted"].includes(receipt.status)) return result;
+  return withBridgeDiagnostic({ ...result, isError: true }, new Error(receipt.reason ?? `Queued delivery status: ${receipt.status}`), {
+    component: "claude-bridge", operation: duplicate ? "send_to_claude_session" : "read_claude_delivery", code: receipt.reasonCode ?? `CLAUDE_QUEUE_${receipt.status.toUpperCase()}`,
+    deliveryState: receipt.sent === false ? "not_sent" : "unknown", msgId: entry.id,
   });
 }
 
@@ -198,9 +205,9 @@ function formatSessionRow(s) {
   return `- ${s.name ?? "(unnamed)"}  [pid ${s.pid}]\n    session: ${s.sessionId ?? "?"}\n    cwd: ${s.cwd ?? "?"}\n    started: ${started}  kind: ${s.kind ?? "?"}  via: ${s.entrypoint ?? "?"}${task}`;
 }
 
-function withDesktopContext(session, accounts = readBridgeAccounts()) {
+function withDesktopContext(session, accounts = readBridgeAccounts(), readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
   return session.entrypoint === "claude-desktop"
-    ? { ...session, desktop: matchClaudeAccount(accounts, session)?.context ?? readClaudeDesktopContext(session, { account: accounts.claude }), inbound: readClaudeInboundPolicy(session.cwd) } : session;
+    ? { ...session, desktop: matchClaudeAccount(accounts, session, readContext)?.context ?? readContext(session, accounts.claude), inbound: readClaudeInboundPolicy(session.cwd) } : session;
 }
 
 function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
@@ -220,7 +227,7 @@ function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
   return matches.length === 1 ? selectClaudeAccount(accounts, matchClaudeAccount(accounts, matches[0])?.account.fingerprint) : accounts;
 }
 
-function inspectDiscovery(sessions, accounts, expectedCwd) {
+function inspectDiscovery(sessions, accounts, expectedCwd, snapshot = createClaudeDesktopDiscovery()) {
   const eligible = [];
   const excluded = [];
   let nonDesktopCount = 0;
@@ -236,7 +243,7 @@ function inspectDiscovery(sessions, accounts, expectedCwd) {
       continue;
     }
     candidateCount += 1;
-    const inspected = withDesktopContext(session, accounts);
+    const inspected = withDesktopContext(session, accounts, snapshot.readContext);
     if (!desktopOnly || inspected.desktop?.status === "matched") {
       eligible.push(inspected);
       continue;
@@ -386,17 +393,16 @@ registerTool(
       const accounts = readBridgeAccounts();
       const account = claudeAccounts(accounts)[0] ?? accounts.claude;
       if (desktopOnly && account.status !== "verified") return { ...textResult(`Claude account ${account.status}: ${account.reason} Sign in and retry discovery.`, true), structuredContent: { account: publicAccountState(account), sessions: [] } };
-      const { sessions, discovery } = inspectDiscovery(listClaudeSessions({ includeDead: includeDead ?? false }).filter((s) => s.pid !== process.pid), accounts, expectedCwd);
-      let saved = [];
-      if (desktopOnly) {
-        for (const owner of claudeAccounts(accounts)) { try { saved.push(...readClaudeDesktopTasks({ account: owner })); } catch {} }
-        saved = [...new Map(saved.map((task) => [task.taskId, task])).values()];
-      }
+      const snapshot = createClaudeDesktopDiscovery();
+      const { sessions, discovery } = inspectDiscovery(listClaudeSessions({ includeDead: includeDead ?? false }).filter((s) => s.pid !== process.pid), accounts, expectedCwd, snapshot);
+      const records = desktopOnly ? claudeAccounts(accounts).flatMap(snapshot.readTasks) : [];
+      const saved = [...new Map(records.map(task => [task.taskId, task])).values()];
+      const liveTasks = new Set(sessions.filter(session => session.alive).map(session => session.desktop?.taskId));
       const savedTasks = saved.filter((task) => {
         if (task.isArchived !== false || task.fileTaskId !== task.taskId || !rootPolicy.allows(task.cwd)) return false;
         if (expectedCwd !== undefined) { try { assertClaudeSessionCwd(task, expectedCwd); } catch { return false; } }
         return true;
-      }).map(({ taskId, title, cwd }) => ({ taskId, title, cwd, alive: sessions.some((session) => session.desktop?.taskId === taskId) }));
+      }).map(({ taskId, title, cwd }) => ({ taskId, title, cwd, alive: liveTasks.has(taskId) }));
       const relocatedProjects = saved.flatMap(task => {
         const candidate = discoverClaudeProject(task, { policy: rootPolicy });
         if (!candidate?.relocated || (expectedCwd !== undefined && !rootPolicy.same(candidate.cwd, expectedCwd))) return [];

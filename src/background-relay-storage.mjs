@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,7 +22,7 @@ function targetPath(input) {
 
 function inspectPath(target, kind, missing = false) {
   let stat;
-  try { stat = fs.lstatSync(target, { bigint: true }); }
+  try { stat = lstatWithDeviceSync(target, { bigint: true }); }
   catch (error) { if (missing && error.code === "ENOENT") return null; throw unsafe(); }
   if (stat.isSymbolicLink() || kind === "directory" && !stat.isDirectory() || kind === "file" && (!stat.isFile() || stat.nlink !== 1n)) throw unsafe();
   return stat;

@@ -71,6 +71,7 @@ export class AntigravityCliSession {
     this.permissionMode = null;
     this.child = null;
     this.pending = null;
+    this.lateResultHandler = null;
     this.awaitingResult = false;
     this.lastResult = null;
     this.lastError = null;
@@ -139,6 +140,7 @@ export class AntigravityCliSession {
       this.child.stdout.on("data", (chunk) => this.consume(chunk));
       this.child.on("close", (code, signal) => {
         this.exited = true;
+        this.lateResultHandler = null;
         this.exitCode = code;
         this.exitSignal = signal;
         if (this.status === "starting" || this.pending) this.fail(failure("Antigravity CLI exited before completing the operation", "PROCESS_EXIT", this.pending ? "unknown" : this.deliveryState));
@@ -152,7 +154,7 @@ export class AntigravityCliSession {
   }
 
   consume(chunk) {
-    if (["failed", "closed"].includes(this.status)) return;
+    if (this.exited || ["failed", "closed"].includes(this.status)) return;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.turnBytes += bytes.length;
     if (this.turnBytes > this.maxTurnBytes) return this.fail(failure("Antigravity CLI output exceeds its per-turn limit", "OUTPUT_LIMIT", this.pending ? "unknown" : this.deliveryState));
@@ -207,15 +209,19 @@ export class AntigravityCliSession {
       clearTimeout(pending.timer);
       this.status = "idle";
       pending.resolve(structuredClone(this.lastResult));
+    } else if (this.lateResultHandler) {
+      const handler = this.lateResultHandler;
+      this.lateResultHandler = null;
+      handler(structuredClone(this.lastResult));
     }
   }
 
-  async send(prompt) {
+  async send(prompt, { onLateResult } = {}) {
     if (typeof prompt !== "string" || !prompt.trim()) throw failure("Antigravity prompt must be non-empty text", "INVALID_PROMPT");
     const frame = `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`;
     if (Buffer.byteLength(frame) > this.maxFrameBytes) throw failure("Antigravity prompt exceeds its frame limit", "PROMPT_LIMIT");
     await this.start();
-    if (this.status !== "idle" || this.pending) throw failure("Antigravity CLI session is busy, closed, or has an uncertain earlier delivery; this prompt was not sent. Inspect the earlier receipt instead of resending that delivery", "SESSION_UNAVAILABLE");
+    if (this.status !== "idle" || this.pending || this.closePromise) throw failure("Antigravity CLI session is busy, closing, closed, or has an uncertain earlier delivery; this prompt was not sent. Inspect the earlier receipt instead of resending that delivery", "SESSION_UNAVAILABLE");
     if (directory(this.cwd) !== this.cwd) throw failure("Antigravity CLI working directory changed", "CWD_CHANGED");
     this.status = "running";
     this.awaitingResult = true;
@@ -228,6 +234,7 @@ export class AntigravityCliSession {
         if (!pending) return;
         this.pending = null;
         this.status = "unknown";
+        this.lateResultHandler = onLateResult;
         this.lastError = failure("Antigravity CLI turn exceeded the observation deadline; it may still be running. Do not resend.", "TURN_TIMEOUT", "unknown");
         pending.reject(this.lastError);
       }, this.turnTimeoutMs);
@@ -244,6 +251,7 @@ export class AntigravityCliSession {
   }
 
   fail(error) {
+    this.lateResultHandler = null;
     this.lastError = error;
     this.deliveryState = error.deliveryState;
     this.status = error.deliveryState === "unknown" ? "unknown" : "failed";

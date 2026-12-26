@@ -10,6 +10,8 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { antigravityBridgeDirectory, antigravitySocket } from "../src/antigravity-ipc.mjs";
+import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
+import { antigravityDesktopDeliveryDigest } from "../src/antigravity-desktop.mjs";
 import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 
@@ -25,7 +27,24 @@ function payload(response) {
   return JSON.parse(response.content[0].text);
 }
 
-async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript, cwd: customCwd, extraEnv } = {}) {
+const teardowns = new WeakMap();
+
+function teardown(t, step) {
+  if (!teardowns.has(t)) {
+    const steps = [];
+    teardowns.set(t, steps);
+    t.after(async () => {
+      const errors = [];
+      for (const run of steps.reverse()) {
+        try { await run(); } catch (error) { errors.push(error); }
+      }
+      if (errors.length) throw new AggregateError(errors, "Fixture cleanup failed");
+    });
+  }
+  teardowns.get(t).push(step);
+}
+
+async function fixture(t, { caller, verified = false, sidecarAvailable = true, sidecarResponse, cliScript, cliTurnTimeoutMs, cwd: customCwd, extraEnv } = {}) {
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(process.platform === "darwin" ? "/tmp" : os.tmpdir(), "antigravity-mcp-")));
   const cwd = customCwd ?? path.join(home, "project");
   const otherCwd = path.join(home, "other-project");
@@ -88,6 +107,16 @@ const spawn = childProcess.spawn;
 childProcess.spawn = (binary, args, options) => args?.[0] === "--input-format" ? spawn(process.execPath, [${JSON.stringify(script)}, ...args], options) : spawn(binary, args, options);
 syncBuiltinESMExports();
 `);
+    if (cliTurnTimeoutMs) {
+      const cli = pathToFileURL(path.join(path.dirname(entry), "antigravity-cli.mjs")).href;
+      fs.appendFileSync(preload, `const { AntigravityCliSession } = await import(${JSON.stringify(cli)});
+const send = AntigravityCliSession.prototype.send;
+AntigravityCliSession.prototype.send = function(...args) {
+  this.turnTimeoutMs = ${cliTurnTimeoutMs};
+  return send.apply(this, args);
+};
+`);
+    }
     env.ANTIGRAVITY_CLI_BIN = process.execPath;
     nodeArgs.push("--import", pathToFileURL(preload).href);
   }
@@ -100,16 +129,28 @@ syncBuiltinESMExports();
     await client.connect(transport);
     return { client, call: (name, args, meta) => client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) }, undefined, { timeout: 10000 }) };
   };
-  t.after(async () => {
+  teardown(t, async () => {
     await Promise.all(clients.map((client) => client.close()));
     for (const socket of sockets) socket.destroy();
     if (sidecar.listening) await new Promise((resolve) => sidecar.close(resolve));
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
   });
   const { client, call } = await connect();
   const receipts = () => fs.readdirSync(path.join(bridgeDirectory, "cli-deliveries"));
   return { client, call, connect, home, cwd, otherCwd, metadata, threadId, records, writeRollout, sidecarRequests, receipts, bridgeDirectory, accountFingerprint, writeAccount, signOut };
 }
+
+test("a failing cleanup step never skips the shutdown of the remaining fixtures", async () => {
+  const hooks = [];
+  const context = { after: (hook) => hooks.push(hook) };
+  const order = [];
+  teardown(context, () => { order.push("topology"); throw new Error("EBUSY topology"); });
+  teardown(context, async () => { order.push("first client"); });
+  teardown(context, async () => { order.push("second client"); throw new Error("EBUSY home"); });
+  assert.equal(hooks.length, 1);
+  await assert.rejects(hooks[0](), (error) => error instanceof AggregateError && error.errors.length === 2);
+  assert.deepEqual(order, ["second client", "first client", "topology"]);
+});
 
 test("real stdio bridge advertises all tools and reads status without starting a CLI", { timeout: 20000 }, async (t) => {
   const f = await fixture(t);
@@ -192,7 +233,9 @@ for (const caller of [undefined, "codex", "claude"]) {
     for (const [name, args] of operations) {
       const response = await f.call(name, args);
       assert.equal(response.isError, true, name);
-      assert.equal(payload(response).deliveryState, "not_sent", name);
+      const state = name.startsWith("read_") || name.startsWith("list_") ? "not_applicable" : "not_sent";
+      assert.equal(payload(response).deliveryState, state, name);
+      assert.equal(response.structuredContent.diagnostic.deliveryState, state, name);
       assert.ok(response.structuredContent.diagnostic.code);
       assert.equal(response.structuredContent.diagnostic.operation, name);
       assert.match(response.content[1].text, /Bridge diagnostic/);
@@ -344,6 +387,29 @@ test("a bound native reply is withheld after the sender account changes", { time
   assert.deepEqual(f.sidecarRequests.map(request => request.operation), ["receipt", "receipt"]);
 });
 
+test("read-only failures never claim that the inspected delivery was not sent", { timeout: 20000 }, async (t) => {
+  let record;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ result: record }) });
+  const requestId = crypto.randomUUID();
+  const conversationId = crypto.randomUUID();
+  const sender = { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint };
+  const delivered = { requestId, status: "reply_received", surface: "desktop", cwd: f.cwd, conversationId, sender, result: { status: "reply_received", completed: true, reply: "done" } };
+  const expectInspectionFailure = async (name, args, code) => {
+    const denied = await f.call(name, args, f.metadata);
+    assert.equal(denied.isError, true, code);
+    assert.equal(payload(denied).code, code);
+    assert.equal(payload(denied).deliveryState, "not_applicable", code);
+    assert.equal(denied.structuredContent.diagnostic.deliveryState, "not_applicable", code);
+    assert.equal(denied.structuredContent.diagnostic.sent, null, code);
+    assert.doesNotMatch(JSON.stringify(denied), /no message was sent|not_sent/i, code);
+  };
+  record = { ...delivered, sender: { ...sender, accountFingerprint: "b".repeat(64) } };
+  await expectInspectionFailure("read_antigravity_delivery", { surface: "desktop", requestId }, "ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH");
+  record = { ...delivered, cwd: f.otherCwd };
+  await expectInspectionFailure("read_antigravity_delivery", { surface: "desktop", requestId }, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+  await expectInspectionFailure("read_antigravity_conversation", { surface: "desktop", conversationId }, "ANTIGRAVITY_PROJECT_SCOPE_INVALID");
+});
+
 for (const change of ["switch", "signout"]) {
   test(`native receipt observation rechecks the sender account after ${change}`, { timeout: 20000 }, async (t) => {
     let record;
@@ -491,7 +557,7 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
       if (request.operation === "send") {
         const prev = sentReceipts.get(request.requestId);
         if (prev) return { result: prev.record };
-        const record = { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
+        const record = { requestId: request.requestId, digest: antigravityDesktopDeliveryDigest(request), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
         sentReceipts.set(request.requestId, { reads: 0, record });
         return { result: record };
       }
@@ -541,6 +607,7 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   listRows[0].status = "CASCADE_RUN_STATUS_RUNNING";
   const retriedBusy = payload(await f.call("send_to_antigravity_conversation", { requestId: retryReqId, cwd: f.cwd, prompt: "Idempotent auto", surface: "desktop" }, f.metadata));
   assert.equal(retriedBusy.conversationId, convA);
+  assert.equal(f.sidecarRequests.filter((request) => request.operation === "send" && request.requestId === retryReqId).length, 1);
   listRows[0].status = "CASCADE_RUN_STATUS_IDLE";
 
   listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
@@ -551,6 +618,23 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   const statusWithSummary = payload(await f.call("antigravity_bridge_status", { includeSummary: true }, f.metadata));
   assert.equal(statusWithSummary.projectSummary.desktop.total, 2);
   assert.equal(statusWithSummary.projectSummary.desktop.idle, 2);
+});
+
+test("list_antigravity_deliveries withholds previews when the sender changes during lookup", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    f.writeAccount("other-account");
+    return { result: [{
+      requestId: crypto.randomUUID(), status: "reply_received", surface: "desktop", conversationId: crypto.randomUUID(),
+      cwd: f.cwd, sender: request.sender, createdAt: new Date().toISOString(), result: { reply: "PRIVATE_DESKTOP_PREVIEW" },
+    }] };
+  } });
+  const record = { requestId: crypto.randomUUID(), surface: "cli", status: "completed", cwd: f.cwd,
+    sender: { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint },
+    result: { response: "PRIVATE_CLI_PREVIEW" } };
+  fs.writeFileSync(path.join(f.bridgeDirectory, "cli-deliveries", `${record.requestId}.json`), JSON.stringify(record));
+  const denied = await f.call("list_antigravity_deliveries", {}, f.metadata);
+  assert.equal(payload(denied).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_DESKTOP_PREVIEW|PRIVATE_CLI_PREVIEW/);
 });
 
 test("list_antigravity_deliveries returns only owned receipts across CLI and Desktop", { timeout: 20000 }, async (t) => {
@@ -655,6 +739,17 @@ test("a retry whose receipt lookup loses the sidecar keeps the earlier delivery 
   }
 });
 
+test("losing the sidecar while selecting a recipient reports that nothing was sent", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => request.operation === "receipt" ? { result: null } : null });
+  const response = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop" }, f.metadata);
+  assert.deepEqual(f.sidecarRequests.map((item) => item.operation), ["receipt", "list"]);
+  assert.equal(response.isError, true);
+  assert.equal(payload(response).code, "ANTIGRAVITY_SIDECAR_UNAVAILABLE");
+  assert.equal(payload(response).deliveryState, "not_sent");
+  assert.equal(response.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(response.structuredContent.diagnostic.sent, false);
+});
+
 test("a receipt lookup refused by a reachable sidecar leaves the requestId outcome unknown", { timeout: 20000 }, async (t) => {
   const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ error: "database is locked", code: "ERR_SQLITE_ERROR", phase: "inspection", deliveryState: "not_applicable" }) });
   const response = await f.call("send_to_antigravity_conversation", { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture only", surface: "desktop" }, f.metadata);
@@ -680,7 +775,7 @@ test("errors answered by a reachable sidecar keep their own code and reason", { 
 });
 
 function acceptedRecord(request) {
-  return { requestId: request.requestId, digest: "a".repeat(64), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender,
+  return { requestId: request.requestId, digest: antigravityDesktopDeliveryDigest(request), status: "accepted", surface: "desktop", conversationId: request.conversationId, cwd: request.cwd, sender: request.sender,
     createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { status: "accepted", completed: false } };
 }
 
@@ -726,6 +821,59 @@ test("a transient sidecar parent check does not discard an accepted Desktop send
   assert.equal(payload(persistent).status, "accepted");
 });
 
+test("CLI start and follow-up receipts persist late answers only for the original account", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, cliTurnTimeoutMs: 250, cliScript: `import crypto from "node:crypto";
+import fs from "node:fs";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  fs.appendFileSync("writes.txt", "1");
+  const result = (response) => emit({ event: "result", result: { conversation_id, status: "SUCCESS", response } });
+  if (JSON.parse(line).message.content.endsWith("initial")) return result("initial answer");
+  const timer = setInterval(() => {
+    if (!fs.existsSync(conversation_id + ".ready")) return;
+    clearInterval(timer);
+    result("PRIVATE_LATE_" + conversation_id);
+  }, 10);
+});
+` });
+  const start = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "initial", waitSec: 3 };
+  const initial = payload(await f.call("start_antigravity_cli_session", start, f.metadata));
+  assert.equal(initial.status, "completed");
+  const peer = await f.connect();
+  for (const tool of ["start_antigravity_cli_session", "send_to_antigravity_conversation"]) {
+    const args = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "delayed", waitSec: 3,
+      ...(tool === "send_to_antigravity_conversation" ? { surface: "cli", conversationId: initial.conversationId } : {}) };
+    const timedOut = await f.call(tool, args, f.metadata);
+    assert.equal(payload(timedOut).status, "unknown");
+    assert.equal(timedOut.structuredContent.diagnostic.code, "TURN_TIMEOUT");
+    assert.equal(timedOut.structuredContent.diagnostic.retrySafe, false);
+    assert.equal(payload(await f.call(tool, args, f.metadata)).status, "unknown");
+    const conversationId = payload(timedOut).conversationId;
+    const read = () => peer.call("read_antigravity_delivery", { surface: "cli", requestId: args.requestId }, f.metadata);
+    f.writeAccount("other-account");
+    fs.writeFileSync(path.join(f.cwd, conversationId + ".ready"), "release");
+    const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "cli-deliveries"));
+    const deadline = Date.now() + 5000;
+    while (store.read(args.requestId).status === "unknown" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(store.read(args.requestId).status, "completed");
+    const denied = await read();
+    assert.equal(payload(denied).code, "ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH");
+    assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_LATE_/);
+    f.writeAccount();
+    const recovered = payload(await read());
+    assert.equal(recovered.status, "completed");
+    assert.equal(recovered.result.response, "PRIVATE_LATE_" + conversationId);
+    assert.equal(recovered.diagnostic, undefined);
+    assert.equal(payload(await peer.call(tool, args, f.metadata)).result.response, recovered.result.response);
+  }
+  const original = payload(await peer.call("read_antigravity_delivery", { surface: "cli", requestId: start.requestId }, f.metadata));
+  assert.equal(original.result.response, "initial answer");
+  assert.equal(fs.readFileSync(path.join(f.cwd, "writes.txt"), "utf8"), "111");
+});
+
 test("exited CLI sessions release their capacity while live sessions keep the limit", { timeout: 60000 }, async (t) => {
   const f = await fixture(t, { caller: "codex", verified: true, cliScript: `import crypto from "node:crypto";
 import readline from "node:readline";
@@ -759,6 +907,165 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const denied = await start("answer");
   assert.equal(denied.isError, true);
   assert.equal(denied.structuredContent.diagnostic.code, "ANTIGRAVITY_SESSION_CAPACITY");
+});
+
+function desktopReceipt(f, args, operation = "send") {
+  const sender = { provider: "codex", id: f.threadId, cwd: f.cwd, accountFingerprint: f.accountFingerprint };
+  const prompt = `[Agent handoff from codex conversation ${f.threadId}. Native Antigravity permissions remain in effect.]\n\n${args.prompt}`;
+  const digest = antigravityDesktopDeliveryDigest({ ...args, operation, sender, prompt });
+  return {
+    requestId: args.requestId, digest, operation, sender, surface: "desktop", cwd: f.cwd,
+    conversationId: args.conversationId ?? crypto.randomUUID(), status: "reply_received", createdAt: new Date().toISOString(),
+  };
+}
+
+test("older sidecars cannot replay archived sends or creations when they miss the local receipt", { timeout: 20000 }, async (t) => {
+  let sends = 0;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "status") return { result: { available: true, createsConversations: true, modelSelectionSupported: true } };
+    if (request.operation === "receipt") return { result: null };
+    if (request.operation === "list") return { result: [{ cwd: f.cwd, conversationId: crypto.randomUUID(), surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE" }] };
+    sends++;
+    return { result: { ...request, status: "accepted" } };
+  } });
+  const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "desktop-deliveries"));
+  const send = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Saved send" };
+  const create = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Saved creation", title: "Original title" };
+  store.write(desktopReceipt(f, send));
+  store.write({ ...desktopReceipt(f, create, "create"), title: create.title });
+  store.prune(Date.now() + 31 * 86400000, { force: true });
+  const { conversationId, ...automatic } = send;
+  for (const [name, args] of [
+    ["send_to_antigravity_conversation", send], ["send_to_antigravity_conversation", automatic],
+    ["create_antigravity_conversation", create], ["read_antigravity_delivery", { requestId: create.requestId, surface: "desktop" }],
+  ]) {
+    const result = await f.call(name, args, f.metadata);
+    assert.equal(result.isError, undefined);
+    assert.equal(payload(result).pruned, true);
+    assert.equal(payload(result).requestId, args.requestId);
+  }
+  assert.equal(f.sidecarRequests.some((request) => request.operation === "list"), false);
+  const conflict = await f.call("create_antigravity_conversation", { ...create, title: "Changed" }, f.metadata);
+  assert.equal(payload(conflict).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(sends, 0);
+  const fresh = await f.call("send_to_antigravity_conversation", { ...send, requestId: crypto.randomUUID() }, f.metadata);
+  assert.equal(payload(fresh).status, "accepted");
+  assert.equal(sends, 1);
+  fs.writeFileSync(store.tombstoneFile(send.requestId), "");
+  const invalid = await f.call("send_to_antigravity_conversation", send, f.metadata);
+  assert.equal(payload(invalid).code, "ANTIGRAVITY_TOMBSTONE_INVALID");
+  assert.equal(payload(invalid).deliveryState, "unknown");
+  assert.equal(sends, 1);
+});
+
+test("automatic Desktop retries refuse malformed sidecar answers and reuse verified live receipts", { timeout: 20000 }, async (t) => {
+  let answer;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return answer;
+    return { error: "Unexpected dispatch", code: "UNEXPECTED", deliveryState: "unknown" };
+  } });
+  const args = { requestId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Retry with automatic selection" };
+  const record = desktopReceipt(f, { ...args, conversationId: crypto.randomUUID() });
+  const retry = (options = {}) => f.call("send_to_antigravity_conversation", { ...args, ...options }, f.metadata);
+  for (const result of [undefined, "", false, {}, { ...record, requestId: crypto.randomUUID() }, { ...record, digest: "" }, { ...record, surface: "cli" }]) {
+    answer = { result };
+    const refused = await retry();
+    assert.equal(payload(refused).code, "ANTIGRAVITY_RECEIPT_INVALID");
+    assert.equal(payload(refused).deliveryState, "unknown");
+    assert.equal(refused.structuredContent.diagnostic.retrySafe, false);
+  }
+  answer = { result: record };
+  assert.equal(payload(await retry()).status, "reply_received");
+  assert.equal(payload(await retry({ prompt: "Changed prompt" })).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("older sidecar misses cannot reopen damaged or conflicting legacy receipt files", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: () => ({ result: null }) });
+  const requestId = "abcdefab-0000-4000-8000-000000000001";
+  const args = { requestId, surface: "desktop", cwd: f.cwd, prompt: "Preserve legacy receipt" };
+  const conversationId = crypto.randomUUID();
+  const record = desktopReceipt(f, { ...args, conversationId });
+  const directory = path.join(f.bridgeDirectory, "desktop-deliveries");
+  const index = path.join(directory, "pruned-index.json");
+  const file = path.join(directory, `${requestId}.json`);
+  const archived = { ...record, pruned: true };
+  const retry = (options = {}) => f.call("send_to_antigravity_conversation", { ...args, ...options }, f.metadata);
+  for (const data of ["", "{", JSON.stringify({ [requestId]: {} }), JSON.stringify({ [requestId]: archived, [requestId.toUpperCase()]: archived })]) {
+    fs.writeFileSync(index, data);
+    const result = await retry();
+    assert.equal(payload(result).code, "ANTIGRAVITY_TOMBSTONE_INVALID");
+    assert.equal(payload(result).deliveryState, "unknown");
+  }
+  fs.writeFileSync(index, JSON.stringify({ [requestId.toUpperCase()]: { ...archived, requestId: requestId.toUpperCase() } }));
+  assert.equal(payload(await retry()).pruned, true);
+  fs.unlinkSync(index);
+  for (const data of ["", "null", JSON.stringify({ ...record, requestId: crypto.randomUUID() }), JSON.stringify({ ...record, digest: null })]) {
+    fs.writeFileSync(file, data);
+    const result = await retry({ conversationId });
+    assert.equal(payload(result).code, "ANTIGRAVITY_RECEIPT_INVALID");
+    assert.equal(payload(result).deliveryState, "unknown");
+  }
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("duplicate Desktop requests read live pending status and preserve uppercase receipts without resending", { timeout: 20000 }, async (t) => {
+  let pending;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return { result: pending };
+    return { error: "Unexpected write", code: "UNEXPECTED", deliveryState: "unknown" };
+  } });
+  const args = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Already in progress" };
+  pending = { ...desktopReceipt(f, args), status: "pending" };
+  const file = path.join(f.bridgeDirectory, "desktop-deliveries", `${args.requestId.toUpperCase()}.json`);
+  fs.writeFileSync(file, JSON.stringify({ ...pending, requestId: args.requestId.toUpperCase() }));
+  const retry = () => f.call("send_to_antigravity_conversation", args, f.metadata);
+  assert.equal(payload(await retry()).status, "pending");
+  pending = null;
+  assert.equal(payload(await retry()).status, "unknown");
+  assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
+});
+
+test("an escaped reply above the IPC frame limit is read from disk only for its verified owner", { timeout: 20000 }, async (t) => {
+  let changeAccount = false;
+  const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {
+    if (request.operation === "send") store.write({ ...record, requestId: request.requestId });
+    if (changeAccount) f.writeAccount("other-account");
+    return { error: "Sidecar response exceeds size limit", code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response", deliveryState: "unknown" };
+  } });
+  const req = { requestId: crypto.randomUUID(), conversationId: crypto.randomUUID(), surface: "desktop", cwd: f.cwd, prompt: "Escaped reply" };
+  const reply = "\u0001".repeat(192 * 1024);
+  const record = { ...desktopReceipt(f, req), result: { status: "reply_received", completed: true, response: reply, reply } };
+  assert.ok(Buffer.byteLength(JSON.stringify({ result: record })) > 2 * 1024 * 1024);
+  const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "desktop-deliveries"));
+  store.write(record);
+  const read = () => f.call("read_antigravity_delivery", { requestId: req.requestId, surface: "desktop" }, f.metadata);
+  const recovered = await read();
+  assert.equal(recovered.isError, undefined);
+  assert.equal(payload(recovered).result.reply.length, reply.length);
+  const list = async () => payload(await f.call("list_antigravity_deliveries", { surface: "desktop" }, f.metadata)).items;
+  assert.equal((await list())[0].replyPreview, reply.slice(0, 200));
+  const { accountFingerprint, ...legacySender } = record.sender;
+  store.write({ ...record, sender: legacySender, reply, response: reply });
+  const legacy = payload(await read());
+  assert.equal(legacy.replyObservation.code, "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND");
+  assert.equal(legacy.status, "unknown");
+  assert.equal(legacy.reply, undefined);
+  assert.equal(legacy.response, undefined);
+  assert.equal(legacy.result.reply, undefined);
+  assert.equal((await list())[0].hasReply, false);
+  store.write(record);
+  changeAccount = true;
+  const denied = await read();
+  assert.equal(payload(denied).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.equal(payload(denied).result, undefined);
+  f.writeAccount();
+  const postSend = await f.call("send_to_antigravity_conversation", { ...req, requestId: crypto.randomUUID() }, f.metadata);
+  assert.equal(payload(postSend).code, "ANTIGRAVITY_SENDER_CHANGED");
+  assert.equal(payload(postSend).deliveryState, "unknown");
+  assert.equal(postSend.structuredContent.diagnostic.retrySafe, false);
+  assert.equal(payload(postSend).result, undefined);
+  assert.equal(f.sidecarRequests.filter((item) => item.operation === "send").length, 1);
 });
 
 test("retrying or reading a Desktop delivery after the sidecar dies recovers the persisted receipt instead of reporting not_sent", { timeout: 20000 }, async (t) => {
@@ -1178,7 +1485,7 @@ readline.createInterface({ input: process.stdin }).on("line", () => {
   }, f.metadata);
   assert.equal(conflict.isError, true);
   assert.equal(conflict.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
-  assert.equal(conflict.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(conflict.structuredContent.diagnostic.deliveryState, "unknown");
 });
 
 function gitExec(cwd, ...args) {
@@ -1231,6 +1538,7 @@ function createWorktreeTopology() {
 
 test("inbound worktree handoffs work across main checkout and sibling worktrees while keeping exact auto-selection and sender receipt isolation", { timeout: 30000 }, async (t) => {
   const topo = createWorktreeTopology();
+  teardown(t, topo.cleanup);
   const convMain = crypto.randomUUID();
   const convWtA = crypto.randomUUID();
   const convWtB = crypto.randomUUID();
@@ -1256,12 +1564,12 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
         return { result: { ...row, projectId: "p1", lastStepIndex: 2, messages: [{ index: 1, role: "assistant", content: "ok" }] } };
       }
       if (req.operation === "create") {
-        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "create", surface: "desktop", conversationId: createdConv, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: createdConv, status: "accepted", completed: false } };
+        const record = { requestId: req.requestId, digest: antigravityDesktopDeliveryDigest(req), status: "accepted", operation: "create", surface: "desktop", conversationId: createdConv, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: createdConv, status: "accepted", completed: false } };
         storedReceipts.set(req.requestId, record);
         return { result: record };
       }
       if (req.operation === "send") {
-        const record = { requestId: req.requestId, digest: "a".repeat(64), status: "accepted", operation: "send", surface: "desktop", conversationId: req.conversationId, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: req.conversationId, status: "accepted", completed: false } };
+        const record = { requestId: req.requestId, digest: antigravityDesktopDeliveryDigest(req), status: "accepted", operation: "send", surface: "desktop", conversationId: req.conversationId, cwd: req.cwd, sender: req.sender, createdAt: new Date().toISOString(), finishedAt: new Date().toISOString(), result: { conversationId: req.conversationId, status: "accepted", completed: false } };
         storedReceipts.set(req.requestId, record);
         return { result: record };
       }
@@ -1270,7 +1578,6 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
       return { result: {} };
     },
   });
-  t.after(topo.cleanup);
 
   const listed = payload(await f.call("list_antigravity_conversations", { surface: "desktop" }, f.metadata));
   assert.deepEqual(listed.map((row) => [row.conversationId, row.cwd]), [
@@ -1381,8 +1688,47 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
   assert.equal(reverseCall.projectScope.recipient.path, topo.wtA);
 });
 
+test("receipts stay readable by their sender after the destination worktree is removed", { timeout: 30000 }, async (t) => {
+  const topo = createWorktreeTopology();
+  teardown(t, topo.cleanup);
+  let records = [];
+  const f = await fixture(t, { caller: "codex", verified: true, cwd: topo.wtA, sidecarResponse: (request) => {
+    if (request.operation === "receipt") return { result: records.find((record) => record.requestId === request.requestId) ?? null };
+    return { result: records };
+  } });
+  const sender = { provider: "codex", id: f.threadId, cwd: topo.wtA, accountFingerprint: f.accountFingerprint };
+  const receipt = (surface, overrides = {}) => ({ requestId: crypto.randomUUID(), status: surface === "cli" ? "completed" : "reply_received", surface, cwd: topo.wtB, conversationId: crypto.randomUUID(), sender: { ...sender, ...overrides },
+    createdAt: new Date().toISOString(), result: { completed: true, response: "saved reply", reply: "saved reply" } });
+  const owned = { desktop: receipt("desktop"), cli: receipt("cli") };
+  const refused = [
+    [receipt("desktop", { id: crypto.randomUUID() }), "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH"],
+    [receipt("desktop", { accountFingerprint: "b".repeat(64) }), "ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH"],
+    [receipt("desktop", { cwd: topo.main }), "ANTIGRAVITY_PROJECT_SCOPE_INVALID"],
+    [receipt("desktop", { cwd: undefined }), "ANTIGRAVITY_PROJECT_SCOPE_INVALID"],
+  ];
+  records = [owned.desktop, ...refused.map(([record]) => record)];
+  fs.writeFileSync(path.join(f.bridgeDirectory, "cli-deliveries", `${owned.cli.requestId}.json`), JSON.stringify(owned.cli));
+  gitExec(topo.main, "worktree", "remove", "--force", topo.wtB);
+  assert.equal(fs.existsSync(topo.wtB), false);
+
+  for (const surface of ["desktop", "cli"]) {
+    const response = await f.call("read_antigravity_delivery", { surface, requestId: owned[surface].requestId }, f.metadata);
+    assert.equal(response.isError, undefined, JSON.stringify(response));
+    assert.equal(payload(response).result.reply, "saved reply");
+  }
+  const listed = payload(await f.call("list_antigravity_deliveries", {}, f.metadata));
+  assert.deepEqual(listed.map((item) => item.requestId).sort(), [owned.desktop.requestId, owned.cli.requestId].sort());
+  for (const [record, code] of refused) {
+    const denied = await f.call("read_antigravity_delivery", { surface: "desktop", requestId: record.requestId }, f.metadata);
+    assert.equal(denied.isError, true, code);
+    assert.equal(payload(denied).code, code);
+    assert.doesNotMatch(JSON.stringify(denied), /saved reply/);
+  }
+});
+
 test("inbound refuses unrelated, nested, subdirectory, tampered worktrees and outside-rootPolicy destinations before dispatch", { timeout: 30000 }, async (t) => {
   const topo = createWorktreeTopology();
+  teardown(t, topo.cleanup);
   const f = await fixture(t, {
     caller: "codex",
     verified: true,
@@ -1418,7 +1764,6 @@ test("inbound refuses unrelated, nested, subdirectory, tampered worktrees and ou
     },
     sidecarResponse: () => ({ result: { available: true, createsConversations: true, modelSelectionSupported: true } }),
   });
-  t.after(topo.cleanup);
   const outsideRoot = await hardened.call("send_to_antigravity_conversation", {
     requestId: crypto.randomUUID(),
     surface: "desktop",
@@ -1434,6 +1779,7 @@ test("inbound refuses unrelated, nested, subdirectory, tampered worktrees and ou
 
 test("inbound CLI supports worktree destinations, rechecks scope before dispatch, and keeps plain non-git folders working", { timeout: 30000 }, async (t) => {
   const topo = createWorktreeTopology();
+  teardown(t, topo.cleanup);
   const cliScript = `import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1539,7 +1885,6 @@ rl.on("line", (line) => {
   }
 
   const plainF = await fixture(t, { caller: "codex", verified: true, cwd: topo.plain, cliScript });
-  t.after(topo.cleanup);
   const plainStarted = payload(await plainF.call("start_antigravity_cli_session", {
     requestId: crypto.randomUUID(),
     cwd: topo.plain,
@@ -1549,6 +1894,23 @@ rl.on("line", (line) => {
   assert.equal(plainStarted.status, "completed");
   assert.equal(plainStarted.cwd, topo.plain);
   assert.equal(payload(await plainF.call("close_antigravity_cli_session", { conversationId: plainStarted.conversationId }, plainF.metadata)).closed, true);
+});
+
+test("send describes which surfaces accept model and title, and a CLI refusal names the option passed", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true });
+  const { properties } = (await f.client.listTools()).tools.find((tool) => tool.name === "send_to_antigravity_conversation").inputSchema;
+  assert.match(properties.model.description ?? "", /only by create_antigravity_conversation/);
+  assert.match(properties.title.description ?? "", /Desktop only; refused for CLI sessions/);
+  for (const options of [{ model: "pro" }, { title: "Named" }, { model: "pro", title: "Named" }]) {
+    const denied = await f.call("send_to_antigravity_conversation", {
+      requestId: crypto.randomUUID(), surface: "cli", conversationId: crypto.randomUUID(), cwd: f.cwd, prompt: "Must not be sent", ...options,
+    }, f.metadata);
+    assert.equal(denied.isError, true);
+    assert.equal(payload(denied).code, "ANTIGRAVITY_CLI_OPTION_UNSUPPORTED");
+    assert.equal(payload(denied).deliveryState, "not_sent");
+    for (const name of ["model", "title"]) assert.equal(new RegExp(`\\b${name} is\\b`).test(payload(denied).error), name in options, `${name}: ${payload(denied).error}`);
+  }
+  assert.deepEqual(f.sidecarRequests, []);
 });
 
 test("prompt limits: create advertises 30000 max, send describes 30000 Desktop limit including header while keeping 65536 CLI limit", { timeout: 20000 }, async (t) => {

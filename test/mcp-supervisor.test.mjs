@@ -7,14 +7,46 @@ import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ListRootsRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createReleaseSnapshot, prepareReleaseSnapshot, sourceRevision } from "../src/release-snapshot.mjs";
-import { clientToolListState, supervisorInterval } from "../src/mcp-supervisor.mjs";
+import { clientToolListState, readMcpFrames, supervisorInterval } from "../src/mcp-supervisor.mjs";
 import { createProcessReaper, processAlive, waitForExit } from "./helpers/process-reaper.mjs";
+import { copyTestInstallation } from "./helpers/runtime-installation.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+it("checks coalesced MCP messages one at a time across a fragmented Unicode boundary", () => {
+  const first = Buffer.from('{"text":"🌐"}\n');
+  const second = Buffer.from('{"id":2}\n');
+  for (const split of [0, 1, first.length - 4, first.length - 1, first.length]) {
+    const input = new PassThrough();
+    const messages = [];
+    const errors = [];
+    readMcpFrames(input, msg => messages.push(msg), error => errors.push(error), first.length);
+    input.write(first.subarray(0, split));
+    input.end(Buffer.concat([first.subarray(split), second, second]));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(messages, [{ text: "🌐" }, { id: 2 }, { id: 2 }]);
+  }
+});
+
+it("stops after the first invalid MCP frame without dropping valid predecessors", () => {
+  for (const bad of ['{"id":12}\n', 'broken\n', 'x'.repeat(10)]) {
+    const input = new PassThrough();
+    const messages = [];
+    const errors = [];
+    readMcpFrames(input, msg => messages.push(msg), error => errors.push(error), 9);
+    input.write('{"id":1}\n' + bad.slice(0, 4));
+    input.write(bad.slice(4) + '{"id":3}\n');
+    input.end('{"id":4}\n');
+    assert.deepEqual(messages, [{ id: 1 }]);
+    assert.equal(errors.length, 1);
+    if (!bad.startsWith("broken")) assert.match(errors[0].message, /buffer limit/);
+  }
+});
 const workerSource = `
 import fs from 'node:fs';
 import readline from 'node:readline';
@@ -594,19 +626,29 @@ it("copies dependencies instead of sharing mutable installed files", t => {
 });
 
 function countDependencyReads(action) {
-  const original = fs.readFileSync;
-  const originalOpen = fs.openSync;
+  const { readFileSync, openSync, readSync, closeSync } = fs;
+  const descriptors = new Set();
+  const dependency = file => typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`);
   let count = 0;
   fs.readFileSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return original.call(fs, file, ...args);
+    if (dependency(file) || descriptors.delete(file)) count++;
+    return readFileSync.call(fs, file, ...args);
   };
   fs.openSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return originalOpen.call(fs, file, ...args);
+    const fd = openSync.call(fs, file, ...args);
+    if (dependency(file)) descriptors.add(fd);
+    return fd;
+  };
+  fs.readSync = (fd, ...args) => {
+    if (descriptors.delete(fd)) count++;
+    return readSync.call(fs, fd, ...args);
+  };
+  fs.closeSync = fd => {
+    descriptors.delete(fd);
+    return closeSync.call(fs, fd);
   };
   try { return { result: action(), count }; }
-  finally { fs.readFileSync = original; fs.openSync = originalOpen; }
+  finally { Object.assign(fs, { readFileSync, openSync, readSync, closeSync }); }
 }
 
 it("reuses validated dependency digests without rereading unchanged content", t => {
@@ -682,10 +724,10 @@ it("rehashes dependencies when persisted digest metadata is malformed or unsafe"
   }
 });
 
-it("publishes complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
+it("publishes one runtime and complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
   const fixture = installation(t);
   t.after(() => fixture.cleanup());
-  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  for (let i = 0; i < 64; i++) fs.writeFileSync(path.join(fixture.root, "node_modules", `dependency-${i}.js`), "original");
   const cache = path.join(fixture.root, "cache");
   const script = `import { createReleaseSnapshot } from ${JSON.stringify(new URL("../src/release-snapshot.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(createReleaseSnapshot(process.argv[1], {cache:process.argv[2]})));`;
   const results = await Promise.allSettled(Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
@@ -696,9 +738,10 @@ it("publishes complete digest metadata during concurrent snapshot preparation", 
   })));
   for (const result of results) assert.equal(result.status, "fulfilled", result.reason?.message);
   assert.equal(new Set(results.map(result => result.value.key)).size, 1);
+  assert.equal(results.filter(result => result.value.copy !== "reused").length, 1);
   const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, { cache }));
   assert.equal(repeated.count, 0);
-  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.startsWith(".preparing-")), false);
+  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.endsWith(".lock") || name.startsWith(".preparing-")), false);
 });
 
 it("resumes the original worker if candidate state restoration fails", async t => {
@@ -733,11 +776,7 @@ const REAL_ENTRIES = [["index.mjs", "codex_bridge_status"], ["claude-bridge.mjs"
 
 async function realWorker(t, entry, { prepare, env = {} } = {}) {
   const fixture = installation(t, entry);
-  // Node 24.13.0 on Windows can abort in cpSync with a Unicode checkout path.
-  // Await the async copy before preparing or starting the same real fixture.
-  await fs.promises.cp(path.join(repository, "src"), path.join(fixture.root, "src"), {recursive:true});
-  fs.copyFileSync(path.join(repository,"package.json"),path.join(fixture.root,"package.json"));
-  await fs.promises.cp(path.join(repository,"node_modules"),path.join(fixture.root,"node_modules"),{recursive:true});
+  await copyTestInstallation(repository, fixture.root);
   await prepare?.(fixture);
   const prefix = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\codex-native-relay-supervisor-${randomUUID()}` : path.join("/tmp",`supervisor-${randomUUID()}.sock`);
   const sockets = new Set();

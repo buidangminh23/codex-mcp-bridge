@@ -304,13 +304,38 @@ test("macOS writes an owned LaunchAgent and bootstraps without touching native a
   const file = path.join(f.directory, "Library", "LaunchAgents", `${result.registration}.plist`);
   const text = fs.readFileSync(file, "utf8");
   assert.ok(text.includes(RELAY_SERVICE_OWNER));
-  assert.match(text, /<key>ProcessType<\/key><string>Background<\/string>/);
+  assert.match(text, /<key>ProcessType<\/key><string>Standard<\/string>/);
   assert.equal(text.includes(SECRET), false);
   assert.equal(text.includes(f.config.token), false);
   assert.equal(f.calls.some(({ args }) => args.includes("bootout") || args.includes("kill") || args.includes("-k")), false);
   f.calls.length = 0;
   assert.equal((await f.install()).started, false);
   assert.equal(f.calls.some(({ args }) => ["bootstrap", "kickstart"].includes(args[0])), false);
+});
+
+test("macOS stages standard scheduling for a running background relay without interrupting it", async t => {
+  const f = fixture(t, "darwin");
+  const first = await f.install();
+  const file = path.join(f.directory, "Library", "LaunchAgents", `${first.registration}.plist`);
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("<string>Standard</string>", "<string>Background</string>"));
+  f.calls.length = 0;
+  let background = true;
+  const run = async (command, args, options) => {
+    const response = await f.options.run(command, args, options);
+    return args[0] === "print" && background ? { ...response, stdout: "state = running\nspawn type = background (5)" } : response;
+  };
+  const upgrade = await f.install({ run });
+  assert.equal(upgrade.changed, true);
+  assert.equal(upgrade.ready, true);
+  assert.equal(upgrade.started, false);
+  assert.match(fs.readFileSync(file, "utf8"), /<key>ProcessType<\/key><string>Standard<\/string>/);
+  assert.match(upgrade.notice, /next login/i);
+  const recheck = await f.install({ run, check: true });
+  assert.match(recheck.notice, /next login/i);
+  background = false;
+  const applied = await f.install({ run, check: true });
+  assert.equal(applied.notice, undefined);
+  assert.equal(f.calls.some(({ args }) => ["bootout", "bootstrap", "kickstart", "kill"].includes(args[0])), false);
 });
 
 test("macOS preserves disabled choices and foreign plist files", async (t) => {
@@ -586,20 +611,23 @@ test("Task Scheduler requests stay ASCII so accented profile paths survive the c
   assert.ok(f.state.task.arguments.includes("Đặng Tiến"));
 });
 
-test("a changed idle LaunchAgent is reloaded instead of restarted with its old definition", async (t) => {
+for (const staged of [false, true]) test(staged ? "an idle LaunchAgent reloads a previously staged scheduling change" : "a changed idle LaunchAgent is reloaded instead of restarted with its old definition", async (t) => {
   const f = fixture(t, "darwin");
   await f.install();
   const agent = path.join(f.directory, "Library", "LaunchAgents", `${f.state.label}.plist`);
-  fs.appendFileSync(agent, "\n");
+  if (!staged) fs.appendFileSync(agent, "\n");
   f.calls.length = 0;
   let idle = true;
   const run = async (command, args, options) => {
     if (args[0] === "bootout") { f.state.loaded = false; idle = false; f.calls.push({ command, args, options }); return { status: 0 }; }
     const response = await f.options.run(command, args, options);
-    return args[0] === "print" && idle && response.status === 0 ? { ...response, stdout: "state = waiting" } : response;
+    const stdout = staged ? "state = waiting\nspawn type = background (5)" : "state = waiting";
+    return args[0] === "print" && idle && response.status === 0 ? { ...response, stdout } : response;
   };
   const result = await f.install({ run });
   assert.equal(result.started, true);
+  assert.equal(result.changed, !staged);
+  assert.equal(result.notice, undefined);
   const verbs = f.calls.map(({ args }) => args[0]);
   assert.ok(verbs.indexOf("bootout") >= 0 && verbs.indexOf("bootout") < verbs.indexOf("bootstrap"));
   assert.equal(verbs.includes("kickstart"), false);
@@ -634,4 +662,13 @@ test("a failed systemd registration is retried instead of being taken for a user
   const result = await f.install({ run });
   assert.equal(result.enabled, true);
   assert.equal(result.started, true);
+});
+
+test("service-runtime.json omits ANTIGRAVITY_CLI_BIN to remain compatible with v2.15.2 services", async (t) => {
+  const f = fixture(t);
+  f.env.ANTIGRAVITY_CLI_BIN = process.execPath;
+  const result = await f.install();
+  assert.equal(result.configured, true);
+  const runtime = savedRuntime(f);
+  assert.equal(runtime.environment?.ANTIGRAVITY_CLI_BIN, undefined);
 });

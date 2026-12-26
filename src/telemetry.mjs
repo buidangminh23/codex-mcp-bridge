@@ -1,3 +1,4 @@
+import { lstatWithDevice } from "./file-identity.mjs";
 import { constants } from 'node:fs';
 import { mkdir, readFile, open, unlink, lstat } from 'node:fs/promises';
 import path from 'node:path';
@@ -79,7 +80,7 @@ async function locked(directory, action) {
   finally {
     try {
       owned ??= await lock.stat({ bigint: true });
-      const current = await lstat(filename, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+      const current = await lstatWithDevice(filename, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
       if (owned && current?.isFile() && !current.isSymbolicLink() && current.nlink === 1n && owned.dev === current.dev && owned.ino === current.ino && owned.birthtimeNs === current.birthtimeNs && owned.ctimeNs === current.ctimeNs && owned.size === current.size) await unlink(filename);
     } finally { await lock.close(); }
   }

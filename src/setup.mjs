@@ -225,6 +225,10 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
       if (!entry) throw new Error("MCP registration is missing");
       const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, name === "antigravity-bridge" ? { caller: "codex" } : {});
       if (name === "codex-native-relay" && !entry.transport.env_vars?.includes("CODEX_APP_TOOLS_PIPE_PATH")) throw new Error("Native pipe forwarding is missing");
+      if (platform === "linux" && name === "antigravity-bridge") {
+        return { ...details, deliverySupported: false,
+          notices: [...(details?.notices ?? []), "Antigravity Desktop delivery is unsupported on Linux; configuration was saved, and background CLI workers remain available."] };
+      }
       return details;
     }, components);
   }
@@ -242,6 +246,10 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
     if (name === "codex-bridge-desktop" && entry.env?.CODEX_BRIDGE_DESKTOP_TASKS === "1") {
       return { ...details, nativeCodeOnly: true, sharedChatDelivery: "unsupported",
         notices: [...(details?.notices ?? []), "The saved native Code-only policy was preserved. Ordinary Claude Desktop Chat cannot deliver through this connector; native delivery uses the registered Claude Desktop Code connector and remains unverified by setup."] };
+    }
+    if (platform === "linux" && ["antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(worker)) {
+      return { ...details, deliverySupported: false,
+        notices: [...(details?.notices ?? []), "Antigravity Desktop delivery is unsupported on Linux; configuration was saved, and background CLI workers remain available."] };
     }
     return details;
   }, components);
@@ -313,6 +321,7 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   }
   install("Codex / claude-bridge", "install-codex-mcp.mjs", ["--setup"]);
   if (code) install("Antigravity / all components", "install-antigravity-bridge.mjs", ["--all", "--setup"]);
+  else components.push({ name: "Antigravity / all components", status: "skipped", detail: "Skipped because Claude Code / codex-bridge did not finish configuring .claude.json" });
   install("Independent background relay", "setup-background-relay.mjs", ["--json"]);
   onProgress("Verifying saved settings");
   const inspection = checkSetup({ env: base, platform, root, run, resolve: () => runtime.binary });

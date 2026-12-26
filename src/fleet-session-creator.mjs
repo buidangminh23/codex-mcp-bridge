@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
-import { fail, SessionReceipts, targetSlot } from "./fleet-session-protocol.mjs";
+import { fail, SessionReceipts } from "./fleet-session-protocol.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { diagnosticText } from "./recipient-preflight.mjs";
@@ -70,6 +70,9 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
     const record = store.creation(requestId);
     if (record?.state !== "reserved") return;
     const { create, sender, repository, prompt } = record.route;
+    const resumed = store.creatorAttempts(requestId) > 1;
+    const recoverOnly = record.route.nativeAttempted ?? resumed;
+    let attempted = recoverOnly;
     let prepared = false;
     try {
       const cwd = authorize(record.route.cwd);
@@ -81,16 +84,24 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
       };
       check();
       const native = adapters ?? await import("./fleet-session-destination.mjs");
-      const result = await native.createSession({ cwd, agent: create.agent, previous: create.previous, sender, requestId, prompt, check, onPrepared(target, adapterReceipt) {
+      const beforeWrite = () => {
+        store.markCreationAttempt(requestId, token);
+        attempted = true;
+      };
+      const result = await native.createSession({ cwd, agent: create.agent, previous: create.previous, sender, requestId, prompt, check,
+        beforeWrite, recoverOnly, onPrepared(target, adapterReceipt) {
         check();
-        store.bindCreation(requestId, target, { adapterReceipt }, targetSlot(cwd, target));
+        store.bindCreation(requestId, target, { adapterReceipt }, token);
         prepared = true;
       } });
-      store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt });
+      store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt }, null, token);
     } catch (error) {
-      const uncertain = prepared || error.deliveryState === "unknown" || store.creatorAttempts(requestId) > 1;
-      store.update(requestId, uncertain ? "uncertain" : "failed", { ...store.creation(requestId).result,
-        output: (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024) });
+      const uncertain = attempted || prepared || error.deliveryState === "unknown" || resumed;
+      const output = (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024);
+      if (!prepared && !error.creationFinal && (attempted && !recoverOnly || error.deliveryState === "unknown")
+          && store.deferCreation(requestId, token, output)) return;
+      store.update(requestId, uncertain ? "uncertain" : "failed", { ...store.creation(requestId)?.result,
+        output, ...(uncertain && !prepared ? { final: true } : {}) }, null, token);
     }
   } finally {
     clearInterval(beat);

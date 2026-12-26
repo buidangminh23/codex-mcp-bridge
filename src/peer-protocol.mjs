@@ -386,18 +386,42 @@ function backgroundLaunch(result) {
   return typeof result.taskId === "string" ? { taskId: result.taskId, tools: ["Workflow"] } : null;
 }
 
-function runningAgentMessage(entry, entriesById) {
-  const result = entry.toolUseResult;
+function runningAgentMessage(result, agentTools) {
   const agentId = result?.success === true && result.resumedAgentId === undefined ? result.pin?.id : null;
-  if (typeof agentId !== "string") return null;
-  let toolUseId = null;
-  for (const candidate of entriesById.values()) {
-    if (candidate === entry || candidate.uuid === entry.uuid) break;
-    const content = candidate.message?.content;
-    if (candidate.isSidechain !== true && backgroundLaunch(candidate.toolUseResult)?.taskId === agentId && Array.isArray(content)
-      && content.length === 1 && typeof content[0]?.tool_use_id === "string") toolUseId = content[0].tool_use_id;
-  }
+  const toolUseId = agentTools.get(agentId);
   return toolUseId ? { taskId: agentId, tools: ["SendMessage"], toolUseId } : null;
+}
+
+function indexBackgroundLaunches(entriesById, orderedEntries) {
+  const fragments = new Map();
+  for (const entry of orderedEntries) {
+    const messageId = entry.message?.id;
+    if (entry.message?.role !== "assistant" || typeof messageId !== "string" || !messageId || typeof entry.parentUuid !== "string") continue;
+    const parent = entriesById.get(entry.parentUuid);
+    const group = parent?.message?.id === messageId ? fragments.get(parent) : undefined;
+    fragments.set(entry, group ?? JSON.stringify([entry.parentUuid, messageId]));
+  }
+  const launches = new Map();
+  const agentTools = new Map();
+  for (const entry of entriesById.values()) {
+    if (!entry.toolUseResult || entry.message?.role !== "user" || typeof entry.uuid !== "string" || !entry.uuid.trim()) continue;
+    const launch = backgroundLaunch(entry.toolUseResult) ?? runningAgentMessage(entry.toolUseResult, agentTools);
+    if (!launch || !/^[\w-]{1,128}$/.test(launch.taskId)) continue;
+    const parent = entriesById.get(entry.parentUuid);
+    const calls = parent?.message?.content;
+    const results = entry.message.content;
+    if (parent?.message?.role !== "assistant" || !Array.isArray(calls) ||
+        !Array.isArray(results) || !results.every(part => part?.type === "tool_result")) continue;
+    const matches = results.filter(part => !part.is_error && typeof part.tool_use_id === "string"
+      && calls.some(call => call?.type === "tool_use" && call.id === part.tool_use_id && BACKGROUND_TOOLS.has(call.name) && launch.tools.includes(call.name)));
+    if (matches.length !== 1) continue;
+    const toolUseId = launch.toolUseId ?? matches[0].tool_use_id;
+    if (launch.tools.includes("Agent") || launch.tools.includes("SendMessage")) agentTools.set(launch.taskId, toolUseId);
+    const key = fragments.get(parent) ?? parent;
+    if (!launches.has(key)) launches.set(key, new Map());
+    launches.get(key).set(entry.uuid, { taskId: launch.taskId, toolUseId });
+  }
+  return entry => launches.get(fragments.get(entry) ?? entry);
 }
 
 function isNativeTaskNotification(origin) {
@@ -637,7 +661,8 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
   }
   const descendants = new Map();
   const monitorTasksByEntry = new Map();
-  const backgroundCalls = new Map();
+  const launchesFor = indexBackgroundLaunches(entriesById, orderedEntries);
+  const startedGroups = new Set();
   const stoppedTasks = new Set();
   const openLeaves = new Set();
   const launchedTasks = new Set();
@@ -645,18 +670,21 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
   const ownNotifications = new Set();
   const passiveLeaves = new Set();
   const interruptions = [];
+  const interruptedAncestors = new Set();
+  const interruptedGroups = new Set();
   const compactSummaries = new Set();
-  const parallelContinuations = (launcher) => {
-    const messageId = launcher?.message?.id;
-    const reached = new Set();
-    for (const id of descendants.keys()) {
-      const current = entriesById.get(id);
-      if (current === launcher || messageId && current?.message?.id === messageId || reached.has(current?.parentUuid)) reached.add(id);
-    }
-    return reached;
-  };
   const interrupt = (entry, outstanding) => {
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return;
+    let ancestor = entriesById.get(entry.parentUuid);
+    while (ancestor && ancestor !== root && !interruptedAncestors.has(ancestor)) {
+      interruptedAncestors.add(ancestor);
+      const group = launchesFor(ancestor);
+      if (group && !interruptedGroups.has(group)) {
+        interruptedGroups.add(group);
+        for (const id of group.keys()) passiveLeaves.add(id);
+      }
+      ancestor = entriesById.get(ancestor.parentUuid ?? ancestor.compactMetadata?.preservedSegment?.tailUuid);
+    }
     openLeaves.delete(entry.parentUuid);
     interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()].filter((id) => !stoppedTasks.has(id)) });
   };
@@ -706,8 +734,9 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
       const ordinaryInput = !entry.isMeta && (nativeHuman || legacyInput)
         && !notificationText.includes("<task-notification>")
         && (typeof content === "string" && content.trim()
-          || Array.isArray(content) && content.length > 0 && content.every((part) => part?.type === "text" && typeof part.text === "string")
-            && content.some((part) => part.text.trim()));
+          || Array.isArray(content) && content.length > 0
+            && content.every(part => part?.type === "text" && typeof part.text === "string" || nativeHuman && part?.type === "image")
+            && content.some(part => part.type === "text" && part.text.trim()));
       if (ordinaryInput || isOtherPeerInput(entry, msgId)) {
         interrupt(entry, outstanding);
         continue;
@@ -750,30 +779,14 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
       else if (role === "user" && !monitorProgress && !(finished && taskId)) continue;
     }
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) continue;
-    if (role === "assistant" && Array.isArray(content)) {
-      for (const part of content) {
-        if (part?.type === "tool_use" && BACKGROUND_TOOLS.has(part.name)
-          && typeof part.id === "string") backgroundCalls.set(part.id, { entryId: entry.uuid, name: part.name });
-      }
-    }
-    const launch = backgroundLaunch(entry.toolUseResult) ?? runningAgentMessage(entry, entriesById);
-    const taskId = launch?.taskId;
-    if (role === "user" && toolResults && launch && /^[\w-]{1,128}$/.test(taskId)) {
-      const matches = content.filter((part) => {
-        const call = part.is_error ? null : backgroundCalls.get(part.tool_use_id);
-        return call?.entryId === entry.parentUuid && launch.tools.includes(call.name);
-      });
-      if (matches.length === 1) {
-        const toolUseId = launch.toolUseId ?? matches[0].tool_use_id;
+    const parallel = launchesFor(entry);
+    if (parallel) {
+      for (const { taskId, toolUseId } of parallel.values()) {
         outstanding.set(taskId, toolUseId);
         launchedTasks.add(taskId);
-        if (!descendants.has(entry.uuid)) {
-          stoppedTasks.delete(taskId);
-          const reached = parallelContinuations(entriesById.get(entry.parentUuid));
-          for (const id of reached) descendants.get(id).set(taskId, toolUseId);
-          if (reached.size > 1) passiveLeaves.add(entry.uuid);
-        }
+        if (!startedGroups.has(parallel)) stoppedTasks.delete(taskId);
       }
+      startedGroups.add(parallel);
     }
     const stoppedTask = entry.toolUseResult?.task_id;
     if (role === "user" && toolResults && content.length === 1 && outstanding.has(stoppedTask)
@@ -786,6 +799,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
     // Parallel tool results and hook records can be leaf siblings of the real
     // continuation. They are completed observations, not separate reply turns.
     const parentEntry = entriesById.get(entry.parentUuid);
+    const launch = launchesFor(parentEntry)?.has(entry.uuid);
     const monitorTaskId = entry.toolUseResult?.taskId;
     if (role === "user" && toolResults && content.length === 1 && typeof monitorTaskId === "string" && /^[\w-]{1,128}$/.test(monitorTaskId)
       && entry.sourceToolAssistantUUID === parentEntry?.uuid
@@ -795,13 +809,10 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
       const matches = content.filter(part => !part.is_error && typeof part.tool_use_id === "string" && part.tool_use_id
         && Array.isArray(parentEntry.message.content)
         && parentEntry.message.content.filter(call => call.type === "tool_use" && call.name === "Monitor" && call.id === part.tool_use_id).length === 1);
-      if (matches.length === 1) {
-        monitorTasks.add(monitorTaskId);
-        if (!descendants.has(entry.uuid)) for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
-      }
+      if (matches.length === 1) monitorTasks.add(monitorTaskId);
     }
     monitorTasksByEntry.set(entry.uuid, monitorTasks);
-    const matchedResults = toolResults && !launch
+    const matchedResults = toolResults && !launch && !backgroundLaunch(entry.toolUseResult)
       && content.every((part) => Array.isArray(parentEntry?.message?.content)
         && parentEntry.message.content.some((call) => call.type === "tool_use" && call.id === part.tool_use_id));
     if (matchedResults || toolCompanion || entry.type === "attachment"
@@ -812,13 +823,13 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, r
     openLeaves.add(entry.uuid);
     const apiError = entry.isApiErrorMessage === true;
     if (role !== "assistant" || !apiError && !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
-    if (foreignTurn || [...outstanding.keys()].some((id) => !stoppedTasks.has(id))) continue;
+    if (foreignTurn || !apiError && [...outstanding.keys()].some((id) => !stoppedTasks.has(id))) continue;
     const text = Array.isArray(content) ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : typeof content === "string" ? content : "";
     if (apiError) {
       return { status: "interrupted", source: "transcript", inReplyTo: msgId,
         reasonCode: "CLAUDE_RECIPIENT_API_ERROR",
         reason: `Claude stopped with an API error instead of a reply: ${JSON.stringify(text.trim().slice(0, 300) || "no details")}. Reply waiting ended. Work done before the error may already be complete, and Claude can continue it in a later turn. Inspect the existing task before sending a follow-up; do not resend the original action.`,
-        interruptedBy: [entry.uuid], backgroundTaskIds: [] };
+        interruptedBy: [entry.uuid], backgroundTaskIds: [...outstanding.keys()].filter(id => !stoppedTasks.has(id)) };
     }
     if (text.trim()) return { status: "reply_received", reply: { text: text.trim(), msgId: entry.uuid, source: "transcript", inReplyTo: msgId, absorbed } };
   }

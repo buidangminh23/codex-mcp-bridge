@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validName, validText } from "./fleet-session-protocol.mjs";
+import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -93,7 +93,7 @@ const supportsCreation = sample => Array.isArray(sample?.capabilities) && sample
 
 function creationRoute(host, create, supported) {
   if (!supported) throw fail("VERSION", "Update the bridge on " + host.id + " to 2.9.0 or later to create sessions there. Nothing was created");
-  return { host, create: creationRequest(create) };
+  return { host, create: creationRequest(create), sentAt: Date.now() };
 }
 
 function creatingAgent(agent, sender) {
@@ -112,24 +112,28 @@ function describe(requestId, route, result) {
     ...(previous ? { previousSessionId: previous.id, newSessionReason: "previous_session_too_long" } : {}) };
 }
 
-const RESEND_MS = 60 * 60 * 1000;
 const REFUSAL_SETTLE_MS = 15 * 60 * 1000;
 const REFUSALS = ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"];
 
 export function createFleetSessionRouter({ config = sessionHostConfiguration, authorize = authorizedProject, identify = repositoryIdentity,
   capture = captureProjectScope, recheck = recheckProjectScope, contact = exchange, receipts = () => new SessionReceipts("source"), env = process.env } = {}) {
-  async function run(action, { sender: raw, checkSender, requestId, prompt, host = "auto", agent = "auto", sessionId }) {
+  async function run(action, { sender: raw, checkSender, requestId, prompt, host = "auto", agent = "auto", sessionId, signal }) {
     if (env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_ENDPOINT) throw fail("SENDER", "A scoped background worker cannot dispatch from a native session");
     const sender = senderIdentity(raw);
     if (typeof checkSender !== "function" || !RELAY_UUID.test(requestId ?? "") || !validName(host) || agent !== "auto" && !BACKGROUND_AGENTS.includes(agent)
       || sessionId !== undefined && !RELAY_UUID.test(sessionId) || action === "send" && (typeof prompt !== "string" || !prompt.trim())) throw fail("INPUT", "Invalid session delivery parameters");
     if (action === "send" && Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw fail("INPUT", `The prompt exceeds ${MAX_PROMPT_BYTES} UTF-8 bytes. Nothing was sent. Shorten it or put the details in a project file`);
+    const checkCancellation = () => {
+      if (signal?.aborted) throw fail("CANCELLED", "The fleet request was cancelled before dispatch.");
+    };
+    checkCancellation();
     await checkSender();
+    checkCancellation();
     const cwd = authorize(sender.cwd);
     const repository = identify(cwd);
     const scope = capture(cwd, cwd);
     const owner = hash([sender, repository]);
-    const digest = action === "send" ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
+    const digest = action === "send" || prompt !== undefined ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
     const check = async route => {
       await checkSender();
       recheck(scope);
@@ -157,7 +161,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         if (createAgent && hosts.length > 1) throw fail("AMBIGUOUS", "Choose the receiving computer for a new session with host: " + hosts.map(h => h.id).join(", "));
         const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, {
           version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: false,
-          ...(createAgent ? { create: true } : { sessionId }),
+          ...(createAgent ? { create: true } : { sessionId, ...(agent !== "auto" ? { agent } : {}) }),
         }) })));
         const viable = samples.flatMap(s => s.status === "fulfilled" ? [s.value] : []);
         if (!viable.length) throw fail("INSPECTION", "Could not inspect configured session hosts: " + samples.map((s,i) => hosts[i].id + " (" + (s.reason?.code ?? "unavailable") + ")").join(", "));
@@ -173,55 +177,72 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
           }
         }
         await check(route);
+        checkCancellation();
         dispatch = store.reserve(requestId, owner, digest, route);
         row = store.get(requestId, owner, digest);
       }
       const route = row.route;
       await check(route);
       const known = route.create && row.result?.target?.id ? row.result.target : null;
-      if (terminal(row.state)) return describe(requestId, route, row.result);
-      const creating = route.create && action === "send";
-      const frame = { version: 1, nonce: randomUUID(), action: creating ? "create" : dispatch ? "send" : "read", cwd: route.host.cwd, repository,
-        sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId, ...(dispatch || creating ? sendFields : {}) };
+      if (settled(row)) return describe(requestId, route, row.result);
+      const sendAction = route.create ? "create" : "send";
+      const frame = { version: 1, nonce: randomUUID(), action: dispatch ? sendAction : "read", cwd: route.host.cwd, repository,
+        sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId: row.id, ...(dispatch ? sendFields : {}) };
       let result, resent = false;
+      checkCancellation();
       try {
         try { result = await contact(route.host, frame); }
         catch (error) {
           if (action !== "send" || frame.action !== "read" || error.code !== "FLEET_SESSION_MISSING" || !(Date.now() - route.sentAt < RESEND_MS)) throw error;
           await check(route);
-          store.update(requestId, "uncertain", describe(requestId, route, { status: "uncertain" }));
-          const latest = store.get(requestId, owner);
-          if (terminal(latest.state)) return describe(requestId, route, latest.result);
+          checkCancellation();
+          if (!store.retryUnconfirmed(row.id, describe(requestId, route, { status: "uncertain" }))) throw error;
           resent = true;
-          result = await contact(route.host, { ...frame, nonce: randomUUID(), action: "send", prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
+          result = await contact(route.host, { ...frame, nonce: randomUUID(), action: sendAction, prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
+        }
+        if (action === "send" && route.create && !known && frame.action === "read" && !resent
+          && sameRequestId(result?.requestId, row.id) && result.target?.agent === route.create.agent && result.target.id === null
+          && result.status === "uncertain" && result.resumeRequired === true && !result.final) {
+          await check(route);
+          checkCancellation();
+          const current = store.get(row.id, owner);
+          if (settled(current) || current.result?.target?.id) return describe(requestId, route, current.result);
+          result = await contact(route.host, { ...frame, nonce: randomUUID(), action: "create", prompt, resumeOnly: true });
         }
       }
       catch (error) {
         await check(route);
         const current = store.get(requestId, owner);
-        if (terminal(current.state)) return describe(requestId, route, current.result);
+        if (settled(current)) return describe(requestId, route, current.result);
+        if (error.code === "FLEET_SESSION_CANCELLED") throw error;
         if (!resent && error.code === "FLEET_SESSION_MISSING" && Date.now() - current.result?.refusedAt > REFUSAL_SETTLE_MS) {
           const refused = describe(requestId, route, { status: "failed", output: "Nothing was sent. The destination refused this request and has no receipt for it" });
-          store.update(requestId, refused.status, refused, "uncertain");
-          return refused;
+          store.update(row.id, refused.status, refused, "uncertain");
+          return describe(requestId, route, store.get(row.id, owner).result);
         }
         const refusal = REFUSALS.includes(error.code);
         const declined = dispatch && current.state === "reserved" && refusal;
         const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
-        if (resent && refusal) store.update(requestId, "uncertain", { ...reply, refusedAt: Date.now() }, "uncertain");
+        if (resent && refusal) store.retryUnconfirmed(row.id, { ...reply, refusedAt: Date.now() });
         if (declined) {
-          store.update(requestId, reply.status, reply, "reserved");
-          if (!terminal(store.get(requestId, owner).state)) return { ...reply, status: "uncertain" };
+          store.update(row.id, reply.status, reply, "reserved");
+          const latest = store.get(row.id, owner);
+          if (settled(latest)) return describe(requestId, route, latest.result);
+          return { ...reply, status: "uncertain" };
         }
         return reply;
       }
       await check(route);
       const expected = route.target ?? { agent: route.create.agent, id: known?.id };
-      if (result?.requestId !== requestId || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
+      if (!sameRequestId(result?.requestId, row.id) || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
         || route.create && result.target.id !== null && !RELAY_UUID.test(result.target.id ?? "")) throw fail("RECEIPT", "The destination returned a different session receipt");
       const reply = describe(requestId, route, result);
-      store.update(requestId, reply.status, reply);
-      return describe(requestId, route, store.get(requestId, owner).result);
+      const updated = store.update(row.id, reply.status, reply);
+      const latest = store.get(requestId, owner).result;
+      if (!updated && route.create && reply.target.id && latest.target?.id && reply.target.id !== latest.target.id) {
+        throw fail("RECEIPT", "The destination returned a different session receipt");
+      }
+      return describe(requestId, route, latest);
     } finally { store.close(); }
   }
   return { send: input => run("send", input), read: input => run("read", input) };

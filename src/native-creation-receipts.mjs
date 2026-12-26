@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { homeDir } from "./platform.mjs";
-import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
 import { isSharingViolation, replaceFileSync } from "./file-replace.mjs";
 
@@ -14,6 +15,7 @@ const KEY_TEMPORARY = /^signing-key\.[a-f0-9-]{36}\.new$/;
 const keyChanged = () => Object.assign(Error("Native creation signing key changed"), { code: "NATIVE_KEY_CHANGED" });
 
 export const creationIdValid = value => typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+const validProviders = providers => isDeepStrictEqual(providers, ["codex"]) || isDeepStrictEqual(providers, ["claude", "codex"]);
 export function creationRequestHash(args) {
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
     ? Object.fromEntries(Object.keys(value).sort().filter(k => value[k] !== undefined).map(k => [k, canonical(value[k])])) : value;
@@ -27,11 +29,16 @@ export class NativeCreationReceipts {
   #keyBoundary;
   #keyDirectoryBoundary;
   #keyDirectory;
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-native-creations"), accountProviders = ["claude", "codex"] } = {}) {
-    if (!["claude,codex", "codex"].includes(accountProviders?.join())) throw Error("Invalid receipt account providers");
-    this.accountProviders = Object.freeze([...accountProviders]);
+  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-native-creations"), accountProviders } = {}) {
+    if (accountProviders !== undefined && !validProviders(accountProviders)) throw Error("Invalid receipt account providers");
+    this.accountProviders = accountProviders ? Object.freeze([...accountProviders]) : null;
     this.directory = path.resolve(directory);
     this.#keyDirectory = path.join(path.dirname(this.directory), "bridge-native-creation-authority");
+  }
+  #checkAccounts(accounts) {
+    const providers = Object.keys(accounts ?? {}).sort();
+    if (!validProviders(providers) || (this.accountProviders && !isDeepStrictEqual(providers, this.accountProviders))
+        || providers.some(key => typeof accounts[key] !== "string" || !accounts[key])) throw Error("Native creation receipt binding mismatch");
   }
   #signingKey(create = false) {
     if (create) this.#createKeyDirectory();
@@ -51,6 +58,7 @@ export class NativeCreationReceipts {
     for (let attempt = 1; ; attempt += 1) {
       try { return this.#readKey(file); }
       catch (error) {
+        if (error.code === "ESTALE") throw keyChanged();
         if (attempt === 5 || error.code !== "NATIVE_KEY_CHANGED") throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
       }
@@ -78,12 +86,12 @@ export class NativeCreationReceipts {
     } finally { if (fs.existsSync(temporary)) fs.rmdirSync(temporary); }
   }
   #createKeyFile(directory, file) {
-    const existing = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    const existing = lstatWithDeviceSync(file, { bigint: true, throwIfNoEntry: false });
     if (existing) {
       const names = existing.nlink > 1n ? fs.readdirSync(directory).filter(name => KEY_TEMPORARY.test(name)) : [];
       for (const name of names) {
         const linked = path.join(directory, name);
-        const entry = fs.lstatSync(linked, { bigint: true, throwIfNoEntry: false });
+        const entry = lstatWithDeviceSync(linked, { bigint: true, throwIfNoEntry: false });
         if (entry && sameFileIdentity(fileIdentity(entry), fileIdentity(existing))) fs.rmSync(linked, { force: true });
       }
       if (!existing.isFile() || existing.size !== 0n || Date.now() - Number(existing.mtimeMs) < EMPTY_KEY_MS) return;
@@ -102,7 +110,7 @@ export class NativeCreationReceipts {
     } finally { fs.rmSync(temporary, { force: true }); }
   }
   #readKey(file) {
-    const before = fs.lstatSync(file, { bigint: true });
+    const before = lstatWithDeviceSync(file, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size !== 32n ||
         process.platform !== "win32" && ((before.mode & 0o077n) || before.uid !== BigInt(process.getuid()))) {
       throw Object.assign(Error("Unsafe native creation signing key"), before.isFile() && before.nlink === 2n ? { code: "NATIVE_KEY_CHANGED" } : {});
@@ -118,7 +126,7 @@ export class NativeCreationReceipts {
       while (count < bytes.length && (read = fs.readSync(fd, bytes, count, bytes.length - count, count))) count += read;
       key = bytes.subarray(0, count);
       const after = fs.fstatSync(fd, { bigint: true });
-      const current = fs.lstatSync(file, { bigint: true });
+      const current = lstatWithDeviceSync(file, { bigint: true });
       if (key.length !== 32 || current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current)) throw keyChanged();
     } finally { fs.closeSync(fd); }
     if (this.#keyBoundary && (!sameFileIdentity(this.#keyBoundary, fileIdentity(before)) || !timingSafeEqual(this.#key, key))) throw Error("Native creation signing key changed");
@@ -176,10 +184,11 @@ export class NativeCreationReceipts {
     return path.join(canonical, id + ".json");
   }
   read(id, accounts, hash) {
+    this.#checkAccounts(accounts);
     const file = this.file(id);
     let fd, receiptFound = false;
     try {
-      const before = fs.lstatSync(file, { bigint: true });
+      const before = lstatWithDeviceSync(file, { bigint: true });
       receiptFound = true;
       if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 1024n * 1024n) throw Error("Unsafe native creation receipt");
       fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
@@ -189,11 +198,11 @@ export class NativeCreationReceipts {
       let count = 0, n;
       while ((n = fs.readSync(fd, bytes, count, bytes.length - count, count))) { count += n; if (count > 1024 * 1024) throw Error("Oversized native creation receipt"); }
       const after = fs.fstatSync(fd, { bigint: true });
-      const current = fs.lstatSync(this.file(id), { bigint: true });
+      const current = lstatWithDeviceSync(this.file(id), { bigint: true });
       if (current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current) || BigInt(count) !== opened.size) throw Error("Native creation receipt changed");
       const row = JSON.parse(bytes.subarray(0, count).toString());
       if (row.version !== 1 || row.id !== id || row.hash !== hash || creationRequestHash(row.args) !== hash ||
-          !accounts || Object.keys(row.accounts ?? {}).sort().join() !== this.accountProviders.join() || this.accountProviders.some(k => !accounts[k] || row.accounts?.[k] !== accounts[k]) ||
+          !isDeepStrictEqual(row.accounts, accounts) ||
           typeof row.executorThreadId !== "string" || !["pending", "completed", "failed"].includes(row.state)) throw Error("Native creation receipt binding mismatch");
       if (typeof row.signature !== "string" || !/^[a-f0-9]{64}$/.test(row.signature) ||
           !timingSafeEqual(Buffer.from(row.signature, "hex"), Buffer.from(this.#signature(row), "hex"))) throw Error("Native creation receipt signature is invalid; ownership recovery is blocked");
@@ -206,6 +215,7 @@ export class NativeCreationReceipts {
     this.write(row, true); return row;
   }
   write(row, exclusive = false) {
+    this.#checkAccounts(row.accounts);
     const file = this.file(row.id), tmp = exclusive ? file : file + "." + randomUUID() + ".pending";
     const bytes = JSON.stringify({ ...row, signature: this.#signature(row, exclusive) });
     if (Buffer.byteLength(bytes) > 1024 * 1024) throw Error("Oversized native creation receipt");

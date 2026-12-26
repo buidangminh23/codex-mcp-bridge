@@ -6,8 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createAntigravityOutboundTargets } from "../src/antigravity-outbound-targets.mjs";
+import { NativeRelayError } from "../src/native-relay.mjs";
+import { PeerEndpoint } from "../src/peer-protocol.mjs";
+import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
+import { readCodexNativeCreationResponse } from "../src/codex-native-response.mjs";
 
-function fixture(t) {
+function fixture(t, { observationDirectory, captureWatermark, observeDispatch } = {}) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
   const other = path.join(cwd, "other");
   fs.mkdirSync(other);
@@ -44,6 +48,9 @@ function fixture(t) {
   };
   const backend = createAntigravityOutboundTargets({
     env: {},
+    observationDirectory,
+    captureWatermark,
+    observeDispatch,
     readAccounts: () => accounts,
     assertAccounts(identity) {
       if (state.assertAccounts) return state.assertAccounts(identity);
@@ -72,7 +79,7 @@ function fixture(t) {
           if (native) delete native.projectId;
           result = { thread: state.readThread ? state.readThread(native) : native, turns: [{ text: "fixture turn" }] };
         }
-        else if (name === "send_message_to_thread") { result = { success: true }; await state.afterNative?.(); }
+        else if (name === "send_message_to_thread") { result = state.nativeResult ? state.nativeResult(args) : { threadId: args.threadId, success: true }; await state.afterNative?.(); }
         else assert.fail(`Unexpected operation ${name}`);
         return { result };
       },
@@ -123,6 +130,79 @@ test("Codex sends only to the exact existing task and retains native settings", 
   assert.deepEqual(Object.keys(sends[0].args).sort(), ["prompt", "threadId"]);
   assert.match(sends[0].args.prompt, /Agent handoff from Antigravity conversation/);
   assert.equal(f.state.nativeCalls.some((call) => call.name === "create_thread"), false);
+});
+
+test("unconfirmed Codex responses retain the original thread and never claim acceptance", async (t) => {
+  const f = fixture(t);
+  const threadId = f.thread.id;
+  const outcomes = [
+    null, {}, { success: true }, { threadId: crypto.randomUUID(), status: "accepted" },
+    { threadId, success: false }, { threadId, isError: true }, { threadId, status: "failed" },
+    { threadId, status: "outcome-unknown" }, { threadId, firstTurn: { status: "waitingOnApproval" } },
+  ];
+  for (const outcome of outcomes) {
+    f.state.nativeResult = () => outcome;
+    await assert.rejects(f.codexSend({ requestId: crypto.randomUUID() }), {
+      code: "CODEX_SEND_UNCONFIRMED", deliveryState: "unknown", conversationId: threadId,
+      accountContext: { codex: f.accounts.codex.fingerprint },
+    });
+  }
+  assert.equal(f.state.nativeCalls.filter((call) => call.name === "send_message_to_thread").length, outcomes.length);
+});
+
+test("automatic sends recheck the selected session is idle before native delivery", async (t) => {
+  const f = fixture(t);
+  f.thread.status = "idle";
+  f.session.activity = "idle";
+  f.state.beforeNative = () => { f.state.readThread = (thread) => ({ ...thread, status: "active" }); };
+  f.state.beforePeer = () => { f.session.activity = "waiting"; };
+  await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
+  await assert.rejects(f.claudeSend({ automatic: true }), { deliveryState: "not_sent" });
+  f.state.beforeNative = null;
+  f.state.readThread = null;
+  f.thread.status = "active";
+  await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
+  assert.equal(f.state.nativeCalls.some(({ name }) => name === "send_message_to_thread"), false);
+  assert.equal(f.state.peerCalls.length, 0);
+  f.thread.status = "idle";
+  f.state.beforePeer = null;
+  f.session.activity = "idle";
+  assert.equal((await f.codexSend({ automatic: true })).status, "accepted");
+  assert.equal((await f.claudeSend({ automatic: true })).status, "sent_unconfirmed");
+});
+
+test("creating in an unsaved Codex project rechecks trust synchronously inside the configured home", async (t) => {
+  const f = fixture(t);
+  const env = { HOME: f.other, USERPROFILE: f.other, CODEX_HOME: path.join(f.other, ".codex") };
+  const config = path.join(env.CODEX_HOME, "config.toml");
+  let opened = false;
+  let outcome = { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } };
+  const backend = createAntigravityOutboundTargets({
+    env, readAccounts: () => f.accounts, pause: async () => {},
+    openCodexProject: async (cwd, options) => {
+      assert.equal(cwd, f.cwd);
+      await options.beforeOpen();
+      assert.match(fs.readFileSync(config, "utf8"), /trust_level\s*=\s*"trusted"/);
+      opened = true;
+    },
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: opened ? [f.project] : [] } };
+        if (name === "get_creation_receipt") return { result: { status: "completed", result: outcome } };
+        if (name === "read_thread") return { result: { thread: f.thread, turns: [{ id: crypto.randomUUID() }] } };
+        assert.fail(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const create = () => backend.create({ target: "codex", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Create a task", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal((await create()).status, "accepted");
+  assert.equal(opened, true);
+  for (const failure of [{ status: "failed" }, { success: false }, { firstTurn: { status: "failed" } }]) {
+    outcome = { threadId: f.thread.id, hostId: "local", ...failure };
+    await assert.rejects(create(), { deliveryState: "unknown" });
+  }
 });
 
 test("Codex rejects mismatched project, missing assignment, remote task and ambiguous saved projects", async (t) => {
@@ -192,7 +272,7 @@ test("Claude uses Antigravity peer identity, native sender mode and no Codex rep
   const receipt = await f.claudeSend();
   assert.equal(receipt.status, "sent_unconfirmed");
   assert.equal(receipt.msgId, "fixture-message");
-  assert.deepEqual(receipt.accountContext, { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint });
+  assert.deepEqual(receipt.accountContext, { claude: f.accounts.claude.fingerprint });
   assert.match(f.state.peerSettings.name, /^antigravity-/);
   const call = f.state.peerCalls[0];
   assert.equal(call.options.permissionMode, "prompting");
@@ -373,7 +453,7 @@ test("uncertain Claude delivery retains original account binding and native mess
     await assert.rejects(f.claudeSend(), {
       deliveryState: "unknown",
       msgId: "fixture-message",
-      accountContext: { codex: f.accounts.codex.fingerprint, claude: f.accounts.claude.fingerprint },
+      accountContext: { claude: f.accounts.claude.fingerprint },
     });
   }
 });
@@ -401,7 +481,7 @@ test("quiescent target reload preserves native receipts, sender scope and accoun
   await assert.rejects(previous.codexSend(), /quiesced/);
   const state = previous.backend.exportReloadState();
   assert.deepEqual(state.receipts[0][1].sender, previous.sender);
-  assert.deepEqual(state.receipts[0][1].accountContext, { codex: previous.accounts.codex.fingerprint, claude: previous.accounts.claude.fingerprint });
+  assert.deepEqual(state.receipts[0][1].accountContext, { claude: previous.accounts.claude.fingerprint });
   const next = fixture(t);
   next.backend.restoreReloadState(state);
   assert.equal(next.state.peerStarted, 0);
@@ -487,7 +567,7 @@ test("Codex send binds watermark, observes correlated replies across reload, and
         const found = threads.find((item) => item.id === args.threadId);
         return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: found?.id === createdThreadId ? createdTurnId : turnId }] } };
       }
-      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
       if (name === "get_creation_receipt") {
         return { executorThreadId: "exec-1", result: creationReceiptStatus === "missing" ? { status: "missing" } : { status: "completed", result: { threadId: createdThreadId, hostId: "local", status: "accepted" } } };
       }
@@ -537,6 +617,20 @@ test("Codex send binds watermark, observes correlated replies across reload, and
   const createReply = await restored.read({ target: "codex", threadId: createdThreadId, requestId: createReqId, cwd, sender });
   assert.equal(createReply.status, "reply_received");
   assert.equal(createReply.reply, "Codex created answer");
+  const noReply = ({ threadId }) => ({ status: "completed_no_reply", threadId, turnId, text: "", assistantItems: [] });
+  await restored.quiesce();
+  const empty = createAntigravityOutboundTargets({ ...opts, observeCreation: noReply, observeDispatch: noReply });
+  empty.restoreReloadState(restored.exportReloadState());
+  await empty.activate();
+  t.after(() => empty.close());
+  for (const [requestId, id] of [[reqId, threadId], [createReqId, createdThreadId]]) {
+    const result = await empty.read({ target: "codex", threadId: id, requestId, cwd, sender });
+    assert.equal(result.status, "completed");
+    assert.equal(result.completed, true);
+    assert.equal(result.replyObservation.status, "completed_no_reply");
+    assert.equal(result.reply, undefined);
+    assert.equal(result.response, undefined);
+  }
 });
 
 test("durable Codex observations and Claude transcript recovery survive full process restart", async (t) => {
@@ -558,7 +652,7 @@ test("durable Codex observations and Claude transcript recovery survive full pro
       if (name === "list_projects") return { result: { projects: [project] } };
       if (name === "list_threads") return { result: { threads: [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }], pinnedThreads: [] } };
       if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }, turns: [{ id: turnId }] } };
-      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
       throw new Error(`Unexpected ${name}`);
     },
   };
@@ -579,9 +673,11 @@ test("durable Codex observations and Claude transcript recovery survive full pro
   const reqId = crypto.randomUUID();
   await first.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Persist me", sender, beforeSend: async () => sender });
   await first.close();
+  fs.renameSync(path.join(obsDir, `${reqId}.json`), path.join(obsDir, `${reqId.toUpperCase()}.json`));
 
   const restarted = createAntigravityOutboundTargets(shared);
   t.after(() => restarted.close());
+  await assert.rejects(restarted.read({ target: "codex", threadId: crypto.randomUUID(), requestId: reqId, cwd, sender }), /does not belong/);
   const codexReply = await restarted.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
   assert.equal(codexReply.status, "reply_received");
   assert.equal(codexReply.reply, "Codex survived restart");
@@ -616,6 +712,7 @@ test("create supports starting a new Claude Desktop session and delivering the i
   const newTaskId = `local_${crypto.randomUUID()}`;
   const msgId = crypto.randomUUID();
   let prepared = false;
+  const released = [];
   const peer = {
     async start() {},
     async sendAndWait(_socket, _text, options) {
@@ -637,7 +734,7 @@ test("create supports starting a new Claude Desktop session and delivering the i
       session: { sessionId: newSessionId, socket: "new-socket", cwd, desktop: { taskId: newTaskId, permissionClass: "prompting", permissionMode: "default" } },
       assertReady() {},
       onPrepared: async () => { prepared = true; },
-      onUnsent: async () => {},
+      onUnsent: async (id) => { released.push(id); },
     }),
   });
   t.after(() => backend.close());
@@ -649,6 +746,15 @@ test("create supports starting a new Claude Desktop session and delivering the i
   assert.equal(created.msgId, msgId);
   const reply = await backend.read({ target: "claude", msgId, sender });
   assert.equal(reply.reply, "new claude session answer");
+  const reserved = crypto.randomUUID();
+  for (const failedId of [crypto.randomUUID(), reserved]) {
+    peer.sendAndWait = async (_socket, _text, options) => {
+      await options.onPrepared(reserved);
+      throw Object.assign(new Error("Unsent"), { sent: false, msgId: failedId });
+    };
+    await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Unsent attempt", sender, beforeSend: async () => sender }), /Unsent/);
+    assert.deepEqual(released, failedId === reserved ? [reserved] : []);
+  }
 });
 
 test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
@@ -682,7 +788,7 @@ test("persistCodexReceipt prunes expired observation files and stale temporary f
         if (name === "list_projects") return { result: { projects: [f.project] } };
         if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -776,7 +882,7 @@ test("S1: failed observation persistence on Codex send fails closed before dispa
         if (name === "list_projects") return { result: { projects: [f.project] } };
         if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") { dispatched++; return { result: { success: true } }; }
+        if (name === "send_message_to_thread") { dispatched++; return { result: { threadId: args.threadId, success: true } }; }
         if (name === "get_creation_receipt") return { executorThreadId: "exec-1", result: { status: "completed", result: { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } } } };
         throw new Error(`Unexpected ${name}`);
       },
@@ -815,7 +921,7 @@ test("Claude sessions of a second signed-in account are listed, read and sent to
   assert.deepEqual(rows.map((row) => row.title).sort(), ["Fixture Claude", "Second account"]);
   const { taskId } = contexts.get(other.sessionId).value;
   const sent = await f.backend.send({ target: "claude", sessionId: other.sessionId, taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender });
-  assert.deepEqual(sent.accountContext, { claude: second.fingerprint, codex: f.accounts.codex.fingerprint });
+  assert.deepEqual(sent.accountContext, { claude: second.fingerprint });
   assert.equal(f.state.peerCalls[0].socket, "second-socket");
   assert.equal((await f.backend.read({ target: "claude", sessionId: other.sessionId, taskId, sender: f.sender })).title, "Second account");
   await assert.rejects(f.backend.send({ target: "claude", sessionId: other.sessionId, taskId: f.desktop.taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender }), /identity or current account does not match/);
@@ -1089,7 +1195,7 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
           const found = threads.find((item) => item.id === args.threadId);
           return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: "turn-0" }] } };
         }
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -1112,6 +1218,11 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
     [claudeWtA.sessionId, topo.wtA],
   ]);
 
+  const automatic = { automatic: true, cwd: topo.wtA, sender: senderWtA, prompt: "Auto", beforeSend: async () => senderWtA };
+  await assert.rejects(backend.send({ ...automatic, target: "codex", threadId: threadMain.id }), { deliveryState: "not_sent" });
+  await assert.rejects(backend.send({ ...automatic, target: "claude", sessionId: claudeMain.sessionId, taskId: taskMainId }), { deliveryState: "not_sent" });
+  assert.equal(observedCwds.length, 0);
+  assert.equal(peerCalls.length, 0);
   const codexReqId = crypto.randomUUID();
   const sentCodexMain = await backend.send({ target: "codex", threadId: threadMain.id, requestId: codexReqId, cwd: topo.main, prompt: "Worktree A to Codex Main", sender: senderWtA, beforeSend: async () => senderWtA });
   assert.equal(sentCodexMain.cwd, topo.main);
@@ -1194,12 +1305,12 @@ test("outbound targets reach Codex and Claude across main checkout and sibling w
     peerFactory: () => peer,
     captureWatermark: () => ({ status: "available" }),
     relay: {
-      async requestDesktop(name, _args, options) {
+      async requestDesktop(name, args, options) {
         await options.beforeSend();
         if (name === "list_projects") return { result: { projects: [{ projectId: "proj-plain", projectKind: "local", hostId: "local", path: topo.plain }] } };
         if (name === "list_threads") return { result: { threads: [plainThread], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-p", result: { thread: plainThread, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") return { result: { success: true } };
+        if (name === "send_message_to_thread") return { result: { threadId: args.threadId, success: true } };
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -1257,7 +1368,7 @@ test("outbound targets refuse invalid worktrees, mid-flight scope changes, outsi
         if (name === "list_projects") return { result: { projects: [{ projectId: "proj-main", projectKind: "local", hostId: "local", path: topo.main }] } };
         if (name === "list_threads") return { result: { threads: [threadWtB], pinnedThreads: [] } };
         if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: threadWtB, turns: [{ id: "t1" }] } };
-        if (name === "send_message_to_thread") { codexDispatched++; return { result: { success: true } }; }
+        if (name === "send_message_to_thread") { codexDispatched++; return { result: { threadId: args.threadId, success: true } }; }
         throw new Error(`Unexpected ${name}`);
       },
     },
@@ -1324,4 +1435,383 @@ test("outbound targets refuse invalid worktrees, mid-flight scope changes, outsi
     (error) => error.deliveryState === "not_sent",
   );
   assert.deepEqual(await restrictedBackend.list({ target: "claude", sender: senderMain }), []);
+});
+
+test("a Claude create that fails before sending keeps receipts restorable by a reload", async (t) => {
+  const f = fixture(t);
+  const prepared = [];
+  const released = [];
+  const options = {
+    env: {},
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    readInbound: () => f.inbound,
+    peerFactory: (settings) => {
+      const peer = new PeerEndpoint(settings);
+      peer.start = async () => {};
+      peer.send = async () => { throw new Error("Fixture connection refused"); };
+      return peer;
+    },
+    prepareClaudeStart: async () => ({
+      session: { ...f.session, desktop: f.desktop },
+      assertReady() {},
+      onPrepared: async (id) => {
+        prepared.push(id);
+        if (prepared.length === 1) throw new Error("Fixture reservation changed");
+      },
+      onUnsent: async (id) => { released.push(id); },
+    }),
+  };
+  const backend = createAntigravityOutboundTargets(options);
+  t.after(() => backend.close());
+  for (const message of ["Fixture reservation changed", "Fixture connection refused"]) {
+    await assert.rejects(backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend }), (error) => {
+      assert.equal(error.message, message);
+      assert.equal(error.deliveryState, "not_sent");
+      assert.equal(error.msgId, prepared.at(-1));
+      return true;
+    });
+  }
+  assert.equal(prepared.length, 2);
+  assert.deepEqual(released, [prepared[1]]);
+  await backend.quiesce();
+  const state = backend.exportReloadState();
+  assert.deepEqual(state.peer.state.sentMessages.map(([id]) => id), prepared);
+  assert.deepEqual(state.receipts.map(([id]) => id), prepared);
+  const restored = createAntigravityOutboundTargets(options);
+  t.after(() => restored.close());
+  restored.restoreReloadState(state);
+  await restored.activate();
+  for (const msgId of prepared) {
+    const receipt = await restored.read({ target: "claude", msgId, sender: f.sender });
+    assert.equal(receipt.status, "send_failed");
+  }
+});
+
+test("a Codex lookup timeout before dispatch is not sent while an unanswered creation probe stays unknown", async (t) => {
+  const f = fixture(t);
+  const calls = [];
+  let failing;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    relay: {
+      async requestDesktop(name) {
+        calls.push(name);
+        if (name === failing) throw new NativeRelayError("Fixture timeout", "RELAY_TIMEOUT", { reachedCompanion: true });
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: f.state.threads, pinnedThreads: [] } };
+        if (name === "read_thread") return { result: { thread: f.thread, turns: [] } };
+        return assert.fail(`Unexpected operation ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const base = { target: "codex", cwd: f.cwd, prompt: "Fixture work", sender: f.sender, beforeSend: f.beforeSend };
+  const outcome = async (method, name) => {
+    failing = name;
+    const error = await backend[method]({ ...base, requestId: crypto.randomUUID(), ...(method === "send" ? { threadId: f.thread.id } : {}) }).then(() => assert.fail("must fail"), (reason) => reason);
+    assert.equal(error.code, "RELAY_TIMEOUT");
+    return bridgeDiagnostic(error).deliveryState;
+  };
+  for (const name of ["list_projects", "list_threads", "read_thread"]) assert.equal(await outcome("send", name), "not_sent");
+  assert.equal(await outcome("create", "list_projects"), "not_sent");
+  assert.equal(await outcome("create", "get_creation_receipt"), "unknown");
+  assert.equal(await outcome("send", "send_message_to_thread"), "unknown");
+  assert.equal(calls.includes("create_thread"), false);
+});
+
+test("Claude target receipts bind only the Claude account and stay readable after Codex switches", async (t) => {
+  const f = fixture(t);
+  let activeCodex = f.accounts.codex.fingerprint;
+  f.state.assertAccounts = (expected) => {
+    if (expected.codex && expected.codex !== activeCodex) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+    if (expected.claude && expected.claude !== f.accounts.claude.fingerprint) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+  };
+  const receipt = await f.claudeSend();
+  assert.deepEqual(receipt.accountContext, { claude: f.accounts.claude.fingerprint });
+  activeCodex = "d".repeat(64);
+  const read = await f.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender });
+  assert.equal(read.reply, "fixture reply");
+
+  const reloaded = fixture(t);
+  reloaded.state.assertAccounts = (expected) => {
+    if (expected.codex && expected.codex !== activeCodex) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+    if (expected.claude && expected.claude !== f.accounts.claude.fingerprint) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+  };
+  await f.backend.quiesce();
+  const state = f.backend.exportReloadState();
+  state.receipts[0][1].accountContext = { claude: f.accounts.claude.fingerprint, codex: f.accounts.codex.fingerprint };
+  reloaded.backend.restoreReloadState(state);
+  await reloaded.backend.activate();
+  assert.equal((await reloaded.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender })).reply, "fixture reply");
+});
+
+test("Codex creation saves an observation receipt when turnId is delayed and resolves it on read", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-delayed-turn-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  let currentMs = 1_000_000;
+  let turnReady = false;
+  const createdThreadId = crypto.randomUUID();
+  const delayedTurnId = crypto.randomUUID();
+  const executorThreadId = crypto.randomUUID();
+  let observedInput = null;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    now: () => currentMs,
+    pause: async (ms) => { currentMs += ms; },
+    observeCreation: (input) => {
+      observedInput = input;
+      if (!turnReady) return { status: "pending", turnId: null, source: "codex_desktop_rollout", assistantItems: [], text: "", replySha256: null };
+      return { status: "completed", text: "delayed reply", turnId: delayedTurnId, source: "codex_desktop_rollout", replySha256: "e".repeat(64), assistantItems: [] };
+    },
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [{ ...f.thread, id: createdThreadId }], pinnedThreads: [] } };
+        if (name === "get_creation_receipt") return { executorThreadId, result: { status: "completed", result: { threadId: createdThreadId, hostId: "local", firstTurn: { status: "accepted" } } } };
+        if (name === "read_thread") {
+          return { executorThreadId, result: { thread: { ...f.thread, id: createdThreadId, status: { type: "idle", activeFlags: [] } }, turns: turnReady ? [{ id: delayedTurnId }] : [] } };
+        }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const requestId = crypto.randomUUID();
+  const created = await backend.create({ target: "codex", requestId, cwd: f.cwd, prompt: "[From Antigravity Desktop · repo · Authorized new task handoff]\n[Source conversation: " + f.sender.id + "]\n\n## Goal Fix delayed turn", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.codexTracked, true);
+  assert.equal(created.turnId, null);
+  assert.equal(created.title, "Fix delayed turn");
+  const pending = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(pending.status, "accepted");
+  assert.equal(pending.replyObservation.status, "pending");
+  assert.equal(pending.replyObservation.turnId, null);
+  turnReady = true;
+  const replied = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(replied.status, "reply_received");
+  assert.equal(replied.reply, "delayed reply");
+  assert.equal(replied.turnId, delayedTurnId);
+  assert.equal(observedInput.turnId, null);
+});
+
+test("late Codex create_thread resolution correlates the creation turn despite completed or aborted follow-up turns", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-obs-"));
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-late-create-codex-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
+  let currentMs = 1_000_000;
+  const createdThreadId = crypto.randomUUID();
+  const creationTurnId = crypto.randomUUID();
+  const completedFollowUpTurnId = crypto.randomUUID();
+  const abortedFollowUpTurnId = crypto.randomUUID();
+  const executorThreadId = crypto.randomUUID();
+  const prompt = `[From Antigravity Desktop · repo · Authorized new task handoff]\n[Source conversation: ${f.sender.id}]\n\n## Goal Correlate creation turn`;
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "26");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutFile = path.join(rolloutDir, `rollout-2026-12-26T00-00-00-${createdThreadId}.jsonl`);
+  const rolloutEnv = { ...process.env, CODEX_HOME: codexHome };
+  let latestTurnId = null;
+
+  const backend = createAntigravityOutboundTargets({
+    env: rolloutEnv,
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    now: () => currentMs,
+    pause: async (ms) => { currentMs += ms; },
+    observeCreation: (binding) => readCodexNativeCreationResponse(binding, { env: rolloutEnv }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [{ ...f.thread, id: createdThreadId }], pinnedThreads: [] } };
+        if (name === "get_creation_receipt") return { executorThreadId, result: { status: "completed", result: { threadId: createdThreadId, hostId: "local", firstTurn: { status: "accepted" } } } };
+        if (name === "read_thread") {
+          return { executorThreadId, result: { thread: { ...f.thread, id: createdThreadId, status: { type: "idle", activeFlags: [] } }, turns: latestTurnId ? [{ id: latestTurnId }] : [] } };
+        }
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+
+  const requestId = crypto.randomUUID();
+  const created = await backend.create({ target: "codex", requestId, cwd: f.cwd, prompt, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.turnId, null);
+  const storedPrompt = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8")).prompt;
+
+  const outputXml = `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${storedPrompt}</input>\n</codex_delegation>`;
+  const lines = [
+    { type: "session_meta", payload: { id: createdThreadId, cwd: f.cwd, originator: "Codex Desktop", source: "vscode" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: creationTurnId } },
+    { type: "turn_context", payload: { turn_id: creationTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "create_thread", turn_id: creationTurnId, output: outputXml } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: abortedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: abortedFollowUpTurnId, cwd: f.cwd } },
+    { type: "event_msg", payload: { type: "turn_aborted", turn_id: abortedFollowUpTurnId, reason: "user_cancelled" } },
+  ];
+  fs.writeFileSync(rolloutFile, lines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = abortedFollowUpTurnId;
+
+  const whileAbortedFollowUp = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(whileAbortedFollowUp.status, "accepted");
+  assert.equal(whileAbortedFollowUp.replyObservation.status, "pending");
+  assert.equal(whileAbortedFollowUp.replyObservation.turnId, creationTurnId);
+
+  const savedAfterAborted = JSON.parse(fs.readFileSync(path.join(obsDir, `${requestId}.json`), "utf8"));
+  assert.equal(savedAfterAborted.turnId, creationTurnId);
+
+  const moreLines = [
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-create-1", turn_id: creationTurnId, content: [{ type: "output_text", text: "Original creation reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: creationTurnId } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: completedFollowUpTurnId } },
+    { type: "turn_context", payload: { turn_id: completedFollowUpTurnId, cwd: f.cwd } },
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-follow-2", turn_id: completedFollowUpTurnId, content: [{ type: "output_text", text: "Unrelated follow-up reply" }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: completedFollowUpTurnId } },
+  ];
+  fs.appendFileSync(rolloutFile, moreLines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  latestTurnId = completedFollowUpTurnId;
+
+  const finalRead = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(finalRead.status, "reply_received");
+  assert.equal(finalRead.turnId, creationTurnId);
+  assert.equal(finalRead.reply, "Original creation reply");
+
+  const rescanFollowUp = async (turnId = completedFollowUpTurnId) => {
+    const requestId = crypto.randomUUID();
+    const receiptFile = path.join(obsDir, `${requestId}.json`);
+    fs.writeFileSync(receiptFile, JSON.stringify({ ...savedAfterAborted, turnId }), { mode: 0o600 });
+    const result = await backend.read({ target: "codex", threadId: createdThreadId, requestId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+    assert.equal(result.turnId, creationTurnId);
+    assert.deepEqual(result.accountContext, { codex: f.accounts.codex.fingerprint });
+    assert.equal(JSON.parse(fs.readFileSync(receiptFile, "utf8")).turnId, creationTurnId);
+    return result;
+  };
+  const rescannedRead = await rescanFollowUp();
+  assert.equal(rescannedRead.status, "reply_received");
+  assert.equal(rescannedRead.reply, "Original creation reply");
+  const runningId = crypto.randomUUID();
+  const runningEvents = [
+    { type: "event_msg", payload: { type: "task_started", turn_id: runningId } },
+    { type: "turn_context", payload: { turn_id: runningId, cwd: f.cwd } },
+  ];
+  fs.appendFileSync(rolloutFile, runningEvents.map(record => JSON.stringify(record) + "\n").join(""));
+  const runningRead = await rescanFollowUp(runningId);
+  assert.equal(runningRead.status, "reply_received");
+  assert.equal(runningRead.reply, "Original creation reply");
+  const noReplyLines = [...lines, ...moreLines].filter(({ payload }) => payload.id !== "msg-create-1");
+  fs.writeFileSync(rolloutFile, noReplyLines.map((record) => `${JSON.stringify(record)}\n`).join(""));
+  const empty = await rescanFollowUp();
+  assert.equal(empty.status, "completed");
+  assert.equal(empty.replyObservation.status, "completed_no_reply");
+  assert.equal(empty.reply, undefined);
+  assert.equal(empty.response, undefined);
+});
+
+test("codex-observations finds pre-existing uppercase receipt files on case-sensitive filesystems", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-case-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const upperId = crypto.randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  const upperFile = path.join(obsDir, `${upperId}.json`);
+  fs.writeFileSync(upperFile, JSON.stringify({
+    operation: "create_thread",
+    threadId: f.thread.id,
+    turnId: crypto.randomUUID(),
+    expectedCwd: f.cwd,
+    executorThreadId: crypto.randomUUID(),
+    prompt: "Uppercase legacy observation",
+    sender: f.sender,
+    accountContext: { codex: f.accounts.codex.fingerprint },
+    cwd: f.cwd,
+  }), { mode: 0o600 });
+
+  const originalOpenSync = fs.openSync;
+  t.mock.method(fs, "openSync", function (target, ...rest) {
+    if (typeof target === "string" && path.dirname(target) === obsDir) {
+      const exact = fs.readdirSync(obsDir).includes(path.basename(target));
+      if (!exact) throw Object.assign(new Error(`ENOENT: ${target}`), { code: "ENOENT" });
+    }
+    return originalOpenSync.call(fs, target, ...rest);
+  });
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    observeCreation: (binding) => ({ status: "completed", text: "uppercase receipt answer", turnId: binding.turnId, source: "codex_desktop_rollout", replySha256: "f".repeat(64), assistantItems: [] }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: null, result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [] } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const read = await backend.read({ target: "codex", threadId: f.thread.id, requestId: lowerId, cwd: f.cwd, sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(read.status, "reply_received");
+  assert.equal(read.reply, "uppercase receipt answer");
+  assert.deepEqual(read.accountContext, { codex: f.accounts.codex.fingerprint });
+});
+
+test("ambiguous Codex observation names block reads, dispatch and cleanup after a confirmed unsent attempt", async (t) => {
+  const observationDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-collision-"));
+  t.after(() => fs.rmSync(observationDirectory, { recursive: true, force: true }));
+  const f = fixture(t, {
+    observationDirectory,
+    captureWatermark: () => ({ status: "available" }),
+    observeDispatch: () => ({ status: "pending" }),
+  });
+  const requestId = "abcdef01-2345-4678-89ab-0123456789ab";
+  const file = path.join(observationDirectory, `${requestId}.json`);
+  const read = () => f.backend.read({ target: "codex", threadId: f.thread.id, requestId, cwd: f.cwd, sender: f.sender });
+  let duplicate = false;
+  const original = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (directory, options) => {
+    const entries = original(directory, options);
+    if (duplicate && directory === observationDirectory) {
+      const name = `${requestId.toUpperCase()}.json`;
+      entries.push(options?.withFileTypes ? { name, isFile: () => true } : name);
+    }
+    return entries;
+  });
+  f.state.beforeNative = () => {
+    duplicate = true;
+    throw Object.assign(new Error("Transport closed before send"), { sent: false });
+  };
+  await assert.rejects(f.codexSend({ requestId }), { deliveryState: "not_sent" });
+  const first = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(first).threadId, f.thread.id);
+  await assert.rejects(read(), /ambiguous delivery record/);
+  f.state.beforeNative = null;
+  await assert.rejects(f.codexSend({ requestId: requestId.toUpperCase() }), { code: "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED", deliveryState: "not_sent" });
+  assert.equal(fs.readFileSync(file, "utf8"), first);
+  assert.equal(f.state.nativeCalls.filter(({ name }) => name === "send_message_to_thread").length, 0);
+  duplicate = false;
+  assert.equal((await read()).status, "accepted");
+  duplicate = true;
+  await assert.rejects(read(), /ambiguous delivery record/);
+});
+
+test("Claude send and read derive taskId from the live session when omitted", async (t) => {
+  const f = fixture(t);
+  const read = await f.backend.read({ target: "claude", sessionId: f.session.sessionId, sender: f.sender });
+  assert.equal(read.taskId, f.desktop.taskId);
+  assert.equal(read.title, "Fixture Claude");
+  const sent = await f.backend.send({ target: "claude", sessionId: f.session.sessionId, cwd: f.cwd, prompt: "No explicit taskId", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(sent.taskId, f.desktop.taskId);
+  assert.equal(sent.sessionId, f.session.sessionId);
 });

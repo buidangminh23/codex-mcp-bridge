@@ -187,6 +187,7 @@ export async function prepareClaudeDesktopStart({
         if (!ready(session)) throw preflightFailure("CLAUDE_DESKTOP_HANDSHAKE_CHANGED", "Another message has changed the new Claude session.");
       };
       assertReady();
+      let reservedMsgId;
       return {
         session, assertReady, info: receiptInfo(record, id),
         onPrepared: msgId => lockReceipt(receipts, key, async () => {
@@ -196,13 +197,18 @@ export async function prepareClaudeDesktopStart({
           }
           assertReady();
           await receipts.write(key, { ...record, trusted: record.trusted || current.trusted, state: "reserved", msgId, sessionId: session.sessionId, taskId: session.desktop.taskId });
+          reservedMsgId = msgId;
         }),
-        onUnsent: msgId => lockReceipt(receipts, key, async () => {
-          const current = await receipts.read(key);
-          if (current?.state !== "reserved" || current.msgId !== msgId || current.nonce !== record.nonce) return;
-          const { msgId: reserved, sessionId, taskId, ...released } = current;
-          await receipts.write(key, { ...released, state: "pending" });
-        }),
+        onUnsent: async msgId => {
+          if (!reservedMsgId || reservedMsgId !== msgId) return;
+          await lockReceipt(receipts, key, async () => {
+            const current = await receipts.read(key);
+            if (current?.state !== "reserved" || current.msgId !== msgId || current.nonce !== record.nonce) return;
+            const { msgId: reserved, sessionId, taskId, ...released } = current;
+            await receipts.write(key, { ...released, state: "pending" });
+            reservedMsgId = undefined;
+          });
+        },
       };
     }
     if (now() >= deadline) break;

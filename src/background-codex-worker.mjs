@@ -225,13 +225,14 @@ async function isolatedArgs(executable, settings, relayMcp) {
   return args;
 }
 
-export async function runCodexWorker({ executable, cwd, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, signal, timeoutMs = 600000, spawn = spawnProcess } = {}) {
+export async function runCodexWorker({ executable, cwd, prompt, requestId, sessionId, env = process.env, relayMcp, onEvent = () => {}, beforeDispatch, signal, timeoutMs = 600000, spawn = spawnProcess } = {}) {
   let directory;
   try {
     if (!object(env) || typeof spawn !== "function" || typeof cwd !== "string" || !path.isAbsolute(cwd) || typeof prompt !== "string" || !prompt.trim()
         || Buffer.byteLength(prompt) > MAX_FRAME || typeof requestId !== "string" || !requestId || requestId.length > 128
         || /[\u0000-\u001f\u007f]/.test(requestId) || sessionId !== undefined && (typeof sessionId !== "string" || !UUID.test(sessionId))
         || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 || typeof onEvent !== "function"
+        || beforeDispatch !== undefined && typeof beforeDispatch !== "function"
         || !object(relayMcp) || typeof relayMcp.command !== "string" || !relayMcp.command || relayMcp.command.length > 32768
         || /[\u0000-\u001f\u007f]/.test(relayMcp.command) || !Array.isArray(relayMcp.args) || relayMcp.args.length > 128
         || relayMcp.args.some((arg) => typeof arg !== "string" || arg.length > 32768 || arg.includes("\0"))
@@ -351,7 +352,9 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
       if (Buffer.byteLength(buffer) > MAX_FRAME) fail("OUTPUT_LIMIT");
     };
     signal?.addEventListener("abort", abort, { once: true });
-    try {
+    const launch = () => {
+      if (settled) return;
+      if (Date.now() - startedAt >= timeoutMs) return fail("TIMEOUT", "launch");
       child = spawn(selected, [...overrides, "exec", "--json", "--ephemeral", "--color", "never", "-C", directory, "-"], {
         cwd: directory, env: childEnv, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
       });
@@ -401,6 +404,8 @@ export async function runCodexWorker({ executable, cwd, prompt, requestId, sessi
         try { child.stdin.end(prompt, "utf8", (error) => { if (error) fail("STDIN_ERROR", "send"); }); }
         catch { fail("STDIN_ERROR", "send"); }
       });
-    } catch { fail("SPAWN_FAILED", "launch"); }
+    };
+    Promise.resolve().then(beforeDispatch).then(launch, error => finish(error || failure("INVALID_INPUT", "launch")))
+      .catch(() => fail("SPAWN_FAILED", "launch"));
   });
 }

@@ -12,6 +12,7 @@ import { repositoryIdentity } from "./remote-codex.mjs";
 import { listFleetSessions } from "./fleet-sessions.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
+import { checkoutState, validRevision } from "./checkout-state.mjs";
 
 const commands = new Map([
   ["win32", "worker-relay.cmd fleet-host"],
@@ -19,7 +20,6 @@ const commands = new Map([
   ["linux", `/bin/sh -lc 'export PATH="$PATH:/usr/local/bin:$HOME/.local/bin"; exec worker-relay fleet-host'`],
 ]);
 const runFile = promisify(execFile);
-const revisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const macWindowList = `ObjC.import("CoreGraphics");
 const list = $.CGWindowListCopyWindowInfo(17, 0);
 const rows = ObjC.deepUnwrap(ObjC.castRefToObject(list)) || [];
@@ -66,7 +66,7 @@ public static class FleetWindowList {
 ConvertTo-Json -InputObject @([FleetWindowList]::Read()) -Compress
 `;
 
-const trackedExecutables = ["node", "codex", "claude", "antigravity", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
+const trackedExecutables = ["node", "codex", "claude", "antigravity", "agy", "language_server", "python", "python3", "git", "ssh", "npm", "pnpm", "yarn", "npx", "bun", "deno", "vitest", "jest", "mocha", "tsc", "eslint", "esbuild", "vite", "next", "turbo", "webpack", "rollup", "cargo", "rustc", "go", "pytest", "mypy", "ruff", "gradle", "mvn", "dotnet", "msbuild", "docker", "kubectl", "gh", "playwright", "cloudflared", "ngrok", "ollama", "pwsh", "powershell", "bash", "zsh", "sh"];
 const windowsProcessList = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -146,6 +146,7 @@ export function describeCodeProcess(rawName, rawCmd = "") {
     if (mcp) return { category: "mcp", agent: "antigravity", label: mcp };
     return null;
   }
+  if (lower === "agy") return { category: "agent", agent: "antigravity", label: "Antigravity CLI" };
   if (lower === "claude" && (!cmd.trim() || claudeDesktopPattern.test(cmd) && !/\s(?:-p|--print|--output-format|mcp|serve|exec)\b/i.test(cmd))) {
     return null;
   }
@@ -301,7 +302,7 @@ export async function listFleetProcesses({ platform = process.platform, env = pr
         const uptimeSeconds = parsePosixEtime(match[4]);
         const rawState = match[5];
         let name = match[6];
-        if (platform === "linux" && name === "MainThread") {
+        if (platform === "linux" && (name === "MainThread" || name === "node-MainThread")) {
           try { name = path.posix.basename(readlinkSync(`/proc/${pid}/exe`)); }
           catch { return []; }
         }
@@ -342,9 +343,20 @@ function summarizeRelayTask(task) {
   };
 }
 
+function validActiveRequestIds({ activeRequestIds: ids, active, queued }) {
+  return Array.isArray(ids) && ids.length === active + queued && ids.every(id => typeof id === "string" && RELAY_UUID.test(id))
+    && new Set(ids.map(id => id.toLowerCase())).size === ids.length;
+}
+
+function validActiveTasks({ activeRequestIds: ids, active, activeTasks: tasks }) {
+  return Array.isArray(ids) && Array.isArray(tasks) && tasks.length === ids.length
+    && tasks.every((task, i) => task?.requestId === ids[i] && BACKGROUND_AGENTS.includes(task.agent)
+      && task.status === (i < active ? "running" : "queued"));
+}
+
 export async function listFleetActivity({ relay = callBackgroundRelay, processes = listFleetProcesses } = {}) {
   const [statusResult, listResult, procResult] = await Promise.all([
-    Promise.resolve().then(() => relay("status", { summary: true })).then(value => ({ value }), error => ({ error })),
+    Promise.resolve().then(() => relay("status", { summary: true, includeActiveTasks: true })).then(value => ({ value }), error => ({ error })),
     Promise.resolve().then(() => relay("list", { summary: true })).then(value => ({ value }), error => ({ error })),
     Promise.resolve().then(() => processes()).then(value => ({ value }), error => ({ error })),
   ]);
@@ -370,6 +382,10 @@ export async function listFleetActivity({ relay = callBackgroundRelay, processes
         code: typeof w.code === "string" ? cleanText(w.code, 64) : null,
       })) : [],
     };
+    if (validActiveRequestIds({ ...relayView, activeRequestIds: s.activeRequestIds })) {
+      relayView.activeRequestIds = s.activeRequestIds;
+      if (validActiveTasks({ ...relayView, activeTasks: s.activeTasks })) relayView.activeTasks = s.activeTasks.map(summarizeRelayTask);
+    }
   } else {
     relayView = { online: false, pid: null, version: null, startedAt: null, accepting: false, active: 0, queued: 0, workers: [] };
     notes.push("Dịch vụ worker-relay chạy ngầm hiện chưa sẵn sàng.");
@@ -377,7 +393,7 @@ export async function listFleetActivity({ relay = callBackgroundRelay, processes
   if (!Array.isArray(listResult.value?.tasks)) notes.push("Không đọc được danh sách tác vụ của worker-relay trên máy này.");
   const tasks = Array.isArray(listResult.value?.tasks)
     ? listResult.value.tasks
-      .filter(task => RELAY_UUID.test(task?.requestId ?? "") && BACKGROUND_AGENTS.includes(task.agent)
+      .filter(task => typeof task?.requestId === "string" && RELAY_UUID.test(task.requestId) && BACKGROUND_AGENTS.includes(task.agent)
         && ["queued", "running", "completed", "failed", "unknown"].includes(task.status))
       .slice(0, 50)
       .map(summarizeRelayTask)
@@ -447,19 +463,6 @@ export async function listFleetWindows({ platform = process.platform, env = proc
     ...(note ? { note } : {}) };
 }
 
-async function checkoutState(cwd) {
-  const options = { cwd, windowsHide: true, timeout: 5000, maxBuffer: 256 * 1024, encoding: "utf8",
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))) };
-  try {
-    const [head, status] = await Promise.all([
-      runFile("git", ["--no-optional-locks", "rev-parse", "--verify", "HEAD"], options),
-      runFile("git", ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"], options),
-    ]);
-    const revision = head.stdout.trim();
-    return revisionPattern.test(revision) ? { revision, clean: status.stdout === "" } : { revision: null, clean: null };
-  } catch { return { revision: null, clean: null }; }
-}
-
 function assertLocalOperator(env) {
   if (env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_ENDPOINT) {
     throw relayFailure("FLEET_OPERATOR_REQUIRED", "A scoped background worker cannot act as a fleet operator");
@@ -486,7 +489,7 @@ function validateRequest(input, remote) {
     || typeof input.cwd !== "string" || !path.isAbsolute(input.cwd) || input.cwd.length > 4096 || /[\0\r\n]/.test(input.cwd)
     || remote && (typeof input.repository !== "string" || !input.repository || input.repository.length > 4096)
     || ["send", "read"].includes(input.action) && (!RELAY_UUID.test(input.requestId ?? "") || !BACKGROUND_AGENTS.includes(input.agent))
-    || input.expectedRevision != null && !revisionPattern.test(input.expectedRevision)
+    || input.expectedRevision != null && !validRevision(input.expectedRevision)
     || input.action === "send" && (typeof input.prompt !== "string" || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 256 * 1024)) {
     throw relayFailure("FLEET_REQUEST_INVALID", "Invalid fleet host request");
   }
@@ -531,7 +534,7 @@ export async function handleFleetHostRequest(input, { remote = true, relay = cal
       Object.assign(metrics, state);
       if (health.error) return { ...metrics, agents: [], reason: health.error.message };
       const status = health.status;
-      const ready = status.workers.filter(worker => worker.ready === true && worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
+      const ready = status.workers.filter(worker => worker.canAcceptWork === true && BACKGROUND_AGENTS.includes(worker.agent));
       return { ...metrics, agents: status.accepting ? ready.map(worker => worker.agent) : [],
         ...(status.accepting ? {} : { reason: "The relay is draining existing work" }) };
     } catch (error) {
@@ -547,7 +550,8 @@ export async function handleFleetHostRequest(input, { remote = true, relay = cal
     check();
   }
   const receipt = input.action === "send"
-    ? await relay("send", { cwd, agent: input.agent, requestId: input.requestId, prompt: input.prompt })
+    ? await relay("send", { cwd, agent: input.agent, requestId: input.requestId, prompt: input.prompt,
+      ...(input.expectedRevision ? { expectedRevision: input.expectedRevision } : {}) })
     : await relay("read", { requestId: input.requestId });
   if (receipt?.requestId !== input.requestId || receipt.agent !== input.agent
     || !["queued", "running", "completed", "failed", "unknown"].includes(receipt.status)) {
@@ -634,7 +638,9 @@ async function exchange(host, input) {
       || !body.result.windows.every(row => typeof row?.app === "string" && typeof row.title === "string")) throw uncertain();
   } else if (input.action === "activity") {
     if (!Array.isArray(body.result?.tasks) || body.result.tasks.length > 50
-      || !body.result.tasks.every(row => RELAY_UUID.test(row?.requestId ?? "") && BACKGROUND_AGENTS.includes(row.agent)
+      || body.result.relay?.activeRequestIds !== undefined && !validActiveRequestIds(body.result.relay)
+      || body.result.relay?.activeTasks !== undefined && !validActiveTasks(body.result.relay)
+      || !body.result.tasks.every(row => typeof row?.requestId === "string" && RELAY_UUID.test(row.requestId) && BACKGROUND_AGENTS.includes(row.agent)
         && ["queued", "running", "completed", "failed", "unknown"].includes(row.status))
       || !Array.isArray(body.result?.processes) || body.result.processes.length > 120
       || !body.result.processes.every(row => Number.isSafeInteger(row?.pid) && row.pid > 0

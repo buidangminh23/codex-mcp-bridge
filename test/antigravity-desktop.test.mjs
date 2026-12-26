@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, captureAntigravityObservation, DESKTOP_STOP_CODES, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
@@ -173,11 +173,11 @@ function field(number, value) {
   return Buffer.concat([varint(number * 8 + 2), varint(bytes.length), bytes]);
 }
 
-function nativeStep({ index, type = 15, status = 3, executionId = OTHER_ID, time = 1793706600000, prompt = "fixture handoff", response = "native reply", tools = false, hidden = false, sender = "system", recipient = ID, messageId = crypto.randomUUID(), stopReason = 2 }) {
+function nativeStep({ index, type = 15, status = 3, executionId = OTHER_ID, time = 1793706600000, prompt = "fixture handoff", response = "native reply", userContent = "another user message", tools = false, hidden = false, sender = "system", recipient = ID, messageId = crypto.randomUUID(), stopReason = 2 }) {
   const timestamp = Buffer.concat([field(1, Math.floor(time / 1000)), field(2, time % 1000 * 1000000)]);
   const metadata = Buffer.concat([field(1, timestamp), field(7, timestamp), field(8, timestamp), field(12, executionId)]);
   const payload = type === 101 && sender === null ? field(114, field(1, prompt)) : type === 101 ? field(114, field(4, Buffer.concat([field(1, messageId), field(2, recipient), field(3, sender), field(4, prompt), field(11, hidden ? 1 : 0)])))
-    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, "another user message")) : type === 132 && response !== "native reply" ? field(140, response) : Buffer.alloc(0);
+    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, userContent)) : type === 132 && response !== "native reply" ? field(140, response) : Buffer.alloc(0);
   return { idx: index, step_type: type, status, step_format: 0, metadata, step_payload: Buffer.concat([field(1, type), field(4, status), field(5, metadata), payload]) };
 }
 
@@ -341,6 +341,25 @@ test("only background work started by the handoff can continue its reply", async
   }
 });
 
+test("UUID mentions and failed launches cannot link another subagent's reply", async (t) => {
+  const subagent = crypto.randomUUID();
+  for (const step of [
+    { response: `started ${subagent}` },
+    { tools: true, response: subagent },
+    { type: 132, response: `previous task: ${subagent}` },
+    { type: 132, status: 4, response: `started ${subagent}` },
+  ]) {
+    const f = transcriptFixture(t);
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, ...step }));
+    f.insert(nativeStep({ index: 3, response: "own reply" }));
+    const executionId = crypto.randomUUID();
+    f.insert(nativeStep({ index: 4, type: 101, executionId, sender: subagent, prompt: "COMPLETED" }));
+    f.insert(nativeStep({ index: 5, executionId, response: "unrelated reply" }));
+    assert.equal((await f.observe()).result.response, "own reply");
+  }
+});
+
 test("another message sent while background work was running leaves the reply unconfirmed", async (t) => {
   for (const other of [{ type: 101, prompt: "other handoff" }, { type: 14 }]) {
     const f = transcriptFixture(t);
@@ -501,4 +520,288 @@ test("readAntigravityTranscript extracts public user, handoff, and assistant mes
   const capped = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
   assert.match(capped.messages.at(-1).content, /\[Message truncated\]$/);
   assert.ok(Buffer.byteLength(capped.messages.at(-1).content, "utf8") < 34000);
+});
+
+test("readAntigravityTranscript pages past tool steps to older public messages", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14, userContent: "first" }));
+  f.insert(nativeStep({ index: 1, type: 14, userContent: "second" }));
+  f.db.exec("BEGIN");
+  for (let index = 2; index < 202; index++) f.insert(nativeStep({ index, tools: true }));
+  f.db.exec("COMMIT");
+  f.insert(nativeStep({ index: 202, response: "answer" }));
+  const read = (limit) => readAntigravityTranscript({ home: f.home, conversationId: ID, limit });
+  const transcript = await read(10);
+  assert.deepEqual(transcript.messages.map((message) => message.content), ["first", "second", "answer"]);
+  assert.equal(transcript.truncated, undefined);
+  assert.deepEqual((await read(2)).messages.map((message) => message.content), ["second", "answer"]);
+});
+
+test("readAntigravityTranscript reports truncation when its scan cap hides older messages", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14 }));
+  f.db.exec("BEGIN");
+  for (let index = 1; index <= 4200; index++) f.insert(nativeStep({ index, tools: true }));
+  f.db.exec("COMMIT");
+  f.insert(nativeStep({ index: 4201, response: "answer" }));
+  const read = (limit) => readAntigravityTranscript({ home: f.home, conversationId: ID, limit });
+  const transcript = await read(10);
+  assert.equal(transcript.available, true);
+  assert.deepEqual(transcript.messages.map((message) => message.content), ["answer"]);
+  assert.equal(transcript.truncated, true);
+  assert.equal((await read(1)).truncated, undefined);
+  f.db.prepare("DELETE FROM steps WHERE idx BETWEEN 1 AND 4000").run();
+  f.db.prepare("UPDATE steps SET step_payload = zeroblob(?) WHERE idx = 0").run(2 * 1024 * 1024 + 1);
+  const oversized = await read(10);
+  assert.deepEqual(oversized.messages.map((message) => message.content), ["answer"]);
+  assert.equal(oversized.truncated, true);
+});
+
+function createdReply(t, model, names) {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14, userContent: f.prompt }));
+  f.insert(nativeStep({ index: 1 }));
+  f.db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+  names.forEach((name, index) => f.db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(index, Buffer.concat([field(1, field(21, name)), field(4, OTHER_ID)])));
+  const record = { ...f.record, operation: "create", model, digest: antigravityDesktopDeliveryDigest({ operation: "create", cwd: f.cwd, sender: f.record.sender, prompt: f.prompt, model }) };
+  return async (change) => {
+    const observed = await f.observe({ ...record, ...change });
+    assert.equal(observed.status, "reply_received", JSON.stringify(observed.replyObservation));
+    return observed.result;
+  };
+}
+
+test("a create receipt recovered from an unknown outcome reports its requested model", async (t) => {
+  const recovered = { status: "unknown", result: undefined };
+  const confirmed = await createdReply(t, "gemini-4-neon-low", ["Gemini Neon (Low)"])(recovered);
+  assert.deepEqual([confirmed.modelRequested, confirmed.modelApplied, confirmed.model], ["gemini-4-neon-low", true, "gemini-4-neon-low"]);
+  const unread = await createdReply(t, "gemini-4-neon-low", [])(recovered);
+  assert.deepEqual([unread.modelRequested, unread.modelApplied, unread.model], ["gemini-4-neon-low", false, undefined]);
+});
+
+test("a tier alias reports the model that answered without claiming whether it was applied", async (t) => {
+  const result = { status: "accepted", completed: false, modelRequested: "pro", modelApplied: false };
+  const answered = await createdReply(t, "pro", ["Gemini Carbon (Low)", "Gemini Neon (High)"])({ result });
+  assert.equal(answered.modelRequested, "pro");
+  assert.equal(answered.model, "Gemini Neon (High)");
+  assert.equal(Object.hasOwn(answered, "modelApplied"), false);
+});
+
+test("model comparison keeps the major version of dotted model names", async (t) => {
+  const other = await createdReply(t, "gemini-5-flash", ["Gemini 4.5 Flash"])({});
+  assert.deepEqual([other.modelApplied, other.model], [false, "Gemini 4.5 Flash"]);
+  const same = await createdReply(t, "gemini-4.5-flash", ["Gemini 4.5 Flash"])({});
+  assert.deepEqual([same.modelApplied, same.model], [true, "gemini-4.5-flash"]);
+});
+
+test("idle turn ended without a final reply settles after the grace period with a stop code", async (t) => {
+  assert.equal(DESKTOP_STOP_CODES.has("ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY"), true);
+  for (const variant of [{ stopReason: 11 }, { stopReason: 18 }, { response: "" }, { tools: true }]) {
+    const f = transcriptFixture(t);
+    const stepTime = 1793706601000;
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, time: stepTime, ...variant }));
+    const withinGrace = await observeAntigravityDelivery(f.record, { home: f.home, list: async () => [f.row], now: stepTime + 2000 });
+    assert.equal(withinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED", JSON.stringify(variant));
+    const afterGrace = await observeAntigravityDelivery(f.record, { home: f.home, list: async () => [f.row], now: stepTime + 6000 });
+    assert.equal(afterGrace.status, "accepted", JSON.stringify(variant));
+    assert.equal(afterGrace.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", JSON.stringify(variant));
+  }
+
+  const fInProgress = transcriptFixture(t);
+  const stepTime = 1793706601000;
+  fInProgress.insert(nativeStep({ index: 1, type: 101 }));
+  fInProgress.insert(nativeStep({ index: 2, time: stepTime, status: 2, response: "" }));
+  const stillRunningStep = await observeAntigravityDelivery(fInProgress.record, { home: fInProgress.home, list: async () => [fInProgress.row], now: stepTime + 60000 });
+  assert.equal(stillRunningStep.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  const staleRunningStep = await observeAntigravityDelivery(fInProgress.record, { home: fInProgress.home, list: async () => [fInProgress.row], now: stepTime + 5 * 60 * 1000 + 1000 });
+  assert.equal(staleRunningStep.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+
+  for (const status of [4, 5, 6, 7]) {
+    const fTerminal = transcriptFixture(t);
+    fTerminal.insert(nativeStep({ index: 1, type: 101 }));
+    fTerminal.insert(nativeStep({ index: 2, type: 132, time: stepTime, status }));
+    const settled = await observeAntigravityDelivery(fTerminal.record, { home: fTerminal.home, list: async () => [fTerminal.row], now: stepTime + 6000 });
+    assert.equal(settled.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", `status=${status}`);
+  }
+
+  const fStatus8 = transcriptFixture(t);
+  fStatus8.insert(nativeStep({ index: 1, type: 101 }));
+  fStatus8.insert(nativeStep({ index: 2, time: stepTime, status: 8, response: "" }));
+  const recent8 = await observeAntigravityDelivery(fStatus8.record, { home: fStatus8.home, list: async () => [fStatus8.row], now: stepTime + 60000 });
+  assert.equal(recent8.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  const stale8 = await observeAntigravityDelivery(fStatus8.record, { home: fStatus8.home, list: async () => [fStatus8.row], now: stepTime + 5 * 60 * 1000 + 1000 });
+  assert.equal(stale8.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+
+  const fEndedEarly = transcriptFixture(t);
+  fEndedEarly.insert(nativeStep({ index: 1, type: 101 }));
+  fEndedEarly.insert(nativeStep({ index: 2, type: 14, time: stepTime, executionId: crypto.randomUUID() }));
+  const endedWithinGrace = await observeAntigravityDelivery(fEndedEarly.record, { home: fEndedEarly.home, list: async () => [fEndedEarly.row], now: stepTime });
+  assert.equal(endedWithinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+
+  const fRace = transcriptFixture(t);
+  fRace.insert(nativeStep({ index: 1, type: 101 }));
+  fRace.insert(nativeStep({ index: 2, time: stepTime, tools: true }));
+  let lookups = 0;
+  const raced = await observeAntigravityDelivery(fRace.record, {
+    home: fRace.home,
+    now: stepTime + 60000,
+    list: async () => {
+      lookups += 1;
+      if (lookups === 2) fRace.insert(nativeStep({ index: 3, time: stepTime + 100, response: "reply written before idle check" }));
+      return [fRace.row];
+    },
+  });
+  assert.equal(raced.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+
+  const fFinishedBetweenReads = transcriptFixture(t);
+  const start5m = stepTime;
+  const finishNow = start5m + 5 * 60 * 1000 + 2000;
+  fFinishedBetweenReads.insert(nativeStep({ index: 1, type: 101 }));
+  fFinishedBetweenReads.insert(nativeStep({ index: 2, type: 25, status: 2, time: start5m }));
+  let finishLookups = 0;
+  const finishedBetween = await observeAntigravityDelivery(fFinishedBetweenReads.record, {
+    home: fFinishedBetweenReads.home,
+    now: finishNow + 500,
+    list: async () => {
+      finishLookups += 1;
+      if (finishLookups === 2) {
+        fFinishedBetweenReads.insert(nativeStep({ index: 2, type: 25, status: 3, time: finishNow }));
+      }
+      return [fFinishedBetweenReads.row];
+    },
+  });
+  assert.equal(finishedBetween.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+});
+
+test("oversized non-message steps and oversized later turns do not break reply observation", async (t) => {
+  const f = transcriptFixture(t);
+  const laterExecution = crypto.randomUUID();
+  f.insert(nativeStep({ index: 1, type: 101 }));
+  const hugeTool = nativeStep({ index: 2, type: 25 });
+  f.insert({ ...hugeTool, step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 7) });
+  f.insert(nativeStep({ index: 3, response: "reply after huge tool" }));
+  const laterReply = nativeStep({ index: 4, type: 15, executionId: laterExecution });
+  f.insert({ ...laterReply, step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 9) });
+  const observed = await f.observe();
+  assert.equal(observed.status, "reply_received");
+  assert.equal(observed.result.response, "reply after huge tool");
+
+  const fDeferred = transcriptFixture(t);
+  fDeferred.insert(nativeStep({ index: 1, type: 101 }));
+  fDeferred.insert({ ...nativeStep({ index: 2, type: 15 }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 5) });
+  fDeferred.insert(nativeStep({ index: 3, response: "reply after oversized intermediate type-15" }));
+  assert.equal((await fDeferred.observe()).result.response, "reply after oversized intermediate type-15");
+
+  const fAfterTurn101 = transcriptFixture(t);
+  fAfterTurn101.insert(nativeStep({ index: 1, type: 101 }));
+  fAfterTurn101.insert(nativeStep({ index: 2, type: 132 }));
+  fAfterTurn101.insert(nativeStep({ index: 3, response: "reply before later huge 101" }));
+  fAfterTurn101.insert(nativeStep({ index: 4, type: 14, executionId: laterExecution }));
+  fAfterTurn101.insert({ ...nativeStep({ index: 5, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fAfterTurn101.observe()).replyObservation.code, "ANTIGRAVITY_REPLY_AMBIGUOUS");
+
+  const fAfterTurnNoLaunch = transcriptFixture(t);
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 1, type: 101 }));
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 2, response: "reply before later huge 101 without launch" }));
+  fAfterTurnNoLaunch.insert(nativeStep({ index: 3, type: 14, executionId: laterExecution }));
+  fAfterTurnNoLaunch.insert({ ...nativeStep({ index: 4, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fAfterTurnNoLaunch.observe()).result.response, "reply before later huge 101 without launch");
+
+  const fHugeBeforeRoot = transcriptFixture(t);
+  fHugeBeforeRoot.insert({ ...nativeStep({ index: 0, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 4) });
+  fHugeBeforeRoot.insert(nativeStep({ index: 1, type: 101 }));
+  fHugeBeforeRoot.insert(nativeStep({ index: 2, response: "reply after earlier huge 101" }));
+  assert.equal((await fHugeBeforeRoot.observe()).result.response, "reply after earlier huge 101");
+
+  const fRunningOversized = transcriptFixture(t);
+  const runTime = 1793706601000;
+  fRunningOversized.row.status = "CASCADE_RUN_STATUS_RUNNING";
+  fRunningOversized.insert(nativeStep({ index: 1, type: 101 }));
+  fRunningOversized.insert({ ...nativeStep({ index: 2, type: 15, time: runTime }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 5) });
+  fRunningOversized.insert(nativeStep({ index: 3, type: 25, status: 2, time: runTime + 100 }));
+  const whileRunning = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(whileRunning.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.row.status = "CASCADE_RUN_STATUS_IDLE";
+  const whileUnfinished = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(whileUnfinished.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.db.prepare("UPDATE steps SET status = 3 WHERE idx = 3").run();
+  const idleWithinGrace = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 1000 });
+  assert.equal(idleWithinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  let raceLookups = 0;
+  const idleRacedReply = await observeAntigravityDelivery(fRunningOversized.record, {
+    home: fRunningOversized.home,
+    now: runTime + 10000,
+    list: async () => {
+      raceLookups += 1;
+      if (raceLookups === 2) fRunningOversized.insert(nativeStep({ index: 4, time: runTime + 9000, response: "reply written before recheck" }));
+      return [fRunningOversized.row];
+    },
+  });
+  assert.equal(idleRacedReply.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+  fRunningOversized.db.prepare("DELETE FROM steps WHERE idx = 4").run();
+  const onceIdle = await observeAntigravityDelivery(fRunningOversized.record, { home: fRunningOversized.home, list: async () => [fRunningOversized.row], now: runTime + 10000 });
+  assert.equal(onceIdle.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_LIMIT");
+
+  const fOversizedLaunch = transcriptFixture(t);
+  fOversizedLaunch.insert(nativeStep({ index: 1, type: 101 }));
+  fOversizedLaunch.insert({ ...nativeStep({ index: 2, type: 132, status: 3 }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 3) });
+  fOversizedLaunch.insert(nativeStep({ index: 3, response: "interim text before unknown subagent" }));
+  assert.equal((await fOversizedLaunch.observe()).replyObservation.code, "ANTIGRAVITY_REPLY_AMBIGUOUS");
+
+  const fDirectHuge101AfterReply = transcriptFixture(t);
+  fDirectHuge101AfterReply.insert(nativeStep({ index: 1, type: 101 }));
+  fDirectHuge101AfterReply.insert(nativeStep({ index: 2, response: "finished reply before direct huge 101" }));
+  fDirectHuge101AfterReply.insert({ ...nativeStep({ index: 3, type: 101, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 6) });
+  assert.equal((await fDirectHuge101AfterReply.observe()).result.response, "finished reply before direct huge 101");
+
+  for (const heavyType of [132, 15]) {
+    const fHeavy = transcriptFixture(t);
+    fHeavy.insert(nativeStep({ index: 1, type: 101 }));
+    const padField = Buffer.concat([varint(99 * 8 + 2), varint(1850 * 1024), Buffer.alloc(1850 * 1024, 65)]);
+    for (let i = 2; i < 20; i++) {
+      const base = nativeStep({ index: i, type: heavyType, ...(heavyType === 15 ? { tools: true, response: "" } : {}) });
+      fHeavy.insert({ ...base, step_payload: Buffer.concat([base.step_payload, padField]) });
+    }
+    fHeavy.insert(nativeStep({ index: 20, response: `reply after 18 heavy type-${heavyType} steps` }));
+    assert.equal((await fHeavy.observe()).result.response, `reply after 18 heavy type-${heavyType} steps`);
+  }
+
+  const fCreateLater = transcriptFixture(t);
+  const createIdentity = { surface: "desktop", cwd: fCreateLater.cwd, sender: { provider: "codex", id: OTHER_ID }, prompt: "another user message" };
+  const createRecord = { ...fCreateLater.record, operation: "create", digest: crypto.createHash("sha256").update(JSON.stringify(createIdentity)).digest("hex") };
+  fCreateLater.insert(nativeStep({ index: 0, type: 14 }));
+  fCreateLater.insert(nativeStep({ index: 1, response: "created conversation reply" }));
+  fCreateLater.insert({ ...nativeStep({ index: 2, type: 14, executionId: laterExecution }), step_payload: Buffer.alloc(2 * 1024 * 1024 + 64, 8) });
+  assert.equal((await fCreateLater.observe(createRecord)).result.response, "created conversation reply");
+
+  const fManyTools = transcriptFixture(t);
+  fManyTools.insert(nativeStep({ index: 1, type: 101 }));
+  const payload19 = Buffer.alloc(1900 * 1024, 3);
+  for (let i = 2; i < 20; i++) {
+    fManyTools.insert({ ...nativeStep({ index: i, type: 25 }), step_payload: payload19 });
+  }
+  fManyTools.insert(nativeStep({ index: 20, response: "reply after 18 large tool steps" }));
+  assert.equal((await fManyTools.observe()).result.response, "reply after 18 large tool steps");
+});
+
+test("varints above MAX_SAFE_INTEGER are tolerated in unconsumed fields and rejected in consumed integer fields", async (t) => {
+  const f = transcriptFixture(t);
+  const bigVarint = (number, value) => Buffer.concat([varint(number * 8), varint(value)]);
+  const maxPlus = BigInt(Number.MAX_SAFE_INTEGER) + 99n;
+  const root = nativeStep({ index: 1, type: 101 });
+  const reply = nativeStep({ index: 2, response: "bigint tolerant reply" });
+  f.insert(root);
+  f.insert({ ...reply, step_payload: Buffer.concat([reply.step_payload, bigVarint(99, 0xffffffffffffffffn)]) });
+  const ok = await f.observe();
+  assert.equal(ok.status, "reply_received");
+  assert.equal(ok.result.response, "bigint tolerant reply");
+
+  const timestamp = Buffer.concat([field(1, Math.floor(1793706600000 / 1000)), field(2, 0)]);
+  const metadata = Buffer.concat([field(1, timestamp), field(7, timestamp), field(8, timestamp), field(12, OTHER_ID)]);
+  const badResponse = field(20, Buffer.concat([field(1, "bad"), bigVarint(12, maxPlus)]));
+  f.insert({ idx: 2, step_type: 15, status: 3, step_format: 0, metadata, step_payload: Buffer.concat([field(1, 15), field(4, 3), field(5, metadata), badResponse]) });
+  const bad = await f.observe();
+  assert.equal(bad.status, "accepted");
+  assert.equal(bad.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED");
 });

@@ -12,8 +12,8 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries, antigravityDeliveryError } from "./antigravity-deliveries.mjs";
-import { antigravityDesktopDeliveryDigest, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
+import { AntigravityDeliveries, antigravityDeliveryError, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
+import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -39,12 +39,12 @@ const waitSecSchema = z.number().int().min(0).max(60).optional();
 const modelSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional();
 const titleSchema = z.string().min(1).max(200).optional();
 const effortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]).optional();
-const baseSchema = { requestId: z.string().uuid(), cwd: z.string().min(1) };
+const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
+const baseSchema = { requestId: requestIdSchema, cwd: z.string().min(1) };
 const createPromptSchema = z.string().min(1).max(30000).describe("Initial prompt for the new Antigravity Desktop conversation (maximum 30000 characters including the bridge handoff header).");
 const sendPromptSchema = z.string().min(1).max(65536).describe("Prompt to send. Antigravity Desktop accepts up to 30000 characters including the bridge handoff header; CLI sessions accept up to 65536 characters.");
 const schema = { ...baseSchema, prompt: z.string().min(1).max(65536) };
 const TERMINAL_DELIVERY_STATUSES = new Set(["reply_received", "completed", "failed", "refused", "held"]);
-const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND"]);
 const openSessionCount = () => [...sessions.values()].filter(({ session }) => !session.exited).length;
 const reloadReason = () => startingSessions ? "Antigravity CLI sessions are still starting"
   : deliveries.active.size ? "Antigravity deliveries are still active"
@@ -159,6 +159,12 @@ function projectDirectoryMatcher(senderCwd) {
   };
 }
 
+function directoryMissing(cwd) {
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return false;
+  try { fs.lstatSync(cwd); return false; }
+  catch (error) { return error.code === "ENOENT"; }
+}
+
 function owns(record, identity, matchesProject) {
   if (!record || record.sender?.provider !== identity.provider || record.sender?.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery receipt is missing or does not belong to this sending conversation. Check the original send and requestId before reading a receipt. Never resend after an uncertain outcome.");
   if (Object.hasOwn(record.sender, "accountFingerprint") && record.sender.accountFingerprint !== identity.accountFingerprint) throw preflightFailure("ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH", "Delivery does not belong to the currently signed-in sending account");
@@ -169,6 +175,10 @@ function owns(record, identity, matchesProject) {
     const senderPath = exactCwd(identity.cwd, record.sender.cwd);
     try { rootPolicy.assert(senderPath, "Antigravity project"); }
     catch (cause) { throw scopeError(cause); }
+    return record;
+  }
+  if (typeof record.sender?.cwd === "string" && directoryMissing(record.cwd)) {
+    verifyProjectScope(exactCwd(identity.cwd, record.sender.cwd), record.sender.cwd);
     return record;
   }
   if (matchesProject) {
@@ -187,10 +197,37 @@ function accountUnboundReceipt(record) {
   const recovered = record.status === "reply_received" || record.result?.status === "reply_received" || record.replyObservation?.status === "reply_received";
   const status = recovered ? "unknown" : record.status;
   const { response, reply, ...originalResult } = record.result ?? {};
-  return { ...record, status,
+  const { reply: _reply, response: _response, ...summary } = record;
+  return { ...summary, status,
     result: recovered ? { conversationId: record.conversationId, surface: "desktop", status, completed: false } : originalResult,
     replyObservation: { status: "unavailable", code: "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND", source: "native-transcript", retrySafe: false,
       reason: "The original delivery did not record its sending account. Recovered reply text is withheld; retain the original receipt and do not resend." } };
+}
+
+function inboundDeliverySummary(record) {
+  const preview = deliveryReplyPreview(record.result?.reply) ?? deliveryReplyPreview(record.result?.response);
+  return {
+    requestId: record.requestId,
+    surface: record.surface ?? "cli",
+    conversationId: record.conversationId ?? null,
+    status: record.status,
+    createdAt: record.createdAt ?? null,
+    finishedAt: record.finishedAt ?? null,
+    hasReply: Boolean(preview),
+    ...(preview ? { replyPreview: preview } : {}),
+    ...(record.reason ? { reason: record.reason } : {}),
+  };
+}
+
+function desktopDeliverySummary(record) {
+  return inboundDeliverySummary(Object.hasOwn(record.sender, "accountFingerprint") ? record : accountUnboundReceipt(record));
+}
+
+function sendCliTurn(session, prompt, identity, onLateResult) {
+  return session.send(prompt, { onLateResult: (result) => {
+    const current = sessions.get(result.conversation_id);
+    if (!session.exited && current?.session === session && sameSender(current.sender, identity)) onLateResult(result);
+  } });
 }
 
 function handoff(prompt, identity) {
@@ -235,38 +272,84 @@ function desktopDispatchDigests({ operation = "send", conversationId, cwd, sende
   return exact === legacy ? [exact] : [exact, legacy];
 }
 
-async function readDiskDesktopReceipt(requestId, identity, expectedDigests) {
-  const local = desktopDeliveries.read(requestId);
-  if (!local) return null;
-  owns(local, identity);
-  if (expectedDigests !== undefined) {
-    const allowed = Array.isArray(expectedDigests) ? expectedDigests : [expectedDigests];
-    if (!allowed.includes(local.digest)) {
-      throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), {
-        code: "ANTIGRAVITY_REQUEST_ID_CONFLICT",
-        phase: "validation",
-        deliveryState: "not_sent",
-      });
-    }
-  }
-  if (!Object.hasOwn(local.sender, "accountFingerprint")) return accountUnboundReceipt(local);
-  const refreshed = await desktopDeliveries.refresh(requestId, (rec) => observeAntigravityDelivery(rec));
-  return owns(refreshed, identity);
+function canReadDiskReceipt(cause) {
+  return !cause?.fromSidecar || cause.code === "ANTIGRAVITY_RESPONSE_TOO_LARGE";
 }
 
-async function verifyDesktopSidecarCapability({ operation, title, requestId, identity, expectedDigests }) {
-  if (operation !== "create" && title === undefined) return null;
+function invalidDesktopReceipt(cause) {
+  return Object.assign(new Error("The Desktop receipt is unreadable or ambiguous. Inspect the original requestId and do not resend.", { cause }), {
+    code: "ANTIGRAVITY_RECEIPT_INVALID", phase: "receipt", deliveryState: "unknown",
+  });
+}
+
+function assertDesktopReceipt(record, requestId, requireDigest) {
+  if (record?.surface !== "desktop" || typeof record.requestId !== "string" || record.requestId.toLowerCase() !== requestId
+      || typeof record.status !== "string" || !record.status.trim()
+      || record.conversationId != null && !requestIdSchema.safeParse(record.conversationId).success
+      || (requireDigest || record.digest !== undefined) && (typeof record.digest !== "string" || !/^[a-f0-9]{64}$/.test(record.digest))) {
+    throw invalidDesktopReceipt();
+  }
+}
+
+function storedDesktopReceipt(requestId) {
+  let record;
+  try { record = desktopDeliveries.read(requestId); }
+  catch (cause) {
+    if (cause.code === "ANTIGRAVITY_TOMBSTONE_INVALID") throw cause;
+    throw invalidDesktopReceipt(cause);
+  }
+  if (record !== null) assertDesktopReceipt(record, requestId, true);
+  return record;
+}
+
+function assertDesktopDigest(record, expectedDigests) {
+  if (expectedDigests && !expectedDigests.includes(record.digest)) {
+    throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), {
+      code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: record.pruned ? "unknown" : "not_sent",
+    });
+  }
+}
+
+async function verifyDesktopReceipt(record, identity, extra) {
+  const current = await sender(extra);
+  if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while inspecting the original delivery");
+  owns(record, current);
+  return Object.hasOwn(record.sender, "accountFingerprint") ? record : accountUnboundReceipt(record);
+}
+
+async function readDiskDesktopReceipt(requestId, identity, extra, expectedDigests, consultActive = false) {
+  const local = storedDesktopReceipt(requestId);
+  if (!local) return null;
+  owns(local, identity);
+  assertDesktopDigest(local, expectedDigests);
+  let record = local;
+  if (consultActive && Object.hasOwn(local.sender, "accountFingerprint") && local.diagnostic?.code === "ANTIGRAVITY_WORKER_UNAVAILABLE") {
+    record = await readOwnedReceipt("desktop", requestId, identity, extra);
+  } else if (Object.hasOwn(local.sender, "accountFingerprint") && ["accepted", "unknown", "sent_unconfirmed"].includes(local.status)) {
+    record = await desktopDeliveries.refresh(requestId, (rec) => observeAntigravityDelivery(rec));
+  }
+  if (!record || record.requestId?.toLowerCase() !== requestId || record.digest !== local.digest) throw invalidDesktopReceipt();
+  return verifyDesktopReceipt(record, identity, extra);
+}
+
+async function verifyDesktopSidecarCapability({ operation, title, requestId, identity, expectedDigests, extra, prior }) {
+  const existing = (digests = [expectedDigests[0]], consultActive = true) => {
+    if (!prior) return readDiskDesktopReceipt(requestId, identity, extra, digests, consultActive);
+    assertDesktopDigest(prior, digests);
+    return verifyDesktopReceipt(prior, identity, extra);
+  };
+  if (operation !== "create" && title === undefined) return existing();
   let status;
   try {
     status = await callAntigravityDesktop({ operation: "status" }, { timeoutMs: 5000 });
   } catch (cause) {
-    const recovered = await readDiskDesktopReceipt(requestId, identity, expectedDigests);
+    const recovered = await existing(expectedDigests, false);
     if (recovered) return recovered;
     throw Object.assign(desktopSidecarError(cause), { deliveryState: "not_sent", diagnostic: undefined });
   }
   const outdated = operation === "create" ? status?.createsConversations !== true : status?.modelSelectionSupported !== true;
-  if (!outdated) return null;
-  const recovered = await readDiskDesktopReceipt(requestId, identity, expectedDigests);
+  if (!outdated) return existing();
+  const recovered = await existing(expectedDigests, false);
   if (recovered) return recovered;
   if (operation === "create") {
     throw preflightFailure("ANTIGRAVITY_SIDECAR_UPGRADE_REQUIRED", "The running Antigravity Desktop sidecar predates conversation creation; restart Antigravity to load the updated sidecar. Nothing was created or sent.");
@@ -274,7 +357,35 @@ async function verifyDesktopSidecarCapability({ operation, title, requestId, ide
   throw preflightFailure("ANTIGRAVITY_SIDECAR_UPGRADE_REQUIRED", "The running Antigravity Desktop sidecar predates message titles; restart Antigravity to load the updated sidecar. Nothing was sent.");
 }
 
-async function readOwnedReceipt(surface, requestId, identity, extra) {
+async function dispatchDesktop(request, { waitSec, extra, prior }) {
+  const { operation, title, requestId, sender: identity, projectScope } = request;
+  const expectedDigests = desktopDispatchDigests(request);
+  const wait = (record) => waitForDelivery(record, { surface: "desktop", requestId, identity, waitSec, extra });
+  const existing = await verifyDesktopSidecarCapability({ operation, title, requestId, identity, expectedDigests, extra, prior });
+  if (existing) return wait(existing);
+  recheckScope(projectScope);
+  let receipt;
+  try {
+    receipt = await callAntigravityDesktop(request);
+  } catch (cause) {
+    if (canReadDiskReceipt(cause)) {
+      let recovered;
+      try { recovered = await readDiskDesktopReceipt(requestId, identity, extra, expectedDigests); }
+      catch (error) { throw unsettledDeliveryError(error); }
+      if (recovered) return wait(recovered);
+    }
+    throw desktopSidecarError(cause);
+  }
+  try {
+    assertDesktopReceipt(receipt, requestId, false);
+    if (receipt.digest !== undefined) assertDesktopDigest(receipt, [expectedDigests[0]]);
+    if (receipt.operation !== undefined && receipt.operation !== operation
+        || operation === "send" && receipt.conversationId !== request.conversationId) throw invalidDesktopReceipt();
+    return wait(await verifyDesktopReceipt(receipt, identity, extra));
+  } catch (error) { throw unsettledDeliveryError(error); }
+}
+
+async function readOwnedReceipt(surface, requestId, identity, extra, { optional = false } = {}) {
   let record;
   if (surface === "cli") {
     record = deliveries.read(requestId);
@@ -282,23 +393,26 @@ async function readOwnedReceipt(surface, requestId, identity, extra) {
     try {
       record = await callAntigravityDesktop({ operation: "receipt", requestId });
     } catch (cause) {
-      if (!cause?.fromSidecar) {
-        const local = await readDiskDesktopReceipt(requestId, identity);
-        if (local) {
-          const current = await sender(extra);
-          if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while inspecting the original delivery");
-          return owns(local, current);
-        }
+      if (canReadDiskReceipt(cause)) {
+        const local = await readDiskDesktopReceipt(requestId, identity, extra);
+        if (local) return local;
       }
-      throw cause;
+      if (!optional) throw cause;
+      const error = desktopSidecarError(cause);
+      if (cause.fromSidecar || cause.deliveryState !== "not_sent") throw unsettledDeliveryError(error);
+      error.message += " Nothing was sent by this attempt, but an earlier attempt with this requestId could not be checked; retry only with the same requestId.";
+      throw error;
     }
+    if (record === null) {
+      const local = await readDiskDesktopReceipt(requestId, identity, extra);
+      if (local) return local;
+    } else assertDesktopReceipt(record, requestId, optional);
   }
+  if (optional && record === null) return null;
   owns(record, identity);
   if (surface !== "desktop") return record;
-  const observed = Object.hasOwn(record.sender, "accountFingerprint") ? await observeAntigravityDelivery(record) : accountUnboundReceipt(record);
-  const current = await sender(extra);
-  if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while inspecting the original delivery");
-  return owns(observed, current);
+  const observed = Object.hasOwn(record.sender, "accountFingerprint") ? await observeAntigravityDelivery(record) : record;
+  return verifyDesktopReceipt(observed, identity, extra);
 }
 
 function settledDelivery(record, surface) {
@@ -323,9 +437,13 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
       throw error;
     }
     try {
-      const latestIdentity = await sender(extra);
-      if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
-      current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      if (surface === "desktop") {
+        current = await readOwnedReceipt(surface, requestId, identity, extra);
+      } else {
+        const latestIdentity = await sender(extra);
+        if (!sameSender(latestIdentity, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while waiting for delivery");
+        current = await readOwnedReceipt(surface, requestId, latestIdentity, extra);
+      }
     } catch (error) {
       if (error?.code !== "ANTIGRAVITY_PARENT_UNVERIFIED") throw unsettledDeliveryError(error);
     }
@@ -333,9 +451,14 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
   return current;
 }
 
+async function listDesktopRecipients() {
+  try { return await callAntigravityDesktop({ operation: "list" }); }
+  catch (cause) { throw Object.assign(desktopSidecarError(cause), { deliveryState: "not_sent", diagnostic: undefined }); }
+}
+
 async function resolveConversationId(surface, cwd, identity) {
   const records = surface === "desktop"
-    ? await callAntigravityDesktop({ operation: "list" })
+    ? await listDesktopRecipients()
     : [...sessions.values()].map((entry) => ({ ...entry.session.read(), sender: entry.sender }));
   const scoped = records.filter((record) => {
     try { exactCwd(cwd, record.cwd); return surface !== "cli" || sameSender(record.sender, identity); }
@@ -365,6 +488,12 @@ function register(name, description, inputSchema, readOnly, handler) {
       if (value?.desktop?.available === false) return withBridgeDiagnostic({ ...result(value), isError: true }, { diagnostic: value.desktop.diagnostic }, options);
       return result(value);
     } catch (error) {
+      if (readOnly) {
+        const inspection = { ...options, deliveryState: "not_applicable" };
+        const diagnostic = bridgeDiagnostic(error, inspection);
+        diagnostic.reason = diagnostic.reason.replace(/\s*No message was sent\.?/gi, "");
+        return withBridgeDiagnostic({ ...result({ error: diagnostic.reason, code: diagnostic.code, deliveryState: diagnostic.deliveryState }), isError: true }, { diagnostic }, inspection);
+      }
       const diagnostic = bridgeDiagnostic(error, options);
       return withBridgeDiagnostic({ ...result({ error: diagnostic.reason, code: diagnostic.code, deliveryState: error.deliveryState ?? diagnostic.deliveryState }), isError: true }, { diagnostic }, options);
     }
@@ -449,20 +578,20 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
       for (const raw of Array.isArray(desktopRows) ? desktopRows : []) {
         try {
           owns(raw, identity, matchesProject);
-          const safe = Object.hasOwn(raw.sender, "accountFingerprint") ? raw : accountUnboundReceipt(raw);
-          rows.push(safe);
+          rows.push(desktopDeliverySummary(raw));
         } catch {}
       }
     } catch (cause) {
       const error = desktopSidecarError(cause);
       const fallbackRows = desktopDeliveries.list({
         limit,
+        project: desktopDeliverySummary,
         filter: (record) => {
           try { owns(record, identity, matchesProject); } catch { return false; }
           if (status !== "all" && record.status !== status) return false;
           return true;
         },
-      }).map((raw) => Object.hasOwn(raw.sender, "accountFingerprint") ? raw : accountUnboundReceipt(raw));
+      });
       rows.push(...fallbackRows);
       if (surface === "desktop" && !fallbackRows.length) throw error;
       unavailable.push(listingUnavailableEntry("desktop", error, "list_antigravity_deliveries"));
@@ -472,6 +601,7 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
     try {
       const cliRows = deliveries.list({
         limit,
+        project: inboundDeliverySummary,
         filter: (record) => {
           try { owns(record, identity, matchesProject); } catch { return false; }
           if (status !== "all" && record.status !== status) return false;
@@ -484,21 +614,11 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
       unavailable.push(listingUnavailableEntry("cli", error, "list_antigravity_deliveries"));
     }
   }
+  if (rows.length && !sameSender(await sender(extra), identity)) {
+    throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while listing deliveries");
+  }
   rows.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
-  const items = rows.slice(0, limit).map((record) => {
-    const replyText = typeof record.result?.reply === "string" ? record.result.reply : typeof record.result?.response === "string" ? record.result.response : null;
-    return {
-      requestId: record.requestId,
-      surface: record.surface ?? "cli",
-      conversationId: record.conversationId ?? null,
-      status: record.status,
-      createdAt: record.createdAt ?? null,
-      finishedAt: record.finishedAt ?? null,
-      hasReply: Boolean(replyText),
-      ...(replyText ? { replyPreview: replyText.slice(0, 200) } : {}),
-      ...(record.reason ? { reason: record.reason } : {}),
-    };
-  });
+  const items = rows.slice(0, limit);
   if (surface === "desktop" && unavailable.length && items.length) {
     return { partial: true, items, unavailable };
   }
@@ -561,30 +681,6 @@ register("read_antigravity_conversation", "Read an Antigravity Desktop conversat
   return { ...state, surface: "cli", ...(includeMessages ? { messages: entry.session.readTranscript(limit).messages } : {}) };
 });
 
-async function existingInboundReceipt(surface, requestId, identity) {
-  let existing = null;
-  if (surface === "cli") existing = deliveries.read(requestId);
-  else {
-    try { existing = await callAntigravityDesktop({ operation: "receipt", requestId }); }
-    catch (cause) {
-      if (!cause?.fromSidecar) {
-        const local = desktopDeliveries.read(requestId);
-        if (local) {
-          owns(local, identity);
-          return { found: true, operation: local.operation, conversationId: typeof local.conversationId === "string" ? local.conversationId : null };
-        }
-      }
-      const error = desktopSidecarError(cause);
-      if (cause.fromSidecar || cause.deliveryState !== "not_sent") throw unsettledDeliveryError(error);
-      error.message += " Nothing was sent by this attempt, but an earlier attempt with this requestId could not be checked; retry only with the same requestId.";
-      throw error;
-    }
-  }
-  if (!existing) return null;
-  owns(existing, identity);
-  return { found: true, operation: existing.operation, conversationId: typeof existing.conversationId === "string" ? existing.conversationId : null };
-}
-
 register("create_antigravity_conversation", "Create a new Antigravity Desktop conversation in the sender's project and send the initial prompt atomically, optionally selecting the model and title. Preserve requestId across retries; pass waitSec to wait for creation and reply.", { ...baseSchema, prompt: createPromptSchema, model: modelSchema, title: titleSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const scope = verifyProjectScope(identity.cwd, args.cwd);
@@ -593,45 +689,15 @@ register("create_antigravity_conversation", "Create a new Antigravity Desktop co
   const title = validateAntigravityTitle(args.title);
   const prompt = handoff(args.prompt, identity);
   if (prompt.length > 30000 || prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Desktop handoff must fit within 30000 characters and contain no NUL");
-  const expectedDigests = desktopDispatchDigests({ operation: "create", cwd, sender: identity, prompt, model, title });
-  const preRecovered = await verifyDesktopSidecarCapability({ operation: "create", title, requestId: args.requestId, identity, expectedDigests });
-  if (preRecovered) return waitForDelivery(preRecovered, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
-  recheckScope(scope);
-  let receipt;
-  try {
-    receipt = await callAntigravityDesktop({
-      operation: "create",
-      requestId: args.requestId,
-      surface: "desktop",
-      cwd,
-      projectScope: scope,
-      prompt,
-      ...(model !== undefined ? { model } : {}),
-      ...(title !== undefined ? { title } : {}),
-      sender: identity,
-    });
-  } catch (cause) {
-    if (!cause?.fromSidecar) {
-      const recovered = await readDiskDesktopReceipt(args.requestId, identity, expectedDigests);
-      if (recovered) return waitForDelivery(recovered, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
-    }
-    throw desktopSidecarError(cause);
-  }
-  let checked;
-  try {
-    const current = await sender(extra);
-    if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while inspecting the native delivery receipt");
-    owns(receipt, current);
-    checked = Object.hasOwn(receipt.sender, "accountFingerprint") ? receipt : accountUnboundReceipt(receipt);
-  } catch (error) {
-    error.phase = "receipt";
-    error.deliveryState = "unknown";
-    throw error;
-  }
-  return waitForDelivery(checked, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
+  return dispatchDesktop({
+    operation: "create", requestId: args.requestId, surface: "desktop", cwd, projectScope: scope, prompt,
+    ...(model !== undefined ? { model } : {}),
+    ...(title !== undefined ? { title } : {}),
+    sender: identity,
+  }, { waitSec: args.waitSec, extra });
 });
 
-register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema, title: titleSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
+register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const scope = verifyProjectScope(identity.cwd, args.cwd);
   const cwd = scope.recipient.path;
@@ -640,67 +706,41 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
     throw preflightFailure("ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED", "Antigravity accepts a model on an existing conversation only for messages sent as the user, which this bridge does not do. Omit model, or pass it to create_antigravity_conversation. Nothing was sent.");
   }
   if (args.surface === "cli" && (args.model !== undefined || title !== undefined)) {
-    throw preflightFailure("ANTIGRAVITY_CLI_OPTION_UNSUPPORTED", "Pass model on start_antigravity_cli_session when opening a CLI session; active CLI streaming turns retain their session model");
+    const reasons = [
+      ...(args.model !== undefined ? ["model is not accepted for an open CLI session; pass it to start_antigravity_cli_session when opening one."] : []),
+      ...(title !== undefined ? ["title is Desktop only and is refused for CLI sessions."] : []),
+    ];
+    throw preflightFailure("ANTIGRAVITY_CLI_OPTION_UNSUPPORTED", reasons.join(" "));
   }
   let conversationId = args.conversationId;
+  let prior;
   if (!conversationId) {
-    const existing = await existingInboundReceipt(args.surface, args.requestId, identity);
-    if (existing && (!existing.conversationId || existing.operation === "create")) {
+    prior = await readOwnedReceipt(args.surface, args.requestId, identity, extra, { optional: true });
+    if (prior && (!prior.conversationId || prior.operation === "create")) {
       throw preflightFailure("ANTIGRAVITY_REQUEST_ID_CONFLICT", "requestId already belongs to a conversation creation; read that receipt, and use a fresh requestId for this message. Nothing was sent.");
     }
-    conversationId = existing ? existing.conversationId : await resolveConversationId(args.surface, cwd, identity);
+    conversationId = prior ? prior.conversationId : await resolveConversationId(args.surface, cwd, identity);
   }
   const prompt = handoff(args.prompt, identity);
   if (args.surface === "desktop" && (prompt.length > 30000 || prompt.includes("\0"))) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Desktop handoff must fit within 30000 characters and contain no NUL");
   if (args.surface === "desktop") {
-    const expectedDigests = desktopDispatchDigests({ operation: "send", conversationId, cwd, sender: identity, prompt, title });
-    const preRecovered = await verifyDesktopSidecarCapability({ operation: "send", title, requestId: args.requestId, identity, expectedDigests });
-    if (preRecovered) return waitForDelivery(preRecovered, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
-    recheckScope(scope);
-    let receipt;
-    try {
-      receipt = await callAntigravityDesktop({
-        operation: "send",
-        requestId: args.requestId,
-        surface: args.surface,
-        conversationId,
-        cwd,
-        projectScope: scope,
-        prompt,
-        ...(title !== undefined ? { title } : {}),
-        sender: identity,
-      });
-    } catch (cause) {
-      if (!cause?.fromSidecar) {
-        const recovered = await readDiskDesktopReceipt(args.requestId, identity, expectedDigests);
-        if (recovered) return waitForDelivery(recovered, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
-      }
-      throw desktopSidecarError(cause);
-    }
-    let checked;
-    try {
-      const current = await sender(extra);
-      if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while inspecting the native delivery receipt");
-      owns(receipt, current);
-      checked = Object.hasOwn(receipt.sender, "accountFingerprint") ? receipt : accountUnboundReceipt(receipt);
-    } catch (error) {
-      error.phase = "receipt";
-      error.deliveryState = "unknown";
-      throw error;
-    }
-    return waitForDelivery(checked, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
+    return dispatchDesktop({
+      operation: "send", requestId: args.requestId, surface: "desktop", conversationId, cwd, projectScope: scope, prompt,
+      ...(title !== undefined ? { title } : {}),
+      sender: identity,
+    }, { waitSec: args.waitSec, extra, prior });
   }
   const entry = sessions.get(conversationId);
   const owned = entry && sameSender(entry.sender, identity);
   if (!owned && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender and bridge process");
   if (owned) exactCwd(cwd, entry.session.read().cwd);
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async () => {
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async ({ onLateResult }) => {
     const current = await sender(extra);
     if (!owned || !sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
     exactCwd(identity.cwd, current.cwd);
     exactCwd(cwd, entry.session.read().cwd);
     recheckScope(scope);
-    return entry.session.send(prompt);
+    return sendCliTurn(entry.session, prompt, identity, onLateResult);
   }, { component: "antigravity-bridge", operation: "send_to_antigravity_conversation" });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
@@ -737,7 +777,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
     assertValidCliResume();
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
   }
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async () => {
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async ({ onLateResult }) => {
     assertValidCliResume();
     recheckScope(scope);
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "CLI session capacity reached");
@@ -767,7 +807,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
       exactCwd(identity.cwd, current.cwd);
       recheckScope(scope);
       sending = true;
-      return await session.send(handoff(args.prompt, identity));
+      return await sendCliTurn(session, handoff(args.prompt, identity), identity, onLateResult);
     } catch (error) {
       if (!sending) {
         error.code ??= "ANTIGRAVITY_CLI_START_FAILED";
@@ -791,7 +831,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 
-register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: z.string().uuid(), waitSec: waitSecSchema }, true, async (args, extra) => {
+register("read_antigravity_delivery", "Read a receipt after sending. Do not use this tool as a preflight for a new requestId. Desktop accepted means native acceptance. Only reply_received confirms a correlated final reply. Pass waitSec to wait for completion without polling. Never resend after an uncertain outcome.", { surface: z.enum(["desktop", "cli"]), requestId: requestIdSchema, waitSec: waitSecSchema }, true, async (args, extra) => {
   const identity = await sender(extra);
   const initial = await readOwnedReceipt(args.surface, args.requestId, identity, extra);
   return waitForDelivery(initial, { surface: args.surface, requestId: args.requestId, identity, waitSec: args.waitSec, extra });

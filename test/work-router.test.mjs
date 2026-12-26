@@ -428,6 +428,11 @@ describe("sources", () => {
     fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ OPENAI_API_KEY: null, auth_mode: "apikey" }));
     const own = (await readWorkers({ caller: "codex", ...options })).workers;
     assert.deepEqual(own.map(({ id: name, quota: value }) => [name, value]), [["codex", null]]);
+
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), `[mcp_servers.antigravity-bridge]\ncommand = "node"\nargs = [\n  "/pkg/src/mcp-supervisor.mjs",\n  "antigravity-bridge.mjs",\n]\n`);
+    assert.equal((await readWorkers({ caller: "codex", ...options })).workers.some(({ agent }) => agent === "antigravity"), true);
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), `[mcp_servers.antigravity-bridge]\nenabled = false\ncommand = "node"\nargs = [\n  "/pkg/src/mcp-supervisor.mjs",\n  "antigravity-bridge.mjs",\n]\n`);
+    assert.equal((await readWorkers({ caller: "codex", ...options })).workers.some(({ agent }) => agent === "antigravity"), false);
   });
 
   it("keeps the Claude account that receives the work and lists the others once", async (t) => {

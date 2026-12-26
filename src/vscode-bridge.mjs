@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { VSCodeIpc } from "./vscode-ipc.mjs";
-import { classifyClaudeDelivery, classifyCodexCompletion, findSettledTurn } from "./vscode-delivery.mjs";
+import { createVSCodeClaudeDelivery, classifyCodexCompletion, findSettledTurn } from "./vscode-delivery.mjs";
 import { readCodexSenderContext, readTaskLifecycles, readTaskState } from "./codex-sender-context.mjs";
 import { readRolloutHeads } from "./rollout-segments.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
@@ -23,7 +23,7 @@ const sessions = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".c
 const peer = new PeerEndpoint({ name: "codex-vscode-bridge" });
 const MAX_RECORD_BYTES = 64 * 1024 * 1024;
 const unresolved = new Map();
-const deliveryOwners = new Map();
+const claudeDelivery = createVSCodeClaudeDelivery(peer);
 const result = (value, isError = false) => ({ content: [{ type: "text", text: JSON.stringify(value) }], isError });
 const samePath = (left, right) => {
   try { return path.relative(fs.realpathSync.native(left), fs.realpathSync.native(right)) === ""; }
@@ -141,21 +141,15 @@ if (host === "claude") {
     };
     const recipient = inspect();
     await peer.start();
-    const receipt = await peer.sendAndWait(recipient.socket, message, { timeoutMs: waitSec * 1000, permissionMode: sender.mode, transcriptSession: { sessionId, cwd: recipient.cwd }, beforeSend: async () => {
+    return claudeDelivery.send(sender, recipient.socket, message, { timeoutMs: waitSec * 1000, transcriptSession: { sessionId, cwd: recipient.cwd }, beforeSend: async () => {
       const current = await caller(meta);
-      if (current.turnId !== sender.turnId || current.mode !== sender.mode) throw new Error("Caller turn or permissions changed");
+      if (current.threadId !== sender.threadId || current.turnId !== sender.turnId || current.mode !== sender.mode) throw new Error("Caller turn or permissions changed");
       const target = inspect();
       if (target.pid !== recipient.pid || target.socket !== recipient.socket || target.processStart !== recipient.processStart) throw new Error("Recipient session changed");
-    } }).catch((error) => {
-      if (error.msgId) deliveryOwners.set(error.msgId, sender.threadId);
-      throw error;
-    });
-    deliveryOwners.set(receipt.msgId, sender.threadId);
-    return classifyClaudeDelivery(receipt, sender.mode);
+    } });
   });
   tool("read_claude_vscode_delivery", "Inspect an earlier send without resending it.", { msgId: z.string() }, async ({ msgId }, sender) => {
-    if (deliveryOwners.get(msgId) !== sender.threadId) throw new Error("This receipt does not belong to the calling task");
-    return peer.readDelivery(msgId) ?? { status: "unknown" };
+    return claudeDelivery.read(sender, msgId);
   });
 }
 

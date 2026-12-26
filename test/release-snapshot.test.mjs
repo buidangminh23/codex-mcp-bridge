@@ -7,7 +7,7 @@ import childProcess, { spawn, spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
-import { createReleaseSnapshot, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
+import { createReleaseSnapshot, monitorSourceRevision, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
 
 function installation(t, manifest = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-hoisted-"));
@@ -29,6 +29,58 @@ function dependency(modules, name, value, manifest = {}, code) {
 }
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
+
+it("shares bounded hash storage across small and multi-block dependency reads", t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(fixture.modules, "leaf", "original");
+  const bytes = Buffer.alloc(192 * 1024 + 13, 37);
+  fs.writeFileSync(path.join(leaf, "data.bin"), bytes);
+  const buffers = new Set();
+  const read = fs.readSync;
+  t.mock.method(fs, "readSync", (fd, buffer, ...args) => {
+    if (buffer?.length === 64 * 1024) buffers.add(buffer);
+    return read(fd, buffer, ...args);
+  });
+  const result = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
+  t.mock.restoreAll();
+  assert.equal(buffers.size, 1);
+  assert.equal(runtimeRequire(result)("leaf"), "original");
+  assert.deepEqual(fs.readFileSync(path.join(result.directory, "node_modules", "leaf", "data.bin")), bytes);
+});
+
+it("streams Windows runtime files through a bounded buffer and checks their complete bytes", { skip: process.platform !== "win32" }, t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(fixture.modules, "leaf", "original");
+  const bytes = Buffer.alloc(3 * 1024 * 1024 + 17);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  fs.writeFileSync(path.join(leaf, "data.bin"), bytes);
+  fs.writeFileSync(path.join(leaf, "empty"), "");
+  const copy = t.mock.method(fs, "copyFileSync");
+  const result = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
+  const dir = path.join(result.directory, "node_modules", "leaf");
+  assert.equal(copy.mock.callCount(), 0);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "data.bin")), bytes);
+  assert.equal(fs.statSync(path.join(dir, "empty")).size, 0);
+  assert.equal(createReleaseSnapshot(fixture.root, { cache: fixture.cache }).copy, "reused");
+});
+
+it("refuses to overwrite a file introduced while preparing a Windows runtime", { skip: process.platform !== "win32" }, t => {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  dependency(fixture.modules, "leaf", "original");
+  const original = fs.mkdirSync;
+  let inserted = false;
+  t.mock.method(fs, "mkdirSync", (dir, options) => {
+    const created = original(dir, options);
+    if (!inserted && dir.includes(".preparing-") && path.basename(dir) === "leaf") {
+      inserted = true;
+      fs.writeFileSync(path.join(dir, "index.cjs"), "other content");
+    }
+    return created;
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache: fixture.cache }), { code: "EEXIST" });
+  assert.equal(inserted, true);
+  assert.equal(fs.readdirSync(fixture.cache).some(name => name.startsWith(".preparing-") || name.endsWith(".lock")), false);
+});
 
 it("snapshots hoisted scoped packages and transitive dependencies without local node_modules", t => {
   const fixture = installation(t, { dependencies: { "@fixture/entry": "*" } });
@@ -117,6 +169,61 @@ it("invalidates hoisted dependency content and rejects cached corruption", t => 
   assert.throws(() => createReleaseSnapshot(fixture.root, options), /immutable runtime failed integrity verification/);
 });
 
+it("avoids rereading idle daemon sources and verifies bytes before requesting a restart", t => {
+  const { root, modules } = installation(t);
+  const file = path.join(root, "src", "index.mjs");
+  const original = fs.readFileSync(file);
+  const changed = monitorSourceRevision(root);
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, "readFileSync", (name, ...args) => {
+    if (name === file) reads++;
+    return read(name, ...args);
+  });
+  assert.equal(changed(), false);
+  assert.equal(reads, 0);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(file, future, future);
+  assert.equal(changed(), false);
+  assert.equal(reads, 1);
+  assert.equal(changed(), false);
+  assert.equal(reads, 1);
+  fs.writeFileSync(file, "export const value = 2;");
+  assert.equal(changed(), true);
+  fs.writeFileSync(file, original);
+  assert.equal(changed(), false);
+  for (const lock of [path.join(root, "package-lock.json"), path.join(root, "node_modules", ".package-lock.json"), path.join(modules, ".package-lock.json")]) {
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, "{}");
+    assert.equal(changed(), true);
+    fs.unlinkSync(lock);
+    assert.equal(changed(), false);
+  }
+  const added = path.join(root, "src", "another.mjs");
+  fs.writeFileSync(added, "export {};");
+  assert.equal(changed(), true);
+  fs.unlinkSync(added);
+  assert.equal(changed(), false);
+  fs.unlinkSync(file);
+  assert.equal(changed(), true);
+});
+
+it("rechecks daemon source bytes when file metadata cannot reveal an edit", t => {
+  const { root } = installation(t);
+  const file = path.join(root, "src", "index.mjs");
+  const handle = fs.openSync(file, "r+");
+  t.after(() => fs.closeSync(handle));
+  const stat = fs.statSync;
+  const original = stat(file, { bigint: true });
+  let elapsed = 0;
+  const changed = monitorSourceRevision(root, () => elapsed);
+  t.mock.method(fs, "statSync", (name, ...args) => name === file ? original : stat(name, ...args));
+  fs.writeFileSync(handle, "export const value = 2;");
+  assert.equal(changed(), false);
+  elapsed = 30000;
+  assert.equal(changed(), true);
+});
+
 it("observes ancestor npm locks for reloads and preserves the revision in isolated runtimes", t => {
   const fixture = installation(t, { dependencies: { leaf: "*" } });
   dependency(fixture.modules, "leaf", "original");
@@ -170,6 +277,75 @@ function realCache(t) {
   const snapshot = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
   return { fixture, snapshot, cache: path.dirname(snapshot.directory) };
 }
+
+it("recovers a preparation lock when its publishing process has exited", t => {
+  const { fixture, snapshot, cache } = realCache(t);
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  fs.renameSync(snapshot.directory, path.join(fixture.directory, "retired"));
+  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid(), token: randomUUID() }));
+  const result = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(result.directory, snapshot.directory);
+  assert.equal(sourceRevision(result.directory), snapshot.revision);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(fs.existsSync(`${lock}.reap`), false);
+});
+
+function activePublisher(t) {
+  const { fixture, snapshot, cache } = realCache(t);
+  const moved = path.join(fixture.directory, "slow-publisher");
+  fs.renameSync(snapshot.directory, moved);
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  fs.writeFileSync(lock, owner, { flag: "wx" });
+  return { fixture, snapshot, cache, moved, lock, owner };
+}
+
+it("waits for a slow live publisher instead of starting a duplicate copy after 15 seconds", t => {
+  const { fixture, snapshot, cache, moved, lock, owner } = activePublisher(t);
+  let elapsed = 0;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", (_buffer, _index, _value, delay) => {
+    elapsed += delay;
+    if (elapsed >= 20000) fs.renameSync(moved, snapshot.directory);
+    return "timed-out";
+  });
+  const ready = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(ready.copy, "reused");
+  assert.equal(ready.key, snapshot.key);
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+});
+
+it("falls back to a verified private copy if a live publisher never finishes", t => {
+  const { fixture, snapshot, cache, lock, owner } = activePublisher(t);
+  let elapsed = 0;
+  const start = Date.now();
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", () => {
+    assert.equal(elapsed, 0);
+    elapsed += 61000;
+    return "timed-out";
+  });
+  const ready = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(sourceRevision(ready.directory), snapshot.revision);
+  assert.equal(ready.key, snapshot.key);
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+});
+
+it("verifies a runtime published while acquiring the preparation lock", t => {
+  const { fixture, snapshot, cache } = realCache(t);
+  const moved = path.join(fixture.directory, "publishing");
+  fs.renameSync(snapshot.directory, moved);
+  fs.writeFileSync(path.join(moved, "src", "index.mjs"), "export const value = 2;");
+  const lock = path.join(cache, `.prepare-${snapshot.key}.lock`);
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === lock && fs.existsSync(moved)) fs.renameSync(moved, snapshot.directory);
+    return open(file, ...args);
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache }), /immutable runtime failed integrity verification/);
+  assert.equal(fs.existsSync(lock), false);
+});
 
 it("prunes unused runtimes oldest first, bounded per call, and keeps the most recently used ones", async t => {
   const { snapshot, cache } = realCache(t);

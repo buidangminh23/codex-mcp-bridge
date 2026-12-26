@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { accountIdentity, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { installedBridgeVersion, newerVersion } from "./current-install.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
@@ -13,9 +14,10 @@ import { homeDir } from "./platform.mjs";
 const SEGMENTS = ["@minhspark", "codex-mcp-bridge"];
 const CONFIG_REFERENCE = /(?:[A-Za-z]:|\/)(?:[^"'\r\n]|'(?![\s,\]}]))*?[\\/]+node_modules[\\/]+@minhspark[\\/]+codex-mcp-bridge/g;
 const WORKER = /[\\/]bridge-runtimes[\\/]([0-9a-f]{64})[\\/]src[\\/]([\w.-]+\.mjs)/;
-const DAEMON = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs)/;
+const DAEMON = /[\\/]node_modules[\\/]@minhspark[\\/]codex-mcp-bridge[\\/]src[\\/](background-relay-daemon\.mjs|antigravity-sidecar\.mjs)/;
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024;
 const NOT_LISTENING = new Set(["RELAY_UNREACHABLE"]);
+const SIDECAR_NOT_LISTENING = new Set(["ENOENT", "ECONNREFUSED"]);
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function installPrefix(root, platform = process.platform) {
@@ -34,7 +36,9 @@ function pathCandidates(env, platform) {
 function configCandidates(env) {
   const home = homeDir(env);
   const files = [path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"), path.join(env.CODEX_HOME || path.join(home, ".codex"), "config.toml"),
-    path.join(home, ".gemini", "config", "mcp_config.json"), env.CLAUDE_DESKTOP_CONFIG].filter(Boolean);
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+    path.join(home, ".gemini", "config", "sidecars", "codex-bridge", "sidecar.json"),
+    env.CLAUDE_DESKTOP_CONFIG].filter(Boolean);
   return files.flatMap((file) => {
     let text;
     try { text = readRegularConfigFile(file, { missing: true, maxBytes: MAX_CONFIG_BYTES }); }
@@ -122,7 +126,7 @@ export async function awaitBridgeRuntimes({ version, list = listProcessCommands,
   for (;;) {
     const commands = await list();
     if (!commands) return { inspected: false, current: 0, pending: [] };
-    const runtimes = classifyBridgeRuntimes(commands);
+    const runtimes = classifyBridgeRuntimes(commands).filter((runtime) => runtime.entry !== "antigravity-sidecar.mjs");
     const pending = runtimes.filter((runtime) => !runtime.version || newerVersion(version, runtime.version));
     if (!pending.length || now() >= deadline) return { inspected: true, current: runtimes.length - pending.length, pending };
     await sleep(Math.min(pollMs, Math.max(1, deadline - now())));
@@ -147,5 +151,17 @@ export async function probeNativeRelay({ env = process.env, platform = process.p
     }
     if (now() >= deadline) return failure;
     await sleep(Math.min(pollMs, Math.max(1, deadline - now())));
+  }
+}
+
+export async function probeAntigravitySidecar({ env = process.env, call = callAntigravityDesktop, timeoutMs = 3000 } = {}) {
+  try {
+    const directory = antigravityBridgeDirectory(homeDir(env));
+    const status = await call({ operation: "status" }, { directory, timeoutMs });
+    if (!status || status.available !== true) return { state: "unverified", code: "ANTIGRAVITY_SIDECAR_UNVERIFIED" };
+    return { state: "running", version: typeof status.version === "string" && status.version ? status.version : null };
+  } catch (error) {
+    if (SIDECAR_NOT_LISTENING.has(error?.code)) return { state: "not_listening", code: error.code };
+    return { state: "unverified", code: typeof error?.code === "string" && error.code ? error.code : "ANTIGRAVITY_SIDECAR_UNVERIFIED" };
   }
 }

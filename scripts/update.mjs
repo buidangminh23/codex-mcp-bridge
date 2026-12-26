@@ -12,7 +12,7 @@ import { isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic } from "../src/recipient-preflight.mjs";
-import { awaitBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeNativeRelay } from "../src/bridge-installs.mjs";
+import { awaitBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeAntigravitySidecar, probeNativeRelay } from "../src/bridge-installs.mjs";
 import { newerVersion } from "../src/current-install.mjs";
 import { repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { SETUP_INSPECTION, setupFailureSummary } from "../src/setup.mjs";
@@ -138,7 +138,7 @@ function serviceQuiescent(config) {
 export async function runUpdate({ args = [], env = process.env, platform = process.platform, root = ROOT, run = execute,
   installService = installBackgroundRelay, readConfig = readRelayConfiguration, readRuntime = readRelayServiceRuntime,
   quiescent = serviceQuiescent, now = Date.now, sleep = pause, waitMs = 120000, onProgress = () => {},
-  followLatest = false, discoverInstalls = null, verifyRuntimes = null, verifyRelay = null } = {}) {
+  followLatest = false, discoverInstalls = null, verifyRuntimes = null, verifyRelay = null, verifySidecar = null } = {}) {
   if (args.some(arg => !["--help", "--json", "--user"].includes(arg))) throw failure("UPDATE_ARGUMENT_INVALID", "Usage: codex-bridge-update [--user] [--json] [--help]", "preflight");
   if (args.includes("--help")) return { help: "Usage: codex-bridge-update [--user] [--json]\nSafely update the global bridge to the latest published version, bring other installations and running processes to it, and test the relay. --user selects the per-user npm prefix (Windows: AppData/Roaming/npm; macOS/Linux: ~/.local) without administrator rights. Legacy Windows relays migrate when existing work finishes; pending migrations can be retried with the same command." };
   if (env.CODEX_BRIDGE_SKIP_SETUP === "1") throw failure("UPDATE_SETUP_DISABLED", "CODEX_BRIDGE_SKIP_SETUP=1 disables managed setup. Remove that explicit opt-out before requesting this complete update.", "preflight");
@@ -222,7 +222,10 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
         return { enabled: false, ready: false, liveVerified: false };
       }
       if (service.enabled === true && service.liveVerified === true && service.ready === true && service.version === expectedVersion
-          && Number.isSafeInteger(service.pid) && service.pid > 0) return { enabled: true, ready: true, liveVerified: true, version: expectedVersion, pid: service.pid };
+          && Number.isSafeInteger(service.pid) && service.pid > 0) {
+        return { enabled: true, ready: true, liveVerified: true, version: expectedVersion, pid: service.pid,
+          ...(service.notice ? { notice: service.notice } : {}) };
+      }
       if (now() >= deadline) throw Object.assign(failure("UPDATE_RELAY_PENDING", `The relay is still completing its owned runtime transition. ${RETRY}`, phase), { pending: true });
       await sleep(Math.min(1000, Math.max(1, deadline - now())));
     }
@@ -273,10 +276,11 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   const service = await awaitService(globalRoot, false, "verification");
   if (verifyRuntimes) onProgress("Waiting for running bridge processes to load the new version.");
   const runtimes = verifyRuntimes ? await verifyRuntimes({ version }) : null;
+  const sidecar = verifySidecar ? await verifySidecar({ env: childEnv, platform }) : null;
   if (verifyRelay) onProgress("Testing the relay to Codex Desktop.");
   const relay = verifyRelay ? await verifyRelay({ env: childEnv, platform }) : null;
   return { updated: true, configured: true, version, previousVersion, migrated, service, desktopConnectionsVerified: relay?.state === "ready", opensApps: false, opensChats: false,
-    ...(discoverInstalls ? { otherInstalls } : {}), ...(runtimes ? { runtimes } : {}), ...(relay ? { relay } : {}) };
+    ...(discoverInstalls ? { otherInstalls } : {}), ...(runtimes ? { runtimes } : {}), ...(sidecar ? { sidecar } : {}), ...(relay ? { relay } : {}) };
 }
 
 const RELAY_SUMMARY = {
@@ -289,12 +293,20 @@ const RELAY_SUMMARY = {
 
 export function updateSummary(result) {
   const pending = result.runtimes?.pending ?? [];
+  const sidecarStale = result.sidecar?.state === "running" && result.sidecar.version !== result.version;
+  const sidecarUnverified = result.sidecar?.state === "unverified";
+  const sidecarWarning = sidecarStale || sidecarUnverified;
   const stale = (result.otherInstalls ?? []).filter(install => install.version && install.version !== result.version);
   return [`Bridge ${result.version} updated; managed settings verified. Background relay ${result.service.ready ? "ready" : "remains intentionally disabled"}.`,
+    ...(result.service.notice ? [result.service.notice] : []),
     ...(result.relay ? [`${RELAY_SUMMARY[result.relay.state] ?? "Relay to Codex Desktop state is unknown."}${result.relay.code ? ` (${result.relay.code})` : ""}`] : ["Desktop connections have not been verified."]),
     ...(result.runtimes?.inspected ? [pending.length
       ? `${pending.length} running bridge process(es) have not loaded ${result.version} yet: ${pending.map(item => `${item.entry} ${item.version ?? "unknown"}`).join(", ")}. They reload when their current work finishes; restart the app that owns them if they do not.`
-      : `All ${result.runtimes.current} running bridge process(es) loaded ${result.version}.`] : []),
+      : sidecarWarning
+        ? `${result.runtimes.current} running bridge worker/daemon process(es) loaded ${result.version}.`
+        : `All ${result.runtimes.current} running bridge process(es) loaded ${result.version}.`] : []),
+    ...(sidecarStale ? [`Antigravity sidecar is still running ${result.sidecar.version ?? "an older version"} (installed ${result.version}); restart Antigravity to load the new version.`] : []),
+    ...(sidecarUnverified ? [`Antigravity sidecar version could not be verified${result.sidecar.code ? ` (${result.sidecar.code})` : ""}; restart Antigravity if it is running to ensure it loads ${result.version}.`] : []),
     ...stale.map(install => `Another installation stays at ${install.version} at ${install.root}${install.code ? ` (${install.code})` : ""}. Running processes follow ${result.version}; update it from an administrator terminal to remove it from this list.`),
     "A conversation opened before this update can keep its old tool list; the tools it already has use the new version.",
   ].join("\n") + "\n";
@@ -310,7 +322,7 @@ export async function runUpdateCli(args = process.argv.slice(2)) {
     }
     process.chdir(neutralDirectory([ROOT], process.env));
     const result = await runUpdate({ args, onProgress: message => process.stderr.write(`${message}\n`), followLatest: true,
-      discoverInstalls: discoverBridgeInstalls, verifyRuntimes: awaitBridgeRuntimes,
+      discoverInstalls: discoverBridgeInstalls, verifyRuntimes: awaitBridgeRuntimes, verifySidecar: probeAntigravitySidecar,
       verifyRelay: ({ env, platform }) => probeNativeRelay({ env: repairClaudeDataPin({ env, platform }), platform }) });
     process.stdout.write(result.help ? `${result.help}\n` : args.includes("--json") ? `${JSON.stringify(result, null, 2)}\n` : updateSummary(result));
     if (result.relay?.state === "failed" && process.env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1") process.exitCode = 1;

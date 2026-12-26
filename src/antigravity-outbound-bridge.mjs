@@ -17,7 +17,7 @@ import { isMainModule } from "./install-paths.mjs";
 import { BACKGROUND_WORKER_GUIDANCE, registerBackgroundTools } from "./background-relay-mcp.mjs";
 import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { fleetSender, registerFleetSessionTools } from "./fleet-session-tools.mjs";
-import { assertAccountIdentity, readBridgeAccounts } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, readBridgeAccounts, sameAccountIdentity } from "./bridge-account-context.mjs";
 import { codexAccountName } from "./native-relay.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
 import { createReloadControl, exitWhenClientCloses } from "./reload-control.mjs";
@@ -56,9 +56,22 @@ function receiptFailure(error) {
   return Object.assign(new Error(reason, { cause: error }), { code: error?.diagnostic?.code ?? error?.code, phase: "receipt", deliveryState: "unknown" });
 }
 
+function claudeReceiptIdentity(record) {
+  if (record?.surface !== "claude") return null;
+  const native = record.result?.accountContext?.claude;
+  const bound = record.accountFingerprint;
+  if (bound === undefined && !record.result?.accountContext && !record.result?.msgId
+      && [record.reply, record.response, record.result?.reply, record.result?.response, record.nativeReceipt?.reply].every((value) => value === undefined)) return null;
+  return { claude: bound !== undefined && native !== undefined && bound !== native ? null : bound ?? native };
+}
+
 export function createAntigravityOutboundBridge({ resolveSender = resolveAntigravitySenderContext, deliveries = new AntigravityDeliveries(path.join(antigravityBridgeDirectory(), "outbound-deliveries")), targets = createAntigravityOutboundTargets({ observationDirectory: path.join(path.dirname(deliveries.directory), "codex-observations") }), rootPolicy = createHardenedRootPolicy(), readAccounts = readBridgeAccounts, env = process.env, channel = process } = {}) {
-  const codexBinding = () => {
-    const codex = readAccounts({ env })?.codex;
+  const verifyClaudeReceipt = (record) => {
+    const expected = claudeReceiptIdentity(record);
+    if (expected) assertAccountIdentity(expected, readAccounts({ env }));
+  };
+  const codexBinding = (accounts = readAccounts({ env })) => {
+    const codex = accounts?.codex;
     const accountFingerprint = codex?.status === "verified" && typeof codex.fingerprint === "string" && codex.fingerprint ? codex.fingerprint : undefined;
     return { account: codexAccountName(env) ?? "default", ...(accountFingerprint ? { accountFingerprint } : {}) };
   };
@@ -224,12 +237,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       if (!senderOwnedLocalState && !recoverable && !matchesCodexReceiptAccount(record, codexBinding())) {
         throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "The original Codex account for this receipt cannot be verified");
       }
-    } else if (record.result?.accountContext) {
-      const expectedAccount = record.surface === "claude" && record.result.accountContext.claude
-        ? { claude: record.result.accountContext.claude }
-        : record.result.accountContext;
-      assertAccountIdentity(expectedAccount, readAccounts({ env }));
-    }
+    } else verifyClaudeReceipt(record);
     if (TERMINAL_OUTBOUND.has(record.status)) return ensureVerified(record);
     const targetCwd = typeof record.result?.cwd === "string" ? record.result.cwd : record.cwd;
     if (record.surface === "claude" && record.result?.msgId) {
@@ -322,7 +330,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
   }
 
   async function waitForOutbound(...args) {
-    try { return await observeOutbound(...args); }
+    try {
+      const record = await observeOutbound(...args);
+      verifyClaudeReceipt(record);
+      return record;
+    }
     catch (error) { throw receiptFailure(error); }
   }
 
@@ -381,9 +393,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         return true;
       },
     });
-    const binding = rows.some((record) => record.surface === "codex") ? codexBinding() : null;
+    const accounts = rows.length ? readAccounts({ env }) : null;
+    const binding = rows.some((record) => record.surface === "codex") ? codexBinding(accounts) : null;
     return rows.map((record) => {
-      const readable = record.surface !== "codex" || matchesCodexReceiptAccount(record, binding);
+      const expected = claudeReceiptIdentity(record);
+      const readable = record.surface === "codex" ? matchesCodexReceiptAccount(record, binding) : !expected || sameAccountIdentity(expected, accounts);
       const replyText = typeof record.reply === "string" ? record.reply : typeof record.result?.reply === "string" ? record.result.reply : null;
       const accountFingerprint = record.accountFingerprint ?? record.result?.accountContext?.[record.surface] ?? null;
       return {

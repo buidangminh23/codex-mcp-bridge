@@ -11,7 +11,8 @@ import { createAntigravityOutboundBridge } from "../src/antigravity-outbound-bri
 import { AntigravityDeliveries } from "../src/antigravity-deliveries.mjs";
 import { preflightFailure } from "../src/recipient-preflight.mjs";
 
-const fixtureAccounts = () => ({ codex: { status: "verified", fingerprint: "a".repeat(64) } });
+const claudeContext = { claude: "c".repeat(64) };
+const fixtureAccounts = () => ({ codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: claudeContext.claude } });
 
 async function fixture(t, outcomes = {}) {
   const directory = outcomes.directory ?? fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-")));
@@ -31,7 +32,7 @@ async function fixture(t, outcomes = {}) {
     activate: async () => { lifecycle.activated++; },
     close: async () => {},
   };
-  const bridge = createAntigravityOutboundBridge({ readAccounts: fixtureAccounts, targets, resolveSender: async () => structuredClone(current), deliveries: new AntigravityDeliveries(path.join(directory, "receipts")), rootPolicy: { assert() {} }, env: { HOME: directory, USERPROFILE: directory, AGENT_RELAY_DIRECTORY: path.join(directory, "background-relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: outcomes.staged ? "1" : "0" }, channel: { send() {}, on() {} } });
+  const bridge = createAntigravityOutboundBridge({ readAccounts: outcomes.readAccounts ?? fixtureAccounts, targets, resolveSender: async () => structuredClone(current), deliveries: new AntigravityDeliveries(path.join(directory, "receipts")), rootPolicy: { assert() {} }, env: { HOME: directory, USERPROFILE: directory, AGENT_RELAY_DIRECTORY: path.join(directory, "background-relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: outcomes.staged ? "1" : "0" }, channel: { send() {}, on() {} } });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await bridge.server.connect(a);
@@ -116,6 +117,64 @@ test("outbound delivery is idempotent, preserves authorship, and scopes receipt 
   assert.match((await f.call("read_agent_delivery", { requestId: f.request.requestId })).error, /does not belong/);
 });
 
+test("Claude replies stay bound to the original account across retries, previews and account changes", async (t) => {
+  for (const tool of ["send_to_agent_task", "create_agent_task"]) {
+    await t.test(tool, async (t) => {
+      const accounts = fixtureAccounts();
+      const original = accounts.claude;
+      let sends = 0;
+      const send = (request) => {
+        sends++;
+        return {
+          status: "sent_unconfirmed", msgId: crypto.randomUUID(), conversationId: request.conversationId ?? crypto.randomUUID(),
+          accountContext: { claude: original.fingerprint, codex: accounts.codex.fingerprint },
+        };
+      };
+      const f = await fixture(t, { readAccounts: () => accounts, send, read: () => ({ status: "reply_received", reply: "PRIVATE_CLAUDE_REPLY" }) });
+      f.targets.create = send;
+      const { conversationId, ...request } = f.request;
+      const args = { ...request, target: "claude", ...(tool === "send_to_agent_task" ? { conversationId } : {}) };
+      const read = () => f.call("read_agent_delivery", { requestId: args.requestId });
+      const list = () => f.call("list_agent_deliveries", { target: "claude" });
+      await f.call(tool, args);
+      await new Promise(setImmediate);
+      assert.equal((await read()).reply, "PRIVATE_CLAUDE_REPLY");
+      accounts.codex = { status: "unavailable" };
+      assert.equal((await f.call(tool, args)).reply, "PRIVATE_CLAUDE_REPLY");
+      assert.equal((await list())[0].replyPreview, "PRIVATE_CLAUDE_REPLY");
+      accounts.claude = { status: "verified", fingerprint: "d".repeat(64) };
+      const hidden = await list();
+      assert.equal(hidden[0].requestId, args.requestId);
+      assert.doesNotMatch(JSON.stringify(hidden), /PRIVATE_CLAUDE_REPLY/);
+      for (const denied of [await read(), await f.call(tool, args), await f.call(tool, { ...args, waitSec: 0 }), await f.call(tool, { ...args, waitSec: 1 })]) {
+        assert.equal(denied.code, "BRIDGE_ACCOUNT_CHANGED");
+        assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_CLAUDE_REPLY/);
+      }
+      accounts.claudeProfiles = [original];
+      assert.equal((await read()).reply, "PRIVATE_CLAUDE_REPLY");
+      assert.equal((await f.call(tool, args)).reply, "PRIVATE_CLAUDE_REPLY");
+      assert.equal(sends, 1);
+    });
+  }
+});
+
+test("Claude receipts without account evidence cannot return a reply or recover one from a different account", async (t) => {
+  const f = await fixture(t);
+  const store = new AntigravityDeliveries(path.join(f.directory, "receipts"));
+  for (const result of [{ reply: "PRIVATE_UNBOUND_REPLY" }, { msgId: crypto.randomUUID() }]) {
+    const requestId = crypto.randomUUID();
+    store.write({
+      requestId, digest: "e".repeat(64), status: result.reply ? "reply_received" : "sent_unconfirmed",
+      surface: "claude", cwd: f.directory, sender: { provider: "antigravity", id: f.identity.id }, result,
+    });
+    const denied = await f.call("read_agent_delivery", { requestId });
+    assert.equal(denied.code, "BRIDGE_ACCOUNT_CHANGED");
+    assert.doesNotMatch(JSON.stringify(denied), /PRIVATE_UNBOUND_REPLY/);
+  }
+  assert.doesNotMatch(JSON.stringify(await f.call("list_agent_deliveries")), /PRIVATE_UNBOUND_REPLY/);
+  assert.equal(f.calls.length, 0);
+});
+
 test("outbound rejects cross-project and changing native permissions before delivery", async (t) => {
   const f = await fixture(t);
   assert.equal((await f.call("send_to_agent_task", { ...f.request, cwd: os.tmpdir() })).isError, true);
@@ -142,7 +201,7 @@ test("outbound rejects cross-project and changing native permissions before deli
 test("outbound receipt recovery preserves durable state only for an unavailable native receipt", async (t) => {
   const msgId = crypto.randomUUID();
   const f = await fixture(t, {
-    send: () => ({ status: "sent_unconfirmed", msgId }),
+    send: () => ({ status: "sent_unconfirmed", msgId, accountContext: claudeContext }),
     read: () => { throw Object.assign(new Error("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" }); },
   });
   const request = { ...f.request, target: "claude" };
@@ -203,7 +262,7 @@ test("outbound receipt reads propagate native ownership and account errors witho
   ]) {
     await t.test(message + (code ? ` (${code})` : " (untyped)"), async (t) => {
       const f = await fixture(t, {
-        send: () => ({ status: "sent_unconfirmed", msgId: crypto.randomUUID() }),
+        send: () => ({ status: "sent_unconfirmed", msgId: crypto.randomUUID(), accountContext: claudeContext }),
         read: () => { throw Object.assign(new Error(message), { code }); },
       });
       await f.call("send_to_agent_task", { ...f.request, target: "claude" });
@@ -326,10 +385,10 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
       assert.equal(req.automatic, true);
       return req.target === "codex"
         ? { status: "accepted", threadId: req.threadId, codexTracked: true }
-        : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId };
+        : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId, accountContext: claudeContext };
     },
     create: async (req) => req.target === "claude"
-      ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true }
+      ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true, accountContext: claudeContext }
       : { target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true },
     read: async (req) => {
       if (req.target === "codex" && req.requestId) {
@@ -420,7 +479,7 @@ test("auto-routed send retries remain idempotent after recipient turns busy and 
         codexReady = false;
         return { status: "accepted", threadId: req.threadId, conversationId: req.threadId, codexTracked: false };
       }
-      return { status: "sent_unconfirmed", sessionId: req.sessionId, conversationId: req.sessionId, msgId: apiErrMsgId };
+      return { status: "sent_unconfirmed", sessionId: req.sessionId, conversationId: req.sessionId, msgId: apiErrMsgId, accountContext: claudeContext };
     },
     read: async (req) => {
       if (req.target === "claude" && req.msgId === apiErrMsgId) {
@@ -606,7 +665,7 @@ test("a failure while waiting after dispatch never reports the sent message as n
         await t.test(target + " " + tool + " " + name, async (t) => {
           let f;
           let sends = 0;
-          const outcome = () => { sends++; return target === "codex" ? { status: "accepted", codexTracked: true } : { status: "sent_unconfirmed", msgId: crypto.randomUUID() }; };
+          const outcome = () => { sends++; return target === "codex" ? { status: "accepted", codexTracked: true } : { status: "sent_unconfirmed", msgId: crypto.randomUUID(), accountContext: claudeContext }; };
           f = await fixture(t, { send: outcome, read: () => { fail(f); return { status: target === "codex" ? "accepted" : "sent_unconfirmed" }; } });
           f.targets.create = async () => outcome();
           const { conversationId, ...creation } = f.request;
@@ -719,7 +778,7 @@ test("create_agent_task resumes a pending or blocked Claude handshake with the s
   f.targets.create = async (request) => {
     attempts.push(request.requestId);
     if (failure) throw preflightFailure(failure, "Fixture handshake.");
-    return { target: request.target, conversationId: crypto.randomUUID(), cwd: request.cwd, msgId: crypto.randomUUID(), status: "sent_unconfirmed" };
+    return { target: request.target, conversationId: crypto.randomUUID(), cwd: request.cwd, msgId: crypto.randomUUID(), status: "sent_unconfirmed", accountContext: claudeContext };
   };
   const create = async (args) => {
     await f.call("create_agent_task", args);
@@ -861,7 +920,7 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
   let readAttempts = 0;
   const msgId = crypto.randomUUID();
   const targets = {
-    send: async (req) => ({ status: "sent_unconfirmed", conversationId: req.conversationId, msgId }),
+    send: async (req) => ({ status: "sent_unconfirmed", conversationId: req.conversationId, msgId, accountContext: claudeContext }),
     read: async (req) => {
       await req.beforeSend();
       readAttempts += 1;
@@ -877,6 +936,7 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
   };
   const bridge = createAntigravityOutboundBridge({
     targets,
+    readAccounts: fixtureAccounts,
     resolveSender: async () => structuredClone(currentIdentity),
     deliveries: new AntigravityDeliveries(path.join(dir, "receipts")),
     rootPolicy: { assert() {} },
@@ -904,7 +964,7 @@ test("outbound waitSec polling rechecks sender after reading the transcript and 
   const targets2 = {
     send: async (req) => req.target === "codex"
       ? { status: "accepted", conversationId: req.conversationId, codexTracked: true }
-      : { status: "sent_unconfirmed", conversationId: req.conversationId, msgId },
+      : { status: "sent_unconfirmed", conversationId: req.conversationId, msgId, accountContext: claudeContext },
     read: async (req) => {
       if (unavailableMode === req.target) {
         currentIdentity = { ...currentIdentity, permissionFingerprint: `changed-in-${req.target}-catch` };

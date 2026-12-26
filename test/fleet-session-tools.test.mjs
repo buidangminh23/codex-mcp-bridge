@@ -110,4 +110,18 @@ test("send_to_fleet_session checks prompt length including handoff header at sen
   assert.equal(response.structuredContent.diagnostic.code, "FLEET_SESSION_INPUT");
   assert.equal(response.structuredContent.diagnostic.deliveryState, "not_sent");
   assert.equal(routed, 0);
+
+  let readCalls = 0;
+  const retryHandlers = new Map();
+  registerFleetSessionTools((name, _def, run) => retryHandlers.set(name, run), {
+    identify: () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account),
+    loadRouter: async () => ({
+      async sendFleetSession() { assert.fail("Must not resend when a receipt already exists"); },
+      async readFleetSession() { readCalls += 1; return { requestId, status: "completed", output: "pre-upgrade answer" }; },
+    }),
+  });
+  const retried = await retryHandlers.get("send_to_fleet_session")({ requestId, agent: "antigravity", sessionId: id, prompt: "a".repeat(29990), waitSec: 0 });
+  assert.equal(retried.isError, undefined);
+  assert.equal(retried.structuredContent.output, "pre-upgrade answer");
+  assert.equal(readCalls, 1);
 });

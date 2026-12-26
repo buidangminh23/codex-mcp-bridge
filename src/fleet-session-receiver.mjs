@@ -34,7 +34,7 @@ async function observe(record, native, store, check) {
   check();
   publicResult(record.id, target, undefined, result);
   store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt, ...(result.final === true ? { final: true } : {}) });
-  if (result.status === "uncertain" && result.final === true) {
+  if (result.status === "uncertain" && (result.final === true || result.releaseSlot === true)) {
     store.release(record.id);
     return "released";
   }
@@ -146,7 +146,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     let record = store.get(requestId, owner, digest);
     if (!record && input.action === "read") throw fail("MISSING", "The destination has no matching receipt for the original request");
     if (!record) {
-      const { sessions } = await native.listSessionTargets(cwd, { sender });
+      const { sessions } = await native.listSessionTargets(cwd, { sender, agents: [target.agent] });
       check();
       record = store.get(requestId, owner, digest);
       if (!record && !sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");

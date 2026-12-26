@@ -49,11 +49,18 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
         const deadline = Date.now() + (waitSec ?? (readOnly ? 20 : 10)) * 1000;
         const origin = { sender: original.sender, checkSender, requestId: args.requestId };
         await checkSender();
+        let receipt;
         if (!readOnly && fleetHandoffHeader(original.sender, args.requestId).length + args.prompt.length > MAX_FLEET_PROMPT_CHARS) {
-          throw Object.assign(new Error(`The prompt including the fleet handoff header exceeds ${MAX_FLEET_PROMPT_CHARS} characters. Nothing was sent. Shorten it or put the details in a project file.`), { code: "FLEET_SESSION_INPUT", deliveryState: "not_sent" });
+          if (typeof readFleetSession === "function") {
+            try { receipt = await readFleetSession(origin); }
+            catch (error) { if (error?.code !== "FLEET_SESSION_MISSING") throw error; }
+          }
+          if (!receipt) {
+            throw Object.assign(new Error(`The prompt including the fleet handoff header exceeds ${MAX_FLEET_PROMPT_CHARS} characters. Nothing was sent. Shorten it or put the details in a project file.`), { code: "FLEET_SESSION_INPUT", deliveryState: "not_sent" });
+          }
         }
         started = !readOnly;
-        let receipt = readOnly ? await readFleetSession(origin) : await sendFleetSession({ ...route, ...origin });
+        receipt ??= readOnly ? await readFleetSession(origin) : await sendFleetSession({ ...route, ...origin });
         while (receipt?.requestId === args.requestId && receipt.status === "running" && Date.now() < deadline && !extra?.signal?.aborted) {
           await delay(Math.min(1500, deadline - Date.now()), undefined, { signal: extra?.signal });
           await checkSender();

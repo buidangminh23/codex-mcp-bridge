@@ -21,7 +21,7 @@ function deferred() {
 
 async function fixture(options, action) {
   const server = await startFakeAppServer(options);
-  const client = new CodexAppServerClient({ url: server.url, autoStart: false });
+  const client = new CodexAppServerClient({ url: server.url, autoStart: false, repairFullAccess: false });
   try {
     return await action(client, server);
   } finally {
@@ -315,6 +315,30 @@ describe("app-server request lifecycle", () => {
     });
   });
 
+  for (const failure of ["lost connection", "missing turn id"]) {
+    it(`keeps an unacknowledged start after a ${failure} despite an immediate idle snapshot`, async () => {
+      let starts = 0;
+      await fixture({ onRequest(msg, { respond, socket }) {
+        if (msg.method === "turn/start") {
+          starts++;
+          if (failure === "lost connection") return socket.destroy();
+          return respond({ turn: { status: "inProgress" } });
+        }
+        respond({ thread: { id: "thread-a", status: { type: "idle" }, turns: [] } });
+      } }, async client => {
+        await client.ensureThreadAttached("thread-a");
+        const start = () => client.request("turn/start", { threadId: "thread-a", input: [] });
+        await assert.rejects(start(), { code: failure === "lost connection" ? "CONNECTION_CLOSED" : "THREAD_STATE_UNCONFIRMED" });
+        await assert.rejects(client.ensureThreadAttached("thread-a"), { code: "THREAD_STATE_UNCONFIRMED" });
+        await assert.rejects(start(), { code: "THREAD_BUSY" });
+        assert.equal(starts, 1);
+        client.activeTurns.get("thread-a").unansweredUntil = Date.now() - 1;
+        await client.ensureThreadAttached("thread-a");
+        assert.equal(client.activeTurns.has("thread-a"), false);
+      });
+    });
+  }
+
   it("allows the next turn after reconnect confirms that the previous turn completed", async () => {
     let starts = 0;
     await fixture({ onRequest(msg, { respond }) {
@@ -562,6 +586,45 @@ describe("per-thread subscription release", () => {
       client.activeTurns.get("thread-a").unansweredUntil = Date.now() - 1;
       await client.ensureThreadAttached("thread-a");
       assert.equal(client.activeTurns.has("thread-a"), false);
+      assert.equal(client.lateStarts.size, 0);
+    });
+  });
+
+  it("keeps a late confirmed start when a stale idle read finishes afterwards", async () => {
+    let late;
+    await fixture({ onRequest(msg, { respond }) {
+      if (msg.method === "turn/start") { late = respond; return; }
+      if (msg.method === "thread/read") late({ turn: { id: "mine", status: "inProgress" } });
+      respond({ thread: { id: "thread-a", status: "idle", turns: [] } });
+    } }, async client => {
+      await client.ensureThreadAttached("thread-a");
+      await assert.rejects(client.request("turn/start", { threadId: "thread-a", input: [] }, { timeoutMs: 60 }), { code: "REQUEST_TIMEOUT" });
+      await client.ensureThreadAttached("thread-a");
+      assert.equal(client.activeTurns.get("thread-a")?.turnId, "mine");
+      await assert.rejects(client.request("turn/start", { threadId: "thread-a", input: [] }), { code: "THREAD_BUSY" });
+    });
+  });
+
+  it("does not release an unacknowledged start for another turn's early notifications", async () => {
+    await fixture({ onRequest(msg, { respond, notify }) {
+      const threadId = msg.params.threadId;
+      if (msg.method === "turn/start") {
+        notify("turn/started", { threadId, turn: { id: "other", status: "inProgress" } });
+        notify("turn/completed", { threadId, turn: { id: "other", status: "completed" } });
+        return respond({ turn: { id: "mine", status: "inProgress" } });
+      }
+      if (msg.method === "thread/read") {
+        notify("turn/completed", { threadId, turnId: msg.params.turnId, turn: { id: "mine", status: "completed" } });
+        respond({});
+      }
+    } }, async client => {
+      const threadId = "thread-a";
+      await client.call("turn/start", { threadId, input: [] });
+      assert.equal(client.activeTurns.get(threadId)?.turnId, "mine");
+      await client.request("thread/read", { threadId, turnId: "other" });
+      await assert.rejects(client.request("turn/start", { threadId, input: [] }), { code: "THREAD_BUSY" });
+      await client.request("thread/read", { threadId, turnId: "mine" });
+      assert.equal(client.activeTurns.has(threadId), false);
     });
   });
 

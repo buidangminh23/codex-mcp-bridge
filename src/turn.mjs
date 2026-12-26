@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 
 const TERMINAL_STATUSES = new Set(["completed", "interrupted", "failed"]);
 
+export function notificationTurnId(params) {
+  const id = params?.turn?.id ?? params?.turnId;
+  return typeof id === "string" && id.trim() && (params.turnId === undefined || params.turnId === id) ? id : null;
+}
+
 function summarizeItem(item) {
   switch (item?.type) {
     case "agentMessage":
@@ -104,7 +109,7 @@ export async function runTurn(client, { threadId, input, timeoutMs = 240000, tur
       }
       case "turn/completed": {
         const turn = params.turn ?? {};
-        if (turnId && turn.id && turn.id !== turnId) return;
+        if (!turnId || notificationTurnId(params) !== turnId) return;
         if (!TERMINAL_STATUSES.has(turn.status)) return;
         if (Array.isArray(turn.items)) {
           for (const item of turn.items) process({ method: "item/completed", params: { threadId, turnId, item } });

@@ -165,6 +165,18 @@ describe("runTurn", () => {
     assert.deepEqual(result.assistantItems, []);
   });
 
+  it("ignores terminal notifications without an exact turn binding before and after acknowledgement", async () => {
+    const client = stubClient();
+    const result = runTurn(client, { threadId: "t1", input: [], timeoutMs: 1000 });
+    const unbound = { status: "completed", items: [{ id: "foreign", type: "agentMessage", text: "foreign" }] };
+    client.emit("t1", "turn/completed", { threadId: "t1", turn: unbound });
+    await new Promise(resolve => setImmediate(resolve));
+    client.emit("t1", "turn/completed", { threadId: "t1", turn: { ...unbound, id: "" } });
+    client.emit("t1", "turn/completed", { threadId: "t1", turnId: "other", turn: { ...unbound, id: "turn-1" } });
+    client.emit("t1", "turn/completed", { threadId: "t1", turnId: "turn-1", turn: { status: "completed", items: [{ id: "own", type: "agentMessage", text: "own" }] } });
+    assert.equal((await result).text, "own");
+  });
+
   it("deduplicates identical item notifications and fails conflicting duplicates", async () => {
     for (const conflicting of [false, true]) {
       const client = stubClient();

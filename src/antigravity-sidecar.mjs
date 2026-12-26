@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { isMainModule } from "./install-paths.mjs";
 import { homeDir } from "./platform.mjs";
 import { readProcessAncestry } from "./claude-sender-context.mjs";
 import { recheckCheckoutScope } from "./project-scope.mjs";
@@ -196,7 +196,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       if (!includeMessages) return { ...record, ...native };
       const transcript = await readTranscript({ home: homeDir(env), conversationId, limit });
       await checkParent();
-      return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages } : { transcriptUnavailable: transcript.code, messages: [] }) };
+      return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages, ...(transcript.truncated ? { truncated: true } : {}) } : { transcriptUnavailable: transcript.code, messages: [] }) };
     }
     if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
     if (request.operation === "list-receipts") {
@@ -294,7 +294,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
   return { ...sidecar, close };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(process.argv[1], import.meta.url)) {
   exitForVersionRequest(import.meta.url);
   const sidecar = await startAntigravitySidecar({ onParentLost: () => process.exit(0), onInspectionFailure: () => process.exit(1) });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void sidecar.close().then(() => process.exit(0)); });

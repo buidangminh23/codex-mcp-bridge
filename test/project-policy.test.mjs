@@ -12,6 +12,7 @@ import { createHardenedRootPolicy } from "../src/hardened-root-policy.mjs";
 import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
 import { bridgeReadiness } from "../src/bridge-readiness.mjs";
 import { captureProjectScope } from "../src/project-scope.mjs";
+import { RELAY_DOWN_GUIDANCE } from "../src/thread-delivery.mjs";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-project-scope-"));
@@ -243,6 +244,18 @@ test("readiness diagnoses unknown callers and out-of-scope targets before sendin
   assert.doesNotMatch(outsideRoots.issues[0].action, /shared project policy/);
   const bad = bridgeReadiness({ sender: { status: "unavailable", reason: "shared entry" }, scope: f.scope, targetCwd: f.root });
   assert.deepEqual(bad.issues.map((issue) => issue.code), ["SENDER_UNVERIFIED", "TARGET_NOT_AUTHORIZED"]);
+});
+
+test("readiness states the relay guidance once whether or not the diagnostic already carries it", (t) => {
+  const f = fixture(t); f.edit("allow-parent", f.parent);
+  const sender = { status: "verified", cwd: f.parent };
+  for (const reason of [`Codex Desktop operation list_projects failed. ${RELAY_DOWN_GUIDANCE} Inspect the existing task before retrying a send.`, "Relay handshake failed", undefined]) {
+    const { ready, issues: [issue] } = bridgeReadiness({ sender, scope: f.scope, nativeAvailable: false, nativeDiagnostic: { code: "RELAY_DOWN", reason } });
+    assert.equal(ready, false);
+    assert.equal(issue.detail, reason);
+    assert.ok(issue.action);
+    assert.equal(`${issue.detail ?? ""} ${issue.action}`.split(RELAY_DOWN_GUIDANCE).length - 1, 1);
+  }
 });
 
 test("repository-bound project grants reject missing, broken and replaced Git metadata", (t) => {

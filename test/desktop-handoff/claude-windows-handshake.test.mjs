@@ -42,6 +42,10 @@ it("verifies Code mode and Local environment on Windows with the sidebar open or
     [[hide, claude, code], true],
     [[show], true],
     [[show, { ...claude, offscreen: true }, { ...code, offscreen: true }], true],
+    [[show, { ...claude, offscreen: true, selected: true }, { ...code, offscreen: true, selected: false }], false],
+    [[show, { ...claude, offscreen: true, width: 80, height: 20, selected: true }], false],
+    [[hide, code, { ...claude, offscreen: true, selected: true }], false],
+    [[show, { ...claude, offscreen: true, width: 80, height: 20, unreadable: true }, { ...code, offscreen: true, width: 80, height: 20, unreadable: true }], true],
     [[show, { ...claude, width: 0, height: 0 }, { ...code, width: 0, height: 0 }], true],
     [[show, { ...claude, width: 0, height: 20, unreadable: true }, { ...code, width: 0, height: 20, unreadable: true }], true],
     [[show, { ...claude, width: 0, height: 20, selected: true }, { ...code, width: 0, height: 20, selected: false }], false],
@@ -96,4 +100,71 @@ it("reads the screen again only when an element disappeared", { skip: process.pl
     encoding: "utf8", windowsHide: true, timeout: 60000, env: { ...process.env, BRIDGE_TEST_SCRIPT: script },
   });
   assert.deepEqual(JSON.parse(output), [true, true, false, false]);
+});
+
+const installProbe = `
+$ErrorActionPreference = 'Stop'
+function Get-Process { }
+function Start-Process { throw 'nothing may be started' }
+function Get-AppxPackage {
+  if ($env:BRIDGE_TEST_PACKAGE) { [PSCustomObject]@{ PublisherId = 'pzs8sxrjxfjjc'; Status = 'Ok'; InstallLocation = $env:BRIDGE_TEST_PACKAGE } }
+}
+$directory64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:BRIDGE_TEST_DIRECTORY))
+& $env:BRIDGE_TEST_SCRIPT -Action Open -Nonce '11111111-1111-4111-8111-111111111111' -Directory64 $directory64
+`;
+
+it("reports why an installed Claude Desktop cannot be started", { skip: process.platform !== "win32" }, () => {
+  const directory = fileURLToPath(new URL(".", import.meta.url)).replace(/^[A-Z]/, (drive) => drive.toLowerCase()).replace(/\\$/, "");
+  for (const [install, reason] of [["", "desktop_install_unavailable"], [directory, "desktop_install_unverified"]]) {
+    const output = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", installProbe], {
+      encoding: "utf8", windowsHide: true, timeout: 60000,
+      env: { ...process.env, BRIDGE_TEST_SCRIPT: script, BRIDGE_TEST_DIRECTORY: directory, BRIDGE_TEST_PACKAGE: install },
+    });
+    assert.deepEqual(JSON.parse(output), { status: "blocked", reason, windowId: 0, trustConfirmed: false });
+  }
+});
+
+const retryProbe = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:BRIDGE_TEST_SCRIPT, [ref]$null, [ref]$null)
+$loops = @($ast.FindAll({ $args[0] -is [Management.Automation.Language.WhileStatementAst] -and $args[0].Extent.Text.Contains('Test-LocalDraft') }, $true))
+if ($loops.Count -ne 1) { throw 'verification loop not found' }
+$walkerSource = '[System.Windows.Automation.TreeWalker]::ControlViewWalker'
+if (-not $loops[0].Extent.Text.Contains($walkerSource)) { throw 'tree walker not found' }
+$loop = [ScriptBlock]::Create($loops[0].Extent.Text.Replace($walkerSource, '$stubWalker'))
+$stubWalker = [PSCustomObject]@{} | Add-Member -PassThru ScriptMethod GetParent { [PSCustomObject]@{ Current = [PSCustomObject]@{ ClassName = 'dframe-pane-primary' } } }
+$send = [PSCustomObject]@{} | Add-Member -PassThru ScriptMethod GetCurrentPattern { 'invoke' }
+function Test-ElementGone { $false }
+function Get-Controls { 'control' }
+function Get-BlockingDialogs { }
+function Get-MatchingDraft { 'draft' }
+function Get-VisibleButtons { $send }
+function Complete-Handshake($Status, $Reason) { throw ($Status + ':' + $Reason) }
+function Test-CodeMode { $state.code++; $state.code -ge $case.codeReadyAt }
+function Test-LocalDraft { $state.local++; $state.local -ge $case.localReadyAt }
+$Action = 'Inspect'
+$results = foreach ($case in ($env:BRIDGE_TEST_CASES | ConvertFrom-Json)) {
+  $state = @{ code = 0; local = 0 }
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($case.limit)
+  $outcome = try { . $loop } catch { $_.Exception.Message }
+  [PSCustomObject]@{ outcome = $outcome; retried = ($state.code -gt 1) }
+}
+ConvertTo-Json -Compress @($results)
+`;
+
+it("waits for Code mode and the local folder until the deadline before blocking", { skip: process.platform !== "win32" }, () => {
+  const never = 1000000;
+  const cases = [
+    [{ codeReadyAt: 3, localReadyAt: 1, limit: 30000 }, "ready:handshake_verified"],
+    [{ codeReadyAt: 1, localReadyAt: 3, limit: 30000 }, "ready:handshake_verified"],
+    [{ codeReadyAt: never, localReadyAt: 1, limit: 1000 }, "blocked:code_mode_unverified"],
+    [{ codeReadyAt: 1, localReadyAt: never, limit: 1000 }, "blocked:local_folder_unverified"],
+  ];
+  const output = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", retryProbe], {
+    encoding: "utf8", windowsHide: true, timeout: 90000,
+    env: { ...process.env, BRIDGE_TEST_SCRIPT: script, BRIDGE_TEST_CASES: JSON.stringify(cases.map(([item]) => item)) },
+  });
+  assert.deepEqual(JSON.parse(output), cases.map(([, outcome]) => ({ outcome, retried: true })));
 });

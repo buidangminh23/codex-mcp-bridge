@@ -36,16 +36,16 @@ function Get-DesktopWindows {
 
 function Start-InstalledDesktop {
     $packages = @(Get-AppxPackage -Name Claude | Where-Object { $_.PublisherId -ceq 'pzs8sxrjxfjjc' -and $_.Status -eq 'Ok' })
-    if ($packages.Count -ne 1) { Complete-Handshake 'blocked' 'desktop_install_unavailable' }
+    if ($packages.Count -ne 1) { return @{ reason = 'desktop_install_unavailable'; windows = @() } }
     $file = Join-Path $packages[0].InstallLocation 'app\Claude.exe'
-    if (-not (Test-ClaudeDesktop ([PSCustomObject]@{ Path = $file }))) { Complete-Handshake 'blocked' 'desktop_install_unverified' }
+    if (-not (Test-ClaudeDesktop ([PSCustomObject]@{ Path = $file }))) { return @{ reason = 'desktop_install_unverified'; windows = @() } }
     Start-Process -FilePath $file -WindowStyle Hidden -ErrorAction Stop
     $until = [DateTime]::UtcNow.AddSeconds(10)
     do {
         Start-Sleep -Milliseconds 250
         $windows = @(Get-DesktopWindows)
-        if ($windows.Count) { return $windows }
-    } while ([DateTime]::UtcNow -lt $until)
+    } while (-not $windows.Count -and [DateTime]::UtcNow -lt $until)
+    return @{ reason = $null; windows = $windows }
 }
 
 function Test-ElementGone($Exception) {
@@ -96,26 +96,26 @@ function Get-SidebarToggles($Controls, $Pattern) {
 
 function Get-ModeButtons($Controls, $Labels) {
     $Controls | Where-Object {
-        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and
-        -not $_.Current.IsOffscreen
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels
     }
 }
 
 function Get-ModeSelected($Control) {
     try { return [bool]$Control.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected }
     catch {
-        if (Test-ControlSized $Control) { throw }
+        if (-not $Control.Current.IsOffscreen -and (Test-ControlSized $Control)) { throw }
         return $null
     }
 }
 
 function Test-CodeMode($Controls) {
-    $code = @(Get-ModeButtons $Controls 'Code')
-    $claude = @(Get-ModeButtons $Controls 'Claude')
+    $claudeButtons = @(Get-ModeButtons $Controls 'Claude')
+    foreach ($button in $claudeButtons) { if ((Get-ModeSelected $button) -eq $true) { return $false } }
+    $code = @(Get-ModeButtons $Controls 'Code' | Where-Object { -not $_.Current.IsOffscreen })
+    $claude = @($claudeButtons | Where-Object { -not $_.Current.IsOffscreen })
     if ($code.Count -gt 1 -or $claude.Count -gt 1) { return $false }
     $codeSelected = if ($code.Count) { Get-ModeSelected $code[0] } else { $null }
     $claudeSelected = if ($claude.Count) { Get-ModeSelected $claude[0] } else { $null }
-    if ($claudeSelected -eq $true) { return $false }
     if ($null -ne $codeSelected) { return $codeSelected }
     if ($null -ne $claudeSelected) { return $false }
     return -not @(Get-SidebarToggles $Controls '^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$').Count -and
@@ -167,7 +167,11 @@ try {
     $leaf = [IO.Path]::GetFileName($directory)
     $handshake = "[Codex Bridge $Nonce] Reply only READY. Do not use tools or change files."
     $apps = @(Get-DesktopWindows)
-    if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId) { $apps = @(Start-InstalledDesktop) }
+    if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId) {
+        $started = Start-InstalledDesktop
+        if ($started.reason) { Complete-Handshake 'blocked' $started.reason }
+        $apps = @($started.windows)
+    }
     if ($WindowId -ne 0 -and $apps.Count -gt 1) {
         $matchedWindow = @($apps | Where-Object { $_.MainWindowHandle.ToInt64() -eq $WindowId })
         if ($matchedWindow.Count -eq 1) { $apps = $matchedWindow }
@@ -233,9 +237,13 @@ try {
                 if ($null -eq $pane -or $pane.Current.ClassName -match '(?:^|\s)dframe-pane-primary(?:\s|$)') { break }
             }
             if ($null -eq $pane -or $pane.Current.ClassName -notmatch '(?:^|\s)dframe-pane-primary(?:\s|$)') { Complete-Handshake 'blocked' 'code_pane_unverified' }
-            if (-not (Test-CodeMode $all)) { Complete-Handshake 'blocked' 'code_mode_unverified' }
             $localControls = @(Get-Controls $pane)
-            if (-not (Test-LocalDraft $localControls)) { Complete-Handshake 'blocked' 'local_folder_unverified' }
+            $unverified = if (-not (Test-CodeMode $all)) { 'code_mode_unverified' } elseif (-not (Test-LocalDraft $localControls)) { 'local_folder_unverified' }
+            if ($unverified) {
+                if ([DateTime]::UtcNow -ge $deadline) { Complete-Handshake 'blocked' $unverified }
+                Start-Sleep -Milliseconds 200
+                continue
+            }
             $dialogs = @(Get-BlockingDialogs $all)
             if ($dialogs.Count) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
             $sends = @(Get-VisibleButtons $localControls 'Send')

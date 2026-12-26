@@ -302,7 +302,7 @@ export async function listFleetProcesses({ platform = process.platform, env = pr
         const uptimeSeconds = parsePosixEtime(match[4]);
         const rawState = match[5];
         let name = match[6];
-        if (platform === "linux" && name === "MainThread") {
+        if (platform === "linux" && (name === "MainThread" || name === "node-MainThread")) {
           try { name = path.posix.basename(readlinkSync(`/proc/${pid}/exe`)); }
           catch { return []; }
         }

@@ -328,6 +328,16 @@ test("process inventory keeps only agent, CI, dev-server and hidden code runs wi
   assert.equal(win.processes[0].uptimeSeconds, 90);
 });
 
+test("Linux process inventory verifies both Node main thread names against the executable", { skip: process.platform !== "linux" }, async () => {
+  for (const name of ["MainThread", "node-MainThread"]) {
+    const inventory = await listFleetProcesses({ run: async () => ({ stdout: [
+      `${process.pid} 1.0 50000 00:10 S ${name} /opt/Test Runtime/node /opt/Test Project/server.js`,
+      `2147483647 1.0 50000 00:10 S ${name} node server.js`,
+    ].join("\n") }) });
+    assert.deepEqual(inventory.processes.map(p => [p.pid, p.name, p.label]), [[process.pid, "node", "node server.js"]], name);
+  }
+});
+
 test("native ps identifies a runtime and script launched from paths containing spaces", { skip: !["linux", "darwin"].includes(process.platform) }, async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "fleet test "));
   const runtime = path.join(directory, "node");

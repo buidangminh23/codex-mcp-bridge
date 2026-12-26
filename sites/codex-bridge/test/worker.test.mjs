@@ -97,7 +97,9 @@ test("mutation request IDs are durable, content-bound and claimed once", async (
     const result = { content: [{ type: "text", text: "accepted" }] };
     assert.equal((await f.call("/agent/result", { id: first.id, result }, a.headers)).status, 200);
     assert.equal((await f.call("/agent/result", { id: first.id, result }, a.headers)).status, 200);
-    assert.equal((await f.call("/agent/result", { id: first.id, result: { content: [] } }, a.headers)).status, 400);
+    const conflict = await f.call("/agent/result", { id: first.id, result: { content: [] } }, a.headers);
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.value.code, "RESULT_CONFLICT");
     assert.equal((await f.rpc("a", "read_codex_request", { id: first.id })).value.result.structuredContent.status, "completed");
   } finally { f.close(); }
 });

@@ -10,7 +10,7 @@ function processEnded(pid) {
   catch (error) { return error.code === "ESRCH"; }
 }
 
-function abandoned(file) {
+function abandoned(file, protectLiveOwner) {
   let text, info, descriptor;
   try {
     descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
@@ -23,11 +23,11 @@ function abandoned(file) {
   if (!text) return age > EMPTY_MS ? { text } : null;
   let owner;
   try { owner = JSON.parse(text); } catch {}
-  if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return age > FOREIGN_MS || processEnded(owner.pid) ? { text } : null;
+  if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return (!protectLiveOwner && age > FOREIGN_MS) || processEnded(owner.pid) ? { text } : null;
   return age > FOREIGN_MS ? { text } : null;
 }
 
-function discard(file, { text }) {
+function discard(file, { text }, protectLiveOwner) {
   const reaper = `${file}.reap`;
   try { fs.closeSync(fs.openSync(reaper, "wx", 0o600)); }
   catch {
@@ -35,7 +35,7 @@ function discard(file, { text }) {
     return false;
   }
   try {
-    if (abandoned(file)?.text !== text) return false;
+    if (abandoned(file, protectLiveOwner)?.text !== text) return false;
     fs.rmSync(file, { force: true });
     return true;
   } catch (error) {
@@ -44,7 +44,7 @@ function discard(file, { text }) {
   } finally { fs.rmSync(reaper, { force: true }); }
 }
 
-export function acquireFileLock(file, { waitMs = 2000 } = {}) {
+export function acquireFileLock(file, { waitMs = 2000, protectLiveOwner = false } = {}) {
   const content = JSON.stringify({ pid: process.pid, token: randomUUID() });
   const held = () => { try { return fs.readFileSync(file, "utf8") === content; } catch { return false; } };
   const deadline = Date.now() + waitMs;
@@ -53,12 +53,13 @@ export function acquireFileLock(file, { waitMs = 2000 } = {}) {
     try { descriptor = fs.openSync(file, "wx", 0o600); }
     catch (error) {
       if (error.code !== "EEXIST" && !(process.platform === "win32" && error.code === "EPERM")) throw error;
-      const stale = abandoned(file);
-      const cleared = stale && discard(file, stale);
+      const stale = abandoned(file, protectLiveOwner);
+      const cleared = stale && discard(file, stale, protectLiveOwner);
+      if (cleared) continue;
       if (Date.now() >= deadline) {
         throw Object.assign(new Error(`EEXIST: another bridge process is updating ${path.basename(file)}; retry shortly, or remove ${file} if no bridge command is running`, { cause: error }), { code: "EEXIST" });
       }
-      if (!cleared) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       continue;
     }
     try { fs.writeFileSync(descriptor, content); }

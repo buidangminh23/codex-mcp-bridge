@@ -16,6 +16,7 @@ import { createNativeScopeAuthorizer } from "./native-relay-companion.mjs";
 import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { replaceFile } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -256,6 +257,11 @@ export class SitesOperationJournal {
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
   }
+  async acquire() {
+    await this.prepare();
+    try { return acquireFileLock(path.join(this.directory, this.binding + ".lock"), { waitMs: 0, protectLiveOwner: true }); }
+    catch (error) { if (error.code === "EEXIST") return null; throw error; }
+  }
   async dropLeftoverLink(key) {
     const entry = await fs.lstat(path.join(this.directory, `${key}.json`), { bigint: true });
     if (entry.nlink === 1n) return;
@@ -296,6 +302,7 @@ export class SitesOperationJournal {
     const handle = await fs.open(temporary, "wx", 0o600);
     try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
     await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+    this.uploaded.delete(entry.key + ".json");
   }
   async pending() {
     await this.prepare();
@@ -311,7 +318,7 @@ export class SitesOperationJournal {
       }
       if (!entry) continue;
       if (entry.binding !== this.binding) { this.uploaded.add(filename); continue; }
-      if (!entry.uploaded) { entries.push(entry); continue; }
+      if (!entry.uploaded && !entry.uploadConflict) { entries.push(entry); continue; }
       if (Date.now() - (await fs.stat(file)).mtimeMs > JOURNAL_RETENTION_MS) await fs.rm(file, { force: true });
       else this.uploaded.add(filename);
     }
@@ -332,7 +339,8 @@ export class SitesConnector {
       headers: { "Content-Type": "application/json", ...(this.config.serviceToken ? { "OAI-Sites-Authorization": `Bearer ${this.config.serviceToken}` } : {}), Authorization: `Bearer ${this.config.connectorToken}`, "X-Codex-Connector-ID": this.config.connectorId },
       body: encoded,
     });
-    if (!response.ok) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
+    const resultConflict = route === "/agent/result" && response.status === 409;
+    if (!response.ok && !resultConflict) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
     const chunks = [];
     let bytes = 0;
     if (response.body) {
@@ -347,7 +355,9 @@ export class SitesConnector {
         }
       } finally { reader.releaseLock(); }
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (resultConflict) throw Object.assign(new Error("Sites result upload conflict"), { status: 409, code: value?.code });
+    return value;
   }
   async withHeartbeat(operation) {
     const controller = new AbortController();
@@ -378,8 +388,15 @@ export class SitesConnector {
   }
   async upload(entry) {
     this.backend.checkAccount();
-    await this.post("/agent/result", { id: entry.id, result: entry.result });
-    await this.journal.save({ ...entry, uploaded: true });
+    try { await this.post("/agent/result", { id: entry.id, result: entry.result }); }
+    catch (error) {
+      if (error.status !== 409 || error.code !== "RESULT_CONFLICT") throw error;
+      await this.journal.save({ ...entry, uploaded: false, uploadConflict: true });
+      this.log({ state: "result_conflict", id: entry.id, message: "A different result is already confirmed. Inspect the saved local outcome." });
+      return false;
+    }
+    await this.journal.save({ ...entry, uploaded: true, uploadConflict: false });
+    return true;
   }
   async recover() {
     for (let entry of await this.journal.pending()) {
@@ -391,6 +408,13 @@ export class SitesConnector {
     }
   }
   async step() {
+    this.backend.checkAccount();
+    const owner = await this.journal.acquire();
+    if (!owner) return { state: "busy" };
+    try { return await this.#poll(owner); }
+    finally { owner.release(); }
+  }
+  async #poll(owner) {
     this.backend.checkAccount();
     await this.recover();
     const response = await this.post("/agent/poll", {});
@@ -411,16 +435,20 @@ export class SitesConnector {
       return { state: "blocked" };
     }
     return this.withHeartbeat(async (verifyPairing) => {
+      const beforeDispatch = async () => {
+        await verifyPairing();
+        if (!owner.held()) throw new Error("The connector no longer owns the journal");
+      };
       let outcome;
       if (!fresh) outcome = entry.result ?? failed("uncertain", "An earlier connector claimed this request; it will not be replayed.");
       else {
-        try { this.backend.checkAccount(); outcome = await this.backend.execute(job, { beforeDispatch: verifyPairing }); this.backend.checkAccount(); }
+        try { this.backend.checkAccount(); outcome = await this.backend.execute(job, { beforeDispatch }); this.backend.checkAccount(); }
         catch { outcome = failed(mutations.has(job.tool) ? "uncertain" : "blocked", mutations.has(job.tool) ? "The Desktop operation could not be fully verified. It may have dispatched. Inspect the original task before any further send." : "The Desktop operation is unavailable or blocked by local account/project policy."); }
       }
       if (Buffer.byteLength(JSON.stringify(outcome)) > 90000) outcome = failed("result_too_large", "The operation produced a result larger than the hosted response limit. Inspect the original Desktop task. The operation will not be replayed.");
       const finished = { ...entry, id: job.id, state: "finished", result: outcome, uploaded: false };
       await this.journal.save(finished);
-      await this.upload(finished);
+      if (!await this.upload(finished)) return { state: "result_conflict", id: job.id };
       return { state: outcome.isError ? outcome.structuredContent?.state ?? "blocked" : "completed", id: job.id };
     });
   }

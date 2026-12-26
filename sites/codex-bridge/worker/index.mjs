@@ -78,9 +78,10 @@ export class Queue {
     const job = await this.get(id);
     if (!job || connector.status !== "active" || job.connector_id !== connector.id || job.owner_id !== connector.owner_id || !["claimed", "completed"].includes(job.status)) throw new Error("Job was not claimed by this connector");
     const serialized = JSON.stringify(result);
-    if (job.result && job.result !== serialized) throw new Error("A confirmed result cannot be replaced");
+    if (job.result && job.result !== serialized) return { ok: false, code: "RESULT_CONFLICT" };
     await this.db.prepare("UPDATE bridge_jobs SET status = 'completed', result = ? WHERE id = ? AND status = 'claimed'").bind(serialized, id).run();
     const confirmed = await this.get(id);
+    if (confirmed?.status === "completed" && confirmed.result !== serialized) return { ok: false, code: "RESULT_CONFLICT" };
     if (confirmed.status !== "completed" || confirmed.result !== serialized) throw new Error("The result was not persisted; inspect the original operation");
     return { ok: true };
   }
@@ -158,7 +159,8 @@ export function createWorker({ now = Date.now } = {}) {
         if (url.pathname === "/agent/poll") return json(await queue.poll(connector));
         if (url.pathname === "/agent/result") {
           if (typeof input.id !== "string" || !Array.isArray(input.result?.content) || input.result.content.some((item) => item.type !== "text" || typeof item.text !== "string")) throw new Error("Invalid result");
-          return json(await queue.complete(connector, input.id, input.result));
+          const outcome = await queue.complete(connector, input.id, input.result);
+          return json(outcome, outcome.code === "RESULT_CONFLICT" ? 409 : 200);
         }
         return json({ error: "Not found" }, 404);
       }

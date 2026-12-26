@@ -147,6 +147,65 @@ it("blocks edited duplicate request IDs while preserving their original result",
   assert.deepEqual((await f.journal.read(f.journal.key(job))).result, reply);
 });
 
+it("a second connector sharing the journal cannot recover a live operation", async t => {
+  const f = await fixture(t);
+  const job = jobFor();
+  const net = transport([job]);
+  const other = new SitesOperationJournal({ directory: f.journal.directory, config: f.config });
+  let entered, resume;
+  const started = new Promise(resolve => { entered = resolve; });
+  const release = new Promise(resolve => { resume = resolve; });
+  const backend = { checkAccount() {}, async execute() { entered(); await release; return reply; } };
+  const first = new SitesConnector({ ...f, backend, fetchImpl: net.fetch });
+  const second = new SitesConnector({ ...f, journal: other, backend, fetchImpl: net.fetch });
+  const one = first.step();
+  await started;
+  try {
+    const old = new Date(Date.now() - 20 * 60 * 1000);
+    const lock = path.join(f.journal.directory, f.journal.binding + ".lock");
+    await fs.utimes(lock, old, old);
+    assert.equal((await second.step()).state, "busy");
+    assert.equal((await other.read(other.key(job))).state, "started");
+    assert.equal(net.requests.filter(row => row.url.endsWith("/agent/result")).length, 0);
+  } finally { resume(); await one; }
+  assert.equal((await second.step()).state, "idle");
+  assert.deepEqual(net.requests.filter(row => row.url.endsWith("/agent/result")).map(row => row.body.result), [reply]);
+});
+
+it("a dead journal owner cannot block crash recovery", async t => {
+  const f = await fixture(t);
+  await f.journal.prepare();
+  const lock = path.join(f.journal.directory, f.journal.binding + ".lock");
+  await fs.writeFile(lock, JSON.stringify({ pid: 2147483647, token: randomUUID() }));
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {} }, fetchImpl: transport([]).fetch });
+  assert.equal((await connector.step()).state, "idle");
+  await assert.rejects(fs.stat(lock), { code: "ENOENT" });
+});
+
+it("a confirmed result conflict retains local evidence and cannot block subsequent polls", async t => {
+  const f = await fixture(t);
+  const { entry } = await f.journal.begin(jobFor());
+  await f.journal.save({ ...entry, state: "finished", result: reply });
+  const net = transport([jobFor()]);
+  let calls = 0, conflicts = 0;
+  const connector = new SitesConnector({ ...f, backend: { checkAccount() {}, async execute() { calls++; return reply; } },
+    fetchImpl: async (url, options) => {
+      if (url.endsWith("/agent/result") && JSON.parse(options.body).id === entry.id) {
+        conflicts++;
+        return Response.json({ code: "RESULT_CONFLICT" }, { status: 409 });
+      }
+      return net.fetch(url, options);
+    } });
+  assert.equal((await connector.step()).state, "completed");
+  assert.equal((await connector.step()).state, "idle");
+  const saved = await f.journal.read(entry.key);
+  assert.deepEqual(saved.result, reply);
+  assert.equal(saved.uploadConflict, true);
+  assert.equal(saved.uploaded, false);
+  assert.equal(calls, 1);
+  assert.equal(conflicts, 1);
+});
+
 it("recovers a crash after claiming a mutation as uncertain without redispatching", async (t) => {
   const f = await fixture(t);
   const job = jobFor();

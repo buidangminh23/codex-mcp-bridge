@@ -12,6 +12,8 @@ export const validName = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9
 export const validDigest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 export const validText = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max && !/[\0\r\n]/.test(value);
 export const terminal = status => status === "completed" || status === "failed";
+export const settled = row => terminal(row.state) || row.state === "uncertain" && row.result?.final === true;
+export const RESEND_MS = 60 * 60 * 1000;
 
 export function senderIdentity(sender) {
   if (!BACKGROUND_AGENTS.includes(sender?.agent) || !RELAY_UUID.test(sender.id || "") || !validDigest(sender.account)
@@ -42,10 +44,13 @@ export function fleetHandoffHeader(sender, requestId) {
   return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n";
 }
 
-export const targetSlot = (cwd, target) => {
-  const { scopeFingerprint, ...identity } = targetIdentity(target);
-  return hash([cwd, identity]);
+export const targetSlot = (_cwd, target) => {
+  const { agent, id, accountFingerprint, taskId } = targetIdentity(target);
+  return JSON.stringify([agent, id.toLowerCase(), accountFingerprint, taskId]);
 };
+
+const nativeSlot = "json_array(json_extract(route,'$.target.agent'),lower(json_extract(route,'$.target.id')),json_extract(route,'$.target.accountFingerprint'),json_extract(route,'$.target.taskId'))";
+const occupied = "destination IS NOT NULL AND state NOT IN ('completed','failed') AND closedAt IS NULL";
 
 function withoutPrompt(result) {
   if (result?.adapterReceipt?.prompt === undefined) return result;
@@ -66,6 +71,8 @@ export function publicResult(requestId, target, host, result) {
     throw fail("RECEIPT", "The destination returned an invalid session result");
   }
   return { requestId, host, target: { agent: target.agent, id: target.id }, status: result.status,
+    ...(result.status === "uncertain" && result.final === true ? { final: true } : {}),
+    ...(result.status === "uncertain" && result.resumeRequired === true && !result.final ? { resumeRequired: true } : {}),
     ...(result.output === undefined ? {} : { output: result.output }) };
 }
 
@@ -77,17 +84,53 @@ export class SessionReceipts {
     try { fs.closeSync(fs.openSync(file, "wx", 0o600)); } catch (error) { if (error.code !== "EEXIST") throw error; }
     assertPrivateRelayFile(file);
     this.db = new DatabaseSync(file);
-    this.db.exec("PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT); CREATE UNIQUE INDEX IF NOT EXISTS occupied ON deliveries(destination) WHERE state NOT IN ('completed','failed');");
-    if (role !== "source") this.db.exec("CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, checked INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS unreadable (id TEXT PRIMARY KEY, since INTEGER NOT NULL)");
+    try {
+      this.db.exec("PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT, closedAt INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS occupied ON deliveries(destination) WHERE state NOT IN ('completed','failed');");
+      const needsUpgrade = () => !this.db.prepare("SELECT 1 FROM pragma_table_info('deliveries') WHERE name='closedAt'").get();
+      if (needsUpgrade()) {
+        this.db.exec("BEGIN IMMEDIATE");
+        if (needsUpgrade()) {
+          this.db.exec("ALTER TABLE deliveries ADD COLUMN closedAt INTEGER");
+          this.db.prepare("UPDATE deliveries SET closedAt=?,destination=NULL WHERE state IN ('completed','failed') OR (state='uncertain' AND json_extract(result,'$.final')=1)").run(Date.now());
+        }
+        this.db.exec("COMMIT");
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS request_ids ON deliveries(id COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS finished ON deliveries(closedAt) WHERE closedAt IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY COLLATE NOCASE) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS retire_receipt AFTER DELETE ON deliveries WHEN OLD.closedAt IS NOT NULL BEGIN
+          INSERT OR IGNORE INTO retired VALUES (OLD.id);
+        END;`);
+      if (role !== "source") this.db.exec(`CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, checked INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS unreadable (id TEXT PRIMARY KEY, since INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS clear_receipt AFTER DELETE ON deliveries BEGIN
+          DELETE FROM recovery WHERE id=OLD.id;
+          DELETE FROM creators WHERE id=OLD.id;
+          DELETE FROM unreadable WHERE id=OLD.id;
+        END;
+        CREATE INDEX IF NOT EXISTS native_slots ON deliveries(${nativeSlot}) WHERE ${occupied};
+        CREATE VIEW IF NOT EXISTS active_slots AS SELECT id,owner,${nativeSlot} AS slot FROM deliveries WHERE ${occupied};`);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+  lookup(id) {
+    const rows = this.db.prepare("SELECT * FROM deliveries WHERE id=? COLLATE NOCASE LIMIT 2").all(id);
+    if (rows.length > 1 || rows.length && this.db.prepare("SELECT 1 FROM retired WHERE id=?").get(id)) {
+      throw fail("COLLISION", "Several receipts use this request UUID. Inspect the original destination before continuing.");
+    }
+    return rows[0];
   }
   get(id, owner, digest) {
-    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(id);
+    const row = this.lookup(id);
     if (!row) return null;
     if (row.owner !== owner || digest !== undefined && row.digest !== digest) throw fail("OWNER", "The session or request content differs from the original receipt");
     return { ...row, route: JSON.parse(row.route), result: JSON.parse(row.result ?? "null") };
   }
   creation(id) {
-    const row = this.db.prepare("SELECT * FROM deliveries WHERE id=?").get(id);
+    const row = this.lookup(id);
     if (!row) return null;
     const route = JSON.parse(row.route);
     return route.create ? { ...row, route, result: JSON.parse(row.result ?? "null") } : null;
@@ -98,67 +141,95 @@ export class SessionReceipts {
   }
   claimCreator(id, now = Date.now()) {
     const token = randomUUID();
-    this.db.prepare("INSERT OR IGNORE INTO creators VALUES(?,NULL,0,0)").run(id);
-    return this.db.prepare("UPDATE creators SET token=?,beat=?,attempts=attempts+1 WHERE id=? AND beat<? AND attempts<?")
+    return this.db.prepare(`INSERT INTO creators SELECT id,?,?,1 FROM deliveries WHERE id=? AND state='reserved'
+      ON CONFLICT(id) DO UPDATE SET token=excluded.token,beat=excluded.beat,attempts=attempts+1 WHERE beat<=? AND attempts<?`)
       .run(token, now, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
   }
   creatorAttempts(id) {
     return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(id)?.attempts ?? 0;
   }
+  markCreationAttempt(id, token) {
+    const marked = this.db.prepare(`UPDATE deliveries SET route=json_set(route,'$.nativeAttempted',json('true'))
+      WHERE id=? AND state='reserved' AND COALESCE(json_extract(route,'$.nativeAttempted'),0)=0
+      AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`).run(id, id, token);
+    if (!marked.changes) throw fail("BUSY", "The session creator changed or a native attempt was already recorded");
+  }
+  exhaustCreator(id, output, now = Date.now()) {
+    const changed = this.db.prepare(`UPDATE deliveries SET state='uncertain',result=?,closedAt=?,route=json_remove(route,'$.prompt')
+      WHERE id=? AND state='reserved' AND EXISTS (SELECT 1 FROM creators WHERE id=? AND beat<=? AND attempts>=?)`)
+      .run(JSON.stringify({ output, final: true }), now, id, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS);
+    if (changed.changes) this.prune();
+  }
   beat(id, token, now = Date.now()) {
-    return Boolean(this.db.prepare("UPDATE creators SET beat=? WHERE id=? AND token=?").run(now, id, token).changes);
+    return Boolean(this.db.prepare(`UPDATE creators SET beat=? WHERE id=? AND token=?
+      AND EXISTS (SELECT 1 FROM deliveries WHERE id=? AND closedAt IS NULL)`).run(now, id, token, id).changes);
   }
   releaseCreation(id, token) {
+    this.db.prepare(`UPDATE deliveries SET route=json_remove(route,'$.prompt') WHERE id=? AND state!='reserved'
+      AND json_type(route,'$.prompt') IS NOT NULL AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`).run(id, id, token);
     this.db.prepare("UPDATE creators SET token=NULL WHERE id=? AND token=?").run(id, token);
-    const row = this.creation(id);
-    if (!row || row.state === "reserved" || row.route.prompt === undefined) return;
-    const { prompt, ...route } = row.route;
-    this.db.prepare("UPDATE deliveries SET route=? WHERE id=?").run(JSON.stringify(route), id);
   }
-  bindCreation(id, target, result, destination = null) {
+  bindCreation(id, target, result, token) {
     const row = this.creation(id);
-    if (!row || terminal(row.state) || row.route.target) throw fail("RECEIPT", "The session creation receipt was already bound");
+    if (row?.state !== "reserved" || row.route.target) throw fail("RECEIPT", "The session creation receipt was already bound");
     const { prompt, ...route } = row.route;
-    this.db.prepare("UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=?").run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, id);
+    const destination = targetSlot(route.cwd, target);
+    const changed = this.db.prepare(`UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=? AND state='reserved'
+      AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?) AND NOT EXISTS (SELECT 1 FROM active_slots WHERE slot=?)`)
+      .run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, id, id, token, destination);
+    if (!changed.changes) throw fail("BUSY", "The creator lease or the target session is already held by another request");
   }
   occupied() {
-    return new Set(this.db.prepare("SELECT destination FROM deliveries WHERE destination IS NOT NULL AND state NOT IN ('completed','failed')").all().map(row => row.destination));
+    return new Set(this.db.prepare("SELECT slot FROM active_slots").all().map(row => row.slot));
   }
   readable(id) {
     this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
   }
   releaseUnreadable(id, now = Date.now()) {
     this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(id, now);
-    if (now - this.db.prepare("SELECT since FROM unreadable WHERE id=?").get(id).since < UNREADABLE_RELEASE_MS) return;
-    this.release(id);
-  }
-  release(id) {
-    this.db.prepare("UPDATE deliveries SET destination=NULL WHERE id=? AND state NOT IN ('completed','failed')").run(id);
-    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
+    const released = this.db.prepare(`UPDATE deliveries SET destination=NULL WHERE id=? AND closedAt IS NULL
+      AND EXISTS (SELECT 1 FROM unreadable WHERE id=? AND since<=?)`).run(id, id, now - UNREADABLE_RELEASE_MS);
+    if (released.changes) this.readable(id);
   }
   claimIdleChecks(destinations) {
     if (!destinations.length) return [];
     const slots = destinations.map(() => "?").join(",");
     const now = Date.now();
-    const due = this.db.prepare(`SELECT d.id, d.owner FROM deliveries d LEFT JOIN recovery r ON r.id=d.id WHERE d.destination IN (${slots}) AND d.state NOT IN ('completed','failed') AND (r.checked IS NULL OR r.checked<?) ORDER BY COALESCE(r.checked,0), d.id LIMIT 3`).all(...destinations, now - 15000);
+    const due = this.db.prepare(`SELECT d.id, d.owner FROM active_slots d LEFT JOIN recovery r ON r.id=d.id WHERE d.slot IN (${slots}) AND (r.checked IS NULL OR r.checked<?) ORDER BY COALESCE(r.checked,0), d.id LIMIT 3`).all(...destinations, now - 15000);
     const claim = this.db.prepare("INSERT INTO recovery VALUES(?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked WHERE recovery.checked<?");
     return due.filter(row => claim.run(row.id, now, now - 15000).changes).map(row => this.get(row.id, row.owner));
   }
   reserve(id, owner, digest, route, destination = null) {
-    const inserted = this.db.prepare("INSERT OR IGNORE INTO deliveries(id,owner,digest,route,destination,state) VALUES(?,?,?,?,?,'reserved')").run(id, owner, digest, JSON.stringify(route), destination);
-    if (!inserted.changes && !this.get(id, owner, digest)) throw fail("BUSY", "Another outstanding handoff already owns this receiving AI session");
+    const guard = destination === null ? "" : " AND NOT EXISTS (SELECT 1 FROM active_slots WHERE slot=?)";
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries(id,owner,digest,route,destination,state) SELECT ?,?,?,?,?,'reserved'
+      WHERE NOT EXISTS (SELECT 1 FROM deliveries WHERE id=? COLLATE NOCASE) AND NOT EXISTS (SELECT 1 FROM retired WHERE id=?)${guard}`)
+      .run(id.toLowerCase(), owner, digest, JSON.stringify(route), destination, id, id, ...destination === null ? [] : [destination]);
+    if (!inserted.changes && !this.get(id, owner, digest)) {
+      if (this.db.prepare("SELECT 1 FROM retired WHERE id=?").get(id)) throw fail("EXPIRED", "This receipt has expired. The original request will not be replayed.");
+      throw fail("BUSY", "Another outstanding handoff already owns this receiving AI session");
+    }
     return Boolean(inserted.changes);
   }
-  update(id, status, result, from = null) {
-    const data = JSON.stringify(terminal(status) ? withoutPrompt(result) : result);
+  retryUnconfirmed(id, result) {
+    return Boolean(this.db.prepare(`UPDATE deliveries SET state='uncertain',result=? WHERE id=? AND closedAt IS NULL
+      AND (state='reserved' OR (state='uncertain' AND json_extract(result,'$.retryable')=1))`)
+      .run(JSON.stringify({ ...result, retryable: true }), id).changes);
+  }
+  update(id, status, result, from = null, token = null) {
+    const done = settled({ state: status, result });
+    const data = JSON.stringify(done ? withoutPrompt(result) : result);
     if (Buffer.byteLength(data) > 1024 * 1024) throw fail("RECEIPT", "The session receipt exceeds its size limit");
-    this.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=? AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)").run(status, data, id, from, from);
-    if (terminal(status)) this.prune();
+    const owned = token === null ? "" : " AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)";
+    const updated = this.db.prepare(`UPDATE deliveries SET state=?,result=?,closedAt=?,destination=CASE WHEN ? THEN NULL ELSE destination END
+      WHERE id=? AND closedAt IS NULL AND state NOT IN ('completed','failed') AND (? IS NULL OR state=?)${owned}`)
+      .run(status, data, done ? Date.now() : null, Number(done), id, from, from, ...token === null ? [] : [id, token]);
+    if (done && updated.changes) this.prune();
+    return Boolean(updated.changes);
   }
   prune(keep = RETAINED_RECEIPTS) {
-    this.db.prepare("DELETE FROM deliveries WHERE state IN ('completed','failed') AND rowid <= (SELECT MAX(rowid) FROM deliveries) - ?").run(keep);
-    if (this.role === "source") return;
-    this.db.exec("DELETE FROM recovery WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM creators WHERE id NOT IN (SELECT id FROM deliveries); DELETE FROM unreadable WHERE id NOT IN (SELECT id FROM deliveries);");
+    if (!keep) return this.db.exec("DELETE FROM deliveries WHERE closedAt IS NOT NULL");
+    this.db.prepare(`DELETE FROM deliveries WHERE closedAt < MIN(?,(SELECT closedAt FROM deliveries
+      WHERE closedAt IS NOT NULL ORDER BY closedAt DESC LIMIT 1 OFFSET ?))`).run(Date.now() - RESEND_MS, keep - 1);
   }
   close() { this.db.close(); }
 }

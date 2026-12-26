@@ -52,6 +52,25 @@ test("pending work is polled through its original receipt without sending a seco
   assert.equal(reads, 1);
 });
 
+test("sender cancellation is honored during verification and propagated through routing", async () => {
+  const controller = new AbortController();
+  const sender = () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account);
+  const input = { requestId, prompt: "cancel", waitSec: 0 };
+  let sends = 0;
+  const router = { async sendFleetSession({ signal }) {
+    assert.equal(signal, controller.signal);
+    sends++;
+    return { requestId, status: "running" };
+  } };
+  const allowed = fixture(sender, router);
+  await allowed.send_to_fleet_session(input, { signal: controller.signal });
+  const cancelled = fixture(() => { controller.abort(); return sender(); }, router);
+  const result = await cancelled.send_to_fleet_session(input, { signal: controller.signal });
+  assert.equal(result.structuredContent.diagnostic.code, "FLEET_SESSION_CANCELLED");
+  assert.equal(result.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(sends, 1);
+});
+
 test("an in-flight sender change or unrelated receipt withholds the reply", async () => {
   for (const change of ["turn", "account", "receipt"]) {
     let turnId = id;

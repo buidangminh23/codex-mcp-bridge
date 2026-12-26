@@ -5,6 +5,8 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { privateRelayDirectory } from "../src/background-relay-config.mjs";
 import { createFleetSessionRouter, sessionHostConfiguration } from "../src/fleet-session-routing.mjs";
 import { recheckProjectScope } from "../src/project-scope.mjs";
 import { runSessionCreator, windowsCreatorScript } from "../src/fleet-session-creator.mjs";
@@ -480,6 +482,31 @@ test("a failed replacement launcher does not claim that nothing reached Codex", 
   assert.equal(f.launches.length, 2);
 });
 
+test("an expired lease after a native write permits receipt lookup only", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  await f.router.send(args);
+  const original = f.launches[0];
+  const store = f.remoteStore;
+  store.markCreationAttempt(original.requestId, original.token);
+  store.db.prepare("UPDATE creators SET beat=1").run();
+  await f.router.send(args);
+  const replacement = f.launches[1];
+  assert.ok(replacement);
+  assert.throws(() => store.markCreationAttempt(args.requestId, replacement.token), { code: "FLEET_SESSION_BUSY" });
+  assert.throws(() => store.bindCreation(args.requestId, f.rows.codex, {}, original.token), { code: "FLEET_SESSION_BUSY" });
+  let recoverOnly;
+  f.adapters.createSession = async input => {
+    recoverOnly = input.recoverOnly;
+    throw new Error("No native receipt");
+  };
+  await f.creator(replacement);
+  assert.equal(recoverOnly, true);
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal(f.launches.length, 2);
+});
+
 test("an expired creator cannot overwrite, bind or clear the replacement's request", async t => {
   const f = fixture(t);
   const args = newWork();
@@ -574,6 +601,34 @@ test("legacy mixed-case IDs retain their native spelling and collisions fail clo
   f.sourceStore.db.prepare("INSERT INTO deliveries(id,owner,digest,route,state) SELECT ?,owner,digest,route,'reserved' FROM deliveries WHERE id=?").run(args.requestId, upper);
   await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_COLLISION" });
   assert.equal(f.sends.length, 1);
+});
+
+test("an existing inbox upgrade preserves active slots, terminal outcomes and legacy creator IDs", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-upgrade-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  privateRelayDirectory(dir);
+  const file = path.join(dir, "inbox.db");
+  fs.closeSync(fs.openSync(file, "wx", 0o600));
+  const db = new DatabaseSync(file);
+  const running = randomUUID().toUpperCase(), final = randomUUID(), creation = randomUUID().toUpperCase(), token = randomUUID();
+  const row = target("codex");
+  try {
+    db.exec("CREATE TABLE deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT); CREATE TABLE creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL)");
+    const insert = db.prepare("INSERT INTO deliveries VALUES(?,'owner','digest',?,?,?,?)");
+    insert.run(running, JSON.stringify({ target: row }), hash([cwd, row]), "running", null);
+    insert.run(final, "{}", hash([cwd, "other"]), "uncertain", JSON.stringify({ final: true, output: "original" }));
+    insert.run(creation, JSON.stringify({ create: { agent: "codex" }, prompt: "original" }), null, "reserved", null);
+    db.prepare("INSERT INTO creators VALUES(?,?,?,1)").run(creation, token, Date.now());
+  } finally { db.close(); }
+  const store = new SessionReceipts("receiver", dir);
+  try {
+    assert.equal(store.get(running.toLowerCase(), "owner").id, running);
+    assert.equal(store.creatorActive(store.creation(creation.toLowerCase()).id), true);
+    assert.deepEqual([...store.occupied()], [targetSlot(cwd, row)]);
+    assert.equal(store.update(final, "running", {}), false);
+    assert.equal(store.get(final, "owner").result.output, "original");
+    assert.throws(() => store.reserve(randomUUID(), "owner", "digest", { target: row }, targetSlot(cwd, row)), { code: "FLEET_SESSION_BUSY" });
+  } finally { store.close(); }
 });
 
 test("session slots lock the native target across worktree mappings and legacy destination keys", async t => {

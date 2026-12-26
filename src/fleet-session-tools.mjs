@@ -39,6 +39,10 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
       annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: true } }, async (args, extra) => {
       let started = false;
       try {
+        const checkCancellation = () => {
+          if (extra?.signal?.aborted) throw Object.assign(new Error("The fleet request was cancelled before dispatch."), { code: "FLEET_SESSION_CANCELLED", deliveryState: "not_sent" });
+        };
+        checkCancellation();
         const original = await identify(extra);
         const checkSender = async () => {
           if (!isDeepStrictEqual(await identify(extra), original)) throw Object.assign(new Error("The originating session or its permissions changed. The result was withheld."),
@@ -47,8 +51,9 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
         const { sendFleetSession, readFleetSession } = await loadRouter();
         const { waitSec, ...route } = args;
         const deadline = Date.now() + (waitSec ?? (readOnly ? 20 : 10)) * 1000;
-        const origin = { sender: original.sender, checkSender, requestId: args.requestId };
+        const origin = { sender: original.sender, checkSender, requestId: args.requestId, signal: extra?.signal };
         await checkSender();
+        checkCancellation();
         if (!readOnly && fleetHandoffHeader(original.sender, args.requestId).length + args.prompt.length > MAX_FLEET_PROMPT_CHARS) {
           throw Object.assign(new Error(`The prompt including the fleet handoff header exceeds ${MAX_FLEET_PROMPT_CHARS} characters. Nothing was sent. Shorten it or put the details in a project file.`), { code: "FLEET_SESSION_INPUT", deliveryState: "not_sent" });
         }
@@ -79,7 +84,7 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
     sessionId: uuid.optional().describe("Exact native session ID of the related conversation to continue. Omit it for new, independent work."),
     waitSec,
   }, false);
-  tool(FLEET_SESSION_TOOLS[1], "Read the reply from a remote AI session", "Read or wait for the reply to an earlier cross-machine handoff in the original sending conversation. Keep reading a running receipt with its original requestId. The completed output is returned directly to this conversation.", {
+  tool(FLEET_SESSION_TOOLS[1], "Read the reply from a remote AI session", "Read or wait for the reply to an earlier cross-machine handoff in the original sending conversation. Keep reading a running receipt with its original requestId. Reading never restarts a stopped creator. Only when resumeRequired is true, repeat the original send with the exact same requestId and arguments to recover it. The completed output is returned directly to this conversation.", {
     requestId: requestId.describe("The original request ID used to send this work from the current conversation."), waitSec,
   }, true);
 }

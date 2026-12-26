@@ -145,8 +145,8 @@ function codexAdapter(cwd, deps, check) {
       catch (error) { probeFailure = error; }
     };
     const deadline = deps.now() + 90000;
-    if (receipt.result?.status === "missing") {
-      try { await call("create_thread", args, guard, { creationReceiptId: receiptId, timeoutMs: 40000 }); }
+    if (receipt.result?.status === "missing" && !input.recoverOnly) {
+      try { await call("create_thread", args, guard, { creationReceiptId: receiptId, timeoutMs: 40000, beforeWrite: input.beforeWrite }); }
       catch (error) { failure = error; }
       await reprobe();
       if (!probeFailure && receipt.result?.status === "missing" && failure?.sent === false) throw failure;

@@ -33,6 +33,7 @@ function fixture(t) {
         result = state.native ?? { status: "missing" };
       }
       if (op === "create_thread") {
+        opts.beforeWrite?.();
         state.creations.push({ args, receipt: opts.creationReceiptId });
         state.native = { status: "completed", result: { threadId, hostId: "local", firstTurn: { status: "accepted" } } };
         if (state.timeout) throw new Error("relay timeout");
@@ -74,6 +75,20 @@ test("a Codex task is created once at the saved project and its first turn is th
   assert.deepEqual(await api.readSessionReply(read), { status: "running" });
   state.reply = { status: "unavailable", reason: "another prompt" };
   assert.equal((await api.readSessionReply(read)).status, "uncertain");
+});
+
+test("a recovered native attempt reads its receipt even if it is missing and never recreates the task", async t => {
+  const { api, state, input } = fixture(t);
+  const request = input("codex");
+  let writes = 0;
+  request.beforeWrite = () => { writes++; };
+  await api.createSession(request);
+  request.recoverOnly = true;
+  assert.equal((await api.createSession(request)).status, "running");
+  state.native = null;
+  await assert.rejects(api.createSession(request), { deliveryState: "unknown" });
+  assert.equal(writes, 1);
+  assert.equal(state.creations.length, 1);
 });
 
 test("a mapped checkout missing from Codex Desktop is trusted and registered before creation", async t => {

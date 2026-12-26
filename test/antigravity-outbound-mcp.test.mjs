@@ -719,3 +719,13 @@ test("list_agent_deliveries accepts all stored terminal statuses and isolates Co
   assert.equal(readBack.isError, undefined);
   assert.equal(readBack.body.requestId, upperId.toLowerCase());
 });
+
+test("outbound prompt schemas document the 65536 UTF-8 byte limit alongside the 30000 character cap", async (t) => {
+  const f = await fixture(t);
+  const tools = (await f.client.listTools()).tools;
+  for (const name of ["create_agent_task", "send_to_agent_task"]) {
+    const promptSchema = tools.find((tool) => tool.name === name).inputSchema.properties.prompt;
+    assert.equal(promptSchema.maxLength, 30000, name);
+    assert.match(promptSchema.description ?? "", /65536.*UTF-8 bytes/i, name);
+  }
+});

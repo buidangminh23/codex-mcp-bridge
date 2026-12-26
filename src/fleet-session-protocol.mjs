@@ -36,6 +36,11 @@ const CREATOR_ATTEMPTS = 3;
 const RETAINED_RECEIPTS = 1000;
 const UNREADABLE_RELEASE_MS = 120000;
 export const MAX_PROMPT_BYTES = 65536;
+export const MAX_FLEET_PROMPT_CHARS = 30000;
+
+export function fleetHandoffHeader(sender, requestId) {
+  return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n";
+}
 
 export const targetSlot = (cwd, target) => {
   const { scopeFingerprint, ...identity } = targetIdentity(target);

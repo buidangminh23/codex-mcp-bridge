@@ -94,3 +94,20 @@ test("the same Codex chat can recover its receipt in a new turn, unknown caller 
   assert.throws(() => fleetSender("codex", identity, undefined), { code: "FLEET_SENDER_UNVERIFIED" });
   assert.throws(() => fleetSender("antigravity", { ...verified, id }, undefined), { code: "FLEET_SENDER_UNVERIFIED" });
 });
+
+test("send_to_fleet_session checks prompt length including handoff header at sender and documents limit", async () => {
+  const definitions = new Map();
+  const handlers = new Map();
+  let routed = 0;
+  registerFleetSessionTools((name, definition, run) => { definitions.set(name, definition); handlers.set(name, run); }, {
+    identify: () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account),
+    loadRouter: async () => ({ async sendFleetSession() { routed++; return { requestId, status: "completed", output: "ok" }; } }),
+  });
+  assert.match(definitions.get("send_to_fleet_session").description, /30000/);
+  assert.match(definitions.get("send_to_fleet_session").description, /header/i);
+  const response = await handlers.get("send_to_fleet_session")({ requestId, agent: "antigravity", sessionId: id, prompt: "a".repeat(29990), waitSec: 0 });
+  assert.equal(response.isError, true);
+  assert.equal(response.structuredContent.diagnostic.code, "FLEET_SESSION_INPUT");
+  assert.equal(response.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(routed, 0);
+});

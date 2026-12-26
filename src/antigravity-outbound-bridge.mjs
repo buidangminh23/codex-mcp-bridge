@@ -36,11 +36,12 @@ const listTargetSchema = {
 const taskSchema = { ...targetSchema, conversationId: z.string().uuid(), taskId: z.string().min(1).max(256).optional() };
 const waitSecSchema = z.number().int().min(0).max(60).optional();
 const requestIdSchema = z.string().uuid().transform((value) => value.toLowerCase());
+const outboundPromptSchema = z.string().min(1).max(30000).describe("Prompt to send (maximum 30000 characters and 65536 UTF-8 bytes).");
 const createSchema = {
   target: z.enum(["codex", "claude", ...desktopTargets]).transform((target) => target.replace(/-desktop$/, "")).optional(),
   requestId: requestIdSchema,
   cwd: z.string().min(1),
-  prompt: z.string().min(1).max(30000),
+  prompt: outboundPromptSchema,
   name: z.string().min(1).max(200).optional(),
   prepareProject: z.boolean().optional(),
   waitSec: waitSecSchema,
@@ -414,7 +415,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 
-  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task with authorized work. Omit conversationId only when a single ready compatible task exists for that target. Pass waitSec to wait for acceptance and reply in one call; otherwise preserve requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: requestIdSchema, cwd: z.string().min(1), prompt: z.string().min(1).max(30000), waitSec: waitSecSchema }, false, async (args, extra) => {
+  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task with authorized work. Omit conversationId only when a single ready compatible task exists for that target. Pass waitSec to wait for acceptance and reply in one call; otherwise preserve requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: requestIdSchema, cwd: z.string().min(1), prompt: outboundPromptSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
     const identity = await sender(extra);
     const cwd = args.conversationId ? projectScope(identity.cwd, args.cwd) : exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");

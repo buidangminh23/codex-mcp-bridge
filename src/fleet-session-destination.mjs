@@ -16,7 +16,7 @@ import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
-import { MAX_PROMPT_BYTES } from "./fleet-session-protocol.mjs";
+import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
@@ -59,7 +59,7 @@ function messageFor(input) {
   if (!agents.includes(sender?.agent) || !uuid.test(sender.id) || !/^[a-zA-Z0-9_.-]{1,255}$/.test(sender.host)
       || !fingerprint.test(sender.account) || !["bypass", "prompting"].includes(sender.mode) || !uuid.test(requestId)
       || typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES || prompt.includes("\0")) throw unavailable("Invalid fleet session handoff");
-  return "[From " + sender.agent + " on " + sender.host + " · session " + sender.id + " · request " + requestId + "]\n\n" + prompt;
+  return fleetHandoffHeader(sender, requestId) + prompt;
 }
 
 function creationText(input) {
@@ -341,7 +341,7 @@ function antigravityAdapter(cwd, { antigravity }, check) {
       return rows.map(row => rowFor(row)).filter(Boolean);
     },
     async send(input, text, prepare) {
-      if (text.length > 30000) throw unavailable("The prompt exceeds the Antigravity Desktop limit");
+      if (text.length > MAX_FLEET_PROMPT_CHARS) throw unavailable("The prompt exceeds the Antigravity Desktop limit");
       const instanceId = await inspect(input.target, true);
       const sender = { provider: input.sender.agent, id: input.sender.id, host: input.sender.host, accountFingerprint: input.sender.account };
       await prepare({ sender });

@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, captureAntigravityObservation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata } from "../src/antigravity-desktop.mjs";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_ID = "22222222-2222-4222-8222-222222222222";
@@ -173,11 +173,11 @@ function field(number, value) {
   return Buffer.concat([varint(number * 8 + 2), varint(bytes.length), bytes]);
 }
 
-function nativeStep({ index, type = 15, status = 3, executionId = OTHER_ID, time = 1793706600000, prompt = "fixture handoff", response = "native reply", tools = false, hidden = false, sender = "system", recipient = ID, messageId = crypto.randomUUID(), stopReason = 2 }) {
+function nativeStep({ index, type = 15, status = 3, executionId = OTHER_ID, time = 1793706600000, prompt = "fixture handoff", response = "native reply", userContent = "another user message", tools = false, hidden = false, sender = "system", recipient = ID, messageId = crypto.randomUUID(), stopReason = 2 }) {
   const timestamp = Buffer.concat([field(1, Math.floor(time / 1000)), field(2, time % 1000 * 1000000)]);
   const metadata = Buffer.concat([field(1, timestamp), field(7, timestamp), field(8, timestamp), field(12, executionId)]);
   const payload = type === 101 && sender === null ? field(114, field(1, prompt)) : type === 101 ? field(114, field(4, Buffer.concat([field(1, messageId), field(2, recipient), field(3, sender), field(4, prompt), field(11, hidden ? 1 : 0)])))
-    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, "another user message")) : type === 132 && response !== "native reply" ? field(140, response) : Buffer.alloc(0);
+    : type === 15 ? field(20, Buffer.concat([field(1, response), field(3, "PRIVATE_THINKING"), ...(tools ? [field(7, "PRIVATE_TOOL_CALL")] : []), field(12, stopReason)])) : type === 14 ? field(19, field(2, userContent)) : type === 132 && response !== "native reply" ? field(140, response) : Buffer.alloc(0);
   return { idx: index, step_type: type, status, step_format: 0, metadata, step_payload: Buffer.concat([field(1, type), field(4, status), field(5, metadata), payload]) };
 }
 
@@ -501,4 +501,76 @@ test("readAntigravityTranscript extracts public user, handoff, and assistant mes
   const capped = await readAntigravityTranscript({ home: f.home, conversationId: ID, limit: 10 });
   assert.match(capped.messages.at(-1).content, /\[Message truncated\]$/);
   assert.ok(Buffer.byteLength(capped.messages.at(-1).content, "utf8") < 34000);
+});
+
+test("readAntigravityTranscript pages past tool steps to older public messages", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14, userContent: "first" }));
+  f.insert(nativeStep({ index: 1, type: 14, userContent: "second" }));
+  f.db.exec("BEGIN");
+  for (let index = 2; index < 202; index++) f.insert(nativeStep({ index, tools: true }));
+  f.db.exec("COMMIT");
+  f.insert(nativeStep({ index: 202, response: "answer" }));
+  const read = (limit) => readAntigravityTranscript({ home: f.home, conversationId: ID, limit });
+  const transcript = await read(10);
+  assert.deepEqual(transcript.messages.map((message) => message.content), ["first", "second", "answer"]);
+  assert.equal(transcript.truncated, undefined);
+  assert.deepEqual((await read(2)).messages.map((message) => message.content), ["second", "answer"]);
+});
+
+test("readAntigravityTranscript reports truncation when its scan cap hides older messages", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14 }));
+  f.db.exec("BEGIN");
+  for (let index = 1; index <= 4200; index++) f.insert(nativeStep({ index, tools: true }));
+  f.db.exec("COMMIT");
+  f.insert(nativeStep({ index: 4201, response: "answer" }));
+  const read = (limit) => readAntigravityTranscript({ home: f.home, conversationId: ID, limit });
+  const transcript = await read(10);
+  assert.equal(transcript.available, true);
+  assert.deepEqual(transcript.messages.map((message) => message.content), ["answer"]);
+  assert.equal(transcript.truncated, true);
+  assert.equal((await read(1)).truncated, undefined);
+  f.db.prepare("DELETE FROM steps WHERE idx BETWEEN 1 AND 4000").run();
+  f.db.prepare("UPDATE steps SET step_payload = zeroblob(?) WHERE idx = 0").run(2 * 1024 * 1024 + 1);
+  const oversized = await read(10);
+  assert.deepEqual(oversized.messages.map((message) => message.content), ["answer"]);
+  assert.equal(oversized.truncated, true);
+});
+
+function createdReply(t, model, names) {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14, userContent: f.prompt }));
+  f.insert(nativeStep({ index: 1 }));
+  f.db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)");
+  names.forEach((name, index) => f.db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(index, Buffer.concat([field(1, field(21, name)), field(4, OTHER_ID)])));
+  const record = { ...f.record, operation: "create", model, digest: antigravityDesktopDeliveryDigest({ operation: "create", cwd: f.cwd, sender: f.record.sender, prompt: f.prompt, model }) };
+  return async (change) => {
+    const observed = await f.observe({ ...record, ...change });
+    assert.equal(observed.status, "reply_received", JSON.stringify(observed.replyObservation));
+    return observed.result;
+  };
+}
+
+test("a create receipt recovered from an unknown outcome reports its requested model", async (t) => {
+  const recovered = { status: "unknown", result: undefined };
+  const confirmed = await createdReply(t, "gemini-4-neon-low", ["Gemini Neon (Low)"])(recovered);
+  assert.deepEqual([confirmed.modelRequested, confirmed.modelApplied, confirmed.model], ["gemini-4-neon-low", true, "gemini-4-neon-low"]);
+  const unread = await createdReply(t, "gemini-4-neon-low", [])(recovered);
+  assert.deepEqual([unread.modelRequested, unread.modelApplied, unread.model], ["gemini-4-neon-low", false, undefined]);
+});
+
+test("a tier alias reports the model that answered without claiming whether it was applied", async (t) => {
+  const result = { status: "accepted", completed: false, modelRequested: "pro", modelApplied: false };
+  const answered = await createdReply(t, "pro", ["Gemini Carbon (Low)", "Gemini Neon (High)"])({ result });
+  assert.equal(answered.modelRequested, "pro");
+  assert.equal(answered.model, "Gemini Neon (High)");
+  assert.equal(Object.hasOwn(answered, "modelApplied"), false);
+});
+
+test("model comparison keeps the major version of dotted model names", async (t) => {
+  const other = await createdReply(t, "gemini-5-flash", ["Gemini 4.5 Flash"])({});
+  assert.deepEqual([other.modelApplied, other.model], [false, "Gemini 4.5 Flash"]);
+  const same = await createdReply(t, "gemini-4.5-flash", ["Gemini 4.5 Flash"])({});
+  assert.deepEqual([same.modelApplied, same.model], [true, "gemini-4.5-flash"]);
 });

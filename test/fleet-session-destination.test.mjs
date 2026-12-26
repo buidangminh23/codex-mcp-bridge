@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { createSessionDestinations } from "../src/fleet-session-destination.mjs";
 import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
-import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
+import { hash, SessionReceipts, targetSlot } from "../src/fleet-session-protocol.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const providers = ["codex", "claude", "antigravity"];
@@ -245,11 +245,20 @@ test("receiver shares one sub-45s deadline across every call of a send and passe
   const adapters = createSessionDestinations({
     now: () => clock,
     antigravity: async (request, options) => {
+      const duration = request.operation === "fleet-status" ? 2000
+        : request.operation === "list" ? 14000
+        : request.operation === "read" ? 8000
+        : request.operation === "send" ? 3000 : 1000;
       seenOps.push([request.operation, options?.timeoutMs, clock - 1_000_000]);
-      if (request.operation === "fleet-status") { clock += 2000; return { instanceId }; }
-      if (request.operation === "list") { clock += 14000; return [row()]; }
-      if (request.operation === "read") { clock += 8000; return row(); }
-      if (request.operation === "send") { sendCalls += 1; clock += 3000; return { requestId: request.requestId, conversationId, cwd, sender: request.sender, status: "accepted" }; }
+      if (options?.timeoutMs !== undefined && duration > options.timeoutMs) {
+        clock += options.timeoutMs;
+        throw Object.assign(new Error("Antigravity sidecar did not reply"), { code: "ANTIGRAVITY_IPC_TIMEOUT", deliveryState: "unknown" });
+      }
+      clock += duration;
+      if (request.operation === "fleet-status") return { instanceId };
+      if (request.operation === "list") return [row()];
+      if (request.operation === "read") return row();
+      if (request.operation === "send") { sendCalls += 1; return { requestId: request.requestId, conversationId, cwd, sender: request.sender, status: "accepted" }; }
       return null;
     },
   });
@@ -272,8 +281,36 @@ test("receiver shares one sub-45s deadline across every call of a send and passe
   });
   assert.equal(sendOutcome.status, "failed");
   assert.equal(sendCalls, 0);
-  assert.ok(clock - 1_000_000 < 45000, `elapsed ${clock - 1_000_000}ms exceeded 45000ms`);
+  assert.ok(clock - 1_000_000 <= 35000, `elapsed ${clock - 1_000_000}ms exceeded 35000ms`);
   assert.ok(seenOps.length >= 4);
+  const storeAfterFail = new SessionReceipts("receiver", receiptDir);
+  assert.equal(storeAfterFail.occupied().size, 0);
+  storeAfterFail.close();
+
+  clock = 2_000_000;
+  const sendTimeoutAdapters = createSessionDestinations({
+    now: () => clock,
+    antigravity: async (request) => {
+      if (request.operation === "fleet-status") return { instanceId };
+      if (request.operation === "list") return [row()];
+      if (request.operation === "read") return row();
+      if (request.operation === "send") {
+        throw Object.assign(new Error("Antigravity sidecar did not reply"), { code: "ANTIGRAVITY_IPC_TIMEOUT", deliveryState: "unknown" });
+      }
+      return null;
+    },
+  });
+  const uncertainSend = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "send", cwd, repository: "origin/repo", sender, target, requestId: randomUUID(), prompt: "Timeout during send",
+  }, {
+    authorize: () => cwd,
+    identify: () => "origin/repo",
+    adapters: sendTimeoutAdapters,
+    now: () => clock,
+    receipts: () => new SessionReceipts("receiver", receiptDir),
+    env: {},
+  });
+  assert.equal(uncertainSend.status, "uncertain");
 
   let inspectArgs = null;
   const inspected = await handleFleetSessionRequest({
@@ -293,6 +330,129 @@ test("receiver shares one sub-45s deadline across every call of a send and passe
   assert.deepEqual(inspectArgs.agents, ["antigravity"]);
   assert.equal(typeof inspectArgs.deadline, "number");
   assert.deepEqual(inspected.targets, []);
+});
+
+test("Antigravity adapter compares requestId case-insensitively on send and read", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-ag-case-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const conversationId = randomUUID();
+  const instanceId = randomUUID();
+  const upperId = randomUUID().toUpperCase();
+  const lowerId = upperId.toLowerCase();
+  let savedReceipt;
+  const row = () => ({ conversationId, projectId: "project", cwd, surface: "desktop", status: "CASCADE_RUN_STATUS_IDLE", title: "Case task" });
+  const api = createSessionDestinations({
+    antigravity: async (request) => {
+      if (request.operation === "fleet-status") return { instanceId };
+      if (request.operation === "list") return [row()];
+      if (request.operation === "read") return row();
+      if (request.operation === "send") {
+        savedReceipt = { requestId: lowerId, conversationId, cwd, sender: request.sender, status: "accepted" };
+        return savedReceipt;
+      }
+      return { ...savedReceipt, status: "reply_received", result: { reply: "uppercase id reply" }, replyObservation: { status: "reply_received", replySha256: digest("uppercase id reply") } };
+    },
+  });
+  const target = (await api.listSessionTargets(cwd, { agents: ["antigravity"] })).sessions[0];
+  const input = { cwd, target, requestId: upperId, prompt: "Uppercase legacy id", sender: { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source") }, check() {}, onPrepared() {} };
+  const sent = await api.dispatchSession(input);
+  assert.equal(sent.status, "running");
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "completed", output: "uppercase id reply" });
+});
+
+test("Codex adapter honors shared receiver deadline and keeps post-write expiry uncertain", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-codex-budget-")));
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-codex-db-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const threadId = randomUUID();
+  const executor = randomUUID();
+  const accountFp = digest("codex-acct");
+  const sender = { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source"), cwd };
+  const target = { agent: "codex", id: threadId, accountFingerprint: accountFp, taskId: "project" };
+  let clock = 1_000_000;
+  let nativeSends = 0;
+  const timeouts = [];
+  const makeAdapters = (failAfterWrite) => createSessionDestinations({
+    now: () => clock,
+    accounts: () => ({ codex: { status: "verified", fingerprint: accountFp }, claude: { status: "verified", fingerprint: accountFp } }),
+    watermark: () => ({ status: "available" }),
+    codex: {
+      async requestDesktop(op, _args, opts) {
+        timeouts.push([op, opts.timeoutMs]);
+        const cost = failAfterWrite ? 1000 : 5000;
+        if (op === "send_message_to_thread") {
+          await opts.beforeSend();
+          nativeSends += 1;
+          clock += opts.timeoutMs + 100;
+          throw Object.assign(new Error("Timed out after write"), { code: "RELAY_TIMEOUT", deliveryState: "unknown" });
+        }
+        await opts.beforeSend();
+        if (cost > opts.timeoutMs) {
+          clock += opts.timeoutMs;
+          throw Object.assign(new Error("Pre-send timed out"), { code: "RELAY_TIMEOUT", deliveryState: "unknown" });
+        }
+        clock += cost;
+        if (op === "list_projects") return { result: { projects: [{ projectId: "project", hostId: "local", projectKind: "local", path: cwd }] } };
+        if (op === "list_threads") return { executorThreadId: executor, result: { pinnedThreads: [], threads: [{ id: threadId, cwd, kind: "codex", hostId: "local", projectId: "project", title: "Task", status: { type: "idle" } }] } };
+        if (op === "read_thread") return { executorThreadId: executor, result: { thread: { id: threadId, cwd, kind: "codex", hostId: "local", projectId: "project", title: "Task", status: { type: "idle" } }, turns: [] } };
+        throw new Error(`Unexpected ${op}`);
+      },
+    },
+  });
+  const preSendExpired = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "send", cwd, repository: "origin/repo", sender, target, requestId: randomUUID(), prompt: "Slow codex",
+  }, { authorize: () => cwd, identify: () => "origin/repo", adapters: makeAdapters(false), now: () => clock, receipts: () => new SessionReceipts("receiver", receiptDir), env: {} });
+  assert.equal(preSendExpired.status, "failed");
+  assert.equal(nativeSends, 0);
+  assert.ok(clock - 1_000_000 <= 35000);
+  assert.ok(timeouts.some(([, ms]) => ms < 8000));
+
+  clock = 2_000_000;
+  const postWriteExpired = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "send", cwd, repository: "origin/repo", sender, target, requestId: randomUUID(), prompt: "Post write timeout",
+  }, { authorize: () => cwd, identify: () => "origin/repo", adapters: makeAdapters(true), now: () => clock, receipts: () => new SessionReceipts("receiver", receiptDir), env: {} });
+  assert.equal(postWriteExpired.status, "uncertain");
+  assert.equal(nativeSends, 1);
+});
+
+test("exhausted inspect budget does not count an active slot as unreadable", async t => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-observe-budget-")));
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-observe-db-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const conversationId = randomUUID();
+  const sender = { agent: "claude", id: randomUUID(), mode: "bypass", host: "test-pc", account: digest("source"), cwd };
+  const target = { agent: "antigravity", id: conversationId, accountFingerprint: digest("ag"), taskId: "project" };
+  const slot = targetSlot(cwd, target);
+  const reqId = randomUUID();
+  const owner = hash([sender, "origin/repo", cwd, target]);
+  const seed = new SessionReceipts("receiver", receiptDir);
+  seed.reserve(reqId, owner, hash([owner, "in-flight"]), { target, sender, cwd, repository: "origin/repo" }, slot);
+  seed.update(reqId, "running", { adapterReceipt: { sender } });
+  seed.close();
+
+  let clock = 1_000_000;
+  let readCalls = 0;
+  const slowListAdapters = {
+    async listSessionTargets() {
+      clock += 36000;
+      return { sessions: [{ ...target, status: "idle", title: "Live slot" }] };
+    },
+    async readSessionReply() {
+      readCalls += 1;
+      throw Object.assign(new Error("Budget exceeded"), { code: "FLEET_SESSION_BUDGET_EXCEEDED" });
+    },
+  };
+  const inspected = await handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), action: "inspect", cwd, repository: "origin/repo", sender,
+  }, { authorize: () => cwd, identify: () => "origin/repo", adapters: slowListAdapters, now: () => clock, receipts: () => new SessionReceipts("receiver", receiptDir), env: {} });
+  assert.equal(readCalls, 0);
+  assert.deepEqual(inspected.targets, []);
+  const checkStore = new SessionReceipts("receiver", receiptDir);
+  assert.equal(checkStore.occupied().has(slot), true);
+  assert.equal(checkStore.db.prepare("SELECT COUNT(*) AS c FROM unreadable").get().c, 0);
+  checkStore.close();
 });
 
 for (const source of providers) {

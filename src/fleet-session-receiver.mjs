@@ -42,10 +42,14 @@ async function observe(record, native, store, check, deadline) {
   return result.status;
 }
 
-async function observeIdle(record, native, store, check, deadline) {
+async function observeIdle(record, native, store, check, deadline, now = Date.now) {
+  if (deadline !== undefined && now() >= deadline) return;
   let status;
   try { status = await observe(record, native, store, check, deadline); }
-  catch { status = "uncertain"; }
+  catch (error) {
+    if (error?.code === "FLEET_SESSION_BUDGET_EXCEEDED" || deadline !== undefined && now() >= deadline) return;
+    status = "uncertain";
+  }
   if (status === "released") return;
   if (status === "uncertain") store.releaseUnreadable(record.id);
   else if (status) store.readable(record.id);
@@ -118,7 +122,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       const keys = idle.map(row => targetSlot(cwd, row));
       const previous = store.claimIdleChecks(keys).filter(record => record.route.cwd === cwd && record.route.repository === input.repository
         && idle.some(row => sameTarget(row, record.route.target)));
-      await Promise.allSettled(previous.map(record => observeIdle(record, native, store, check, deadline)));
+      await Promise.allSettled(previous.map(record => observeIdle(record, native, store, check, deadline, now)));
       check();
       const occupied = store.occupied();
       const targets = idle.filter(row => !occupied.has(targetSlot(cwd, row)))

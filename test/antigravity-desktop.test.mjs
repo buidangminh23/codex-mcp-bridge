@@ -341,6 +341,25 @@ test("only background work started by the handoff can continue its reply", async
   }
 });
 
+test("UUID mentions and failed launches cannot link another subagent's reply", async (t) => {
+  const subagent = crypto.randomUUID();
+  for (const step of [
+    { response: `started ${subagent}` },
+    { tools: true, response: subagent },
+    { type: 132, response: `previous task: ${subagent}` },
+    { type: 132, status: 4, response: `started ${subagent}` },
+  ]) {
+    const f = transcriptFixture(t);
+    f.insert(nativeStep({ index: 1, type: 101 }));
+    f.insert(nativeStep({ index: 2, ...step }));
+    f.insert(nativeStep({ index: 3, response: "own reply" }));
+    const executionId = crypto.randomUUID();
+    f.insert(nativeStep({ index: 4, type: 101, executionId, sender: subagent, prompt: "COMPLETED" }));
+    f.insert(nativeStep({ index: 5, executionId, response: "unrelated reply" }));
+    assert.equal((await f.observe()).result.response, "own reply");
+  }
+});
+
 test("another message sent while background work was running leaves the reply unconfirmed", async (t) => {
   for (const other of [{ type: 101, prompt: "other handoff" }, { type: 14 }]) {
     const f = transcriptFixture(t);

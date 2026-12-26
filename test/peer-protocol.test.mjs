@@ -608,6 +608,13 @@ describe("peer endpoint", () => {
       assert.equal(reply(rows), null, name);
       assert.equal(reply([...rows, notification]), null, name);
       assert.equal(reply([...rows, notification, text("final", "notification", "build finished")]), "build finished", name);
+      const delayed = rows.find(row => row.uuid === "bg");
+      const withoutResult = rows.filter(row => row !== delayed);
+      const completed = text("final", "notification", "build finished");
+      assert.equal(reply([...withoutResult, delayed]), null, `${name}: late parallel result still blocks the progress reply`);
+      assert.equal(reply([...withoutResult, delayed, notification, completed]), "build finished", name);
+      assert.equal(reply([...withoutResult, notification, completed, delayed]), "build finished", name);
+      assert.equal(reply([...withoutResult, { ...delayed, parentUuid: "unrelated" }]), "started", name);
       assert.equal(reply(rows.map((row) => row.uuid === "bg" ? { ...row, toolUseResult: undefined } : row)), "started", name);
       const finished = [...rows, notification, text("final", "notification", "build finished")];
       assert.equal(reply([...finished.slice(0, -1), rows.find((row) => row.uuid === "bg"), finished.at(-1)]), "build finished", `${name}: a repeated result row does not restart a finished task`);
@@ -1066,6 +1073,22 @@ describe("peer endpoint", () => {
     assert.equal(readTranscriptOutcome("interrupted", "unused", "wrong-id"), null);
     write([root, call, result, interim, { ...next, origin: { kind: "human" }, promptSource: "sdk", turnOrigin: "human" }, answer]);
     assert.equal(readTranscriptOutcome("interrupted", "unused", "request")?.status, "interrupted", "measured Desktop SDK human input ends old reply observation");
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } };
+    const human = { ...next, origin: { kind: "human" }, promptSource: "sdk", turnOrigin: "human",
+      message: { role: "user", content: [image, { type: "text", text: "check this screenshot" }] } };
+    write([root, call, result, interim, human, answer]);
+    assert.deepEqual(readTranscriptOutcome("interrupted", "unused", "request"), outcome);
+    for (const change of [
+      { isMeta: true }, { origin: { kind: "unknown" } }, { promptSource: "system" },
+      { message: { role: "user", content: [image, { type: "tool_result", content: "done" }] } },
+    ]) {
+      write([root, call, result, interim, { ...human, ...change }, answer]);
+      assert.equal(readTranscriptOutcome("interrupted", "unused", "request"), null);
+    }
+    write([root, call, result, { ...interim, isApiErrorMessage: true }]);
+    const apiFailure = readTranscriptOutcome("interrupted", "unused", "request");
+    assert.equal(apiFailure?.reasonCode, "CLAUDE_RECIPIENT_API_ERROR");
+    assert.deepEqual(apiFailure.backgroundTaskIds, ["bg-1"]);
     write([root, call, result, interim, { ...next, parentUuid: "unrelated" }, answer]);
     assert.equal(readTranscriptOutcome("interrupted", "unused", "request"), null);
     write([root, call, result, interim, next, { uuid: "other-branch", parentUuid: "interim", message: { role: "assistant", stop_reason: "tool_use", content: [] } }]);

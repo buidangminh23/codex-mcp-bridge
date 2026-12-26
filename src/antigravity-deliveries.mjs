@@ -255,14 +255,27 @@ export class AntigravityDeliveries {
     const { requestId: rawRequestId, ...identity } = request;
     const requestId = normalizeRequestId(rawRequestId);
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+    const hasAccount = Object.hasOwn(identity, "account") || Object.hasOwn(identity, "accountFingerprint");
+    const baseDigest = hasAccount
+      ? crypto.createHash("sha256").update(JSON.stringify(Object.fromEntries(Object.entries(identity).filter(([key]) => key !== "account" && key !== "accountFingerprint")))).digest("hex")
+      : digest;
     const existing = this.read(requestId);
     if (existing) {
-      if (existing.digest !== digest) throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
-      return existing;
+      if (existing.digest === digest) return existing;
+      const existingHasAccount = existing.account !== undefined || existing.accountFingerprint !== undefined;
+      if (!existingHasAccount && existing.digest === baseDigest) return existing;
+      if (existingHasAccount && (existing.baseDigest === baseDigest || existing.digest === baseDigest)) {
+        if (existing.account === identity.account && (!identity.accountFingerprint || !existing.accountFingerprint)) return existing;
+        throw Object.assign(new Error("requestId was already used for a different Codex account; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
+      }
+      throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
     }
+    const account = request.account ?? diagnosticOptions.account;
+    const accountFingerprint = request.accountFingerprint ?? diagnosticOptions.accountFingerprint;
     const record = {
       requestId,
       digest,
+      ...(hasAccount ? { baseDigest } : {}),
       status: "pending",
       operation: diagnosticOptions.operation ?? "send",
       cwd: request.cwd,
@@ -272,8 +285,8 @@ export class AntigravityDeliveries {
       ...(request.model !== undefined ? { model: request.model } : {}),
       ...(request.effort !== undefined ? { effort: request.effort } : {}),
       ...(request.title !== undefined ? { title: request.title } : {}),
-      ...(request.account !== undefined ? { account: request.account } : {}),
-      ...(request.accountFingerprint !== undefined ? { accountFingerprint: request.accountFingerprint } : {}),
+      ...(account !== undefined ? { account } : {}),
+      ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
       surface: request.surface,
       createdAt: new Date().toISOString(),
     };

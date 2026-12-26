@@ -693,6 +693,7 @@ test("list_agent_deliveries accepts all stored terminal statuses and isolates Co
   const conflict = await callAcc2("create_agent_task", { target: "codex", requestId: sharedReqId, cwd: dir, prompt: "Same payload" });
   assert.equal(conflict.isError, true);
   assert.equal(conflict.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(conflict.body.deliveryState, "unknown");
 
   const secondReqId = crypto.randomUUID();
   const second = await callAcc2("create_agent_task", { target: "codex", requestId: secondReqId, cwd: dir, prompt: "Second account task" });
@@ -770,4 +771,95 @@ test("outbound waitSec polling verifies sender identity once per tick instead of
   assert.equal(JSON.parse(waited.content[0].text).status, "reply_received");
   assert.equal(readAttempts, 3);
   assert.equal(senderChecks, 4);
+});
+
+test("create_agent_task and send_to_agent_task stay backward-compatible with v2.15.2 receipts, transient account unavailability, and legacy Claude accountContext", async (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-outbound-compat-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const identity = { status: "verified", provider: "antigravity", id: crypto.randomUUID(), cwd: dir, mode: "bypass", permissionFingerprint: "initial" };
+  const deliveries = new AntigravityDeliveries(path.join(dir, "outbound-deliveries"));
+  let codexAccount = { status: "verified", fingerprint: "1".repeat(64) };
+  let claudeAccount = { status: "verified", fingerprint: "a".repeat(64) };
+  let creates = 0;
+  let sends = 0;
+  const targets = {
+    list: async () => [],
+    create: async (req) => { creates++; return { target: "codex", threadId: crypto.randomUUID(), conversationId: crypto.randomUUID(), cwd: req.cwd, status: "accepted", completed: false, codexTracked: true, accountContext: { codex: "1".repeat(64) } }; },
+    send: async (req) => { sends++; return { status: "accepted", conversationId: req.conversationId, accountContext: { codex: "1".repeat(64) } }; },
+    read: async (req) => ({ msgId: req.msgId, status: "reply_received", reply: "legacy claude reply" }),
+    close: async () => {},
+  };
+  const bridge = createAntigravityOutboundBridge({
+    targets,
+    resolveSender: async () => identity,
+    deliveries,
+    rootPolicy: { assert() {} },
+    readAccounts: () => ({ codex: codexAccount, claude: claudeAccount, claudeProfiles: [] }),
+    env: { HOME: dir, USERPROFILE: dir, CODEX_HOME: path.join(dir, ".codex"), AGENT_RELAY_DIRECTORY: path.join(dir, "relay"), CODEX_BRIDGE_WORKER: "1", CODEX_BRIDGE_STAGED: "0" },
+    channel: { send() {}, on() {} },
+  });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await bridge.server.connect(a);
+  await client.connect(b);
+  t.after(async () => { await client.close(); await bridge.close(); });
+  const call = async (name, args = {}) => {
+    const response = await client.callTool({ name, arguments: args });
+    return { body: JSON.parse(response.content[0].text), isError: response.isError };
+  };
+
+  const legacyCreateId = crypto.randomUUID();
+  const legacyCreatePrompt = `[From Antigravity Desktop · ${path.basename(dir)} · Authorized new task handoff]\n[Source conversation: ${identity.id}]\n\nLegacy create`;
+  const legacyCreateDigest = crypto.createHash("sha256").update(JSON.stringify({
+    target: "codex", cwd: dir, surface: "codex", sender: { provider: "antigravity", id: identity.id }, prompt: legacyCreatePrompt, operation: "create_agent_task",
+  })).digest("hex");
+  deliveries.write({
+    requestId: legacyCreateId, digest: legacyCreateDigest, status: "accepted", operation: "create_agent_task",
+    cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: crypto.randomUUID(), surface: "codex",
+    createdAt: new Date().toISOString(), result: { status: "accepted", completed: false },
+  });
+  const retriedLegacyCreate = await call("create_agent_task", { target: "codex", requestId: legacyCreateId, cwd: dir, prompt: "Legacy create" });
+  assert.equal(retriedLegacyCreate.isError, undefined, JSON.stringify(retriedLegacyCreate));
+  assert.equal(retriedLegacyCreate.body.status, "accepted");
+  assert.equal(creates, 0);
+
+  const transientId = crypto.randomUUID();
+  const created = await call("create_agent_task", { target: "codex", requestId: transientId, cwd: dir, prompt: "Transient account check" });
+  assert.equal(created.isError, undefined);
+  await new Promise(setImmediate);
+  codexAccount = { status: "unavailable", fingerprint: null };
+  const retriedUnavailable = await call("create_agent_task", { target: "codex", requestId: transientId, cwd: dir, prompt: "Transient account check" });
+  assert.equal(retriedUnavailable.isError, undefined, JSON.stringify(retriedUnavailable));
+  assert.equal(creates, 1);
+
+  codexAccount = { status: "verified", fingerprint: "2".repeat(64) };
+  const switchedConflict = await call("create_agent_task", { target: "codex", requestId: transientId, cwd: dir, prompt: "Transient account check" });
+  assert.equal(switchedConflict.isError, true);
+  assert.equal(switchedConflict.body.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(switchedConflict.body.deliveryState, "unknown");
+
+  const convId = crypto.randomUUID();
+  const sendId = crypto.randomUUID();
+  const legacySendPrompt = `[From Antigravity Desktop · ${path.basename(dir)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\nLegacy send`;
+  const legacySendDigest = crypto.createHash("sha256").update(JSON.stringify({
+    target: "codex", conversationId: convId, cwd: dir, surface: "codex", sender: { provider: "antigravity", id: identity.id }, prompt: legacySendPrompt,
+  })).digest("hex");
+  deliveries.write({
+    requestId: sendId, digest: legacySendDigest, status: "accepted", operation: "send_to_agent_task",
+    cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: convId, surface: "codex",
+    createdAt: new Date().toISOString(), result: { status: "accepted", completed: false },
+  });
+  const retriedSend = await call("send_to_agent_task", { target: "codex", conversationId: convId, requestId: sendId, cwd: dir, prompt: "Legacy send" });
+  assert.equal(retriedSend.isError, undefined, JSON.stringify(retriedSend));
+  assert.equal(sends, 0);
+
+  const legacyClaudeId = crypto.randomUUID();
+  deliveries.write({
+    requestId: legacyClaudeId, digest: "c".repeat(64), status: "sent_unconfirmed", operation: "send_to_agent_task",
+    cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: crypto.randomUUID(), surface: "claude",
+    createdAt: new Date().toISOString(), result: { status: "sent_unconfirmed", msgId: "msg-legacy", accountContext: { claude: "a".repeat(64), codex: "1".repeat(64) } },
+  });
+  const claudeRead = await call("read_agent_delivery", { requestId: legacyClaudeId });
+  assert.equal(claudeRead.isError, undefined, JSON.stringify(claudeRead));
+  assert.equal(claudeRead.body.reply, "legacy claude reply");
 });

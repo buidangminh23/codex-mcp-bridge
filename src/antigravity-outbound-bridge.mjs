@@ -218,7 +218,12 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       projectScope(identity.cwd, record.cwd);
       if (typeof record.result?.cwd === "string") projectScope(identity.cwd, record.result.cwd);
     }
-    if (record.result?.accountContext) assertAccountIdentity(record.result.accountContext, readAccounts({ env }));
+    if (record.result?.accountContext) {
+      const expectedAccount = record.surface === "claude" && record.result.accountContext.claude
+        ? { claude: record.result.accountContext.claude }
+        : record.result.accountContext;
+      assertAccountIdentity(expectedAccount, readAccounts({ env }));
+    }
     if (TERMINAL_OUTBOUND.has(record.status)) return ensureVerified(record);
     const targetCwd = typeof record.result?.cwd === "string" ? record.result.cwd : record.cwd;
     if (record.surface === "claude" && record.result?.msgId) {
@@ -450,8 +455,6 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       target: args.target,
       conversationId: resolved.conversationId,
       ...(resolved.taskId !== undefined ? { taskId: resolved.taskId } : {}),
-      ...(accountInfo?.account ? { account: accountInfo.account } : {}),
-      ...(accountInfo?.accountFingerprint ? { accountFingerprint: accountInfo.accountFingerprint } : {}),
       cwd,
       surface: args.target,
       sender: { provider: identity.provider, id: identity.id },
@@ -460,7 +463,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await recheck(identity, extra)();
       const sent = await targets.send({ target: args.target, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend: recheck(identity, extra) });
       return { ...sent, completed: false };
-    }, { component: "agent-bridge", operation: "send_to_agent_task" });
+    }, { component: "agent-bridge", operation: "send_to_agent_task", ...(accountInfo ?? {}) });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 

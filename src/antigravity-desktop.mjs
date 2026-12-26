@@ -105,7 +105,14 @@ function decodeNativeStep(row) {
   if (!rawMetadata || !Buffer.from(row.metadata ?? []).equals(rawMetadata)) throw transcriptFailure();
   const metadata = protobufFields(rawMetadata);
   const step = { index: row.idx, type: row.step_type, status: row.status, executionId: protobufText(metadata, 12), createdAt: protobufTime(metadata, 1), completedAt: protobufTime(metadata, 8) };
-  if (step.type === LAUNCH_STEP_TYPE || step.type === 15) step.payload = row.step_payload;
+  if (step.type === LAUNCH_STEP_TYPE && step.status === 3) {
+    const launch = protobufField(fields, 140, 2);
+    const prefix = "started ";
+    if (launch?.length === prefix.length + 36) {
+      const result = launch.toString("utf8");
+      if (result.startsWith(prefix) && UUID.test(result.slice(prefix.length))) step.subagentId = result.slice(prefix.length);
+    }
+  }
   if (step.type === 14) {
     const container = protobufField(fields, 19, 2);
     if (container) {
@@ -216,11 +223,10 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
       const metaStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata FROM steps WHERE idx = ?");
       const executions = new Set([root.executionId]);
-      const earlier = [];
+      const launches = new Set();
       let reply = null;
       let ended = false;
       let hasTurnActivity = false;
-      let hasBackgroundCandidate = false;
       let lastStepAt = root.createdAt;
       let scannedRows = 0;
       let loadedBytes = 0;
@@ -228,7 +234,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       try {
         for (const header of iter) {
           if (ended) {
-            if (!hasBackgroundCandidate) break;
+            if (!launches.size) break;
             if (header.step_type !== 101) continue;
           }
           scannedRows += 1;
@@ -241,7 +247,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
                 const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
                 if (header.step_type === 14 || !executions.has(meta.executionId)) {
                   ended = true;
-                  if (!hasBackgroundCandidate) break;
+                  if (!launches.size) break;
                   continue;
                 }
               }
@@ -259,7 +265,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
             loadedBytes += header.metadata_bytes + header.payload_bytes;
             step = decodeNativeStep(fullStmt.get(header.idx));
           }
-          const notice = backgroundNotice(step, earlier, conversationId);
+          const notice = backgroundNotice(step, launches, conversationId);
           if (ended) {
             if (notice?.startsTurn) return { interleaved: true };
             continue;
@@ -276,12 +282,14 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
           if (step.type === 101 && !reply && executions.has(step.executionId)) return { interleaved: true };
           if (step.type === 14 || step.type === 101 || !executions.has(step.executionId)) {
             ended = true;
-            if (!hasBackgroundCandidate) break;
+            if (!launches.size) break;
             continue;
           }
-          earlier.push(step);
+          if (step.type === LAUNCH_STEP_TYPE && step.status === 3) {
+            launches.add(`${conversationId}/task-${step.index}`);
+            if (step.subagentId) launches.add(step.subagentId);
+          }
           hasTurnActivity = true;
-          if (step.type === LAUNCH_STEP_TYPE || step.type === 15 && step.hasTools) hasBackgroundCandidate = true;
           const stepTime = step.completedAt ?? step.finishedAt ?? step.createdAt;
           if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
           const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
@@ -421,17 +429,15 @@ function matchesRecordDigest(record, prompt) {
   return candidates.includes(record.digest);
 }
 
-function backgroundNotice(step, earlier, conversationId) {
+function backgroundNotice(step, launches, conversationId) {
   if (step.type !== 101) return null;
   if (!step.message) return { startsTurn: false };
-  const { sender, hidden, content } = step.message;
+  const { sender, hidden, content, recipient } = step.message;
+  if (recipient !== conversationId) return null;
   if (hidden && sender === "system" && content === RESTART_NOTICE) return { startsTurn: false };
-  const task = sender.match(/^([a-f0-9-]{36})\/task-(0|[1-9]\d{0,8})$/i);
-  if (task) {
-    return task[1] === conversationId && earlier.some(({ type, index }) => type === LAUNCH_STEP_TYPE && index === Number(task[2])) ? { startsTurn: !hidden } : null;
-  }
-  const subagent = UUID.test(sender) ? sender : sender === "system" ? content.match(SUBAGENT_NOTICE)?.[1] : undefined;
-  return subagent && earlier.some(({ payload }) => payload && Buffer.from(payload).includes(subagent)) ? { startsTurn: true } : null;
+  if (launches.has(sender)) return { startsTurn: !hidden || UUID.test(sender) };
+  const subagent = sender === "system" ? content.match(SUBAGENT_NOTICE)?.[1] : undefined;
+  return subagent && launches.has(subagent) ? { startsTurn: true } : null;
 }
 
 export async function observeAntigravityDelivery(record, { home = os.homedir(), list = listAntigravityConversations, now = Date.now() } = {}) {

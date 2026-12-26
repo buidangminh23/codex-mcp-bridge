@@ -895,7 +895,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       throw Object.assign(new Error("The native receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" });
     }
     if (receipt.sender.id !== context.identity.id || !hasValidStoredScope(context.cwd, receipt.cwd)) throw blocked("Receipt does not belong to this Antigravity conversation");
-    assertAccounts(receipt.accountContext);
+    assertAccounts(receipt.accountContext?.claude ? { claude: receipt.accountContext.claude } : receipt.accountContext);
     const result = peer.readDelivery(msgId);
     await context.check();
     return result;

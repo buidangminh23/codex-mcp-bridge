@@ -1338,6 +1338,18 @@ test("Claude target receipts bind only the Claude account and stay readable afte
   activeCodex = "d".repeat(64);
   const read = await f.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender });
   assert.equal(read.reply, "fixture reply");
+
+  const reloaded = fixture(t);
+  reloaded.state.assertAccounts = (expected) => {
+    if (expected.codex && expected.codex !== activeCodex) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+    if (expected.claude && expected.claude !== f.accounts.claude.fingerprint) throw Object.assign(new Error("Account changed"), { code: "BRIDGE_ACCOUNT_CHANGED" });
+  };
+  await f.backend.quiesce();
+  const state = f.backend.exportReloadState();
+  state.receipts[0][1].accountContext = { claude: f.accounts.claude.fingerprint, codex: f.accounts.codex.fingerprint };
+  reloaded.backend.restoreReloadState(state);
+  await reloaded.backend.activate();
+  assert.equal((await reloaded.backend.read({ target: "claude", msgId: receipt.msgId, sender: f.sender })).reply, "fixture reply");
 });
 
 test("Codex creation saves an observation receipt when turnId is delayed and resolves it on read", async (t) => {

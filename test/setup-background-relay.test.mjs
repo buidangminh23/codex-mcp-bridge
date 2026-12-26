@@ -174,3 +174,37 @@ test("explicit ANTIGRAVITY_CLI_BIN is persisted to relay configuration and runti
   const configured = f.calls.find(({ type }) => type === "configure").options;
   assert.deepEqual(configured.providers, { antigravity: { executable: customBin } });
 });
+
+test("setup inspects new ANTIGRAVITY_CLI_BIN ahead of saved path, ignores invalid env, and drops stale saved path", async () => {
+  const oldBin = path.join(root, "old-agy", "agy.exe");
+  const newBin = path.join(root, "new-agy", "agy.exe");
+  const seen = [];
+  const f1 = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created"), ANTIGRAVITY_CLI_BIN: newBin } });
+  f1.state.saved = { ...f1.config, providers: { ...f1.config.providers, antigravity: { enabled: true, executable: oldBin } } };
+  f1.adapters.antigravity.inspect = async ({ executable }) => {
+    seen.push(executable);
+    return { agent: "antigravity", available: true, authenticated: null, ready: false, executable, version: "1.4.9", code: "ANTIGRAVITY_AUTH_UNVERIFIED" };
+  };
+  await f1.setup();
+  assert.deepEqual(seen, [newBin]);
+  assert.deepEqual(f1.calls.find(({ type }) => type === "configure").options.providers, { antigravity: { executable: newBin } });
+
+  const missingBin = path.join(root, "missing-agy", "agy.exe");
+  const f2 = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created"), ANTIGRAVITY_CLI_BIN: missingBin } });
+  f2.state.saved = null;
+  f2.adapters.antigravity.inspect = async () => ({ agent: "antigravity", available: false, authenticated: null, ready: false, executable: missingBin, code: "ANTIGRAVITY_INSPECTION_FAILED" });
+  await f2.setup();
+  assert.equal(f2.calls.find(({ type }) => type === "configure").options.providers, undefined);
+
+  const staleCalls = [];
+  const f3 = fixture({ env: { AGENT_RELAY_DIRECTORY: path.join(root, "fixture-not-created") } });
+  f3.state.saved = { ...f3.config, providers: { ...f3.config.providers, antigravity: { enabled: true, executable: oldBin } } };
+  f3.adapters.antigravity.inspect = async ({ executable }) => {
+    staleCalls.push(executable);
+    if (executable === oldBin) return { agent: "antigravity", available: false, authenticated: null, ready: false, code: "ANTIGRAVITY_CLI_UNAVAILABLE" };
+    return { agent: "antigravity", available: true, authenticated: null, ready: false, executable: path.join(root, "path-agy", "agy.exe"), version: "1.4.9", code: "ANTIGRAVITY_AUTH_UNVERIFIED" };
+  };
+  await f3.setup();
+  assert.deepEqual(staleCalls, [oldBin, undefined]);
+  assert.deepEqual(f3.calls.find(({ type }) => type === "configure").options.providers, { antigravity: { executable: null } });
+});

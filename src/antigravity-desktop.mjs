@@ -227,6 +227,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       let reply = null;
       let ended = false;
       let hasTurnActivity = false;
+      let hasUnfinishedStep = false;
       let lastStepAt = root.createdAt;
       let scannedRows = 0;
       let loadedBytes = 0;
@@ -290,6 +291,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
             if (step.subagentId) launches.add(step.subagentId);
           }
           hasTurnActivity = true;
+          if (step.status !== 3) hasUnfinishedStep = true;
           const stepTime = step.completedAt ?? step.finishedAt ?? step.createdAt;
           if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
           const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
@@ -297,7 +299,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
           reply = finished ? step : null;
         }
       } finally { iter.return?.(); }
-      return { reply, executions, ended, hasTurnActivity, lastStepAt };
+      return { reply, executions, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt };
     };
     let steps = [];
     let roots;
@@ -493,15 +495,19 @@ export async function observeAntigravityDelivery(record, { home = os.homedir(), 
     if (!roots.length) return observation("pending", "ANTIGRAVITY_MESSAGE_NOT_OBSERVED");
     if (roots.length !== 1) return observation("ambiguous", "ANTIGRAVITY_REPLY_AMBIGUOUS");
     const root = roots[0];
-    const { reply, executions, interleaved, ended, hasTurnActivity, lastStepAt } = snapshot.delivery;
+    const { reply, executions, interleaved, ended, hasTurnActivity, hasUnfinishedStep, lastStepAt } = snapshot.delivery;
     if (interleaved) return observation("ambiguous", "ANTIGRAVITY_REPLY_INTERLEAVED");
     if (!reply) {
       if (ended || hasTurnActivity) {
         const current = await lookup();
         if (current.projectId !== initial.projectId) throw transcriptFailure("ANTIGRAVITY_REPLY_SCOPE_CHANGED");
         const referenceTime = Math.max(lastStepAt ?? 0, createdAt, Number.isFinite(finishedAt) ? finishedAt : 0);
-        if (current.status === "CASCADE_RUN_STATUS_IDLE" && (ended || now - referenceTime >= IDLE_WITHOUT_REPLY_GRACE_MS)) {
-          return observation("unavailable", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+        if (current.status === "CASCADE_RUN_STATUS_IDLE" && !hasUnfinishedStep && now - referenceTime >= IDLE_WITHOUT_REPLY_GRACE_MS) {
+          const recheck = await readNativeSteps({ home, conversationId: record.conversationId, afterStepIndex: boundary?.status === "ready" ? boundary.beforeStepIndex : -1, findRoot: matchesRoot, rootStepType });
+          if (recheck.trajectoryId !== snapshot.trajectoryId) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_REPLACED");
+          if (recheck.lastStepIndex === snapshot.lastStepIndex && !recheck.delivery?.reply && !recheck.delivery?.hasUnfinishedStep) {
+            return observation("unavailable", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY");
+          }
         }
       }
       return observation("pending", "ANTIGRAVITY_REPLY_NOT_OBSERVED");

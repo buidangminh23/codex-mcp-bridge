@@ -535,6 +535,34 @@ test("idle turn ended without a final reply settles after the grace period with 
     assert.equal(afterGrace.status, "accepted", JSON.stringify(variant));
     assert.equal(afterGrace.replyObservation.code, "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY", JSON.stringify(variant));
   }
+
+  const fInProgress = transcriptFixture(t);
+  const stepTime = 1793706601000;
+  fInProgress.insert(nativeStep({ index: 1, type: 101 }));
+  fInProgress.insert(nativeStep({ index: 2, time: stepTime, status: 2, response: "" }));
+  const stillRunningStep = await observeAntigravityDelivery(fInProgress.record, { home: fInProgress.home, list: async () => [fInProgress.row], now: stepTime + 60000 });
+  assert.equal(stillRunningStep.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+
+  const fEndedEarly = transcriptFixture(t);
+  fEndedEarly.insert(nativeStep({ index: 1, type: 101 }));
+  fEndedEarly.insert(nativeStep({ index: 2, type: 14, time: stepTime, executionId: crypto.randomUUID() }));
+  const endedWithinGrace = await observeAntigravityDelivery(fEndedEarly.record, { home: fEndedEarly.home, list: async () => [fEndedEarly.row], now: stepTime });
+  assert.equal(endedWithinGrace.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
+
+  const fRace = transcriptFixture(t);
+  fRace.insert(nativeStep({ index: 1, type: 101 }));
+  fRace.insert(nativeStep({ index: 2, time: stepTime, tools: true }));
+  let lookups = 0;
+  const raced = await observeAntigravityDelivery(fRace.record, {
+    home: fRace.home,
+    now: stepTime + 60000,
+    list: async () => {
+      lookups += 1;
+      if (lookups === 2) fRace.insert(nativeStep({ index: 3, time: stepTime + 100, response: "reply written before idle check" }));
+      return [fRace.row];
+    },
+  });
+  assert.equal(raced.replyObservation.code, "ANTIGRAVITY_REPLY_NOT_OBSERVED");
 });
 
 test("oversized non-message steps and oversized later turns do not break reply observation", async (t) => {

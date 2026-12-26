@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -115,7 +116,7 @@ export class AntigravityDeliveries {
     const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     let record;
     try {
-      const stat = fs.lstatSync(file, { bigint: true });
+      const stat = lstatWithDeviceSync(file, { bigint: true });
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > BigInt(MAX_DELIVERY_BYTES)) throw new Error("Invalid delivery record");
       const opened = fs.fstatSync(descriptor, { bigint: true });
       if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) throw new Error("Delivery record changed before reading");

@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,7 @@ function samePath(left, right) {
 }
 
 function metadata(file) {
-  const entry = fs.lstatSync(file, { bigint: true });
+  const entry = lstatWithDeviceSync(file, { bigint: true });
   if (!entry.isFile() || entry.isSymbolicLink() || entry.size > 4096n) throw new Error("Invalid project repository metadata");
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
@@ -31,7 +32,7 @@ function metadata(file) {
       offset += count;
     }
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || !matches(before, after) || !matches(after, current)) throw new Error("Project repository metadata changed during access");
     return data.toString("utf8").trim();
   } finally {

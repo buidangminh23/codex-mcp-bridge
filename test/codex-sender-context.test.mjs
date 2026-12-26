@@ -701,7 +701,7 @@ it("re-reads every segment when the caller's rollout grows during the set check"
   }
 });
 
-it("reads a compressed target task rollout and names the target, not the caller, when it is ambiguous", () => {
+it("reads a compressed target task rollout and names the target, not the caller, when it is ambiguous", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, () => {
   const home = fs.mkdtempSync(path.join(root, "target-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });
@@ -722,7 +722,7 @@ it("reads a compressed target task rollout and names the target, not the caller,
   assert.throws(() => findRollout(path.join(home, "sessions"), threadId), (error) => error.message === "Multiple rollouts match the Codex task");
 });
 
-it("decompresses an unchanged compressed segment once across repeated state reads", (t) => {
+it("decompresses an unchanged compressed segment once across repeated state reads", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const home = fs.mkdtempSync(path.join(root, "cached-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });
@@ -735,7 +735,7 @@ it("decompresses an unchanged compressed segment once across repeated state read
   assert.equal(decompressions, 1);
 });
 
-it("rediscovers a task rollout that Codex rematerializes from .jsonl.zst to .jsonl during a read", (t) => {
+it("rediscovers a task rollout that Codex rematerializes from .jsonl.zst to .jsonl during a read", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const home = fs.mkdtempSync(path.join(root, "rematerialized-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });

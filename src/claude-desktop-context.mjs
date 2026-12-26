@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -74,7 +75,7 @@ function readMetadata(file, budget) {
     const bytes = Buffer.alloc(Number(before.size));
     if (fs.readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error("short read");
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!sameVersion(before, after) || current.isSymbolicLink() || !sameVersion(current, after)) throw new Error("metadata changed");
     budget.versions.set(file, current);
     budget.digests.set(file, createHash("sha256").update(bytes).digest("hex"));
@@ -237,7 +238,7 @@ export function readClaudeDesktopTasks({ platform = process.platform, env = proc
   const currentFiles = metadataFiles(directory, account?.accountId);
   if (files.length !== currentFiles.length || files.some((file, index) => file !== currentFiles[index])) throw new Error("metadata changed");
   for (const file of files) {
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || !sameVersion(current, budget.versions.get(file)) || rereadMetadata(file) !== budget.digests.get(file)) throw new Error("metadata changed");
   }
   return records;

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { scanRollout, isCompressedRollout, rolloutBasePath, asRolloutChange, memoizeCompressedScan } from "./rollout-reader.mjs";
-import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { findRolloutSegments, confirmsDesktopTask, isLegacyCliSession, assertRolloutSetStable, retryRolloutRead } from "./rollout-segments.mjs";
 import { homeDir } from "./platform.mjs";
 
@@ -73,7 +73,7 @@ function findRollouts(threadId, env) {
 }
 
 function pathIdentity(candidate, kind) {
-  const status = fs.lstatSync(candidate, { bigint: true });
+  const status = lstatWithDeviceSync(candidate, { bigint: true });
   if ((kind === "file" ? !status.isFile() : !status.isDirectory()) || status.isSymbolicLink()) throw new Error(`The Codex rollout ${kind === "file" ? "file" : "ancestor"} is not regular`);
   return { path: candidate, ...fileIdentity(status) };
 }

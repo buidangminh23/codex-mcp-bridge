@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -107,7 +108,7 @@ export function readRemoteHostsConfig({ env = process.env } = {}) {
   let config;
   try {
     const opened = fs.fstatSync(descriptor, { bigint: true });
-    const stat = fs.lstatSync(file, { bigint: true });
+    const stat = lstatWithDeviceSync(file, { bigint: true });
     if (!safe(opened) || !safe(stat)) throw remoteFailure("REMOTE_CONFIG_UNSAFE", "Remote host configuration must be a private regular file");
     if (!same(stat, opened)) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed after opening");
     const data = Buffer.alloc(Number(opened.size));
@@ -117,7 +118,7 @@ export function readRemoteHostsConfig({ env = process.env } = {}) {
       if (!count) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed during reading");
       offset += count;
     }
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!safe(current) || !same(opened, fs.fstatSync(descriptor, { bigint: true })) || !same(opened, current)
         || fs.realpathSync.native(root) !== directory) throw remoteFailure("REMOTE_CONFIG_CHANGED", "Remote host configuration changed during reading");
     config = JSON.parse(data.toString("utf8"));

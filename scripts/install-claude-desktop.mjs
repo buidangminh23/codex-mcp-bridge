@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatWithDeviceSync } from "../src/file-identity.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +54,7 @@ fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
 function readConfig() {
   let descriptor;
   try {
-    const before = fs.lstatSync(cfgPath, { bigint: true });
+    const before = lstatWithDeviceSync(cfgPath, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 4n * 1024n * 1024n) throw new Error("Unsafe Desktop configuration file");
     descriptor = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const opened = fs.fstatSync(descriptor, { bigint: true });
@@ -68,7 +69,7 @@ function readConfig() {
       offset += count;
     }
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(cfgPath, { bigint: true });
+    const current = lstatWithDeviceSync(cfgPath, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(opened, after) || !matches(after, current)) throw new Error("Desktop configuration changed during access");
     return { data, version: fields.map(field => current[field]) };
   } catch (error) {

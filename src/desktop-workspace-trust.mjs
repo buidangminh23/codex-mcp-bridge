@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { scanTomlStatements, tomlString } from "./codex-mcp-toml.mjs";
 import { desktopDirectory } from "./desktop-workspace.mjs";
-import { sameFileIdentity } from "./file-identity.mjs";
+import { lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { onboardingPaths } from "./project-onboarding.mjs";
 import { backupRegularConfigFile, directoryBinding, readRegularConfigFile, repositoryBinding } from "./project-policy.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
@@ -13,7 +13,7 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const normalize = value => process.platform === "win32" ? path.normalize(value).replace(/^\\\\\?\\(?=[a-z]:\\)/i, "") : value;
 const samePath = (left, right) => path.isAbsolute(left) && path.relative(normalize(left), normalize(right)) === "";
-const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+const stat = file => lstatWithDeviceSync(file, { bigint: true, throwIfNoEntry: false });
 const sameEntry = (left, right) => Boolean(left && right) && sameFileIdentity(left, right);
 
 function jsonFields(text, start = 0) {

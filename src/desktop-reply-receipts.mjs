@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
 import { homeDir } from "./platform.mjs";
-import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -110,7 +110,7 @@ export class DesktopReplyReceipts {
 
   read(id, context) {
     const file = this.file(id);
-    const before = fs.lstatSync(file, { bigint: true });
+    const before = lstatWithDeviceSync(file, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(LIMIT)) throw new Error("Unsafe reply receipt");
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     try {
@@ -125,7 +125,7 @@ export class DesktopReplyReceipts {
         if (length > LIMIT) throw new Error("Reply receipt exceeds its read limit");
       }
       const after = fs.fstatSync(fd, { bigint: true });
-      const current = fs.lstatSync(this.file(id), { bigint: true });
+      const current = lstatWithDeviceSync(this.file(id), { bigint: true });
       if (current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current) || BigInt(length) !== opened.size) throw new Error("Reply receipt changed while reading");
       const receipt = JSON.parse(buffer.subarray(0, length).toString("utf8"));
       const expected = owner(context);

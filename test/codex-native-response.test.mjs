@@ -821,7 +821,10 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     assert.equal(watermark.status, "available", watermark.reason);
-    const exact = fs.lstatSync(f.file, { bigint: true });
+    const fd = fs.openSync(f.file, "r");
+    let exact;
+    try { exact = fs.fstatSync(fd, { bigint: true }); }
+    finally { fs.closeSync(fd); }
     assert.deepEqual(watermark.identity, { dev: String(exact.dev), ino: String(exact.ino) });
     const stored = JSON.parse(JSON.stringify(watermark));
     f.append(f.turn());
@@ -868,7 +871,7 @@ describe("native Codex response observation", () => {
   });
 });
 
-describe("compressed cold Codex rollouts", () => {
+describe("compressed cold Codex rollouts", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, () => {
   function compress(f) {
     const zst = `${f.file}.zst`;
     const bytes = fs.readFileSync(f.file);

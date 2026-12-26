@@ -3,8 +3,31 @@ import fs from "node:fs";
 import os from "node:os";
 import { it } from "node:test";
 import { fileIdentity, sameFileIdentity } from "../src/file-identity.mjs";
+import { readRegularConfigFile } from "../src/project-policy.mjs";
 
 const HIGH = 2n ** 60n;
+
+it("reads a stable file even when Windows path stats omit the device", { skip: process.platform !== "win32" }, t => {
+  const file = new URL("../package.json", import.meta.url);
+  const named = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (target, options) => {
+    const info = named(target, options);
+    if (target === file) info.dev = 0n;
+    return info;
+  });
+  assert.equal(readRegularConfigFile(file), fs.readFileSync(file, "utf8"));
+});
+
+it("rejects conflicting file identities even if the named device was omitted", { skip: process.platform !== "win32" }, t => {
+  const file = new URL("../package.json", import.meta.url);
+  const named = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (target, options) => {
+    const info = named(target, options);
+    if (target === file) { info.dev = 0n; info.ino += 1n; }
+    return info;
+  });
+  assert.throws(() => readRegularConfigFile(file), /changed/);
+});
 
 it("serializes exact bigint identities as decimal strings that survive JSON", () => {
   const identity = fileIdentity(fs.lstatSync(os.tmpdir(), { bigint: true }));

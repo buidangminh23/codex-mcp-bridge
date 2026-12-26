@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -14,7 +15,7 @@ const equal = (a, b) => path.relative(a, b) === "";
 
 export function readRegularConfigFile(file, { maxBytes = MAX_BYTES, missing = false, encoding = "utf8", label = "Configuration" } = {}) {
   let entry;
-  try { entry = fs.lstatSync(file, { bigint: true }); }
+  try { entry = lstatWithDeviceSync(file, { bigint: true }); }
   catch (error) { if (missing && error.code === "ENOENT") return null; throw error; }
   const valid = stat => stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.size <= BigInt(maxBytes);
   const matches = (left, right) => ["dev", "ino", "size", "mtimeNs", "ctimeNs", "nlink"].every(field => left[field] === right[field]);
@@ -31,7 +32,7 @@ export function readRegularConfigFile(file, { maxBytes = MAX_BYTES, missing = fa
       offset += count;
     }
     const after = fs.fstatSync(fd, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (offset !== Number(before.size) || !valid(after) || !valid(current) || !matches(before, after) || !matches(after, current)) throw new Error(`${label} changed during access`);
     const bytes = data.subarray(0, offset);
     return encoding === null ? bytes : bytes.toString(encoding);

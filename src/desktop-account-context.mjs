@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -137,7 +138,7 @@ function readConfig(root) {
   }
   const file = path.join(root, "config.json");
   let initial;
-  try { initial = fs.lstatSync(file, { bigint: true }); }
+  try { initial = lstatWithDeviceSync(file, { bigint: true }); }
   catch (error) {
     if (isMissing(error)) return { kind: "missing-config", rootStat };
     throw error;
@@ -152,7 +153,7 @@ function readConfig(root) {
     bytes = Buffer.alloc(Number(before.size));
     if (fs.readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error("short read");
     const after = fs.fstatSync(descriptor, { bigint: true });
-    current = fs.lstatSync(file, { bigint: true });
+    current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || !sameVersion(before, after) || !sameVersion(after, current)) throw new Error("config changed");
   } finally {
     fs.closeSync(descriptor);

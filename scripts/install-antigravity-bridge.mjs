@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatWithDeviceSync } from "../src/file-identity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,7 +34,7 @@ export function snapshot(file, jsonLabel) {
   const safe = (value) => value.isFile() && !value.isSymbolicLink() && value.nlink === 1 && value.size <= 16 * 1024 * 1024;
   const matches = (left, right) => safe(right) && left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
   try {
-    const stat = fs.lstatSync(file);
+    const stat = lstatWithDeviceSync(file);
     const opened = fs.fstatSync(descriptor);
     if (!safe(stat) || !safe(opened)) throw new Error(`Unsafe configuration file: ${file}`);
     if (!matches(stat, opened)) throw new Error(`Configuration changed while opening: ${file}`);
@@ -44,7 +45,7 @@ export function snapshot(file, jsonLabel) {
       if (!read) break;
       length += read;
     }
-    if (length !== opened.size || !matches(opened, fs.fstatSync(descriptor)) || !matches(opened, fs.lstatSync(file))) throw new Error(`Configuration changed while reading: ${file}`);
+    if (length !== opened.size || !matches(opened, fs.fstatSync(descriptor)) || !matches(opened, lstatWithDeviceSync(file))) throw new Error(`Configuration changed while reading: ${file}`);
     const text = buffer.subarray(0, length).toString("utf8");
     let value;
     const body = text.replace(/^\uFEFF/, "");

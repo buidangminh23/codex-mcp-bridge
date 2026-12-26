@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +20,7 @@ const sameFile = (left, right) => left === null || right === null ? left === rig
   : ["dev", "ino", "size", "mode", "mtimeNs", "ctimeNs", "nlink"].every((field) => left[field] === right[field]);
 
 function stat(file) {
-  try { return fs.lstatSync(file, { bigint: true }); }
+  try { return lstatWithDeviceSync(file, { bigint: true }); }
   catch (error) { if (error.code === "ENOENT") return null; throw unsafe(); }
 }
 

@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "../src/file-identity.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -156,14 +157,14 @@ function atomicText(location, content, previous) {
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;
-    if (startupText(location) !== previous || !sameTemporary(fs.lstatSync(temporary, { bigint: true }))) throw installFailure("SERVICE_CONFIGURATION_CHANGED");
+    if (startupText(location) !== previous || !sameTemporary(lstatWithDeviceSync(temporary, { bigint: true }))) throw installFailure("SERVICE_CONFIGURATION_CHANGED");
     replaceFileSync(temporary, file);
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);
     if (identity) {
       startupDirectories(location);
       let remaining;
-      try { remaining = fs.lstatSync(temporary, { bigint: true }); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      try { remaining = lstatWithDeviceSync(temporary, { bigint: true }); } catch (error) { if (error.code !== "ENOENT") throw error; }
       if (remaining) {
         if (!sameTemporary(remaining)) throw installFailure("SERVICE_CONFIGURATION_CHANGED");
         fs.unlinkSync(temporary);

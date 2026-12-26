@@ -1,3 +1,4 @@
+import { lstatWithDevice } from "./file-identity.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -85,9 +86,10 @@ export class DesktopReceiptStore {
     assertKey(key);
     if (!await this.ensureDirectory()) return null;
     const file = path.join(this.directory, `${key}.json`);
-    let handle;
+    let handle, observed = false;
     try {
-      const info = await fs.lstat(file, { bigint: true });
+      const info = await lstatWithDevice(file, { bigint: true });
+      observed = true;
       if (info.nlink === 0n) throw CHANGED;
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw unsafeReceipt(key);
       handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -105,14 +107,14 @@ export class DesktopReceiptStore {
         offset += bytesRead;
       }
       const after = await handle.stat({ bigint: true });
-      const current = await fs.lstat(file, { bigint: true });
+      const current = await lstatWithDevice(file, { bigint: true });
       if (current.nlink === 0n) throw CHANGED;
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n) throw unsafeReceipt(key);
       if (!matches(opened, after) || !matches(after, current)) throw CHANGED;
       return this.validate(key, JSON.parse(data.toString("utf8")));
     } catch (err) {
-      if (err.code === "ENOENT" && !handle) return null;
-      if (err.code === "ENOENT") throw unsafeReceipt(key, CHANGED);
+      if (err.code === "ENOENT" && !observed) return null;
+      if (err.code === "ENOENT" || err.code === "ESTALE") throw unsafeReceipt(key, CHANGED);
       throw unsafeReceipt(key, err);
     } finally {
       await handle?.close();
@@ -174,12 +176,13 @@ export class DesktopReceiptStore {
         const owned = await handle.stat({ bigint: true });
         const data = Buffer.alloc(Buffer.byteLength(token));
         const { bytesRead } = await handle.read(data, 0, data.length, 0);
-        const current = await fs.lstat(file, { bigint: true });
+        const current = await lstatWithDevice(file, { bigint: true });
         if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || owned.dev !== current.dev || owned.ino !== current.ino || owned.size !== BigInt(data.length) || current.size !== BigInt(data.length) || bytesRead !== data.length || data.toString("utf8") !== token) {
           throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock");
         }
         await fs.unlink(file);
       } catch (error) {
+        if (!failure && error.code === "ESTALE") throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock", { cause: error });
         if (!failure) throw error;
       } finally {
         await handle.close();

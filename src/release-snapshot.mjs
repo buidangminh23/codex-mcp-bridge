@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync, statWithDeviceSync } from "./file-identity.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -34,7 +35,7 @@ function digestMetadata(cache) {
     let descriptor;
     try {
       const file = metadataPath(directory);
-      const info = fs.lstatSync(file, { bigint: true });
+      const info = lstatWithDeviceSync(file, { bigint: true });
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > 32n * 1024n * 1024n) return new Map();
       descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       const opened = fs.fstatSync(descriptor, { bigint: true });
@@ -47,7 +48,7 @@ function digestMetadata(cache) {
         offset += count;
       }
       const after = fs.fstatSync(descriptor, { bigint: true });
-      const current = fs.lstatSync(file, { bigint: true });
+      const current = lstatWithDeviceSync(file, { bigint: true });
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(signature(opened), signature(after)) || !matches(signature(after), signature(current))) return new Map();
       const metadata = JSON.parse(data.toString("utf8"));
       if (metadata?.schema !== 1 || metadata.directory !== directory || !metadata.files || typeof metadata.files !== "object" || Array.isArray(metadata.files)) return new Map();
@@ -72,7 +73,7 @@ function digestMetadata(cache) {
       for (const file of files) {
         if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
         const fullPath = sources?.get(file) ?? path.join(directory, file);
-        const before = fs.statSync(fullPath, { bigint: true });
+        const before = statWithDeviceSync(fullPath, { bigint: true });
         if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
         const current = signature(before);
         let record = previous.get(file);
@@ -93,7 +94,7 @@ function digestMetadata(cache) {
               remaining -= BigInt(count);
             }
             const after = fs.fstatSync(descriptor, { bigint: true });
-            const resolved = fs.statSync(fullPath, { bigint: true });
+            const resolved = statWithDeviceSync(fullPath, { bigint: true });
             if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
             record = { ...current, hash: content.digest("hex") };
           } finally { fs.closeSync(descriptor); }
@@ -368,7 +369,7 @@ function createPruneLock(cache, lock) {
 }
 
 function takeOverStalePruneLock(cache, lock, now) {
-  const info = fs.lstatSync(lock, { bigint: true });
+  const info = lstatWithDeviceSync(lock, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink()) return false;
   const text = fs.readFileSync(lock, "utf8").trim();
   const owner = /^\d+$/.test(text) ? Number(text) : null;

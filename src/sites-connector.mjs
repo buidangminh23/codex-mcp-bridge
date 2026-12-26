@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatWithDevice } from "./file-identity.mjs";
 import * as fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -51,7 +52,7 @@ export function validateSitesConfig(value, { allowLoopback = false } = {}) {
 }
 
 async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
-  const info = await fs.lstat(file, { bigint: true });
+  const info = await lstatWithDevice(file, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > BigInt(maxBytes)) throw new Error("Private connector file is unsafe or oversized");
   const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
@@ -67,7 +68,7 @@ async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
       offset += bytesRead;
     }
     const after = await handle.stat({ bigint: true });
-    const entry = await fs.lstat(file, { bigint: true });
+    const entry = await lstatWithDevice(file, { bigint: true });
     if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1n || !matches(current, after) || !matches(after, entry)) throw new Error("Private connector file changed during access");
     return JSON.parse(data.toString("utf8"));
   } catch (error) {

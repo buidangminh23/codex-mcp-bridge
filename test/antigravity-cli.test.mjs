@@ -263,6 +263,16 @@ test("a close that timed out can be retried until the process exits", async (t) 
   assert.equal((await session.close()).status, "closed");
 });
 
+test("a prompt sent while the session is closing is refused as not sent", async (t) => {
+  const { session, child } = fixture(t, { exitOnEnd: false });
+  await session.start();
+  const closing = session.close();
+  await assert.rejects(session.send("too late"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(child.writes.length, 0);
+  assert.equal((await closing).status, "closed");
+  assert.equal(session.read().error, null);
+});
+
 test("rejects relative binaries, relative workspaces, invalid resume IDs and empty prompts", async (t) => {
   assert.throws(() => resolveAntigravityCliBinary({ binary: "agy" }), /absolute/);
   assert.throws(() => new AntigravityCliSession({ cwd: ".", binary: process.execPath }), /absolute/);

@@ -159,6 +159,12 @@ function projectDirectoryMatcher(senderCwd) {
   };
 }
 
+function directoryMissing(cwd) {
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd)) return false;
+  try { fs.lstatSync(cwd); return false; }
+  catch (error) { return error.code === "ENOENT"; }
+}
+
 function owns(record, identity, matchesProject) {
   if (!record || record.sender?.provider !== identity.provider || record.sender?.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery receipt is missing or does not belong to this sending conversation. Check the original send and requestId before reading a receipt. Never resend after an uncertain outcome.");
   if (Object.hasOwn(record.sender, "accountFingerprint") && record.sender.accountFingerprint !== identity.accountFingerprint) throw preflightFailure("ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH", "Delivery does not belong to the currently signed-in sending account");
@@ -169,6 +175,10 @@ function owns(record, identity, matchesProject) {
     const senderPath = exactCwd(identity.cwd, record.sender.cwd);
     try { rootPolicy.assert(senderPath, "Antigravity project"); }
     catch (cause) { throw scopeError(cause); }
+    return record;
+  }
+  if (typeof record.sender?.cwd === "string" && directoryMissing(record.cwd)) {
+    verifyProjectScope(exactCwd(identity.cwd, record.sender.cwd), record.sender.cwd);
     return record;
   }
   if (matchesProject) {
@@ -333,9 +343,14 @@ async function waitForDelivery(initial, { surface, requestId, identity, waitSec,
   return current;
 }
 
+async function listDesktopRecipients() {
+  try { return await callAntigravityDesktop({ operation: "list" }); }
+  catch (cause) { throw Object.assign(desktopSidecarError(cause), { deliveryState: "not_sent", diagnostic: undefined }); }
+}
+
 async function resolveConversationId(surface, cwd, identity) {
   const records = surface === "desktop"
-    ? await callAntigravityDesktop({ operation: "list" })
+    ? await listDesktopRecipients()
     : [...sessions.values()].map((entry) => ({ ...entry.session.read(), sender: entry.sender }));
   const scoped = records.filter((record) => {
     try { exactCwd(cwd, record.cwd); return surface !== "cli" || sameSender(record.sender, identity); }
@@ -365,6 +380,12 @@ function register(name, description, inputSchema, readOnly, handler) {
       if (value?.desktop?.available === false) return withBridgeDiagnostic({ ...result(value), isError: true }, { diagnostic: value.desktop.diagnostic }, options);
       return result(value);
     } catch (error) {
+      if (readOnly) {
+        const inspection = { ...options, deliveryState: "not_applicable" };
+        const diagnostic = bridgeDiagnostic(error, inspection);
+        diagnostic.reason = diagnostic.reason.replace(/\s*No message was sent\.?/gi, "");
+        return withBridgeDiagnostic({ ...result({ error: diagnostic.reason, code: diagnostic.code, deliveryState: diagnostic.deliveryState }), isError: true }, { diagnostic }, inspection);
+      }
       const diagnostic = bridgeDiagnostic(error, options);
       return withBridgeDiagnostic({ ...result({ error: diagnostic.reason, code: diagnostic.code, deliveryState: error.deliveryState ?? diagnostic.deliveryState }), isError: true }, { diagnostic }, options);
     }
@@ -631,7 +652,7 @@ register("create_antigravity_conversation", "Create a new Antigravity Desktop co
   return waitForDelivery(checked, { surface: "desktop", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 
-register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema, title: titleSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
+register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const scope = verifyProjectScope(identity.cwd, args.cwd);
   const cwd = scope.recipient.path;
@@ -640,7 +661,11 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
     throw preflightFailure("ANTIGRAVITY_MODEL_SELECTION_UNSUPPORTED", "Antigravity accepts a model on an existing conversation only for messages sent as the user, which this bridge does not do. Omit model, or pass it to create_antigravity_conversation. Nothing was sent.");
   }
   if (args.surface === "cli" && (args.model !== undefined || title !== undefined)) {
-    throw preflightFailure("ANTIGRAVITY_CLI_OPTION_UNSUPPORTED", "Pass model on start_antigravity_cli_session when opening a CLI session; active CLI streaming turns retain their session model");
+    const reasons = [
+      ...(args.model !== undefined ? ["model is not accepted for an open CLI session; pass it to start_antigravity_cli_session when opening one."] : []),
+      ...(title !== undefined ? ["title is Desktop only and is refused for CLI sessions."] : []),
+    ];
+    throw preflightFailure("ANTIGRAVITY_CLI_OPTION_UNSUPPORTED", reasons.join(" "));
   }
   let conversationId = args.conversationId;
   if (!conversationId) {

@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, senderIdentity, SessionReceipts, settled, targetIdentity, validName, validText } from "./fleet-session-protocol.mjs";
+import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -133,7 +133,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
     const repository = identify(cwd);
     const scope = capture(cwd, cwd);
     const owner = hash([sender, repository]);
-    const digest = action === "send" ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
+    const digest = action === "send" || prompt !== undefined ? hash([owner, prompt, host, agent, sessionId ?? null]) : undefined;
     const check = async route => {
       await checkSender();
       recheck(scope);
@@ -161,7 +161,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         if (createAgent && hosts.length > 1) throw fail("AMBIGUOUS", "Choose the receiving computer for a new session with host: " + hosts.map(h => h.id).join(", "));
         const samples = await Promise.allSettled(hosts.map(async h => ({ host: h, sample: await contact(h, {
           version: 1, nonce: randomUUID(), action: "inspect", cwd: h.cwd, repository, sender, includeFreeBytes: false,
-          ...(createAgent ? { create: true } : { sessionId }),
+          ...(createAgent ? { create: true } : { sessionId, ...(agent !== "auto" ? { agent } : {}) }),
         }) })));
         const viable = samples.flatMap(s => s.status === "fulfilled" ? [s.value] : []);
         if (!viable.length) throw fail("INSPECTION", "Could not inspect configured session hosts: " + samples.map((s,i) => hosts[i].id + " (" + (s.reason?.code ?? "unavailable") + ")").join(", "));
@@ -201,7 +201,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
           result = await contact(route.host, { ...frame, nonce: randomUUID(), action: sendAction, prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
         }
         if (action === "send" && route.create && !known && frame.action === "read" && !resent
-          && result?.requestId === row.id && result.target?.agent === route.create.agent && result.target.id === null
+          && sameRequestId(result?.requestId, row.id) && result.target?.agent === route.create.agent && result.target.id === null
           && result.status === "uncertain" && result.resumeRequired === true && !result.final) {
           await check(route);
           checkCancellation();
@@ -234,7 +234,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       }
       await check(route);
       const expected = route.target ?? { agent: route.create.agent, id: known?.id };
-      if (result?.requestId !== row.id || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
+      if (!sameRequestId(result?.requestId, row.id) || result.target?.agent !== expected.agent || expected.id !== undefined && result.target.id !== expected.id
         || route.create && result.target.id !== null && !RELAY_UUID.test(result.target.id ?? "")) throw fail("RECEIPT", "The destination returned a different session receipt");
       const reply = describe(requestId, route, result);
       const updated = store.update(row.id, reply.status, reply);

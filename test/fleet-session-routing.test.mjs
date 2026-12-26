@@ -715,9 +715,11 @@ test("legacy mixed-case IDs retain their native spelling and collisions fail clo
   for (const store of [f.sourceStore, f.remoteStore]) {
     store.db.prepare("UPDATE deliveries SET id=?,result=replace(result,?,?) WHERE id=?").run(upper, args.requestId, upper, args.requestId);
   }
+  f.peer = async (host, frame) => ({ ...await f.receive(host, frame), requestId: frame.requestId.toLowerCase() });
   assert.equal((await f.router.read(args)).output, "receipt " + upper);
   assert.equal(f.frames.at(-1).requestId, upper);
   f.sourceStore.db.prepare("INSERT INTO deliveries(id,owner,digest,route,state) SELECT ?,owner,digest,route,'reserved' FROM deliveries WHERE id=?").run(args.requestId, upper);
+  assert.throws(() => f.sourceStore.update(upper, "running", {}), { code: "FLEET_SESSION_COLLISION" });
   await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_COLLISION" });
   assert.equal(f.sends.length, 1);
 });
@@ -742,7 +744,11 @@ test("an existing inbox upgrade preserves active slots, terminal outcomes and le
   const store = new SessionReceipts("receiver", dir);
   try {
     assert.equal(store.get(running.toLowerCase(), "owner").id, running);
-    assert.equal(store.creatorActive(store.creation(creation.toLowerCase()).id), true);
+    assert.equal(store.creation(creation.toLowerCase()).id, creation);
+    assert.equal(store.creatorActive(creation.toLowerCase()), true);
+    assert.equal(store.beat(creation.toLowerCase(), token), true);
+    store.releaseCreation(creation.toLowerCase(), token);
+    assert.equal(store.creatorActive(creation), false);
     assert.deepEqual([...store.occupied()], [targetSlot(cwd, row)]);
     assert.equal(store.update(final, "running", {}), false);
     assert.equal(store.get(final, "owner").result.output, "original");

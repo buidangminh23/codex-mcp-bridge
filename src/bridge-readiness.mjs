@@ -2,6 +2,7 @@ import { RELAY_DOWN_GUIDANCE } from "./thread-delivery.mjs";
 
 const SAVED_PROJECT_NOT_CHECKED = { status: "not_checked", detail: "The native project list was not available, so the exact saved project required to create a new task was not checked." };
 const SAVED_PROJECT_UNVERIFIED = { status: "not_checked", detail: "The saved project is shown only after a verified sender and this destination are confirmed to share a project." };
+const RELAY_GUIDANCE_IN_DETAIL = "Follow the recovery guidance in this message.";
 const UNUSABLE_SAVED_PROJECT = new Set(["absent", "rejected", "ambiguous"]);
 
 function outOfScopeGuidance(scope) {
@@ -34,6 +35,6 @@ export function bridgeReadiness({ sender, scope, targetCwd, nativeAvailable = tr
   if (authorizationMode === "pinned-roots" && UNUSABLE_SAVED_PROJECT.has(target?.savedProject?.status)) {
     issues.push({ code: "NATIVE_SCOPE_UNVERIFIED", detail: target.savedProject.detail, action: "This hardened deployment requires exactly one saved local project at the task's directory for every native operation. Ask the user to save or correct that project; never change the destination to work around a refusal." });
   }
-  if (!nativeAvailable) issues.push({ code: nativeDiagnostic?.code ?? "RELAY_UNAVAILABLE", detail: nativeDiagnostic?.reason, action: RELAY_DOWN_GUIDANCE, ...(nativeDiagnostic ? { diagnostic: nativeDiagnostic } : {}) });
+  if (!nativeAvailable) issues.push({ code: nativeDiagnostic?.code ?? "RELAY_UNAVAILABLE", detail: nativeDiagnostic?.reason, action: nativeDiagnostic?.reason?.includes(RELAY_DOWN_GUIDANCE) ? RELAY_GUIDANCE_IN_DETAIL : RELAY_DOWN_GUIDANCE, ...(nativeDiagnostic ? { diagnostic: nativeDiagnostic } : {}) });
   return { ready: issues.length === 0, readyScope: "transport-identity-and-project", hostToolPermission: "evaluated-by-client-at-call-time", sender, ...(authorizationMode ? { authorizationMode } : {}), ...(existingTasks ? { existingTasks } : {}), projectPolicy, target, issues };
 }

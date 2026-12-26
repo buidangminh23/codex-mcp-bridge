@@ -16,7 +16,7 @@ import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
-import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES } from "./fleet-session-protocol.mjs";
+import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES, sameRequestId } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
@@ -345,15 +345,15 @@ function antigravityAdapter(cwd, { antigravity, now }, check) {
     return instanceId;
   }
   return {
-    async list() {
-      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
-      const instanceId = await instance(deadline);
-      const rows = await call({ operation: "list", instanceId }, deadline);
+    async list(_sender, { deadline } = {}) {
+      const opDeadline = deadline ?? (now() + ANTIGRAVITY_IPC_TIMEOUT_MS);
+      const instanceId = await instance(opDeadline);
+      const rows = await call({ operation: "list", instanceId }, opDeadline);
       return rows.map(row => rowFor(row)).filter(Boolean);
     },
     async send(input, text, prepare) {
       if (text.length > MAX_FLEET_PROMPT_CHARS) throw unavailable("The prompt exceeds the Antigravity Desktop limit");
-      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
+      const deadline = input.deadline ?? (now() + ANTIGRAVITY_IPC_TIMEOUT_MS);
       const instanceId = await inspect(input.target, true, deadline);
       const sender = { provider: input.sender.agent, id: input.sender.id, host: input.sender.host, accountFingerprint: input.sender.account };
       await prepare({ sender });
@@ -362,14 +362,14 @@ function antigravityAdapter(cwd, { antigravity, now }, check) {
       try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: remaining(deadline) }); }
       catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
       await check();
-      if (receipt?.requestId !== input.requestId || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
+      if (!sameRequestId(receipt?.requestId, input.requestId) || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
       return receipt.status === "failed" ? ended(receipt.reason, ANTIGRAVITY_FAILED) : { status: "running" };
     },
     async read(input, binding) {
-      const deadline = now() + ANTIGRAVITY_IPC_TIMEOUT_MS;
+      const deadline = input.deadline ?? (now() + ANTIGRAVITY_IPC_TIMEOUT_MS);
       const instanceId = await inspect(input.target, false, deadline, { matchAccount: false });
       const record = await call({ operation: "receipt", requestId: input.requestId, instanceId }, deadline);
-      if (record?.requestId !== input.requestId || record.conversationId !== input.target.id || !sameProject(record.cwd, cwd)
+      if (!sameRequestId(record?.requestId, input.requestId) || record.conversationId !== input.target.id || !sameProject(record.cwd, cwd)
           || !isDeepStrictEqual(record.sender, binding.sender)) throw unavailable("The Antigravity reply belongs to another delivery");
       if (record.status === "reply_received" && record.replyObservation?.status === "reply_received" && typeof record.result?.reply === "string"
           && createHash("sha256").update(record.result.reply).digest("hex") === record.replyObservation.replySha256) return { status: "completed", output: record.result.reply };
@@ -411,7 +411,7 @@ export function createSessionDestinations(overrides = {}) {
     const factory = factories[input.target.agent];
     let scope = storedScope;
     if (!scope) {
-      const rows = await factory(cwd, deps, input.check).list();
+      const rows = await factory(cwd, deps, input.check).list(undefined, { deadline: input.deadline });
       const selected = matchTarget(rows, input.target);
       if (!input.target.scopeFingerprint && !sameProject(selected.cwd, cwd)) throw unavailable("Dispatch to a linked worktree requires a pinned checkout identity");
       scope = checkoutScope(cwd, selected.cwd);
@@ -437,10 +437,10 @@ export function createSessionDestinations(overrides = {}) {
       });
       return { ...result, adapterReceipt: wrap(result.adapterReceipt) };
     },
-    async listSessionTargets(project, { sender, agents: requestedAgents } = {}) {
+    async listSessionTargets(project, { sender, agents: requestedAgents, deadline } = {}) {
       const cwd = fs.realpathSync.native(project);
       const selected = Array.isArray(requestedAgents) ? agents.filter(agent => requestedAgents.includes(agent)) : agents;
-      const snapshots = await Promise.allSettled(selected.map(async agent => factories[agent](cwd, deps, () => {}).list(sender)));
+      const snapshots = await Promise.allSettled(selected.map(async agent => factories[agent](cwd, deps, () => {}).list(sender, { deadline })));
       const sessions = snapshots.flatMap(result => result.status === "fulfilled" ? result.value : []);
       const missing = selected.filter((agent, i) => snapshots[i].status === "rejected");
       return { sessions: sessions.slice(0, 256), ...(missing.length ? { note: "Unavailable session sources: " + missing.join(", ") } : {}) };

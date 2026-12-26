@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -17,6 +18,8 @@ const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "inte
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 
 const MAX_TOMBSTONE_BYTES = 64 * 1024;
+const TOMBSTONES_DIR = "tombstones";
+const LEGACY_TOMBSTONES_DIR = "pruned";
 const MAX_LEGACY_INDEX_BYTES = 16 * 1024 * 1024;
 const DIGEST = /^[a-f0-9]{64}$/;
 
@@ -95,6 +98,7 @@ function optionalStat(file) {
 function tombstoneRecord(record, prunedAt) {
   const { requestId, digest, status, surface, cwd, sender } = record;
   const accountContext = record.result?.accountContext;
+  const taskId = record.taskId ?? record.result?.taskId;
   return {
     requestId, digest, status, surface, cwd,
     sender: {
@@ -102,24 +106,27 @@ function tombstoneRecord(record, prunedAt) {
       ...(sender?.cwd !== undefined ? { cwd: sender.cwd } : {}),
       ...(sender?.accountFingerprint !== undefined ? { accountFingerprint: sender.accountFingerprint } : {}),
     },
-    ...Object.fromEntries(["operation", "baseDigest", "account", "accountFingerprint", "conversationId", "taskId", "createdAt"]
+    ...Object.fromEntries(["operation", "baseDigest", "account", "accountFingerprint", "conversationId", "createdAt", "model", "effort", "title"]
       .filter((key) => record[key] !== undefined).map((key) => [key, record[key]])),
+    ...(taskId !== undefined ? { taskId } : {}),
     ...(record.diagnostic?.deliveryState === "not_sent" ? { diagnostic: { deliveryState: "not_sent" } } : {}),
     ...(accountContext ? { result: { accountContext } } : {}),
-    pruned: true, prunedAt,
+    pruned: true, ...(prunedAt !== undefined ? { prunedAt } : {}),
   };
 }
 
 function validateTombstone(record, id) {
   const text = (value) => typeof value === "string" && value.length > 0;
   const context = record?.result?.accountContext;
-  if (record?.requestId !== id || record.pruned !== true || !text(record.prunedAt) || !Number.isFinite(Date.parse(record.prunedAt))
+  if (record?.requestId !== id || record.pruned !== true
+      || record.prunedAt !== undefined && (!text(record.prunedAt) || !Number.isFinite(Date.parse(record.prunedAt)))
       || !TERMINAL_PRUNABLE.has(record.status) || !text(record.digest) || !DIGEST.test(record.digest)
       || record.baseDigest !== undefined && (!text(record.baseDigest) || !DIGEST.test(record.baseDigest))
       || !["cli", "desktop", "codex", "claude"].includes(record.surface) || !text(record.cwd)
       || !text(record.sender?.provider) || !text(record.sender.id)
       || record.conversationId != null && (!text(record.conversationId) || !UUID.test(record.conversationId))
-      || [record.operation, record.taskId, record.createdAt, record.account, record.accountFingerprint, record.sender.cwd, record.sender.accountFingerprint]
+      || [record.operation, record.taskId, record.createdAt, record.account, record.accountFingerprint, record.sender.cwd, record.sender.accountFingerprint,
+        record.model, record.effort, record.title]
         .some((value) => value !== undefined && !text(value))
       || context !== undefined && (!context || typeof context !== "object" || Array.isArray(context)
         || Object.entries(context).some(([provider, fingerprint]) => !["codex", "claude"].includes(provider) || !text(fingerprint)))
@@ -128,21 +135,69 @@ function validateTombstone(record, id) {
   return record;
 }
 
-function readTombstone(directory, id) {
-  const pruned = path.join(directory, "pruned");
-  if (optionalStat(pruned)) {
-    ensureBridgeDirectory(pruned);
-    const file = path.join(pruned, `${id}.json`);
-    if (optionalStat(file)) return validateTombstone(readDeliveryFile(file, MAX_TOMBSTONE_BYTES).record, id);
-  }
+function readLegacyIndex(directory) {
   const legacy = path.join(directory, "pruned-index.json");
   if (!optionalStat(legacy)) return null;
-  const { record: index } = readDeliveryFile(legacy, MAX_LEGACY_INDEX_BYTES);
-  if (!index || typeof index !== "object" || Array.isArray(index)
-      || Object.keys(index).some((key) => !UUID.test(key) || key !== key.toLowerCase() || index[key]?.requestId !== key)) {
-    throw new Error("Invalid legacy pruned delivery index");
+  const { record: index, stat } = readDeliveryFile(legacy, MAX_LEGACY_INDEX_BYTES);
+  if (!index || typeof index !== "object" || Array.isArray(index)) throw new Error("Invalid legacy pruned delivery index");
+  const entries = new Map();
+  for (const [key, record] of Object.entries(index)) {
+    const id = normalizeRequestId(key);
+    if (entries.has(id) || normalizeRequestId(record?.requestId) !== id) throw new Error("Invalid legacy pruned delivery index");
+    entries.set(id, validateTombstone({ ...record, requestId: id }, id));
   }
-  return Object.hasOwn(index, id) ? validateTombstone(index[id], id) : null;
+  return { legacy, stat, entries };
+}
+
+function readArchivedReceipt(directory, id) {
+  if (!optionalStat(directory)) return null;
+  ensureBridgeDirectory(directory);
+  const file = path.join(directory, `${id}.json`);
+  if (!optionalStat(file)) return null;
+  const { record } = readDeliveryFile(file, MAX_TOMBSTONE_BYTES);
+  if (normalizeRequestId(record?.requestId) !== id) throw new Error("Invalid delivery tombstone identity");
+  return validateTombstone({ ...record, requestId: id }, id);
+}
+
+function sameTombstone(left, right) {
+  return isDeepStrictEqual({ ...left, prunedAt: undefined }, { ...right, prunedAt: undefined });
+}
+
+function readTombstone(directory, id) {
+  try {
+    const indexed = readLegacyIndex(directory)?.entries.get(id);
+    const previous = readArchivedReceipt(path.join(directory, LEGACY_TOMBSTONES_DIR), id);
+    const current = readArchivedReceipt(path.join(directory, TOMBSTONES_DIR), id);
+    const saved = current ?? previous ?? indexed ?? null;
+    if (indexed && !sameTombstone(indexed, saved) || previous && !sameTombstone(previous, saved)) throw new Error("Conflicting delivery tombstones");
+    return saved;
+  } catch (cause) {
+    throw Object.assign(new Error("Delivery tombstone is invalid or unavailable. Inspect the original requestId and do not resend.", { cause }), {
+      code: "ANTIGRAVITY_TOMBSTONE_INVALID", phase: "receipt", deliveryState: "unknown",
+    });
+  }
+}
+
+function publishTombstone(directory, record) {
+  const id = record.requestId;
+  const previous = readArchivedReceipt(path.join(directory, LEGACY_TOMBSTONES_DIR), id);
+  if (previous && !sameTombstone(previous, record)) throw new Error("Conflicting delivery tombstones");
+  const archive = ensureBridgeDirectory(path.join(directory, TOMBSTONES_DIR));
+  const file = path.join(archive, `${id}.json`);
+  try { fs.writeFileSync(file, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true }); }
+  catch (error) { if (error.code !== "EEXIST") throw error; }
+  const saved = readArchivedReceipt(archive, id);
+  if (!saved || !sameTombstone(saved, record)) throw new Error("Delivery tombstone verification failed");
+}
+
+function migrateLegacyIndex(directory) {
+  const index = readLegacyIndex(directory);
+  if (!index) return;
+  for (const record of index.entries.values()) publishTombstone(directory, record);
+  if (!sameReceiptFile(index.stat, lstatWithDeviceSync(index.legacy, { bigint: true }))) {
+    throw new Error("Legacy pruned delivery index changed during migration");
+  }
+  fs.unlinkSync(index.legacy);
 }
 
 function reserveDelivery(file, record) {
@@ -218,6 +273,10 @@ export class AntigravityDeliveries {
     return antigravityReceiptFile(this.directory, requestId);
   }
 
+  tombstoneFile(requestId) {
+    return path.join(this.directory, TOMBSTONES_DIR, `${normalizeRequestId(requestId)}.json`);
+  }
+
   #readRaw(requestId, names) {
     const normalized = normalizeRequestId(requestId);
     const index = names ?? receiptIndex(receiptEntries(this.directory));
@@ -290,7 +349,10 @@ export class AntigravityDeliveries {
     if (!force && currentMs - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = currentMs;
     let entries;
-    try { entries = receiptEntries(this.directory); }
+    try {
+      entries = receiptEntries(this.directory);
+      migrateLegacyIndex(this.directory);
+    }
     catch { return; }
     const names = receiptIndex(entries);
     const expired = [];
@@ -352,19 +414,16 @@ export class AntigravityDeliveries {
     }
     const toRemove = prunable.filter((entry) => !(entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id));
     if (!toRemove.length) return;
-    let directory;
-    try { directory = ensureBridgeDirectory(path.join(this.directory, "pruned")); }
-    catch { return; }
-    for (const { id, candidate, stat, record } of toRemove) {
-      const file = path.join(directory, `${id}.json`);
+    for (const { candidate, stat, record } of toRemove) {
+      let lock;
       try {
-        try { fs.writeFileSync(file, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true }); }
-        catch (error) { if (error.code !== "EEXIST") continue; }
-        const saved = validateTombstone(readDeliveryFile(file, MAX_TOMBSTONE_BYTES).record, id);
-        if (!isDeepStrictEqual({ ...saved, prunedAt }, record)) continue;
+        if (record.status === "failed") lock = acquireFileLock(`${candidate}.retry`, { waitMs: 0, protectLiveOwner: true });
+        if (!sameReceiptFile(stat, lstatWithDeviceSync(candidate, { bigint: true }))) continue;
+        publishTombstone(this.directory, record);
         if (!sameReceiptFile(stat, lstatWithDeviceSync(candidate, { bigint: true }))) continue;
         fs.unlinkSync(candidate);
       } catch { continue; }
+      finally { lock?.release(); }
     }
   }
 
@@ -409,7 +468,22 @@ export class AntigravityDeliveries {
     return false;
   }
 
-  async dispatch(request, operation, diagnosticOptions = {}) {
+  #canRetry(existing, retryCodes) {
+    return existing.status === "failed" && existing.pruned !== true && existing.diagnostic?.deliveryState === "not_sent" && !existing.result
+      && !existing.nativeObservation && !existing.diagnostic.ids?.msgId && retryCodes.includes(existing.diagnostic.code) && !this.active.has(existing.requestId);
+  }
+
+  #restart(existing, record) {
+    const lock = acquireFileLock(`${this.file(record.requestId)}.retry`, { waitMs: 0, protectLiveOwner: true });
+    try {
+      if (!isDeepStrictEqual(this.#readRaw(record.requestId), existing) || readTombstone(this.directory, record.requestId) || !lock.held()) {
+        throw Object.assign(new Error("Delivery changed before the retry"), { code: "EEXIST" });
+      }
+      this.write(record);
+    } finally { lock.release(); }
+  }
+
+  async dispatch(request, operation, diagnosticOptions = {}, { retryCodes = [] } = {}) {
     const { requestId: rawRequestId, ...identity } = request;
     const requestId = normalizeRequestId(rawRequestId);
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
@@ -428,8 +502,10 @@ export class AntigravityDeliveries {
         if (sameRequest && (unsent || samePayload && matchesCodexReceiptAccount(existing, identity))) return existing;
         throw Object.assign(new Error("Cannot verify that requestId belongs to this sender and Codex account. Inspect the original receipt before further action."), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
-      if (existing.digest === digest) return existing;
-      throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
+      if (existing.digest !== digest) {
+        throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
+      }
+      if (!this.#canRetry(existing, retryCodes)) return existing;
     }
     const record = {
       requestId,
@@ -447,13 +523,15 @@ export class AntigravityDeliveries {
       ...(account !== undefined ? { account } : {}),
       ...(accountFingerprint !== undefined ? { accountFingerprint } : {}),
       surface: request.surface,
-      createdAt: new Date().toISOString(),
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
     };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
-    try { reserveDelivery(this.file(requestId), record); }
-    catch (error) {
+    try {
+      if (existing) this.#restart(existing, record);
+      else reserveDelivery(this.file(requestId), record);
+    } catch (error) {
       if (error.code !== "EEXIST") {
-        error.deliveryState = "not_sent";
+        error.deliveryState ??= "not_sent";
         error.phase = "receipt";
         throw error;
       }

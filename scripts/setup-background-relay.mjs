@@ -19,21 +19,33 @@ export async function setupBackgroundRelay({ env = process.env, platform = proce
   const saved = readConfig({ env, platform, missing: true });
   const savedAntigravityBin = saved?.providers?.antigravity?.executable ?? null;
   const envAntigravityBin = typeof env.ANTIGRAVITY_CLI_BIN === "string" && env.ANTIGRAVITY_CLI_BIN ? env.ANTIGRAVITY_CLI_BIN : null;
+  const envWithoutAntigravityBin = envAntigravityBin
+    ? Object.fromEntries(Object.entries(env).filter(([key]) => key !== "ANTIGRAVITY_CLI_BIN"))
+    : env;
+  let envAntigravityValid = false;
   let dropSavedAntigravityBin = false;
   const readiness = await Promise.all(BACKGROUND_AGENTS.map(async agent => {
     try {
       if (agent === "antigravity") {
         if (envAntigravityBin) {
-          return { agent, ...await workers[agent].inspect({ env, platform, executable: envAntigravityBin }) };
+          const checkedEnv = await workers[agent].inspect({ env, platform, executable: envAntigravityBin });
+          if (checkedEnv.available === true) {
+            envAntigravityValid = true;
+            return { agent, ...checkedEnv };
+          }
+          if (checkedEnv.code !== "ANTIGRAVITY_CLI_UNAVAILABLE") return { agent, ...checkedEnv };
         }
         if (savedAntigravityBin) {
-          const checked = await workers[agent].inspect({ env, platform, executable: savedAntigravityBin });
+          const checked = await workers[agent].inspect({ env: envWithoutAntigravityBin, platform, executable: savedAntigravityBin });
           if (checked.available === true) return { agent, ...checked };
           if (checked.code === "ANTIGRAVITY_CLI_UNAVAILABLE") {
             dropSavedAntigravityBin = true;
-            return { agent, ...await workers[agent].inspect({ env, platform, executable: undefined }) };
+            return { agent, ...await workers[agent].inspect({ env: envWithoutAntigravityBin, platform, executable: undefined }) };
           }
           return { agent, ...checked };
+        }
+        if (envAntigravityBin) {
+          return { agent, ...await workers[agent].inspect({ env: envWithoutAntigravityBin, platform, executable: undefined }) };
         }
       }
       return { agent, ...await workers[agent].inspect({ env, platform, executable: saved?.providers[agent]?.executable ?? undefined }) };
@@ -42,8 +54,8 @@ export async function setupBackgroundRelay({ env = process.env, platform = proce
   }));
   const antigravity = readiness.find(item => item.agent === "antigravity");
   let providers;
-  if (envAntigravityBin) {
-    if (antigravity?.available === true && typeof antigravity.executable === "string" && path.isAbsolute(antigravity.executable)) {
+  if (envAntigravityValid) {
+    if (typeof antigravity?.executable === "string" && path.isAbsolute(antigravity.executable)) {
       providers = { antigravity: { executable: antigravity.executable } };
     }
   } else if (dropSavedAntigravityBin) {

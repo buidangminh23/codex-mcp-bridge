@@ -9,6 +9,7 @@ export const fail = (code, message) => relayFailure("FLEET_SESSION_" + code, mes
 export const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const validName = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
 export const validDigest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+export const sameRequestId = (actual, expected) => typeof actual === "string" && typeof expected === "string" && actual.toLowerCase() === expected.toLowerCase();
 export const validText = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max && !/[\0\r\n]/.test(value);
 export const terminal = status => status === "completed" || status === "failed";
 export const settled = row => terminal(row.state) || row.state === "uncertain" && row.result?.final === true;
@@ -137,12 +138,16 @@ export class SessionReceipts {
       throw error;
     }
   }
-  lookup(id) {
-    const rows = this.db.prepare("SELECT * FROM deliveries WHERE id=? COLLATE NOCASE LIMIT 2").all(id);
+  lookup(id, keyOnly = false) {
+    if (typeof id !== "string") return null;
+    const rows = this.db.prepare(`SELECT ${keyOnly ? "id" : "*"} FROM deliveries WHERE id=? COLLATE NOCASE LIMIT 2`).all(id);
     if (rows.length > 1 || rows.length && this.db.prepare("SELECT 1 FROM retired WHERE id=?").get(id)) {
       throw fail("COLLISION", "Several receipts use this request UUID. Inspect the original destination before continuing.");
     }
     return rows[0];
+  }
+  resolveId(id) {
+    return this.lookup(id, true)?.id ?? null;
   }
   get(id, owner, digest) {
     const row = this.lookup(id);
@@ -157,25 +162,30 @@ export class SessionReceipts {
     return route.create ? { ...row, route, result: JSON.parse(row.result ?? "null") } : null;
   }
   creatorActive(id, now = Date.now()) {
-    const row = this.db.prepare("SELECT token,beat FROM creators WHERE id=?").get(id);
+    const key = this.resolveId(id) ?? id;
+    const row = this.db.prepare("SELECT token,beat FROM creators WHERE id=?").get(key);
     return Boolean(row?.token && now - row.beat < CREATOR_STALE_MS);
   }
   claimCreator(id, now = Date.now()) {
+    const key = this.resolveId(id) ?? id;
     const token = randomUUID();
     return this.db.prepare(`INSERT INTO creators SELECT id,?,?,1 FROM deliveries WHERE id=? AND state='reserved'
       ON CONFLICT(id) DO UPDATE SET token=excluded.token,beat=excluded.beat,attempts=attempts+1 WHERE (creators.token IS NULL OR beat<=?) AND attempts<?`)
-      .run(token, now, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
+      .run(token, now, key, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS).changes ? token : null;
   }
   creatorAttempts(id) {
-    return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(id)?.attempts ?? 0;
+    const key = this.resolveId(id) ?? id;
+    return this.db.prepare("SELECT attempts FROM creators WHERE id=?").get(key)?.attempts ?? 0;
   }
   markCreationAttempt(id, token) {
+    id = this.resolveId(id);
     const marked = this.db.prepare(`UPDATE deliveries SET route=json_set(route,'$.nativeAttempted',json('true'))
       WHERE id=? AND state='reserved' AND COALESCE(json_extract(route,'$.nativeAttempted'),0)=0
       AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`).run(id, id, token);
     if (!marked.changes) throw fail("BUSY", "The session creator changed or a native attempt was already recorded");
   }
   failUnstartedCreator(id, token, output, retry) {
+    id = this.resolveId(id);
     const changed = this.db.prepare(`UPDATE deliveries SET state=?,result=?,closedAt=?,route=json_remove(route,'$.prompt')
       WHERE id=? AND state='reserved' AND json_extract(route,'$.nativeAttempted')=0
       AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`)
@@ -186,21 +196,25 @@ export class SessionReceipts {
     }
   }
   deferCreation(id, token, output) {
+    id = this.resolveId(id);
     return Boolean(this.db.prepare(`UPDATE deliveries SET route=json_set(route,'$.nativeAttempted',json('true')),result=?
       WHERE id=? AND state='reserved' AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=? AND attempts<?)`)
       .run(JSON.stringify({ output }), id, id, token, CREATOR_ATTEMPTS).changes);
   }
   exhaustCreator(id, output, now = Date.now()) {
+    id = this.resolveId(id);
     const changed = this.db.prepare(`UPDATE deliveries SET state='uncertain',result=?,closedAt=?,route=json_remove(route,'$.prompt')
       WHERE id=? AND state='reserved' AND EXISTS (SELECT 1 FROM creators WHERE id=? AND beat<=? AND attempts>=?)`)
       .run(JSON.stringify({ output, final: true }), now, id, id, now - CREATOR_STALE_MS, CREATOR_ATTEMPTS);
     if (changed.changes) this.prune();
   }
   beat(id, token, now = Date.now()) {
+    id = this.resolveId(id);
     return Boolean(this.db.prepare(`UPDATE creators SET beat=? WHERE id=? AND token=?
       AND EXISTS (SELECT 1 FROM deliveries WHERE id=? AND closedAt IS NULL)`).run(now, id, token, id).changes);
   }
   releaseCreation(id, token) {
+    id = this.resolveId(id);
     this.db.prepare(`UPDATE deliveries SET route=json_remove(route,'$.prompt') WHERE id=? AND state!='reserved'
       AND json_type(route,'$.prompt') IS NOT NULL AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?)`).run(id, id, token);
     this.db.prepare("UPDATE creators SET token=NULL WHERE id=? AND token=?").run(id, token);
@@ -212,16 +226,19 @@ export class SessionReceipts {
     const destination = targetSlot(route.cwd, target);
     const changed = this.db.prepare(`UPDATE deliveries SET route=?,state='uncertain',result=?,destination=? WHERE id=? AND state='reserved'
       AND EXISTS (SELECT 1 FROM creators WHERE id=? AND token=?) AND NOT EXISTS (SELECT 1 FROM active_slots WHERE slot=?)`)
-      .run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, id, id, token, destination);
+      .run(JSON.stringify({ ...route, target: targetIdentity(target) }), JSON.stringify(result), destination, row.id, row.id, token, destination);
     if (!changed.changes) throw fail("BUSY", "The creator lease or the target session is already held by another request");
   }
   occupied() {
     return new Set(this.db.prepare("SELECT slot FROM active_slots").all().map(row => row.slot));
   }
   readable(id) {
-    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(id);
+    const key = this.resolveId(id) ?? id;
+    this.db.prepare("DELETE FROM unreadable WHERE id=?").run(key);
   }
   releaseUnreadable(id, now = Date.now()) {
+    id = this.resolveId(id);
+    if (!id) return;
     this.db.prepare("INSERT OR IGNORE INTO unreadable VALUES(?,?)").run(id, now);
     const released = this.db.prepare(`UPDATE deliveries SET destination=NULL WHERE id=? AND closedAt IS NULL
       AND EXISTS (SELECT 1 FROM unreadable WHERE id=? AND since<=?)`).run(id, id, now - UNREADABLE_RELEASE_MS);
@@ -247,11 +264,13 @@ export class SessionReceipts {
     return Boolean(inserted.changes);
   }
   retryUnconfirmed(id, result) {
+    id = this.resolveId(id);
     return Boolean(this.db.prepare(`UPDATE deliveries SET state='uncertain',result=? WHERE id=? AND closedAt IS NULL
       AND (state='reserved' OR (state='uncertain' AND json_extract(result,'$.retryable')=1))`)
       .run(JSON.stringify({ ...result, retryable: true }), id).changes);
   }
   update(id, status, result, from = null, token = null) {
+    id = this.resolveId(id);
     const done = settled({ state: status, result });
     const release = done || (status === "uncertain" && result?.releaseSlot === true);
     const data = encodeReceipt(done ? withoutPrompt(result) : result);

@@ -215,7 +215,7 @@ export class AntigravityCliSession {
     const frame = `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`;
     if (Buffer.byteLength(frame) > this.maxFrameBytes) throw failure("Antigravity prompt exceeds its frame limit", "PROMPT_LIMIT");
     await this.start();
-    if (this.status !== "idle" || this.pending) throw failure("Antigravity CLI session is busy, closed, or has an uncertain earlier delivery; this prompt was not sent. Inspect the earlier receipt instead of resending that delivery", "SESSION_UNAVAILABLE");
+    if (this.status !== "idle" || this.pending || this.closePromise) throw failure("Antigravity CLI session is busy, closing, closed, or has an uncertain earlier delivery; this prompt was not sent. Inspect the earlier receipt instead of resending that delivery", "SESSION_UNAVAILABLE");
     if (directory(this.cwd) !== this.cwd) throw failure("Antigravity CLI working directory changed", "CWD_CHANGED");
     this.status = "running";
     this.awaitingResult = true;

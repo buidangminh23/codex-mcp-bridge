@@ -85,6 +85,14 @@ function completedCodexTurn({ threadId, accountContext }, seen) {
   return { ...result, status: "reply_received", response: seen.text, reply: seen.text, replySha256: seen.replySha256, assistantItems: seen.assistantItems };
 }
 
+async function beforeDispatch(lookup) {
+  try { return await lookup(); }
+  catch (error) {
+    error.deliveryState = "not_sent";
+    throw error;
+  }
+}
+
 function captureDirectory(value) {
   if (typeof value !== "string" || !path.isAbsolute(value)) throw blocked("An absolute existing project directory is required");
   const canonical = fs.realpathSync.native(value);
@@ -588,7 +596,7 @@ export function createAntigravityOutboundTargets(options = {}) {
     await context.check();
     const text = `[Agent handoff from Antigravity conversation ${context.identity.id}; native recipient permissions remain in effect.]\n\n${prompt}`;
     if (target === "codex") {
-      const recipient = await codexRecipient(context, threadId, automatic);
+      const recipient = await beforeDispatch(() => codexRecipient(context, threadId, automatic));
       const watermark = captureWatermark({ threadId, expectedCwd: recipient.cwd, desktopEvidence: { thread: recipient.thread, latestTurnId: recipient.latestTurnId } });
       let tracking = { tracked: false, durable: false };
       if (requestId && UUID.test(requestId)) {
@@ -693,7 +701,8 @@ export function createAntigravityOutboundTargets(options = {}) {
       }
       await peer.start();
       let msgId;
-      let reservedId;
+      let preparedId;
+      let reserved = false;
       try {
         const outcome = await peer.sendAndWait(recipient.socket, text, {
           timeoutMs: 0,
@@ -701,8 +710,9 @@ export function createAntigravityOutboundTargets(options = {}) {
           transcriptSession: recipient,
           accountContext: context.accountContext,
           onPrepared: async (id) => {
+            preparedId = id;
             await started.onPrepared(id);
-            reservedId = id;
+            reserved = true;
           },
           recipient: { permissionMode: recipient.desktop.permissionMode ?? null, permissionClass: recipient.desktop.permissionClass ?? null, inboundPolicy: recipient.inbound?.value ?? null },
           beforeSend: async () => {
@@ -717,8 +727,10 @@ export function createAntigravityOutboundTargets(options = {}) {
         await context.check();
         return { target: "claude", sessionId: recipient.sessionId, conversationId: recipient.sessionId, taskId: recipient.desktop.taskId, cwd: context.cwd, msgId, status: outcome.delivery?.status ?? "sent_unconfirmed", completed: false, newTask: true, accountContext: context.accountContext };
       } catch (error) {
-        if (started.onUnsent && error.sent === false && error.code !== "PEER_REPLY_PENDING" && reservedId && error.msgId === reservedId) await started.onUnsent(reservedId).catch(() => {});
-        if (error.msgId && error.code !== "PEER_REPLY_PENDING" && error.sent !== false) receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+        if (error.msgId && error.code !== "PEER_REPLY_PENDING" && (preparedId ? error.msgId === preparedId : error.sent !== false)) {
+          if (started.onUnsent && reserved && error.sent === false) await started.onUnsent(preparedId).catch(() => {});
+          receipts.set(error.msgId, { sender: context.identity, accountContext: context.accountContext, cwd: context.cwd });
+        }
         if (msgId) error.msgId = msgId;
         if (msgId || error.deliveryUncertain) error.deliveryState = "unknown";
         else if (!error.deliveryState) error.deliveryState = "not_sent";
@@ -747,7 +759,7 @@ export function createAntigravityOutboundTargets(options = {}) {
       if (match.status !== "matched") throw blocked("Codex Desktop has no single saved local project matching this directory");
       return match.project;
     };
-    const project = await resolveProject();
+    const project = await beforeDispatch(resolveProject);
     const title = creationTitle(prompt, name);
     const args = { prompt: text, title, target: { type: "project", projectId: project.projectId, environment: { type: "local" } } };
     const receiptId = requestId.toLowerCase();
@@ -837,7 +849,11 @@ export function createAntigravityOutboundTargets(options = {}) {
             return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: receipt.turnId ?? null } };
           }
           const activeReceipt = { ...receipt, executorThreadId: resolvedExecutor };
-          const seen = observeCreation({ ...activeReceipt, desktopEvidence });
+          let seen = observeCreation({ ...activeReceipt, desktopEvidence });
+          if (activeReceipt.turnId && /\[check=dispatch_correlation/.test(seen.reason ?? "")) {
+            activeReceipt.turnId = null;
+            seen = observeCreation({ ...activeReceipt, desktopEvidence });
+          }
           const complete = ["completed", "completed_no_reply"].includes(seen.status);
           const resolvedTurnId = activeReceipt.turnId ?? (typeof seen.turnId === "string" && UUID.test(seen.turnId) ? seen.turnId : null);
           const correlated = Boolean(resolvedTurnId) && (complete || seen.dispatchObserved === true);
@@ -845,7 +861,7 @@ export function createAntigravityOutboundTargets(options = {}) {
             persistCodexReceipt(requestId, { ...activeReceipt, turnId: resolvedTurnId });
           }
           if (complete && resolvedTurnId) return completedCodexTurn(receipt, { ...seen, turnId: resolvedTurnId });
-          if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (activeReceipt.turnId || seen.dispatchObserved === true)) {
+          if (/\[check=lifecycle_failure/.test(seen.reason ?? "") && (correlated || activeReceipt.turnId)) {
             return { target: "codex", threadId: receipt.threadId, status: "failed", completed: false, reason: seen.reason, replyObservation: { status: "failed", code: "CODEX_TURN_FAILED", reason: seen.reason } };
           }
           return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: resolvedTurnId } };

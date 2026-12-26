@@ -57,7 +57,7 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
         let receipt;
         if (!readOnly && fleetHandoffHeader(original.sender, args.requestId).length + args.prompt.length > MAX_FLEET_PROMPT_CHARS) {
           if (typeof readFleetSession === "function") {
-            try { receipt = await readFleetSession(origin); }
+            try { receipt = await readFleetSession({ ...route, ...origin }); }
             catch (error) { if (error?.code !== "FLEET_SESSION_MISSING") throw error; }
           }
           if (!receipt) {

@@ -14,14 +14,13 @@ const inside = (root, candidate) => {
 const equal = (a, b) => path.relative(a, b) === "";
 
 export function readRegularConfigFile(file, { maxBytes = MAX_BYTES, missing = false, encoding = "utf8", label = "Configuration" } = {}) {
-  let entry;
-  try { entry = lstatWithDeviceSync(file, { bigint: true }); }
-  catch (error) { if (missing && error.code === "ENOENT") return null; throw error; }
+  let entry, fd;
   const valid = stat => stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.size <= BigInt(maxBytes);
   const matches = (left, right) => ["dev", "ino", "size", "mtimeNs", "ctimeNs", "nlink"].every(field => left[field] === right[field]);
-  if (!valid(entry)) throw new Error(`${label}: refusing linked or nonregular file, or exceeded size limit`);
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
+    entry = lstatWithDeviceSync(file, { bigint: true });
+    if (!valid(entry)) throw new Error(`${label}: refusing linked or nonregular file, or exceeded size limit`);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const before = fs.fstatSync(fd, { bigint: true });
     if (!valid(before) || !matches(entry, before)) throw new Error(`${label} changed during access`);
     const data = Buffer.alloc(Number(before.size) + 1);
@@ -36,7 +35,11 @@ export function readRegularConfigFile(file, { maxBytes = MAX_BYTES, missing = fa
     if (offset !== Number(before.size) || !valid(after) || !valid(current) || !matches(before, after) || !matches(after, current)) throw new Error(`${label} changed during access`);
     const bytes = data.subarray(0, offset);
     return encoding === null ? bytes : bytes.toString(encoding);
-  } finally { fs.closeSync(fd); }
+  } catch (error) {
+    if (missing && !entry && error.code === "ENOENT") return null;
+    if (error.code === "ESTALE" || entry && error.code === "ENOENT") throw new Error(`${label} changed during access`, { cause: error });
+    throw error;
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 export function backupRegularConfigFile(file, backup, expected, maxBytes = MAX_BYTES) {

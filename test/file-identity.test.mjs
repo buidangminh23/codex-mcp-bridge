@@ -7,6 +7,16 @@ import { readRegularConfigFile } from "../src/project-policy.mjs";
 
 const HIGH = 2n ** 60n;
 
+it("preserves the configuration label when an optional file vanishes after inspection", t => {
+  const file = new URL("../package.json", import.meta.url);
+  const open = fs.openSync;
+  t.mock.method(fs, "openSync", (candidate, ...args) => {
+    if (candidate === file) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return open(candidate, ...args);
+  });
+  assert.throws(() => readRegularConfigFile(file, { missing: true, label: "Project policy" }), /Project policy changed during access/);
+});
+
 it("reads a stable file even when Windows path stats omit the device", { skip: process.platform !== "win32" }, t => {
   const file = new URL("../package.json", import.meta.url);
   const named = fs.lstatSync;

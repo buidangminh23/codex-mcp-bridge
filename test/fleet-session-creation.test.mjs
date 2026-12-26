@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { readCodexNativeCreationResponse } from "../src/codex-native-response.mjs";
 import { createSessionDestinations } from "../src/fleet-session-destination.mjs";
 import { creationRequestHash } from "../src/native-creation-receipts.mjs";
 
@@ -41,7 +42,11 @@ function fixture(t) {
       }
       return { result, executorThreadId: executor };
     } },
-    observeCreation: binding => { state.observed = binding; return state.reply ?? { status: "completed", threadId, turnId, text: "done", replySha256: digest("done") }; },
+    observeCreation: binding => {
+      state.observed = binding;
+      if (state.rolloutEnv) return readCodexNativeCreationResponse(binding, { env: state.rolloutEnv });
+      return state.reply ?? { status: "completed", threadId, turnId, text: "done", replySha256: digest("done") };
+    },
   });
   const input = agent => ({ cwd, agent, requestId: randomUUID(), prompt: "[From Claude · demo · check]\n\n## Goal\nReport the platform.",
     sender: { agent: "claude", id: randomUUID(), host: "pc", account: digest("sender"), mode: state.mode }, check() {},
@@ -75,6 +80,55 @@ test("a Codex task is created once at the saved project and its first turn is th
   assert.deepEqual(await api.readSessionReply(read), { status: "running" });
   state.reply = { status: "unavailable", reason: "another prompt" };
   assert.equal((await api.readSessionReply(read)).status, "uncertain");
+});
+
+test("Fleet recovers the exact creation response when a follow-up was already latest at receipt recovery", async t => {
+  const { api, state, input } = fixture(t);
+  const request = input("codex");
+  const sent = await api.createSession(request);
+  const receipt = sent.adapterReceipt;
+  const read = { ...request, target: state.events[0][1], receipt };
+  const { cwd, threadId, turnId: followUp } = state;
+  const original = randomUUID();
+  const home = path.join(cwd, ".codex");
+  const directory = path.join(home, "sessions", "2026", "12", "26");
+  fs.mkdirSync(directory, { recursive: true });
+  state.rolloutEnv = { ...process.env, CODEX_HOME: home };
+  const file = path.join(directory, `rollout-2026-12-26T00-00-00-${threadId}.jsonl`);
+  const start = id => [
+    { type: "event_msg", payload: { type: "task_started", turn_id: id } },
+    { type: "turn_context", payload: { turn_id: id, cwd } },
+  ];
+  const finish = (id, text) => [
+    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-" + id, turn_id: id, content: [{ type: "output_text", text }] } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: id } },
+  ];
+  const output = `<codex_delegation>\n  <source_thread_id>${receipt.executorThreadId}</source_thread_id>\n  <input>${receipt.prompt}</input>\n</codex_delegation>`;
+  const dispatch = id => ({ type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "create_thread", turn_id: id, output } });
+  const records = [
+    { type: "session_meta", payload: { id: threadId, cwd, originator: "Codex Desktop", source: "vscode" } },
+    ...start(original), dispatch(original), ...finish(original, "original answer"), ...start(followUp),
+  ];
+  const save = () => fs.writeFileSync(file, records.map(record => JSON.stringify(record) + "\n").join(""));
+  save();
+  const expected = { status: "completed", output: "original answer" };
+  assert.equal(receipt.turnId, followUp);
+  assert.equal(readCodexNativeCreationResponse({ ...receipt, turnId: null }, { env: state.rolloutEnv }).text, expected.output);
+  state.status = "active";
+  assert.deepEqual(await api.readSessionReply(read), expected);
+  state.status = "idle";
+  records.push(...finish(followUp, "unrelated answer"));
+  save();
+  assert.deepEqual(await api.readSessionReply(read), expected);
+  const wrongPrompt = { ...receipt, prompt: receipt.prompt + " changed" };
+  assert.deepEqual(await api.readSessionReply({ ...read, receipt: wrongPrompt }), { status: "running" });
+  const wrongExecutor = { ...receipt, executorThreadId: randomUUID() };
+  await assert.rejects(api.readSessionReply({ ...read, receipt: wrongExecutor }), /executor changed/);
+  const duplicate = randomUUID();
+  records.push(...start(duplicate), dispatch(duplicate), ...finish(duplicate, "ambiguous answer"));
+  save();
+  assert.deepEqual(await api.readSessionReply(read), { status: "uncertain" });
+  assert.equal(state.creations.length, 1);
 });
 
 test("a recovered native attempt reads its receipt even if it is missing and never recreates the task", async t => {

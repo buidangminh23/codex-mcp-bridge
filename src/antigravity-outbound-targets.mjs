@@ -14,7 +14,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { cloneReloadState } from "./reload-control.mjs";
-import { captureCodexRolloutWatermark, inspectCodexNativeTurn, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
+import { captureCodexRolloutWatermark, inspectCodexNativeTurn, resolveCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { classifyDesktopProject } from "./thread-delivery.mjs";
 import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
@@ -129,7 +129,6 @@ export function createAntigravityOutboundTargets(options = {}) {
   const peerFactory = options.peerFactory ?? ((settings) => new PeerEndpoint(settings));
   const captureWatermark = options.captureWatermark ?? captureCodexRolloutWatermark;
   const observeDispatch = options.observeDispatch ?? resolveCodexNativeDispatchResponse;
-  const observeCreation = options.observeCreation ?? readCodexNativeCreationResponse;
   const inspectTurn = options.inspectTurn ?? inspectCodexNativeTurn;
   const readClaudeTranscript = options.readClaudeTranscript ?? readTranscript;
   const readClaudeOutcome = options.readClaudeOutcome ?? readTranscriptOutcome;
@@ -851,13 +850,9 @@ export function createAntigravityOutboundTargets(options = {}) {
             return { target: "codex", threadId: receipt.threadId, status: "accepted", completed: false, threadStatus: recipient.state, replyObservation: { status: "pending", turnId: receipt.turnId ?? null } };
           }
           const activeReceipt = { ...receipt, executorThreadId: resolvedExecutor };
-          let seen = observeCreation({ ...activeReceipt, desktopEvidence });
-          if (activeReceipt.turnId && !isCompletedTurn(seen) && seen.dispatchObserved !== true) {
-            activeReceipt.turnId = null;
-            seen = observeCreation({ ...activeReceipt, desktopEvidence });
-          }
+          const seen = resolveCodexNativeCreationResponse({ ...activeReceipt, desktopEvidence }, options.observeCreation);
           const complete = isCompletedTurn(seen);
-          const resolvedTurnId = activeReceipt.turnId ?? (typeof seen.turnId === "string" && UUID.test(seen.turnId) ? seen.turnId : null);
+          const resolvedTurnId = typeof seen.turnId === "string" && UUID.test(seen.turnId) ? seen.turnId : null;
           const correlated = Boolean(resolvedTurnId) && (complete || seen.dispatchObserved === true);
           if (correlated && (resolvedTurnId !== receipt.turnId || resolvedExecutor !== receipt.executorThreadId)) {
             persistCodexReceipt(requestId, { ...activeReceipt, turnId: resolvedTurnId });

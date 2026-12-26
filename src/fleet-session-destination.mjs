@@ -9,7 +9,7 @@ import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAc
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
-import { captureCodexRolloutWatermark, readCodexNativeCreationResponse, replyHash, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
+import { captureCodexRolloutWatermark, replyHash, resolveCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
@@ -230,8 +230,9 @@ function codexAdapter(cwd, deps, check) {
       const initial = await inspect(input.target, false, { deadline });
       if (initial.executorThreadId !== binding.executorThreadId) throw unavailable("Codex relay executor changed");
       const creation = binding.operation === "create_thread";
-      if (creation && initial.latestTurnId === binding.turnId && initial.thread.status !== undefined && codexStatus(initial.thread) !== "idle") return { status: "running" };
-      const seen = (creation ? deps.observeCreation : observe)({ ...binding, desktopEvidence: initial });
+      const evidence = { ...binding, desktopEvidence: initial };
+      const seen = creation ? resolveCodexNativeCreationResponse(evidence, deps.observeCreation) : observe(evidence);
+      if (creation && initial.latestTurnId === (seen.turnId ?? binding.turnId) && initial.thread.status !== undefined && codexStatus(initial.thread) !== "idle") return { status: "running" };
       const final = await inspect(input.target, false, { deadline });
       if (final.executorThreadId !== initial.executorThreadId || final.latestTurnId !== initial.latestTurnId) return { status: "running" };
       if (seen.status === "completed" && seen.threadId === input.target.id && uuid.test(seen.turnId) && typeof seen.text === "string"
@@ -423,7 +424,7 @@ export function createSessionDestinations(overrides = {}) {
   const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
     claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeProfiles: readClaudeAccountProfiles, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
     inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
-    observeCreation: readCodexNativeCreationResponse, openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
+    openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
     now: Date.now, pause: delay, ...overrides };
   async function boundDestination(input, storedScope) {
     if (!agents.includes(input.target?.agent) || !uuid.test(input.target.id) || !fingerprint.test(input.target.accountFingerprint)

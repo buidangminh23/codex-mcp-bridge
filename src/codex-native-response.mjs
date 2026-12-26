@@ -491,6 +491,12 @@ export function readCodexNativeCreationResponse({ threadId, turnId, expectedCwd,
   }
 }
 
+export function resolveCodexNativeCreationResponse(binding, observe = readCodexNativeCreationResponse) {
+  const seen = observe(binding);
+  if (!binding.turnId || seen.dispatchObserved === true || seen.status === "completed" || seen.status === "completed_no_reply") return seen;
+  return observe({ ...binding, turnId: null });
+}
+
 export function inspectCodexNativeTurn({ threadId, turnId, expectedCwd, desktopEvidence }, { env = process.env, maxRolloutBytes = MAX_ROLLOUT_BYTES } = {}) {
   try {
     if (!UUID.test(threadId) || !UUID.test(turnId)) throw new Error("The native turn identity is invalid");

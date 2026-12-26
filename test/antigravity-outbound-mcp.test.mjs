@@ -881,4 +881,27 @@ test("create_agent_task and send_to_agent_task stay backward-compatible with v2.
   assert.equal(prunedRead.isError, undefined, JSON.stringify(prunedRead));
   assert.equal(prunedRead.body.status, "reply_received");
   assert.equal(prunedRead.body.pruned, true);
+
+  const claudeAutoId = crypto.randomUUID();
+  const claudeAutoConv = crypto.randomUUID();
+  const claudeAutoTask = `local_${crypto.randomUUID()}`;
+  const claudeAutoPrompt = `[From Antigravity Desktop · ${path.basename(dir)} · Authorized task handoff]\n[Source conversation: ${identity.id}]\n\nPruned Claude auto-target`;
+  const claudeAutoDigest = crypto.createHash("sha256").update(JSON.stringify({
+    target: "claude", conversationId: claudeAutoConv, taskId: claudeAutoTask, cwd: dir, surface: "claude",
+    sender: { provider: "antigravity", id: identity.id }, prompt: claudeAutoPrompt,
+  })).digest("hex");
+  deliveries.write({
+    requestId: claudeAutoId, digest: claudeAutoDigest, status: "reply_received", operation: "send_to_agent_task",
+    cwd: dir, sender: { provider: "antigravity", id: identity.id }, conversationId: claudeAutoConv, taskId: claudeAutoTask,
+    surface: "claude", createdAt: new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString(),
+    result: { status: "reply_received", completed: true, taskId: claudeAutoTask },
+  });
+  fs.utimesSync(deliveries.file(claudeAutoId), aged, aged);
+  deliveries.prune(Date.now(), { force: true });
+  assert.equal(fs.existsSync(deliveries.file(claudeAutoId)), false);
+  const retriedPrunedClaude = await call("send_to_agent_task", { target: "claude", requestId: claudeAutoId, cwd: dir, prompt: "Pruned Claude auto-target" });
+  assert.equal(retriedPrunedClaude.isError, undefined, JSON.stringify(retriedPrunedClaude));
+  assert.equal(retriedPrunedClaude.body.pruned, true);
+  assert.equal(retriedPrunedClaude.body.status, "reply_received");
+  assert.equal(sends, 0);
 });

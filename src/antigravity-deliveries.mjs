@@ -13,7 +13,8 @@ const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "ref
 const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
 
-const PRUNED_INDEX_FILE = "pruned-index.json";
+const TOMBSTONES_DIR = "tombstones";
+const LEGACY_PRUNED_INDEX_FILE = "pruned-index.json";
 
 function normalizeRequestId(requestId) {
   if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("requestId must be a UUID");
@@ -44,20 +45,42 @@ export class AntigravityDeliveries {
     return path.join(this.directory, `${normalizeRequestId(requestId)}.json`);
   }
 
-  #prunedIndexPath() {
-    return path.join(this.directory, PRUNED_INDEX_FILE);
+  #tombstonesDirectory() {
+    return path.join(this.directory, TOMBSTONES_DIR);
   }
 
-  #readPrunedIndex() {
-    const file = this.#prunedIndexPath();
+  tombstoneFile(requestId) {
+    return path.join(this.#tombstonesDirectory(), `${normalizeRequestId(requestId)}.json`);
+  }
+
+  #prunedIndexPath() {
+    return path.join(this.directory, LEGACY_PRUNED_INDEX_FILE);
+  }
+
+  #tombstoneError(message, cause) {
+    return Object.assign(new Error(message, ...(cause ? [{ cause }] : [])), {
+      code: "ANTIGRAVITY_TOMBSTONE_INVALID",
+      phase: "receipt",
+      deliveryState: "unknown",
+    });
+  }
+
+  #readSafeJson(file, maxBytes, failClosed = false) {
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
-    catch (error) { if (error.code === "ENOENT") return {}; throw error; }
+    catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw failClosed ? this.#tombstoneError("Delivery tombstone could not be opened; inspect the original requestId and do not resend", error) : error;
+    }
     try {
       const stat = fs.lstatSync(file, { bigint: true });
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > 16n * 1024n * 1024n) return {};
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > maxBytes) {
+        throw failClosed ? this.#tombstoneError("Delivery tombstone is invalid or exceeds its size limit; do not resend") : new Error("Invalid delivery record");
+      }
       const opened = fs.fstatSync(descriptor, { bigint: true });
-      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) return {};
+      if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size || opened.mtimeNs !== stat.mtimeNs) {
+        throw failClosed ? this.#tombstoneError("Delivery tombstone changed before reading; do not resend") : new Error("Delivery record changed before reading");
+      }
       const buffer = Buffer.alloc(Number(opened.size) + 1);
       let bytes = 0;
       while (bytes < buffer.length) {
@@ -66,26 +89,75 @@ export class AntigravityDeliveries {
         bytes += count;
       }
       const after = fs.fstatSync(descriptor, { bigint: true });
-      if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) return {};
-      const parsed = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch { return {}; }
-    finally { fs.closeSync(descriptor); }
+      if (bytes !== Number(opened.size) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || after.ctimeNs !== opened.ctimeNs) {
+        throw failClosed ? this.#tombstoneError("Delivery tombstone changed while reading; do not resend") : new Error("Delivery record changed while reading");
+      }
+      try {
+        return JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
+      } catch (error) {
+        if (failClosed) throw this.#tombstoneError("Delivery tombstone is corrupted; do not resend", error);
+        throw error;
+      }
+    } finally { fs.closeSync(descriptor); }
   }
 
-  #writePrunedIndex(index) {
-    const file = this.#prunedIndexPath();
+  #writeTombstone(normalized, tombstone) {
+    ensureBridgeDirectory(this.#tombstonesDirectory());
+    const file = this.tombstoneFile(normalized);
     const temporary = `${file}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporary, JSON.stringify(index), { flag: "wx", mode: 0o600 });
+      fs.writeFileSync(temporary, JSON.stringify(tombstone), { flag: "wx", mode: 0o600 });
       replaceFileSync(temporary, file);
     } finally { fs.rmSync(temporary, { force: true }); }
   }
 
+  #migrateLegacyPrunedIndex() {
+    const parsed = this.#readSafeJson(this.#prunedIndexPath(), 16n * 1024n * 1024n, true);
+    if (parsed === null) return;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw this.#tombstoneError("Legacy delivery tombstone index is invalid; do not resend");
+    }
+    const ids = [];
+    for (const [id, entry] of Object.entries(parsed)) {
+      if (!UUID.test(id) || !entry || typeof entry !== "object" || Array.isArray(entry)
+          || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== id.toLowerCase()
+          || typeof entry.digest !== "string") {
+        throw this.#tombstoneError("Legacy delivery tombstone index contains an invalid entry; do not resend");
+      }
+      const normalized = id.toLowerCase();
+      ids.push(normalized);
+      if (!fs.existsSync(this.tombstoneFile(normalized))) {
+        this.#writeTombstone(normalized, entry);
+      }
+    }
+    for (const normalized of ids) {
+      if (!fs.existsSync(this.tombstoneFile(normalized))) return;
+    }
+    try { fs.rmSync(this.#prunedIndexPath(), { force: true }); } catch {}
+  }
+
   #readTombstone(normalized) {
-    const index = this.#readPrunedIndex();
-    const entry = index[normalized];
-    if (!entry || typeof entry !== "object" || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== normalized) return null;
+    const fileEntry = this.#readSafeJson(this.tombstoneFile(normalized), 256n * 1024n, true);
+    if (fileEntry !== null) {
+      if (!fileEntry || typeof fileEntry !== "object" || Array.isArray(fileEntry)
+          || typeof fileEntry.requestId !== "string" || fileEntry.requestId.toLowerCase() !== normalized
+          || typeof fileEntry.digest !== "string") {
+        throw this.#tombstoneError("Delivery tombstone identity is invalid; do not resend");
+      }
+      return fileEntry;
+    }
+    const legacy = this.#readSafeJson(this.#prunedIndexPath(), 16n * 1024n * 1024n, true);
+    if (legacy === null) return null;
+    if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) {
+      throw this.#tombstoneError("Legacy delivery tombstone index is invalid; do not resend");
+    }
+    if (!Object.hasOwn(legacy, normalized)) return null;
+    const entry = legacy[normalized];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)
+        || typeof entry.requestId !== "string" || entry.requestId.toLowerCase() !== normalized
+        || typeof entry.digest !== "string") {
+      throw this.#tombstoneError("Legacy delivery tombstone entry is invalid; do not resend");
+    }
     return entry;
   }
 
@@ -202,6 +274,19 @@ export class AntigravityDeliveries {
   prune(currentMs = this.now(), { force = false } = {}) {
     if (!force && currentMs - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = currentMs;
+    try { this.#migrateLegacyPrunedIndex(); } catch {}
+    try {
+      for (const name of fs.readdirSync(this.#tombstonesDirectory())) {
+        if (!name.endsWith(".tmp")) continue;
+        const candidate = path.join(this.#tombstonesDirectory(), name);
+        try {
+          const stat = fs.lstatSync(candidate);
+          if (stat.isFile() && !stat.isSymbolicLink() && currentMs - stat.mtimeMs > this.tmpRetentionMs) {
+            fs.rmSync(candidate, { force: true });
+          }
+        } catch {}
+      }
+    } catch {}
     let names;
     try { names = fs.readdirSync(this.directory); }
     catch { return; }
@@ -261,31 +346,34 @@ export class AntigravityDeliveries {
     }
     const toRemove = prunable.filter((entry) => !(entry.record.surface === "cli" && entry.record.conversationId && newestCli.get(entry.record.conversationId)?.id === entry.id));
     if (!toRemove.length) return;
-    const index = this.#readPrunedIndex();
     const prunedAt = new Date(currentMs).toISOString();
     for (const entry of toRemove) {
       const { record } = entry;
-      index[entry.id] = {
+      const taskId = record.taskId ?? record.result?.taskId;
+      const tombstone = {
         requestId: entry.id,
         digest: record.digest,
         ...(record.baseDigest ? { baseDigest: record.baseDigest } : {}),
         ...(record.account !== undefined ? { account: record.account } : {}),
         ...(record.accountFingerprint !== undefined ? { accountFingerprint: record.accountFingerprint } : {}),
         status: record.status,
+        ...(record.operation !== undefined ? { operation: record.operation } : {}),
         surface: record.surface,
         cwd: record.cwd,
         sender: record.sender,
         ...(record.conversationId ? { conversationId: record.conversationId } : {}),
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(record.model !== undefined ? { model: record.model } : {}),
+        ...(record.effort !== undefined ? { effort: record.effort } : {}),
+        ...(record.title !== undefined ? { title: record.title } : {}),
         ...(record.createdAt ? { createdAt: record.createdAt } : {}),
         ...(record.diagnostic?.deliveryState === "not_sent" ? { diagnostic: { deliveryState: "not_sent" } } : {}),
         ...(record.result?.accountContext ? { result: { accountContext: record.result.accountContext } } : {}),
         pruned: true,
         prunedAt,
       };
-    }
-    try { this.#writePrunedIndex(index); }
-    catch { return; }
-    for (const entry of toRemove) {
+      try { this.#writeTombstone(entry.id, tombstone); }
+      catch { continue; }
       try { fs.rmSync(entry.candidate, { force: true }); } catch {}
     }
   }
@@ -375,7 +463,7 @@ export class AntigravityDeliveries {
         if (existing.account === identity.account && (!identity.accountFingerprint || !existing.accountFingerprint)) return existing;
         throw Object.assign(new Error("requestId was already used for a different Codex account; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
-      throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
+      throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
     }
     const account = request.account ?? diagnosticOptions.account;
     const accountFingerprint = request.accountFingerprint ?? diagnosticOptions.accountFingerprint;

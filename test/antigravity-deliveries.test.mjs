@@ -427,7 +427,59 @@ test("pruned receipts still block duplicate dispatches and conflicting payloads"
 
   await assert.rejects(
     store.dispatch({ ...req, prompt: "Different prompt reusing pruned requestId" }, async () => { sends += 1; return { status: "reply_received" }; }),
-    { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT" },
+    (error) => error.code === "ANTIGRAVITY_REQUEST_ID_CONFLICT" && error.deliveryState === "unknown",
   );
   assert.equal(sends, 1);
+
+  fs.writeFileSync(store.tombstoneFile(req.requestId), "{truncated");
+  await assert.rejects(
+    store.dispatch(req, async () => { sends += 1; return { status: "reply_received" }; }),
+    (error) => error.code === "ANTIGRAVITY_TOMBSTONE_INVALID" && error.deliveryState === "unknown",
+  );
+  assert.equal(sends, 1);
+});
+
+test("per-request tombstones survive concurrent pruning and migrate legacy pruned-index.json without failing open", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-deliveries-tombstone-migrate-"));
+  fs.chmodSync(directory, 0o700);
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const nowMs = 1_800_000_000_000;
+  const oldDate = new Date(nowMs - 31 * 24 * 60 * 60 * 1000);
+  const storeA = new AntigravityDeliveries(directory, { now: () => nowMs });
+  const storeB = new AntigravityDeliveries(directory, { now: () => nowMs });
+
+  const idA = crypto.randomUUID();
+  const idB = crypto.randomUUID();
+  const legacyId = crypto.randomUUID();
+  const reqA = { requestId: idA, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_a", prompt: "A" };
+  const reqB = { requestId: idB, cwd: directory, sender: { provider: "antigravity", id: crypto.randomUUID() }, conversationId: crypto.randomUUID(), surface: "claude", taskId: "local_task_b", prompt: "B" };
+  const { requestId: _l, ...legacyIdentity } = { ...reqA, requestId: legacyId, prompt: "Legacy" };
+  const legacyDigest = crypto.createHash("sha256").update(JSON.stringify(legacyIdentity)).digest("hex");
+  const legacyIndexFile = path.join(directory, "pruned-index.json");
+  fs.writeFileSync(legacyIndexFile, "{truncated-legacy");
+  await assert.rejects(
+    storeA.dispatch({ ...reqA, requestId: legacyId, prompt: "Legacy" }, async () => assert.fail("Corrupt legacy index must fail closed")),
+    (error) => error.code === "ANTIGRAVITY_TOMBSTONE_INVALID" && error.deliveryState === "unknown",
+  );
+
+  fs.writeFileSync(legacyIndexFile, JSON.stringify({
+    [legacyId]: { requestId: legacyId, digest: legacyDigest, status: "reply_received", surface: "claude", cwd: directory, sender: reqA.sender, conversationId: reqA.conversationId, taskId: reqA.taskId, pruned: true },
+  }));
+
+  await storeA.dispatch(reqA, async () => ({ status: "reply_received", taskId: reqA.taskId }));
+  await storeB.dispatch(reqB, async () => ({ status: "reply_received", taskId: reqB.taskId }));
+  await delay(10);
+  fs.utimesSync(storeA.file(idA), oldDate, oldDate);
+  fs.utimesSync(storeB.file(idB), oldDate, oldDate);
+
+  storeA.prune(nowMs, { force: true });
+  storeB.prune(nowMs, { force: true });
+
+  assert.equal(fs.existsSync(legacyIndexFile), false);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(legacyId)), true);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(idA)), true);
+  assert.equal(fs.existsSync(storeA.tombstoneFile(idB)), true);
+  assert.equal(storeA.read(idA)?.taskId, "local_task_a");
+  assert.equal(storeA.read(idB)?.taskId, "local_task_b");
+  assert.equal(storeA.read(legacyId)?.status, "reply_received");
 });

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lstatWithDeviceSync } from "../src/file-identity.mjs";
-import { isMainModule } from "../src/install-paths.mjs";
+import { isBridgePackage, isMainModule } from "../src/install-paths.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const platforms = { win32: "pc-windows-msvc", darwin: "apple-darwin", linux: "unknown-linux-musl" };
@@ -187,9 +187,14 @@ export function checkSupervisorArtifacts(directory, { collect = false, hostOnly 
 }
 
 export function checkSupervisorPackage(report) {
-  if (!Array.isArray(report) || report.length !== 1 || !Array.isArray(report[0].files)) throw new Error("Invalid npm pack report");
-  const files = new Map(report[0].files.map((entry) => [entry.path, entry]));
-  if (files.size !== report[0].files.length) throw new Error("Duplicate files in npm pack report");
+  const packages = Array.isArray(report) ? report : Object.values(report ?? {});
+  const [pkg] = packages;
+  if (packages.length !== 1 || !Array.isArray(pkg?.files) ||
+      !Array.isArray(report) && (!isBridgePackage(pkg.name) || !Object.hasOwn(report, pkg.name))) {
+    throw new Error("Invalid npm pack report");
+  }
+  const files = new Map(pkg.files.map((entry) => [entry.path, entry]));
+  if (files.size !== pkg.files.length) throw new Error("Duplicate files in npm pack report");
   const expected = new Set(["src/native/win32-x64/bridge-native.exe", "src/native/win32-arm64/bridge-native.exe"]);
   for (const { platform, file } of targets) {
     expected.add(file);

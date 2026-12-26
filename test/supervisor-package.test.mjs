@@ -286,6 +286,12 @@ test("npm pack must include every target and checksum, keep POSIX execution and 
   ]);
   for (const arch of ["arm64", "x64"]) files.push({ path: "src/native/win32-" + arch + "/bridge-native.exe", size: 128 });
   checkSupervisorPackage([{ files }]);
+  const name = "@minhspark/codex-mcp-bridge";
+  checkSupervisorPackage({ [name]: { name, files } });
+  for (const invalid of [null, [], [null], [{ files }, { files }], { [name]: { name, files }, other: {} }, { wrong: { name, files } }, { [name]: { name: "wrong", files } }]) {
+    assert.throws(() => checkSupervisorPackage(invalid), /Invalid npm pack report/);
+  }
+  assert.throws(() => checkSupervisorPackage({ [name]: { name, files: files.slice(1) } }), /Missing packaged artifact/);
   for (const removed of files) {
     assert.throws(() => checkSupervisorPackage([{ files: files.filter((entry) => entry !== removed) }]), /Missing packaged artifact/);
   }

@@ -31,20 +31,19 @@ impl Supervisor {
                     return Ok(false);
                 }
                 let initialized = saved["initialize"].take();
-                self.output.send(&json!({"jsonrpc":"2.0","id":id,"result":initialized}))?;
+                self.output.reply(id, &initialized)?;
                 self.catalog.activated(saved["catalog"].take(), false);
                 self.early = Some(Session { params, initialized });
                 self.entries = Value::Null;
                 Ok(true)
             }
             Some("ping") if self.early.is_some() => {
-                self.output.send(&json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
+                self.output.reply(id, &json!({}))?;
                 Ok(true)
             }
             Some("tools/list") if self.early.is_some() && frame.value()?["params"]["cursor"].is_null() => {
-                let catalog = self.catalog.current().context("Missing saved tools")?.clone();
-                self.output.send(&json!({"jsonrpc":"2.0","id":id,"result":catalog}))?;
-                self.catalog.listed(catalog);
+                let catalog = self.catalog.list_current().context("Missing saved tools")?;
+                self.output.reply(id, catalog)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -87,8 +86,7 @@ impl Supervisor {
                         return Ok(());
                     }
                 }
-                self.client_ids.remove(&pending.id);
-                self.requests.remove(&internal);
+                self.finish_request(&internal);
             }
         } else if let Some(index) = self.queue.iter().position(|item| item.id.as_ref() == Some(id)) {
             let cancelled = self.queue.remove(index).unwrap();
@@ -107,18 +105,21 @@ impl Supervisor {
         Ok(())
     }
 
-    pub(super) fn dispatch(&mut self, frame: Frame) -> Result<()> {
+    pub(super) fn dispatch(&mut self, mut frame: Frame) -> Result<()> {
         if self.stopping {
             return Ok(());
         }
         let Some(method) = frame.method.as_deref() else {
-            if let Some(public) = frame.id.clone() {
+            if let Some(public) = frame.id.take() {
                 if let Some((key, id)) = self.reverse.get(&public) {
-                    if self.worker(*key)?.child.send(frame.replace_id(id)?).is_err()
-                        && self.write_value(*key, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Worker response queue full"}})).is_err()
-                    {
-                        log!("[bridge-supervisor] worker could not accept a client response");
-                        return Ok(());
+                    let child = &self.worker(*key)?.child;
+                    if let Err(error) = frame.replace_id(id).and_then(|line| child.send(line)) {
+                        let failure =
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":error.to_string()}});
+                        if self.write_value(*key, &failure).is_err() {
+                            log!("[bridge-supervisor] worker could not accept a client response");
+                            return Ok(());
+                        }
                     }
                     self.reverse.remove(&public);
                 }
@@ -185,29 +186,41 @@ impl Supervisor {
             }
             return self.resume_queue();
         }
-        if let Some(id) = frame.id.clone() {
-            if self.requests.len() >= QUEUE_LIMIT {
-                return self.reject(
-                    &frame,
+        if let Some(id) = frame.id.take() {
+            let request = Request { worker: key, id, method: frame.method.take().unwrap(), tool: frame.tool.take() };
+            let metadata = request.bytes();
+            let operation = request.tool.as_deref().unwrap_or(&request.method);
+            if self.requests.len() >= QUEUE_LIMIT || self.request_bytes + metadata > FRAME_LIMIT {
+                return self.output.send(&self.info.error(
+                    &request.id,
                     "MCP_QUEUE_FULL",
+                    operation,
                     "Too many active requests; no operation was dispatched",
                     Delivery::NotSent,
-                );
+                ));
             }
             let internal = format!("client:{}", self.next());
-            let request = Request { worker: key, id: id.clone(), method: method.to_owned(), tool: frame.tool.clone() };
-            let line = frame.replace_id(&Value::String(internal.clone()))?;
+            let Ok(line) = frame.replace_id(&internal) else {
+                return self.output.send(&self.info.error(
+                    &request.id,
+                    "MCP_FRAME_TOO_LARGE",
+                    operation,
+                    "The rewritten request would exceed the MCP frame limit; no operation was dispatched",
+                    Delivery::NotSent,
+                ));
+            };
             if self.worker(key)?.child.send_client(line, true).is_err() {
                 self.output.send(&self.info.error(
-                    &id,
+                    &request.id,
                     "MCP_QUEUE_FULL",
-                    request.tool.as_deref().unwrap_or(&request.method),
+                    operation,
                     "Worker write queue is full or closed; no operation was dispatched",
                     Delivery::NotSent,
                 ))?;
                 return Ok(());
             }
-            self.client_ids.insert(id, internal.clone());
+            self.request_bytes += metadata;
+            self.client_ids.insert(request.id.clone(), internal.clone());
             self.requests.insert(internal, request);
         } else if self.worker(key)?.child.send_client(frame.line(), false).is_err() {
             log!("[bridge-supervisor] worker notification queue is full or closed");
@@ -215,7 +228,7 @@ impl Supervisor {
         Ok(())
     }
 
-    pub(super) fn forward(&mut self, key: Key, frame: Frame) -> Result<()> {
+    pub(super) fn forward(&mut self, key: Key, mut frame: Frame) -> Result<()> {
         if frame.method.as_deref() == Some("notifications/cancelled") && frame.id.is_none() {
             let mut message = frame.value()?;
             let Some(original) = message["params"].get("requestId") else { return Ok(()) };
@@ -228,13 +241,17 @@ impl Supervisor {
             return Ok(());
         }
         if frame.method.is_some() {
-            if let Some(original) = frame.id.clone() {
-                if self.reverse.len() >= QUEUE_LIMIT {
+            if let Some(original) = frame.id.take() {
+                let pending = self.reverse.values().filter_map(|(_, id)| id.as_str()).map(str::len).sum::<usize>();
+                if self.reverse.len() >= QUEUE_LIMIT || pending + original.as_str().map_or(0, str::len) > FRAME_LIMIT {
                     self.write_value(key, &json!({"jsonrpc":"2.0","id":original,"error":{"code":-32000,"message":"Too many active client requests"}}))?;
                     return Ok(());
                 }
                 let id = Value::String(format!("bridge-server:{}", self.next()));
-                self.output.line(frame.replace_id(&id)?)?;
+                let Ok(line) = frame.replace_id(&id) else {
+                    return self.write_value(key, &json!({"jsonrpc":"2.0","id":original,"error":{"code":-32000,"message":"Rewritten MCP frame too large"}}));
+                };
+                self.output.line(line)?;
                 self.reverse.insert(id, (key, original));
             } else if self.active == Some(key) {
                 self.output.line(frame.line())?;
@@ -245,9 +262,10 @@ impl Supervisor {
         if !self.requests.get(internal).is_some_and(|req| req.worker == key) {
             return Ok(());
         }
-        let request = self.requests.remove(internal).unwrap();
-        self.client_ids.remove(&request.id);
-        if request.method == "tools/list" && (self.catalog.needs_listing() || !self.saved) {
+        let request = self.finish_request(internal).unwrap();
+        if request.method == "tools/list"
+            && (self.catalog.needs_listing() || (!self.saved && self.reloads == 0 && self.recoveries == 0))
+        {
             let mut message = frame.value()?;
             if message["result"]["tools"].is_array() {
                 let catalog = message["result"].take();
@@ -264,7 +282,16 @@ impl Supervisor {
             message["id"] = request.id;
             return self.output.send(&message);
         }
-        self.output.line(frame.replace_id(&request.id)?)
+        if let Ok(line) = frame.replace_id(&request.id) {
+            return self.output.line(line);
+        }
+        self.output.send(&self.info.error(
+            &request.id,
+            "MCP_FRAME_TOO_LARGE",
+            request.tool.as_deref().unwrap_or(&request.method),
+            "The rewritten worker reply exceeds the MCP frame limit; the operation was not retried",
+            Delivery::Unknown,
+        ))
     }
 
     fn attach_status(&self, key: Key, result: &mut Value) -> Result<()> {

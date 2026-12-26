@@ -49,14 +49,31 @@ impl Catalog {
     }
 
     pub fn listed(&mut self, value: Value) {
-        let value = Rc::new(value);
-        self.connected.get_or_insert_with(|| value.clone());
-        self.current.get_or_insert(value);
+        if self.connected.is_none() {
+            let value = match &self.current {
+                Some(current) if **current == value => current.clone(),
+                _ => Rc::new(value),
+            };
+            self.current.get_or_insert_with(|| value.clone());
+            self.connected = Some(value);
+        }
         self.relisted = true;
     }
 
+    pub fn list_current(&mut self) -> Option<&Value> {
+        let current = self.current.as_ref()?;
+        self.connected.get_or_insert_with(|| current.clone());
+        self.relisted = true;
+        Some(current)
+    }
+
     pub fn activated(&mut self, value: Value, changed: bool) {
-        self.current = Some(Rc::new(value));
+        if self.current() != Some(&value) {
+            self.current = Some(match &self.connected {
+                Some(connected) if **connected == value => connected.clone(),
+                _ => Rc::new(value),
+            });
+        }
         if changed {
             self.relisted = false;
         }
@@ -123,5 +140,22 @@ mod tests {
         assert!(!catalog.read_only("a"));
         catalog.listed(replacement);
         assert_eq!(catalog.state().0["state"], "refreshed");
+    }
+
+    #[test]
+    fn identical_catalogs_share_their_storage_after_startup_and_reload() {
+        let mut catalog = Catalog::default();
+        let tools = json!({"tools":[{"name":"example"}]});
+        catalog.activated(tools.clone(), false);
+        catalog.listed(tools.clone());
+        let first = catalog.connected.as_ref().unwrap().clone();
+        assert!(Rc::ptr_eq(&first, catalog.current.as_ref().unwrap()));
+        catalog.activated(tools.clone(), false);
+        assert!(Rc::ptr_eq(&first, catalog.current.as_ref().unwrap()));
+        catalog.activated(json!({"tools":[{"name":"second"}]}), true);
+        assert_eq!(catalog.state().0["state"], "stale");
+        catalog.activated(tools, true);
+        assert!(Rc::ptr_eq(&first, catalog.current.as_ref().unwrap()));
+        assert_eq!(catalog.state().0["state"], "current");
     }
 }

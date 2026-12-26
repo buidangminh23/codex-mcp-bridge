@@ -194,7 +194,7 @@ impl Supervisor {
         }
         self.early = None;
         if let Some(id) = client_id {
-            self.output.send(&json!({"jsonrpc":"2.0","id":id,"result":self.session.as_ref().unwrap().initialized}))?;
+            self.output.reply(&id, &self.session.as_ref().unwrap().initialized)?;
         }
         if changed {
             self.list_changed()?;

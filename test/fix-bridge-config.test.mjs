@@ -91,7 +91,10 @@ function guardFixture() {
     timeout: 30000,
     env: {
       ...process.env,
-      HOME: profile,
+      HOME: directory,
+      XDG_CACHE_HOME: path.join(directory, '.cache'),
+      XDG_CONFIG_HOME: path.join(directory, '.config'),
+      XDG_DATA_HOME: path.join(directory, '.local', 'share'),
       CODEX_BRIDGE_SUPERVISOR: 'node',
       BRIDGE_TEST_APPDATA: appdata,
       BRIDGE_TEST_PROFILE: profile,

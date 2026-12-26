@@ -22,7 +22,7 @@ async function fixtureWorker(reloaded) {
   const { createInterface } = await import("node:readline");
   const { setTimeout: sleep } = await import("node:timers/promises");
   const { createReloadControl } = await import("./reload-control.mjs");
-  const record = value => fs.appendFileSync(process.env.TEST_LEDGER, value + "\n");
+  const record = value => fs.appendFileSync("ledger.txt", value + "\n");
   const control = createReloadControl({ entry: "index.mjs", activate: () => { if (reloaded) record("reloaded"); } });
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\n");
   const answer = (id, data) => send({ id, result: { content: [], structuredContent: data } });
@@ -35,13 +35,15 @@ async function fixtureWorker(reloaded) {
     if (message?.id === "from-client") record("unexpected-control");
   });
   process.on("disconnect", () => process.exit(0));
-  process.stdin.on("end", () => process.exit(0));
+  let retiring = false;
+  process.stdin.on("end", () => { if (!retiring) process.exit(0); });
   createInterface({ input: process.stdin }).on("line", async line => {
     const { id, method, params, result } = JSON.parse(line);
     if (method === "initialize") {
+      if (process.env.TEST_RECOVERY) record("initialized");
       if (process.env.TEST_GATE) {
         record("waiting-for-initialize");
-        while (!fs.existsSync(process.env.TEST_GATE)) await sleep(10);
+        while (!fs.existsSync("activate")) await sleep(10);
       }
       return send({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } } });
     }
@@ -61,13 +63,21 @@ async function fixtureWorker(reloaded) {
     }
     if (method !== "tools/call") return;
     const args = params.arguments;
-    await control.run(() => {
+    await control.run(async () => {
+      if (params.name === "slow-exit") {
+        retiring = true;
+        record("delivered");
+        process.stdout.write("invalid worker output\n");
+        await sleep(550);
+        record("retired");
+        process.exit(1);
+      }
       if (params.name === "stall") {
         const wait = new Int32Array(new SharedArrayBuffer(4));
         const deadline = Date.now() + 20000;
         record("stalled");
-        while (!fs.existsSync(process.env.TEST_RELEASE) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
-        return answer(id, { released: fs.existsSync(process.env.TEST_RELEASE) });
+        while (!fs.existsSync("activate") && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+        return answer(id, { released: fs.existsSync("activate") });
       }
       if (params.name === "hold") {
         waiting.set(id, args.label);
@@ -97,9 +107,9 @@ async function fixtureWorker(reloaded) {
   });
 }
 
-function fixture(t, { reload = false } = {}) {
+function fixture(t, { reload = false, recovery = false } = {}) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "rust mcp test ")));
-  const entry = "index.mjs";
+  const entry = recovery ? "antigravity-bridge.mjs" : "index.mjs";
   const ledger = path.join(root, "ledger.txt");
   const gate = path.join(root, "activate");
   const children = [];
@@ -108,7 +118,7 @@ function fixture(t, { reload = false } = {}) {
     fs.writeFileSync(gate, "");
     for (const child of children) if (!child.stdin.destroyed) child.stdin.end();
     const leaked = await reaper.reap(5000);
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 75 });
     assert.deepEqual(leaked, []);
   });
   fs.mkdirSync(path.join(root, "src"));
@@ -135,7 +145,8 @@ function fixture(t, { reload = false } = {}) {
       CODEX_HOME: path.join(root, ".codex"), CLAUDE_CONFIG_DIR: path.join(root, ".claude"), XDG_CONFIG_HOME: path.join(root, ".config"),
       CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_DESKTOP_TASKS: "0", CODEX_BRIDGE_RUNTIME_CACHE: path.join(root, "cache"),
       ...(reload ? { CODEX_BRIDGE_RELOAD_POLL_MS: "100", CODEX_BRIDGE_RELOAD_SETTLE_MS: "100" } : {}),
-      TEST_LEDGER: ledger, TEST_RELEASE: gate, ...(gated ? { TEST_GATE: gate } : {}) };
+      ...(recovery ? { TEST_RECOVERY: "1", CODEX_BRIDGE_RELOAD_POLL_MS: "60000", CODEX_BRIDGE_RECOVERY_DELAY_MS: "100" } : {}),
+      ...(gated ? { TEST_GATE: "1" } : {}) };
     const child = spawn(command, args, { cwd: root, env, windowsHide: true, stdio: "pipe" });
     children.push(child);
     reaper.track(child.pid);
@@ -371,6 +382,47 @@ native("Rust bounds a gated startup queue and cancelled or rejected writes never
   await api.status();
   assert.deepEqual(box.log(), ["waiting-for-initialize", "accepted"]);
   assert.equal(api.messages.length, 0);
+});
+
+native("Rust recovers as soon as a slow worker retires even with a long installation poll", async t => {
+  const box = fixture(t, { recovery: true });
+  const api = box.start();
+  await api.initialize();
+  const before = await api.status();
+  api.send(call("write", "slow-exit"));
+  const diagnostic = (await api.response("write")).error.data.diagnostic;
+  assert.equal(diagnostic.code, "MCP_WORKER_EXITED");
+  assert.equal(diagnostic.deliveryState, "unknown");
+  await api.until(() => box.log().filter(x => x === "initialized").length === 2, "Recovery waited for the installation poll");
+  let response;
+  do {
+    await sleep(25);
+    api.send(call("recovered", "codex_bridge_status"));
+    response = await api.response("recovered");
+  } while (response.error?.data?.diagnostic.code === "MCP_WORKER_UNAVAILABLE");
+  const after = response.result.structuredContent;
+  assert.notEqual(after.pid, before.pid);
+  assert.equal(after.autoReload.recoveries, 1);
+  assert.deepEqual(box.log(), ["initialized", "delivered", "retired", "initialized"]);
+  assert.equal(await api.close(), 0);
+});
+
+native("Rust rejects an oversized rewritten request before dispatch and keeps the connection open", async t => {
+  const box = fixture(t);
+  const api = box.start();
+  await api.initialize();
+  const line = frame(call(0, "write", { label: "unexpected" }));
+  const padding = Buffer.alloc(65536, 32);
+  for (let remaining = 16 * 1024 * 1024 - Buffer.byteLength(line); remaining > 0; remaining -= padding.length) {
+    if (!api.child.stdin.write(padding.subarray(0, remaining))) await once(api.child.stdin, "drain");
+  }
+  api.child.stdin.write(line);
+  const rejected = (await api.response(0)).error.data.diagnostic;
+  assert.equal(rejected.code, "MCP_FRAME_TOO_LARGE");
+  assert.equal(rejected.deliveryState, "not_sent");
+  await api.status();
+  assert.deepEqual(box.log(), []);
+  assert.equal(await api.close(), 0);
 });
 
 for (const kind of ["reserved control prefix", "oversized frame"]) {

@@ -1,6 +1,6 @@
 use crate::wire::{encode, next_line, Frame, CONTROL, CONTROL_LIMIT, QUEUE_LIMIT};
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -239,8 +239,18 @@ impl ClientOutput {
         Ok(())
     }
 
-    pub fn send(&self, value: &Value) -> Result<()> {
+    pub fn send(&self, value: &impl Serialize) -> Result<()> {
         self.line(encode(value, false)?)
+    }
+
+    pub fn reply(&self, id: &Value, result: &Value) -> Result<()> {
+        #[derive(Serialize)]
+        struct Response<'a> {
+            jsonrpc: &'static str,
+            id: &'a Value,
+            result: &'a Value,
+        }
+        self.send(&Response { jsonrpc: "2.0", id, result })
     }
 
     pub fn close(&mut self) {

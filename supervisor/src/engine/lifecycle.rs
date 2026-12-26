@@ -22,8 +22,7 @@ impl Supervisor {
         }
         let ids: Vec<_> = self.requests.iter().filter(|(_, req)| req.worker == key).map(|(id, _)| id.clone()).collect();
         for id in ids {
-            if let Some(request) = self.requests.remove(&id) {
-                self.client_ids.remove(&request.id);
+            if let Some(request) = self.finish_request(&id) {
                 let read = request.method != "tools/call"
                     || request.tool.as_deref().is_some_and(|tool| self.catalog.read_only(tool));
                 let (message, state) = if read {
@@ -65,7 +64,12 @@ impl Supervisor {
     }
 
     fn recover(&mut self) -> Result<()> {
-        if !self.can_recover() || Instant::now() < self.retry_at || !self.retiring.is_empty() {
+        if !self.can_recover() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now < self.retry_at || !self.retiring.is_empty() {
+            self.check_at = self.retry_at.max(now + RETIRE_TICK);
             return Ok(());
         }
         self.attempts += 1;

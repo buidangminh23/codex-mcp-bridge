@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { lstatWithDeviceSync } from "../src/file-identity.mjs";
 import { isMainModule } from "../src/install-paths.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -74,38 +75,115 @@ function staticLinuxExecutable(bytes, arch) {
 }
 
 const validators = { win32: windowsExecutable, darwin: macExecutable, linux: staticLinuxExecutable };
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+
+function artifactDirectory(directory, parts, create = false) {
+  for (const part of parts) {
+    directory = path.join(directory, part);
+    if (create) {
+      try { fs.mkdirSync(directory); }
+      catch (error) { if (error.code !== "EEXIST") throw error; }
+    }
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe artifact directory: " + directory);
+  }
+  return directory;
+}
+
+function outputPath(directory, target, create = false) {
+  const output = artifactDirectory(directory, ["libexec", target.platform + "-" + target.arch], create);
+  return path.join(output, target.name);
+}
+
+function artifactStat(file, { cargo = false, optional = false } = {}) {
+  const stat = lstatWithDeviceSync(file, { bigint: true, throwIfNoEntry: !optional });
+  if (stat && (!stat.isFile() || stat.isSymbolicLink() || !cargo && stat.nlink !== 1n)) {
+    throw new Error("Refusing linked or nonregular file: " + file);
+  }
+  return stat;
+}
+
+function unchanged(before, after, modeChanged = false) {
+  if (!after.isFile() || ["dev", "ino", "size", "mtimeNs", "nlink"].some(key => before[key] !== after[key])
+      || !modeChanged && before.ctimeNs !== after.ctimeNs) throw new Error("Supervisor artifact changed during verification");
+}
+
+function readArtifact(file, { cargo = false, limit = 32n * 1024n * 1024n, target, checksum } = {}) {
+  const before = artifactStat(file, { cargo });
+  if (before.size > limit) throw new Error("Oversized supervisor artifact: " + file);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    unchanged(before, fs.fstatSync(fd, { bigint: true }));
+    const bytes = Buffer.alloc(Number(before.size));
+    for (let offset = 0; offset < bytes.length;) {
+      const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) throw new Error("Supervisor artifact changed during verification");
+      offset += count;
+    }
+    unchanged(before, fs.fstatSync(fd, { bigint: true }));
+    unchanged(before, artifactStat(file, { cargo }));
+    if (target && !validators[target.platform](bytes, target.arch)) throw new Error(target.file + " is not a valid executable for " + target.triple);
+    if (checksum !== undefined) {
+      const hash = digest(bytes);
+      if (checksum !== hash && checksum !== hash + "\n") throw new Error(file + " SHA-256 mismatch");
+    }
+    const restore = target && target.platform !== "win32" && process.platform !== "win32" && (before.mode & 0o7777n) !== 0o755n;
+    if (restore) fs.fchmodSync(fd, 0o755);
+    const stat = fs.fstatSync(fd, { bigint: true });
+    unchanged(before, stat, restore);
+    unchanged(stat, artifactStat(file, { cargo }));
+    return { bytes, stat };
+  } finally { fs.closeSync(fd); }
+}
+
+function collectArtifact(directory, temporary, target, run) {
+  const build = artifactDirectory(directory, ["supervisor", "target", target.triple, "release"]);
+  const source = readArtifact(path.join(build, target.name), { cargo: true });
+  const staged = path.join(temporary, target.name);
+  fs.writeFileSync(staged, source.bytes, { flag: "wx", mode: 0o755 });
+  if (target.platform === "darwin") {
+    run("codesign", ["--force", "--sign", "-", staged], { timeout: 15000 });
+    run("codesign", ["--verify", "--strict", staged], { timeout: 15000 });
+  }
+  const { bytes } = readArtifact(staged, { target });
+  fs.writeFileSync(staged + ".sha256", digest(bytes) + "\n", { flag: "wx", mode: 0o644 });
+  const installed = outputPath(directory, target, true);
+  artifactStat(installed, { optional: true });
+  artifactStat(installed + ".sha256", { optional: true });
+  fs.renameSync(staged, installed);
+  fs.renameSync(staged + ".sha256", installed + ".sha256");
+}
 
 export function checkSupervisorArtifacts(directory, { collect = false, hostOnly = false, run = execFileSync } = {}) {
   const host = targets.find(({ platform, arch }) => platform === process.platform && arch === process.arch);
   if (!host) throw new Error("Unsupported supervisor check host");
+  directory = artifactDirectory(path.resolve(directory), ["."]);
+  const temporary = fs.mkdtempSync(path.join(directory, ".supervisor-"));
   const checked = [];
-  for (const target of targets) {
-    const { platform, arch, triple, name, file } = target;
-    if (hostOnly && target !== host || collect && platform !== host.platform) continue;
-    const installed = path.join(directory, file);
-    if (collect) {
-      fs.mkdirSync(path.dirname(installed), { recursive: true });
-      fs.copyFileSync(path.join(directory, "supervisor", "target", triple, "release", name), installed);
+  const verified = [];
+  let executable;
+  try {
+    for (const target of targets) {
+      if (hostOnly && target !== host || collect && target.platform !== host.platform) continue;
+      if (collect) collectArtifact(directory, temporary, target, run);
+      const installed = outputPath(directory, target);
+      const manifest = readArtifact(installed + ".sha256", { limit: 65n });
+      const artifact = readArtifact(installed, { target, checksum: manifest.bytes.toString("utf8") });
+      verified.push({ target, manifest: manifest.stat, artifact: artifact.stat });
+      if (target === host) executable = artifact.bytes;
+      checked.push(target.file + " " + artifact.bytes.length + " bytes");
     }
-    if (!fs.lstatSync(installed).isFile()) throw new Error(file + " must be a regular file");
-    if (platform !== "win32") fs.chmodSync(installed, 0o755);
-    if (collect && platform === "darwin") {
-      run("codesign", ["--force", "--sign", "-", installed], { timeout: 15000 });
-      run("codesign", ["--verify", "--strict", installed], { timeout: 15000 });
+    const probe = path.join(temporary, host.name);
+    fs.writeFileSync(probe, executable, { flag: "wx", mode: 0o700 });
+    const version = run(probe, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
+    if (version.replace(/\r?\n$/, "") !== "mcp-supervisor 1.0.0") throw new Error("Unexpected supervisor version");
+    for (const { target, manifest, artifact } of verified) {
+      const installed = outputPath(directory, target);
+      unchanged(artifact, artifactStat(installed));
+      unchanged(manifest, artifactStat(installed + ".sha256"));
     }
-    const bytes = fs.readFileSync(installed);
-    if (!validators[platform](bytes, arch)) throw new Error(file + " is not a valid executable for " + triple);
-    const digest = createHash("sha256").update(bytes).digest("hex");
-    const checksum = installed + ".sha256";
-    if (collect) fs.writeFileSync(checksum, digest + "\n");
-    if (!fs.lstatSync(checksum).isFile() || ![digest, digest + "\n"].includes(fs.readFileSync(checksum, "utf8"))) {
-      throw new Error(file + " SHA-256 mismatch");
-    }
-    checked.push(file + " " + bytes.length + " bytes");
-  }
-  const version = run(path.join(directory, host.file), ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true });
-  if (version.replace(/\r?\n$/, "") !== "mcp-supervisor 1.0.0") throw new Error("Unexpected supervisor version");
-  return checked;
+    return checked;
+  } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
 export function checkSupervisorPackage(report) {

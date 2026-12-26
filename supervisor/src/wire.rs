@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{value::RawValue, Value};
+use std::borrow::Cow;
 use std::io::BufRead;
 use std::ops::Range;
 
@@ -24,6 +25,9 @@ pub fn next_line(input: &mut impl BufRead, private: bool) -> Result<Option<Vec<u
         let newline = memchr::memchr(b'\n', chunk);
         let n = newline.unwrap_or(chunk.len());
         ensure!(body.len() + n < limit, "MCP frame exceeds the buffer limit");
+        if body.is_empty() && newline.is_some() {
+            body.reserve_exact(n + 48);
+        }
         body.extend_from_slice(&chunk[..n]);
         input.consume(n + usize::from(newline.is_some()));
         if newline.is_some() {
@@ -42,7 +46,8 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Op
 
 #[derive(Deserialize)]
 struct Header<'a> {
-    jsonrpc: &'a str,
+    #[serde(borrow)]
+    jsonrpc: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "present")]
     id: Option<&'a RawValue>,
     method: Option<String>,
@@ -98,11 +103,23 @@ impl Frame {
         Ok(serde_json::from_slice(&self.bytes)?)
     }
 
-    pub fn replace_id(self, id: &Value) -> Result<Vec<u8>> {
-        ensure!(self.id.is_some(), "Cannot rewrite an absent ID");
+    pub fn replace_id(self, id: &impl Serialize) -> Result<Vec<u8>> {
+        ensure!(!self.range.is_empty(), "Cannot rewrite an absent ID");
         let mut bytes = self.bytes;
-        let encoded = serde_json::to_vec(id)?;
-        bytes.splice(self.range, encoded);
+        let mut stack = [0; 64];
+        let mut rest = &mut stack[..];
+        let large;
+        let encoded = if serde_json::to_writer(&mut rest, id).is_err() {
+            large = serde_json::to_vec(id)?;
+            &large[..]
+        } else {
+            let remaining = rest.len();
+            &stack[..stack.len() - remaining]
+        };
+        let length = bytes.len() - self.range.len() + encoded.len() + 1;
+        ensure!(length <= FRAME_LIMIT, "Rewritten MCP frame too large");
+        bytes.reserve_exact(length.saturating_sub(bytes.len()));
+        bytes.splice(self.range, encoded.iter().copied());
         bytes.push(b'\n');
         Ok(bytes)
     }
@@ -117,8 +134,8 @@ impl Frame {
     }
 }
 
-pub fn encode(message: &Value, private: bool) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+pub fn encode(message: &impl Serialize, private: bool) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(128);
     if private {
         bytes.push(CONTROL);
     }
@@ -152,6 +169,32 @@ mod tests {
         assert!(Frame::parse(br#"{"jsonrpc":"2.0","id":0,"id":1}"#.to_vec()).is_err());
         assert!(Frame::parse(b"\x1e{\"jsonrpc\":\"2.0\",\"id\":0}".to_vec()).is_err());
         assert!(Frame::parse(br#"["2.0",0,null]"#.to_vec()).is_err());
+    }
+
+    #[test]
+    fn rewriting_common_ids_reuses_the_received_buffer() {
+        let mut input = Cursor::new(
+            br#"{"jsonrpc":"2.\u0030","method":"ping","id":1}
+"#,
+        );
+        let body = next_line(&mut input, false).unwrap().unwrap();
+        let capacity = body.capacity();
+        let frame = Frame::parse(body).unwrap();
+        let next = frame.replace_id(&json!("client:12345678901234567890")).unwrap();
+        assert_eq!(next.capacity(), capacity);
+        assert_eq!(next.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&next).unwrap()["id"], "client:12345678901234567890");
+    }
+
+    #[test]
+    fn rewritten_ids_obey_the_wire_size_limit_and_preserve_escaped_strings() {
+        let line = br#"{"jsonrpc":"2.0","id":0,"result":true}"#;
+        let escaped = json!("a\n\"\\ü".repeat(256));
+        let next = Frame::parse(line.to_vec()).unwrap().replace_id(&escaped).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&next).unwrap()["id"], escaped);
+        let mut oversized = line.to_vec();
+        oversized.resize(FRAME_LIMIT - 1, b' ');
+        assert!(Frame::parse(oversized).unwrap().replace_id(&json!(10)).is_err());
     }
 
     #[test]

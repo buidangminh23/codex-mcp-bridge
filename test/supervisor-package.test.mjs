@@ -61,6 +61,7 @@ const targets = [
   ["linux-arm64", "aarch64-unknown-linux-musl", elf(183)],
 ];
 const host = process.platform + "-" + process.arch;
+const [, hostTriple, hostBytes] = targets.find(([target]) => target === host);
 const binary = (target) => target.startsWith("win32") ? "mcp-supervisor.exe" : "mcp-supervisor";
 const filename = (target) => "libexec/" + target + "/" + binary(target);
 const digest = (data) => createHash("sha256").update(data).digest("hex");
@@ -69,6 +70,7 @@ function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-packaging-"));
   t.after(() => fs.rmSync(directory, { force: true, recursive: true }));
   const file = (target) => path.join(directory, filename(target));
+  const source = path.join(directory, "supervisor", "target", hostTriple, "release", binary(host));
   const write = (target, bytes) => {
     fs.mkdirSync(path.dirname(file(target)), { recursive: true });
     fs.writeFileSync(file(target), bytes, { mode: 0o644 });
@@ -81,10 +83,13 @@ function fixture(t) {
       if (args.includes("--sign")) fs.appendFileSync(args.at(-1), "signed");
       return;
     }
-    calls.push([command, args]);
+    assert.notEqual(command, file(host));
+    assert.equal(path.basename(command), binary(host));
+    assert.deepEqual(fs.readFileSync(command), fs.readFileSync(file(host)));
+    calls.push(args);
     return "mcp-supervisor 1.0.0\n";
   };
-  return { directory, file, write, calls, run };
+  return { directory, file, source, write, calls, run };
 }
 
 test("collect copies only the selected Cargo releases and hashes the final binaries", (t) => {
@@ -104,14 +109,132 @@ test("collect copies only the selected Cargo releases and hashes the final binar
     }
     assert.equal(fs.readFileSync(file(target) + ".sha256", "utf8"), digest(fs.readFileSync(file(target))) + "\n");
   }
-  assert.deepEqual(calls, [[file(host), ["--version"]], [file(host), ["--version"]]]);
+  assert.deepEqual(calls, [["--version"], ["--version"]]);
+});
+
+test("Cargo hardlinks are copied without changing the build or sharing the packaged inode", (t) => {
+  const { directory, file, source, run } = fixture(t);
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, hostBytes, { mode: 0o644 });
+  fs.linkSync(source, source + ".cargo");
+  const before = fs.statSync(source, { bigint: true });
+  checkSupervisorArtifacts(directory, { collect: true, hostOnly: true, run });
+  assert.deepEqual(fs.readFileSync(source), hostBytes);
+  assert.equal(fs.statSync(source, { bigint: true }).mode, before.mode);
+  assert.equal(fs.statSync(file(host)).nlink, 1);
+  assert.notEqual(fs.statSync(file(host), { bigint: true }).ino, before.ino);
+});
+
+test("collection and verification reject hardlinked binaries and manifests without modifying either", (t) => {
+  for (const suffix of ["", ".sha256"]) {
+    const { directory, file, source, write, calls, run } = fixture(t);
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, Buffer.concat([hostBytes, Buffer.from("new")]));
+    write(host, hostBytes);
+    const linked = file(host) + suffix;
+    const external = path.join(directory, "external");
+    fs.linkSync(linked, external);
+    const before = fs.readFileSync(external);
+    const mode = fs.statSync(external).mode;
+    for (const collect of [false, true]) {
+      assert.throws(() => checkSupervisorArtifacts(directory, { hostOnly: true, collect, run }), /linked|regular file/i);
+      assert.deepEqual(fs.readFileSync(external), before);
+      assert.equal(fs.statSync(external).mode, mode);
+      assert.deepEqual(fs.readFileSync(file(host)), hostBytes);
+      assert.equal(fs.statSync(linked).nlink, 2);
+    }
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("collection refuses redirects through linked build and output directories", (t) => {
+  for (const redirectSource of [false, true]) {
+    const { directory, file, source, calls, run } = fixture(t);
+    const external = path.join(directory, "external");
+    const linked = path.dirname(redirectSource ? source : file(host));
+    fs.mkdirSync(external);
+    fs.mkdirSync(path.dirname(linked), { recursive: true });
+    fs.symlinkSync(external, linked, "junction");
+    if (!redirectSource) fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, hostBytes);
+    assert.throws(() => checkSupervisorArtifacts(directory, { hostOnly: true, collect: true, run }), /directory/i);
+    assert.equal(fs.existsSync(file(host)), false);
+    assert.deepEqual(fs.readdirSync(external), redirectSource ? [binary(host)] : []);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("verification detects an identical file swapped during descriptor reads", (t) => {
+  const { directory, file, write, calls, run } = fixture(t);
+  write(host, hostBytes);
+  const installed = file(host);
+  const identity = fs.statSync(installed, { bigint: true });
+  const read = fs.readSync;
+  let replaced = false;
+  t.mock.method(fs, "readSync", (descriptor, ...args) => {
+    const count = read(descriptor, ...args);
+    if (!replaced && fs.fstatSync(descriptor, { bigint: true }).ino === identity.ino) {
+      replaced = true;
+      fs.renameSync(installed, installed + ".previous");
+      fs.writeFileSync(installed, hostBytes);
+    }
+    return count;
+  });
+  assert.throws(() => checkSupervisorArtifacts(directory, { hostOnly: true, run }), /changed/i);
+  assert.equal(replaced, true);
+  assert.deepEqual(calls, []);
+});
+
+test("the version probe uses only the verified host bytes and rejects subsequent path changes", (t) => {
+  for (const replacement of ["binary", "manifest", "directory"]) {
+    const { directory, file, write } = fixture(t);
+    write(host, hostBytes);
+    const installed = file(host);
+    let probe;
+    const run = (command, args) => {
+      assert.deepEqual(args, ["--version"]);
+      probe = command;
+      if (replacement === "directory") {
+        const output = path.dirname(installed);
+        fs.renameSync(output, output + "-saved");
+        fs.symlinkSync(output + "-saved", output, "junction");
+      } else {
+        fs.writeFileSync(installed + (replacement === "manifest" ? ".sha256" : ""), "unexpected");
+      }
+      assert.deepEqual(fs.readFileSync(probe), hostBytes);
+      return "mcp-supervisor 1.0.0\n";
+    };
+    assert.throws(() => checkSupervisorArtifacts(directory, { hostOnly: true, run }), /changed|directory/i);
+    assert.equal(fs.existsSync(path.dirname(probe)), false);
+  }
+});
+
+test("linked source and destination files cannot redirect collection", (t) => {
+  for (const redirect of ["source", "binary", "manifest"]) {
+    const { directory, file, source, write, run } = fixture(t);
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, hostBytes);
+    write(host, hostBytes);
+    const selected = redirect === "source" ? source : file(host) + (redirect === "manifest" ? ".sha256" : "");
+    const external = path.join(directory, "external");
+    fs.renameSync(selected, external);
+    try { fs.symlinkSync(external, selected, "file"); }
+    catch (error) {
+      if (process.platform === "win32" && error.code === "EPERM") return t.skip("File symlinks require Windows developer mode or permission");
+      throw error;
+    }
+    const before = fs.readFileSync(external);
+    assert.throws(() => checkSupervisorArtifacts(directory, { collect: true, hostOnly: true, run }), /linked/i);
+    assert.deepEqual(fs.readFileSync(external), before);
+    assert.equal(fs.lstatSync(selected).isSymbolicLink(), true);
+  }
 });
 
 test("release checks restore POSIX modes and run only the host supervisor with the exact version", (t) => {
   const { directory, write, calls, run, file } = fixture(t);
   for (const [target, , bytes] of targets) write(target, bytes);
   checkSupervisorArtifacts(directory, { run });
-  assert.deepEqual(calls, [[file(host), ["--version"]]]);
+  assert.deepEqual(calls, [["--version"]]);
   for (const [target] of targets) {
     if (process.platform !== "win32" && !target.startsWith("win32")) assert.equal(fs.statSync(file(target)).mode & 0o777, 0o755);
   }

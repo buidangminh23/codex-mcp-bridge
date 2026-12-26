@@ -20,6 +20,17 @@ const workers = ["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs",
 const target = `${process.platform}-${process.arch}`;
 const binary = process.platform === "win32" ? "mcp-supervisor.exe" : "mcp-supervisor";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const privateCopy = (home, bytes) => path.join(home, ".codex-bridge", "supervisors", target, digest(bytes), binary);
+
+function withCopy(file, flags, check) {
+  const fd = fs.openSync(file, flags | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const info = fs.fstatSync(fd, { bigint: true });
+    assert.ok(info.isFile());
+    assert.equal(info.nlink, 1n);
+    return check(fd, info);
+  } finally { fs.closeSync(fd); }
+}
 
 function fixture(t) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bridge supervisor-"));
@@ -62,22 +73,25 @@ test("all five native registrations share a private executable and retain their 
   publish();
   const preview = select("index.mjs", { dryRun: true });
   assert.deepEqual(fs.readdirSync(home), []);
-  const { command } = preview;
+  const command = privateCopy(home, "synthetic supervisor");
+  assert.equal(preview.command, command);
   assert.notEqual(command, file);
   assert.ok(command.startsWith(home + path.sep));
   assert.equal(path.basename(command), binary);
   assert.equal(path.basename(path.dirname(command)), digest(fs.readFileSync(file)));
   const original = select();
   assert.deepEqual(original, preview);
-  assert.deepEqual(fs.readFileSync(command), fs.readFileSync(file));
-  if (process.platform !== "win32") assert.equal(fs.statSync(command).mode & 0o777, 0o700);
-  const ino = fs.statSync(command, { bigint: true }).ino;
+  const ino = withCopy(command, fs.constants.O_RDONLY, (fd, info) => {
+    assert.deepEqual(fs.readFileSync(fd), fs.readFileSync(file));
+    if (process.platform !== "win32") assert.equal(info.mode & 0o777n, 0o700n);
+    return info.ino;
+  });
   for (const entry of workers) {
     const selected = select(entry);
     assert.deepEqual(selected, { command, args: [script, entry, process.execPath] });
     assert.equal(supervisorNode(selected, entry, { home }), process.execPath);
   }
-  assert.equal(fs.statSync(command, { bigint: true }).ino, ino);
+  withCopy(command, fs.constants.O_RDONLY, (_, info) => assert.equal(info.ino, ino));
   const bundled = path.join(home, "App Bundle", "cua_node", "bin", path.basename(process.execPath));
   fs.mkdirSync(path.dirname(bundled), { recursive: true });
   fs.writeFileSync(bundled, "app runtime", { mode: 0o700 });
@@ -85,7 +99,10 @@ test("all five native registrations share a private executable and retain their 
   publish("new version");
   assert.notEqual(select().command, command);
   assert.equal(supervisorNode(original, "index.mjs", { home }), process.execPath);
-  assert.equal(fs.readFileSync(command, "utf8"), "synthetic supervisor");
+  withCopy(command, fs.constants.O_RDONLY, (fd, info) => {
+    assert.equal(info.ino, ino);
+    assert.equal(fs.readFileSync(fd, "utf8"), "synthetic supervisor");
+  });
 });
 
 test("setup repairs a missing private executable while inspection and custom commands stay strict", t => {
@@ -93,10 +110,12 @@ test("setup repairs a missing private executable while inspection and custom com
   publish();
   const entry = "claude-bridge.mjs";
   const previous = select(entry);
+  const copy = privateCopy(home, "synthetic supervisor");
+  assert.equal(previous.command, copy);
   const install = (registration, overrides = {}) => codexSupervisorCommand({
     ...options, entry, name: "claude-bridge", existing: { transport: { type: "stdio", ...registration } }, setup: true, ...overrides,
   });
-  fs.unlinkSync(previous.command);
+  fs.unlinkSync(copy);
   assert.equal(supervisorNode(previous, entry, { home }), null);
   assert.deepEqual(install(previous, { dryRun: true }), previous);
   assert.deepEqual(install(previous, { env: { ...env, CODEX_BRIDGE_SUPERVISOR: "node" } }),
@@ -111,12 +130,15 @@ test("setup repairs a missing private executable while inspection and custom com
   ]) assert.throws(() => install({ ...previous, ...change }), /SETUP_ENTRYPOINT_CONFLICT/);
   assert.equal(fs.existsSync(previous.command), false);
   assert.deepEqual(install(previous), previous);
-  assert.deepEqual(fs.readFileSync(previous.command), fs.readFileSync(file));
   assert.equal(supervisorNode(previous, entry, { home }), process.execPath);
-  fs.writeFileSync(previous.command, "unexpected");
+  withCopy(copy, fs.constants.O_RDWR, fd => {
+    assert.deepEqual(fs.readFileSync(fd), fs.readFileSync(file));
+    fs.ftruncateSync(fd);
+    fs.writeSync(fd, "unexpected", 0);
+  });
   assert.throws(() => install(previous), /SETUP_ENTRYPOINT_CONFLICT/);
   assert.throws(() => install(previous, { env: { ...env, CODEX_BRIDGE_SUPERVISOR: "node" } }), /SETUP_ENTRYPOINT_CONFLICT/);
-  assert.equal(fs.readFileSync(previous.command, "utf8"), "unexpected");
+  assert.equal(fs.readFileSync(copy, "utf8"), "unexpected");
 });
 
 test("setup replaces missing older Claude and Antigravity copies only from the current package", t => {
@@ -348,11 +370,16 @@ test("Antigravity migrates both supervised workers, keeps its direct sidecar and
 test("setup checks all managed native commands and never installs an updated executable during inspection", t => {
   const { root, home, env, publish, select } = fixture(t);
   publish();
-  env.CLAUDE_DESKTOP_CONFIG = path.join(home, "desktop.json");
-  const paths = setupPaths(env, "win32");
+  const paths = {
+    code: path.join(home, ".claude.json"), desktop: path.join(home, "desktop.json"),
+    gemini: path.join(home, ".gemini", "config"), codex: path.join(home, ".codex"),
+  };
+  env.CLAUDE_DESKTOP_CONFIG = paths.desktop;
+  const configured = setupPaths(env, "win32");
+  for (const [key, file] of Object.entries(paths)) assert.equal(configured[key], file);
   const write = (file, value) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(value));
+    fs.writeFileSync(file, JSON.stringify(value), { flag: "wx" });
   };
   const codex = path.join(home, "codex.exe");
   fs.writeFileSync(codex, "");
@@ -429,13 +456,17 @@ test("setup and secondary account opt-out migrate verified native launchers back
 });
 
 const repository = path.resolve(import.meta.dirname, "..");
-const built = fs.existsSync(path.join(repository, "libexec", target, binary));
+const packaged = path.join(repository, "libexec", target, binary);
+const built = fs.existsSync(packaged);
 test("the packaged supervisor starts from a private copy with the registered Node runtime", { skip: !built }, t => {
   const { home, env } = fixture(t);
+  const bytes = fs.readFileSync(packaged);
+  const executable = privateCopy(home, bytes);
   const command = supervisorCommand({ root: repository, entry: "index.mjs", node: process.execPath, env });
   assert.equal(supervisorNode(command, "index.mjs", { home }), process.execPath);
-  assert.equal(command.args.length, 3);
-  assert.match(execFileSync(command.command, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true, env: { ...process.env, ...env } }), /^mcp-supervisor \d+\.\d+\.\d+/);
+  assert.deepEqual(command, { command: executable, args: [path.join(repository, "src", "mcp-supervisor.mjs"), "index.mjs", process.execPath] });
+  withCopy(executable, fs.constants.O_RDONLY, fd => assert.deepEqual(fs.readFileSync(fd), bytes));
+  assert.match(execFileSync(executable, ["--version"], { encoding: "utf8", timeout: 10000, windowsHide: true, env }), /^mcp-supervisor \d+\.\d+\.\d+/);
 });
 
 test("actual installers and setup readback agree with the host package in native and fallback modes", { skip: !built, timeout: 180000 }, t => {
@@ -486,6 +517,10 @@ test("actual installers and setup readback agree with the host package in native
       return JSON.stringify({ configured: true });
     } });
     assert.equal(verified.configured, true, JSON.stringify(verified));
-    if (mode === "native") fs.unlinkSync(desktop["codex-bridge-desktop"].command);
+    if (mode === "native") {
+      const copy = privateCopy(home, fs.readFileSync(packaged));
+      assert.equal(desktop["codex-bridge-desktop"].command, copy);
+      fs.unlinkSync(copy);
+    }
   }
 });

@@ -16,7 +16,12 @@ const send = (payload) => new Promise((resolve, reject) => {
 async function prepare() {
   const [requested, entry, mode, follow, early, expected] = process.argv.slice(2);
   if (!["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(entry)) throw new Error("Invalid worker entry");
-  const installRoot = fs.existsSync(requested) ? stableInstallPath(fs.realpathSync.native(requested)) : requested;
+  if (!requested || !path.isAbsolute(requested) || requested.split(path.sep).includes("..")) throw new Error("Invalid supervisor package root");
+  if (!["first", "replacement", "version"].includes(mode) || !["0", "1"].includes(follow) || !["0", "1"].includes(early) ||
+      expected && !/^[a-f0-9]{64}$/.test(expected)) throw new Error("Invalid supervisor preparation options");
+  let installRoot = path.normalize(requested);
+  try { installRoot = stableInstallPath(fs.realpathSync.native(installRoot)); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
   const env = { ...process.env, CODEX_BRIDGE_SOURCE_ROOT: installRoot };
   const managed = !hardenedBridgeEnabled(env) && (isManagedInstall(installRoot) || follow === "1");
   const current = managed ? readCurrentInstall({ env, ownRoot: installRoot }) : null;

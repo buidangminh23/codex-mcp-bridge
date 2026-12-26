@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const RETIRE: Duration = Duration::from_secs(6);
+const RETIRE_TICK: Duration = Duration::from_millis(40);
 const CLIENT_DRAIN: Duration = Duration::from_secs(41);
 const MAX_RECOVERY: u32 = 5;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -61,6 +62,12 @@ struct Request {
     id: Value,
     method: String,
     tool: Option<String>,
+}
+
+impl Request {
+    fn bytes(&self) -> usize {
+        self.id.as_str().map_or(0, str::len) * 2 + self.method.len() + self.tool.as_deref().map_or(0, str::len)
+    }
 }
 
 struct Session {
@@ -117,6 +124,7 @@ struct Supervisor {
     saved: bool,
     queue: VecDeque<Frame>,
     queued_bytes: usize,
+    request_bytes: usize,
     requests: HashMap<String, Request>,
     client_ids: HashMap<Value, String>,
     reverse: HashMap<Value, (Key, Value)>,
@@ -176,6 +184,7 @@ impl Supervisor {
             saved: false,
             queue: VecDeque::new(),
             queued_bytes: 0,
+            request_bytes: 0,
             requests: HashMap::new(),
             client_ids: HashMap::new(),
             reverse: HashMap::new(),
@@ -189,6 +198,13 @@ impl Supervisor {
 
     fn worker(&self, key: Key) -> Result<&Worker> {
         self.workers.get(&key).context("Worker exited before the operation completed")
+    }
+
+    fn finish_request(&mut self, internal: &str) -> Option<Request> {
+        let request = self.requests.remove(internal)?;
+        self.client_ids.remove(&request.id);
+        self.request_bytes -= request.bytes();
+        Some(request)
     }
 
     fn can_recover(&self) -> bool {
@@ -225,7 +241,7 @@ impl Supervisor {
             if wait.is_zero() {
                 return Ok(None);
             }
-            let tick = if self.retiring.is_empty() { Duration::from_secs(1) } else { Duration::from_millis(40) };
+            let tick = if self.retiring.is_empty() { Duration::from_secs(1) } else { RETIRE_TICK };
             match self.rx.recv_timeout(wait.min(tick)) {
                 Ok(evt) => return Ok(Some(evt)),
                 Err(RecvTimeoutError::Timeout) => (),

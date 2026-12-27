@@ -438,14 +438,22 @@ describe("Claude Desktop account switching", () => {
       };
       const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: bridgeEnv, stderr: "ignore" });
       await client.connect(transport);
-      const send = (target = "auto", expectedTaskId, prepareProject) => client.callTool({ name: "send_to_claude_session", arguments: { target, prepareProject, message: "Account routing test", expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
+      const send = (target = "auto", expectedTaskId, prepareProject, idempotencyKey, message = "Account routing test") => client.callTool({ name: "send_to_claude_session", arguments: { target, prepareProject, message, idempotencyKey, expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
       for (const index of [0, 1, 0]) {
         const destination = destinations[index];
         activate(destination);
         const listing = await client.callTool({ name: "list_claude_sessions", arguments: { expectedCwd: home } });
         assert.deepEqual(listing.structuredContent.sessions.map((session) => session.sessionId), [destination.sessionId]);
-        const result = await send();
+        const idempotencyKey = crypto.randomUUID();
+        const result = await send("auto", undefined, undefined, idempotencyKey);
         assert.equal(result.structuredContent?.receipt?.status, "reply_received", result.content?.[0]?.text);
+        assert.equal(result.structuredContent.receipt.idempotencyKey, idempotencyKey);
+        const repeat = await send(destination.sessionId, destination.taskId, undefined, idempotencyKey);
+        assert.equal(repeat.structuredContent?.receipt?.duplicate, true, repeat.content[0].text);
+        assert.equal(repeat.structuredContent.receipt.msgId, result.structuredContent.receipt.msgId);
+        assert.equal(repeat.structuredContent.receipt.status, "reply_received");
+        const changed = await send("auto", destination.taskId, undefined, idempotencyKey, "A different request");
+        assert.equal(changed.structuredContent?.preflight?.code, "CLAUDE_DELIVERY_CONFLICT");
         assert.equal(result.structuredContent.receipt.sessionId, destination.sessionId);
         assert.equal(result.structuredContent.receipt.taskId, destination.taskId);
       }
@@ -465,7 +473,8 @@ describe("Claude Desktop account switching", () => {
       assert.equal(stale.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_FOUND");
       assert.equal(stale.structuredContent?.preflight?.sent, false);
       assert.equal(received.length, 3);
-      const restarted = await send("auto", destinations[0].taskId);
+      const restartedId = crypto.randomUUID();
+      const restarted = await send("auto", destinations[0].taskId, undefined, restartedId, "After restart");
       assert.equal(restarted.structuredContent?.receipt?.status, "reply_received", restarted.content?.[0]?.text);
       assert.equal(restarted.structuredContent.receipt.sessionId, destinations[0].sessionId);
       assert.equal(received.length, 4);
@@ -477,23 +486,36 @@ describe("Claude Desktop account switching", () => {
         assert.match(notRunning.content[0].text, OPEN_SESSION_TEXT);
       }
       const idleStatus = await client.callTool({ name: "claude_bridge_status", arguments: {}, _meta: meta });
+      assert.equal(idleStatus.structuredContent.readiness.visibleProjectStartSupported, false);
       assert.equal(idleStatus.structuredContent.diagnostic.code, "CLAUDE_SESSION_NOT_READY");
       assert.match(idleStatus.structuredContent.diagnostic.reason, OPEN_SESSION_TEXT);
       assert.equal(received.length, 4);
       fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ crossSessionInbound: "accept" }));
+      const closedRetry = await send("auto", destinations[0].taskId, undefined, restartedId, "After restart");
+      assert.equal(closedRetry.structuredContent?.receipt?.msgId, restarted.structuredContent.receipt.msgId);
+      assert.equal(closedRetry.structuredContent.receipt.duplicate, true);
+      assert.equal(closedRetry.structuredContent.receipt.queueId, undefined);
       const noTask = await send("auto", undefined, false);
       assert.equal(noTask.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", noTask.content?.[0]?.text);
-      const queued = await send("auto", destinations[0].taskId);
+      const queueSend = () => send("auto", destinations[0].taskId, undefined, undefined, "Queued account routing test");
+      const queued = await queueSend();
       assert.equal(queued.isError, undefined, queued.content?.[0]?.text);
       assert.equal(queued.structuredContent.receipt.status, "queued");
       assert.equal(queued.structuredContent.receipt.sent, false);
       assert.equal(queued.structuredContent.receipt.recipient.taskId, destinations[0].taskId);
       assert.equal(queued.structuredContent.receipt.message, undefined);
-      const retried = await send("auto", destinations[0].taskId);
+      const retried = await queueSend();
       assert.equal(retried.structuredContent.receipt.duplicate, true);
       assert.equal(retried.structuredContent.receipt.queueId, queued.structuredContent.receipt.queueId);
       const queuedDelivery = await client.callTool({ name: "read_claude_delivery", arguments: { msgId: queued.structuredContent.receipt.queueId } });
       assert.equal(queuedDelivery.structuredContent.receipt.status, "queued");
+      writeDestination(destinations[0]);
+      for (const target of ["auto", destinations[0].sessionId]) {
+        const reopened = await send(target, destinations[0].taskId, undefined, undefined, "Queued account routing test");
+        assert.equal(reopened.structuredContent?.receipt?.duplicate, true, reopened.content[0].text);
+        assert.equal(reopened.structuredContent.receipt.queueId, queued.structuredContent.receipt.queueId);
+      }
+      fs.unlinkSync(path.join(registry, destinations[0].accountId + ".json"));
       assert.equal(received.length, 4);
       const policyFile = path.join(home, "project-policy.json");
       updateProjectPolicy(policyFile, (policy) => editProjectGrant(policy, "allow-project", home));
@@ -517,7 +539,7 @@ describe("Claude Desktop account switching", () => {
       }
       const queue = createQueuedDeliveryStore({ root: path.join(home, ".claude", "bridge-delivery-queue") });
       const original = queue.read(queued.structuredContent.receipt.queueId);
-      const retryQueue = () => send("auto", destinations[0].taskId);
+      const retryQueue = queueSend;
       const sessionId = destinations[0].sessionId;
       const msgId = crypto.randomUUID();
       for (const [state, sent] of [["dispatching", null], ["unknown", null], ["sent_unconfirmed", true]]) {
@@ -557,6 +579,40 @@ describe("Claude Desktop account switching", () => {
       assert.equal(mismatched.structuredContent.receipt, undefined);
       assert.ok(!JSON.stringify(mismatched).includes(original.id));
       assert.equal(received.length, 4);
+      fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "fixture-account", id_token: idToken } }));
+      writeDestination(destinations[0]);
+      const sibling = new Client({ name: "concurrent-delivery-test", version: "1" });
+      try {
+        await sibling.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: bridgeEnv, stderr: "ignore" }));
+        const dispatch = (instance, target) => instance.callTool({
+          name: "send_to_claude_session",
+          arguments: { target, message: "Concurrent retry", expectedTaskId: destinations[0].taskId, expectedCwd: home, waitSec: 0 },
+          _meta: meta,
+        });
+        const results = await Promise.all([dispatch(client, "auto"), dispatch(sibling, sessionId)]);
+        const receipts = results.map(result => result.structuredContent?.receipt);
+        assert.equal(receipts.filter(receipt => receipt?.duplicate).length, 1, JSON.stringify(results));
+        assert.ok(receipts[0].msgId);
+        assert.equal(receipts[0].msgId, receipts[1].msgId);
+        const observer = receipts[0].duplicate ? client : sibling;
+        const inspect = () => observer.callTool({ name: "read_claude_delivery", arguments: { msgId: receipts[0].msgId }, _meta: meta });
+        let restored = await inspect();
+        const deadline = Date.now() + 5000;
+        while (restored.structuredContent?.receipt?.status !== "reply_received" && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          restored = await inspect();
+        }
+        assert.equal(restored.structuredContent?.receipt?.status, "reply_received", restored.content[0].text);
+        assert.equal(restored.structuredContent.receipt.reply, destinations[0].title + " received");
+        assert.equal(received.length, 5);
+        assert.equal(received.at(-1).msgId, receipts[0].msgId);
+        assert.equal((await dispatch(observer, "auto")).structuredContent.receipt.duplicate, true);
+        fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "another-fixture-account", id_token: idToken } }));
+        assert.equal((await inspect()).structuredContent?.receipt?.reply, undefined);
+        assert.equal(received.length, 5);
+      } finally {
+        await sibling.close();
+      }
       if (handlerError) throw handlerError;
     } finally {
       await client.close();
@@ -609,6 +665,8 @@ describe("Claude Desktop first contact", () => {
       assert.doesNotMatch(instructions, new RegExp(name));
     }
     const send = tools.find((tool) => tool.name === "send_to_claude_session");
+    assert.equal(send.inputSchema.properties.idempotencyKey.format, "uuid");
+    assert.match(send.inputSchema.properties.idempotencyKey.description, /retries/);
     for (const input of REMOVED_SEND_INPUTS) assert.equal(send.inputSchema.properties[input], undefined, input);
     for (const text of [send.description, instructions]) assert.match(text, /never uses the Claude composer.*CLAUDE_SESSION_NOT_READY with sent false: ask the user to open/);
     const platform = await import("../src/platform.mjs");

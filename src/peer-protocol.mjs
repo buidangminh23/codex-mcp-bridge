@@ -33,7 +33,7 @@ const CLAUDE_VERSION_HINT = "2.1.229";
 const PS_BIN = "/bin/ps";
 
 const sessionsDir = () => path.join(claudeConfigDir(), "sessions");
-const projectsDir = () => path.join(claudeConfigDir(), "projects");
+const projectsDir = () => storagePath("projects", claudeConfigDir());
 
 /**
  * A Claude Code session advertises itself under sessions/<pid>.json in its config dir and
@@ -297,11 +297,13 @@ export function assertClaudeSessionProcess(session) {
  */
 function findTranscriptFile(sessionId, cwd) {
   if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || /[^a-zA-Z0-9_-]/.test(sessionId)) return null;
-  const dir = path.resolve(projectsDir());
+  const dir = projectsDir();
   const inProject = project => storagePath(path.join(project, `${sessionId}.jsonl`), dir);
   const guess = inProject(String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-"));
+  const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return guess;
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Invalid Claude projects directory");
   if (fs.existsSync(guess)) return guess;
-  if (!fs.existsSync(dir)) return guess;
   let found;
   for (const project of fs.readdirSync(dir)) {
     const candidate = inProject(project);
@@ -314,7 +316,8 @@ function findTranscriptFile(sessionId, cwd) {
 }
 
 function containedTranscript(file) {
-  const root = fs.realpathSync.native(projectsDir());
+  const dir = projectsDir();
+  const root = storagePath(fs.realpathSync.native(dir), fs.realpathSync.native(path.dirname(dir)));
   const resolved = storagePath(fs.realpathSync.native(file), root);
   if (path.basename(file) !== path.basename(resolved)) throw new Error("Transcript identity changed");
   return resolved;

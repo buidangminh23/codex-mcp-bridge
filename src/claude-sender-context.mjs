@@ -3,6 +3,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
+import { claudeAccounts, inspectClaudeAccountMatch } from "./bridge-account-context.mjs";
 import { readClaudeSshContext } from "./claude-ssh-context.mjs";
 import { nativeCall } from "./native-helper.mjs";
 
@@ -303,7 +304,8 @@ function safeSenderDiagnostic(diagnostic) {
 }
 
 export async function readClaudeSenderContext({ account, profiles = [], parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, readSshContext = readClaudeSshContext, includePermissions = false } = {}) {
-  const candidates = [account, ...profiles].filter((entry) => entry?.status === "verified" && entry.fingerprint);
+  const accounts = { claude: account, claudeProfiles: profiles };
+  const candidates = claudeAccounts(accounts);
   if (!candidates.length) return senderResult("unavailable", "The calling Claude account is not verified.");
   let stage = "session_registry";
   try {
@@ -328,14 +330,10 @@ export async function readClaudeSenderContext({ account, profiles = [], parentPi
     const process = ancestry.find((entry) => entry.pid === session.pid);
     if (session.processStart && session.processStart !== process.processStart) return senderResult("unavailable", "The calling Claude session's registered process identity changed.");
     stage = "task_metadata";
-    let owner = candidates[0];
-    let local = readContext(session, { account: owner });
-    if (local.status === "missing") {
-      const matches = candidates.slice(1).map((entry) => ({ owner: entry, local: readContext(session, { account: entry }) }))
-        .filter((entry) => entry.local.status === "matched");
-      if (new Set(matches.map((entry) => entry.owner.fingerprint)).size > 1) return senderResult("ambiguous", "Several signed-in Claude accounts claim the calling session.");
-      if (matches.length) ({ owner, local } = matches[0]);
-    }
+    const match = inspectClaudeAccountMatch(accounts, session, (entry, candidate) => readContext(entry, { account: candidate }));
+    if (match.status === "ambiguous") return senderResult("ambiguous", match.context.reason);
+    const local = match.context;
+    const owner = match.account ?? candidates[0];
     const remote = local.status === "missing" && !local.diagnostic ? await readSshContext(session) : null;
     const context = remote?.status === "matched" ? remote : local;
     if (context.status !== "matched") {

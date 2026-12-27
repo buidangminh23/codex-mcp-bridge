@@ -22,8 +22,9 @@ export function claudeAccounts(accounts) {
 
 export function selectClaudeAccount(accounts, fingerprint) {
   if (!fingerprint || accounts?.claude?.fingerprint === fingerprint) return accounts;
-  const claude = claudeAccounts(accounts).find((account) => account.fingerprint === fingerprint);
-  return claude ? { ...accounts, claude } : accounts;
+  const available = claudeAccounts(accounts);
+  const claude = available.find((account) => account.fingerprint === fingerprint);
+  return claude ? { ...accounts, claude, claudeProfiles: available.filter((account) => account !== claude) } : accounts;
 }
 
 export function namedClaudeAccounts(accounts) {
@@ -43,15 +44,27 @@ export function selectNamedClaudeAccount(accounts, wanted, { platform = process.
   return selectClaudeAccount(accounts, matches[0].fingerprint);
 }
 
-export function matchClaudeAccount(accounts, session, readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
-  const matches = [];
+export function inspectClaudeAccountMatch(accounts, session, readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
+  let match, fallback, conflict;
   for (const account of claudeAccounts(accounts)) {
     const context = readContext(session, account);
-    if (context?.status !== "matched") continue;
-    if (account === accounts.claude) return { account, context };
-    if (!matches.some((match) => match.account.fingerprint === account.fingerprint)) matches.push({ account, context });
+    fallback ??= context;
+    if (context?.status !== "matched") {
+      if (context?.status !== "missing" || context.diagnostic) conflict ??= context;
+      continue;
+    }
+    if (match && (match.account.fingerprint !== account.fingerprint || match.context.taskId !== context.taskId)) {
+      return { status: "ambiguous", context: { status: "ambiguous", reason: "Several signed-in Claude profiles claim this session under different accounts or tasks." } };
+    }
+    match ??= { status: "matched", account, context };
   }
-  return matches.length === 1 ? matches[0] : null;
+  if (match && !conflict) return match;
+  return { status: "missing", context: conflict ?? fallback ?? { status: "missing", reason: "No verified Claude Desktop account owns this session." } };
+}
+
+export function matchClaudeAccount(accounts, session, readContext) {
+  const match = inspectClaudeAccountMatch(accounts, session, readContext);
+  return match.status === "matched" ? { account: match.account, context: match.context } : null;
 }
 
 const PROVIDERS = Object.freeze(["claude", "codex"]);

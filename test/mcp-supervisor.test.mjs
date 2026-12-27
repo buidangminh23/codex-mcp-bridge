@@ -190,16 +190,76 @@ async function connect(t, fixture, extraEnv = {}) {
   return { client, call, reaper, stderr: () => stderr };
 }
 
-async function eventually(read, predicate, errorDetails = () => "") {
-  const deadline = Date.now() + 12000;
+function isOfflineFixtureStatus(statusName, diagnostic) {
+  if (diagnostic?.operation !== statusName || diagnostic?.deliveryState !== "not_applicable") return false;
+  return statusName === "antigravity_bridge_status" && diagnostic.code === "ANTIGRAVITY_SIDECAR_UNAVAILABLE" ||
+    statusName === "agent_bridge_status" && diagnostic.code === "ANTIGRAVITY_SENDER_UNVERIFIED";
+}
+
+async function eventually(read, predicate, errorDetails = () => "", { preparingWorker, statusName } = {}) {
+  const started = Date.now();
+  let deadline = started + 12000;
   let value;
   do {
     value = await read();
     if (predicate(value)) return value;
+    const reload = value?.structuredContent?.autoReload;
+    if (preparingWorker && reload?.workerPid === preparingWorker &&
+        (!value.isError || isOfflineFixtureStatus(statusName, value.structuredContent.diagnostic)) &&
+        reload.pending && reload.reason === "Preparing the updated runtime") {
+      deadline = Math.min(started + 60000, Date.now() + 12000);
+    }
     await new Promise(resolve => setTimeout(resolve, 80));
   } while (Date.now() < deadline);
   assert.fail(`Reload did not settle: ${JSON.stringify(value)} ${errorDetails()}`);
 }
+
+it("allows only responsive preparation on the original worker to extend a real upgrade check", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const status = { pending: true, reason: "Preparing the updated runtime", workerPid: 123, reloads: 0 };
+  const ready = value => value.structuredContent.autoReload.reloads === 1;
+  const options = { preparingWorker: status.workerPid };
+  const read = ({ isError, ...overrides }, step, readyOn) => {
+    let calls = 0;
+    return async () => {
+      now += step;
+      return { isError, structuredContent: { autoReload: { ...status, ...overrides, reloads: ++calls === readyOn ? 1 : 0 } } };
+    };
+  };
+  await eventually(read({}, 7000, 3), ready, undefined, options);
+  for (const overrides of [{ workerPid: 321 }, { reason: "Waiting for original reply" }, { pending: false }, { isError: true }]) {
+    await assert.rejects(eventually(read(overrides, 7000, 3), ready, undefined, options), /Reload did not settle/);
+  }
+  await assert.rejects(eventually(read({}, 7000, 3), ready), /Reload did not settle/);
+  await assert.rejects(eventually(read({}, 10000, 7), ready, undefined, options), /Reload did not settle/);
+});
+
+it("tracks runtime preparation through only the expected offline Antigravity status errors", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ready = value => value.structuredContent.autoReload.reloads === 1;
+  for (const [operation, code] of [
+    ["antigravity_bridge_status", "ANTIGRAVITY_SIDECAR_UNAVAILABLE"],
+    ["agent_bridge_status", "ANTIGRAVITY_SENDER_UNVERIFIED"],
+  ]) {
+    const options = { preparingWorker: 123, statusName: operation };
+    const read = (overrides = {}, workerPid = 123) => {
+      let calls = 0;
+      return async () => {
+        now += 7000;
+        const diagnostic = { operation, code, deliveryState: "not_applicable", ...overrides };
+        const autoReload = { pending: true, reason: "Preparing the updated runtime", workerPid, reloads: ++calls === 3 ? 1 : 0 };
+        return { isError: true, structuredContent: { diagnostic, autoReload } };
+      };
+    };
+    await eventually(read(), ready, undefined, options);
+    for (const invalid of [read({ code: "RELOAD_FAILED" }), read({ operation: "another_tool" }), read({ deliveryState: "unknown" }), read({}, 321)]) {
+      await assert.rejects(eventually(invalid, ready, undefined, options), /Reload did not settle/);
+    }
+    await assert.rejects(eventually(read(), ready, undefined, { preparingWorker: 123 }), /Reload did not settle/);
+  }
+});
 
 it("bounds supervisor intervals without changing valid configuration", () => {
   for (const fallback of [1000, 1500, 60000]) {
@@ -949,9 +1009,6 @@ async function realWorker(t, entry, { prepare, env = {} } = {}) {
   const native = net.createServer(socket => { sockets.add(socket); socket.on("close",()=>sockets.delete(socket)); });
   await new Promise(resolve=>native.listen(prefix,resolve));
   t.after(async()=>{for(const socket of sockets) socket.destroy(); await new Promise(resolve=>native.close(resolve));});
-  // The installer prepares the immutable release before registering a client.
-  // Prewarming keeps this real-worker fixture faithful to that lifecycle while
-  // retaining the unchanged MCP initialization and reload deadlines.
   createReleaseSnapshot(fixture.root,{cache:path.join(fixture.root,"cache")});
   return { fixture, prefix, api: await connect(t,fixture,{
     HOME: fixture.root, USERPROFILE: fixture.root, CODEX_HOME: path.join(fixture.root,".codex"), APPDATA:path.join(fixture.root,"Roaming"),
@@ -967,7 +1024,8 @@ for (const [entry, statusName] of REAL_ENTRIES) {
     const before=await api.call(statusName);
     assert.equal(before.structuredContent.autoReload.enabled,true);
     fs.appendFileSync(path.join(fixture.root,"src",entry),"\n");
-    const after=await eventually(()=>api.call(statusName),value=>value.structuredContent?.autoReload?.reloads === 1,api.stderr);
+    const after = await eventually(() => api.call(statusName), value => value.structuredContent?.autoReload?.reloads === 1,
+      api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName });
     assert.equal(after.structuredContent.autoReload.supervisorPid,before.structuredContent.autoReload.supervisorPid);
     assert.notEqual(after.structuredContent.autoReload.workerPid,before.structuredContent.autoReload.workerPid);
     if (entry.startsWith("antigravity")) assert.equal(after.structuredContent.autoReload.routingConfiguration, null);
@@ -1029,7 +1087,8 @@ it("retains open Antigravity CLI pipes across updates and reads crashed deliveri
   assert.equal(deferred.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
   assert.equal(JSON.parse(deferred.content[0].text).cli.activeSessions, 1);
   await api.call("close_antigravity_cli_session", { conversationId }, metadata);
-  await eventually(api.call, value => value.structuredContent.autoReload.reloads === 1, api.stderr);
+  await eventually(api.call, value => value.structuredContent.autoReload.reloads === 1,
+    api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName: "antigravity_bridge_status" });
   assert.equal(JSON.parse((await read(request.requestId)).content[0].text).result.response, "fixture reply");
   await api.call("start_antigravity_cli_session", request, metadata);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "sent\n");

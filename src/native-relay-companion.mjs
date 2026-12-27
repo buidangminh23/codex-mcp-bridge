@@ -50,7 +50,7 @@ import { remoteCodexSocketPath, remoteDeliveryReceipts, remoteNativeAdapter, rem
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.1.2";
+const VERSION = "3.1.3";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function errorResponse(code, message, sent, details) {

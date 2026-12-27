@@ -76,7 +76,7 @@ async function fixture(t, { desktop = true, realObservation = false } = {}) {
     },
     client: { async call() { state.calls.push('legacy-read'); return { thread: { id: 'thread', name: 'Legacy', cwd, turns: [{ items: [{ type: 'agentMessage', text: 'old answer' }] }] } }; } },
     assertThreadAccess: async () => {}, normalizeThreadCwd: value => value, textResult, failure,
-    replyResult: (delivery, id, result) => ({ ...textResult('existing legacy reply'), structuredContent: { ...result, deliveryId: id, threadId: delivery.threadId } }),
+    replyResult: (delivery, id, result) => ({ ...textResult('existing legacy reply'), structuredContent: { ...result, deliveryId: id, threadId: delivery.threadId, deliveryStatus: delivery.deliveryStatus } }),
   });
   const client = new Client({ name: 'test', version: '1' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -174,6 +174,121 @@ it('wait continuations page verified replies without waiting or resolving again 
   assert.equal(timeout.structuredContent.nextAction, 'wait_codex_reply');
   assert.equal(timeout.structuredContent.page.nextCursor, null);
   assert.equal(timeout.structuredContent.turnStatus, null);
+});
+
+for (const timing of ['during observation', 'between pages']) {
+  it(`accepts the same delivery acknowledgement ${timing} without losing its verified reply`, async t => {
+    const f = await fixture(t);
+    const accepted = f.receipts.read(f.deliveryId, f.context);
+    const prepared = { ...accepted, deliveryStatus: 'unconfirmed' };
+    const { id } = f.receipts.reserveSend(prepared, f.context);
+    const acknowledge = () => f.receipts.acknowledge(id, accepted, f.context);
+    if (timing === 'during observation') f.state.afterInspect = () => {
+      f.state.afterInspect = null;
+      acknowledge();
+    };
+    const first = await f.call('wait_codex_reply', { deliveryId: id, responsePreferences: pagePrefs });
+    assert.equal(first.structuredContent.replySha256, 'original-reply-hash');
+    assert.equal(first.structuredContent.deliveryStatus, 'accepted');
+    if (timing === 'between pages') acknowledge();
+    const args = { deliveryId: id, responsePreferences: cursorPrefs(first.structuredContent.page.nextCursor) };
+    const next = await f.call('wait_codex_reply', args);
+    assert.equal(next.structuredContent.replySha256, 'original-reply-hash');
+    assert.equal(f.state.calls.filter(call => call === 'wait').length, 1);
+    const file = f.receipts.file(id);
+    const receipt = JSON.parse(fs.readFileSync(file));
+    fs.writeFileSync(file, JSON.stringify({ ...receipt, delivered: prepared }));
+    const rollback = await f.call('wait_codex_reply', args);
+    assert.equal(rollback.isError, true);
+    assert.doesNotMatch(rollback.content[0].text, /authoritative/);
+    receipt.delivered.responseObservation.prompt = 'different prompt';
+    fs.writeFileSync(file, JSON.stringify(receipt));
+    const rejected = await f.call('wait_codex_reply', args);
+    assert.equal(rejected.isError, true);
+    assert.doesNotMatch(rejected.content[0].text, /authoritative/);
+  });
+}
+
+for (const preferred of [true, false]) {
+  it(`retains a late acknowledgement when a ${preferred ? 'filtered' : 'legacy'} wait times out`, async t => {
+    const f = await fixture(t);
+    const accepted = f.receipts.read(f.deliveryId, f.context);
+    const { id } = f.receipts.reserveSend({ ...accepted, deliveryStatus: 'unconfirmed' }, f.context);
+    f.state.reply = { status: 'timeout', responseStatus: 'unavailable', text: '' };
+    f.state.afterInspect = () => {
+      f.state.afterInspect = null;
+      f.receipts.acknowledge(id, accepted, f.context);
+    };
+    const args = { deliveryId: id, ...(preferred ? { responsePreferences: pagePrefs } : {}) };
+    const result = await f.call('wait_codex_reply', args);
+    assert.equal(result.structuredContent.deliveryStatus, 'accepted');
+    assert.equal(result.structuredContent.responseStatus, 'unavailable');
+    assert.equal(result.structuredContent.deliveryId, id);
+    assert.equal(f.state.calls.filter(call => call === 'wait').length, 1);
+  });
+}
+
+for (const [stage, position] of [['before rendering', 2], ['after rendering', 3]]) {
+  for (const paging of [true, false]) {
+    it('retains an acknowledgement during the scope check ' + stage + (paging ? ' for a paged reply' : ' on timeout'), async t => {
+      const f = await fixture(t);
+      const accepted = f.receipts.read(f.deliveryId, f.context);
+      const prepared = { ...accepted, deliveryStatus: 'unconfirmed' };
+      const { id } = f.receipts.reserveSend(prepared, f.context);
+      if (!paging) f.state.reply = { status: 'timeout', responseStatus: 'unavailable', text: '' };
+      let checks = 0;
+      f.state.afterInspect = () => {
+        if (++checks === position) f.receipts.acknowledge(id, accepted, f.context);
+      };
+      const first = await f.call('wait_codex_reply', { deliveryId: id, responsePreferences: pagePrefs });
+      assert.equal(checks, 3);
+      assert.equal(first.structuredContent.deliveryStatus, 'accepted');
+      assert.equal(JSON.parse(first.content[0].text).deliveryStatus, 'accepted');
+      if (!paging) {
+        assert.equal(first.structuredContent.responseStatus, 'unavailable');
+        return;
+      }
+      const cursor = first.structuredContent.page.nextCursor;
+      assert.ok(cursor);
+      const file = f.receipts.file(id);
+      const receipt = JSON.parse(fs.readFileSync(file));
+      fs.writeFileSync(file, JSON.stringify({ ...receipt, delivered: prepared }));
+      const retry = await f.call('wait_codex_reply', { deliveryId: id, responsePreferences: cursorPrefs(cursor) });
+      assert.equal(retry.isError, true);
+      assert.doesNotMatch(retry.content[0].text, /authoritative/);
+    });
+  }
+}
+
+it('withholds a cached reply if the receipt changes in the last live scope check', async t => {
+  const f = await fixture(t);
+  const first = await f.call('wait_codex_reply', { deliveryId: f.deliveryId, responsePreferences: pagePrefs });
+  const file = f.receipts.file(f.deliveryId);
+  let checks = 0;
+  f.state.afterInspect = () => {
+    if (++checks !== 2) return;
+    const receipt = JSON.parse(fs.readFileSync(file));
+    receipt.delivered.responseObservation.prompt = 'different prompt';
+    fs.writeFileSync(file, JSON.stringify(receipt));
+  };
+  const result = await f.call('wait_codex_reply', {
+    deliveryId: f.deliveryId, responsePreferences: cursorPrefs(first.structuredContent.page.nextCursor),
+  });
+  assert.equal(checks, 2);
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(result.content[0].text, /authoritative/);
+});
+
+it('rejects a delivery status rollback while paging an already accepted reply', async t => {
+  const f = await fixture(t);
+  const first = await f.call('wait_codex_reply', { deliveryId: f.deliveryId, responsePreferences: pagePrefs });
+  const file = f.receipts.file(f.deliveryId);
+  const receipt = JSON.parse(fs.readFileSync(file));
+  receipt.delivered.deliveryStatus = 'unconfirmed';
+  fs.writeFileSync(file, JSON.stringify(receipt));
+  const rejected = await f.call('wait_codex_reply', { deliveryId: f.deliveryId, responsePreferences: cursorPrefs(first.structuredContent.page.nextCursor) });
+  assert.equal(rejected.isError, true);
+  assert.doesNotMatch(rejected.content[0].text, /authoritative/);
 });
 
 it('wait continuations keep unavailable observation distinct from failure and discourage resends', async t => {

@@ -48,6 +48,29 @@ function* sendCandidates(db, key, implicit) {
   }
 }
 
+function openSendIndex(file, readOnly = false) {
+  for (const candidate of [file, file + "-journal", file + "-wal", file + "-shm"]) {
+    const info = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    if (!info && candidate !== file) continue;
+    if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1 || process.platform !== "win32" && (info.uid !== process.getuid() || info.mode & 0o077)) throw unavailable();
+  }
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  return new DatabaseSync(file, { readOnly });
+}
+
+function lockReceiptRead(directory) {
+  const file = path.join(directory, "send-index.db");
+  let db;
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return;
+    db = openSendIndex(file, true);
+    db.exec("PRAGMA busy_timeout=2000; BEGIN; SELECT 1 FROM sqlite_master LIMIT 1");
+    return db;
+  } catch {
+    db?.close();
+  }
+}
+
 function verifySendIndex(db, marker) {
   const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   if (!hasTable.get("sends")) {
@@ -129,22 +152,22 @@ export class DesktopReplyReceipts {
     }
   }
 
-  #transactSendIndex(callback) {
-    const directory = path.dirname(this.file(randomUUID(), true));
+  #transactSendIndex(callback, receiptId) {
+    const directory = path.dirname(this.file(receiptId ?? randomUUID(), receiptId === undefined));
     const file = path.join(directory, "send-index.db");
     const marker = path.join(directory, "send-index.identity");
-    if (fs.lstatSync(marker, { throwIfNoEntry: false }) && !fs.lstatSync(file, { throwIfNoEntry: false })) throw unavailable();
-    try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
-    catch (error) { if (error.code !== "EEXIST") throw error; }
-    for (const candidate of [file, file + "-journal", file + "-wal", file + "-shm"]) {
-      const info = fs.lstatSync(candidate, { throwIfNoEntry: false });
-      if (!info && candidate !== file) continue;
-      if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1 || process.platform !== "win32" && (info.uid !== process.getuid() || info.mode & 0o077)) throw unavailable();
+    if (!fs.lstatSync(marker, { throwIfNoEntry: false })) {
+      if (receiptId === undefined) {
+        try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
+        catch (error) { if (error.code !== "EEXIST") throw error; }
+      } else if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+        return callback();
+      }
     }
-    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-    const db = new DatabaseSync(file);
+    const db = openSendIndex(file);
     try {
-      db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
+      db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL");
+      db.exec(receiptId === undefined ? "BEGIN IMMEDIATE" : "BEGIN EXCLUSIVE");
       verifySendIndex(db, marker);
       const now = Date.now();
       db.prepare("DELETE FROM sends WHERE at < ?").run(now - RETENTION_MS);
@@ -203,7 +226,11 @@ export class DesktopReplyReceipts {
   }
 
   acknowledge(id, delivered, context) {
-    const previous = this.read(id, context);
+    return this.#transactSendIndex(() => this.#publishAcknowledgement(id, delivered, context), id);
+  }
+
+  #publishAcknowledgement(id, delivered, context) {
+    const previous = this.#readReceipt(id, context).delivered;
     const acknowledgement = JSON.parse(JSON.stringify(delivered));
     if (acknowledgement.deliveryStatus !== "accepted" || previous.creationObservation ||
         !["unconfirmed", "accepted"].includes(previous.deliveryStatus) ||
@@ -219,7 +246,7 @@ export class DesktopReplyReceipts {
     try {
       try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
-      if (!isDeepStrictEqual(this.read(id, context), previous) || this.file(id) !== file) {
+      if (!isDeepStrictEqual(this.#readReceipt(id, context).delivered, previous) || this.file(id) !== file) {
         throw new Error("Reply receipt changed before acknowledgement");
       }
       replaceFileSync(temporary, file);
@@ -230,7 +257,9 @@ export class DesktopReplyReceipts {
   }
 
   read(id, context) {
-    return this.#readReceipt(id, context).delivered;
+    const lock = lockReceiptRead(path.dirname(this.file(id)));
+    try { return this.#readReceipt(id, context).delivered; }
+    finally { lock?.close(); }
   }
 
   #readReceipt(id, context) {

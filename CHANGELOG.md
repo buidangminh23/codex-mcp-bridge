@@ -2,6 +2,22 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.1.3] - 2026-12-27
+
+### Fixed
+
+- An acknowledgement for an existing Codex task now shares the send index lock with concurrent retries. Receipt readers can finish before the acknowledgement replaces their file. An unrelated file change still fails verification.
+- If the task was accepted and the index becomes unavailable, the first caller keeps the original thread ID, delivery ID and accepted status. Subsequent attempts stop before writing when the original index cannot be verified.
+- A reply can be read across a late acknowledgement, including a wait that times out or a response split across pages. Only the exact original observation can advance from unconfirmed to accepted. A changed prompt, account, owner or task still blocks the read.
+
+### Verification
+
+- Tests cover keyed and implicit retries after a withdrawn send, competing database connections, loss of the index after acceptance, late acknowledgements, pagination and status rollback. The integration tests use isolated receivers.
+
+### Limits
+
+- Keep the same delivery key for retries and retain the original receipt store. A different key represents an independent action. An unknown delivery still requires checking its original receipt before considering another send.
+
 ## [3.1.2] - 2026-12-27
 
 ### Fixed

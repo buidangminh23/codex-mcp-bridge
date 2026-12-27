@@ -53,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.1.2";
+const VERSION = "3.1.3";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -919,6 +919,7 @@ registerTool(
         const held = shouldOpen && !shouldRelease && client.holdsThread(threadId) ? writerLockWarning(threadId) : "";
         return textResult(`${notes.length ? `${notes.join("\n")}\n` : ""}${body}${held}`, failed);
       } catch (err) {
+        if (acceptedDelivery?.deliveryStatus === "accepted") return acceptedDeliveryFailure({ threadId, deliveryId, phase: "receipt", err, notes });
         if (err.code === "CODEX_DELIVERY_UNAVAILABLE") return failure(err, { deliveryState: "unknown" });
         if (reservation?.duplicate) {
           const deliveryStatus = reservation.delivered.deliveryStatus;
@@ -928,7 +929,6 @@ registerTool(
               sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
           };
         }
-        if (acceptedDelivery?.deliveryStatus === "accepted") return acceptedDeliveryFailure({ threadId, deliveryId, phase: "receipt", err, notes });
         if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
         if (reservation) replyReceipts.releaseUnsent(reservation);
         return failure(err);

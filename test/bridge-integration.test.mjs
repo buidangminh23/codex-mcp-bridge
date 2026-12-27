@@ -884,8 +884,9 @@ describe("Desktop task MCP integration", () => {
     });
   });
 
-  for (const action of ["send", "create"]) for (const phase of ["observation", "receipt"]) {
-    it(`retains accepted Desktop ${action} metadata after ${phase} failure`, async () => {
+  for (const action of ["send", "create"]) for (const failure of action === "send" ? ["observation", "receipt", "index"] : ["observation", "receipt"]) {
+    it(`retains accepted Desktop ${action} metadata after ${failure} failure`, async () => {
+      const phase = failure === "index" ? "receipt" : failure;
       const threadId = randomUUID();
       const requestId = randomUUID();
       const calls = [];
@@ -901,7 +902,8 @@ describe("Desktop task MCP integration", () => {
           const entries = fs.readdirSync(directory).filter((name) => name.endsWith(".json"));
           assert.equal(entries.length, 1);
           originalId = entries[0].slice(0, -5);
-          if (phase === "receipt") fs.writeFileSync(path.join(directory, entries[0]), "invalid fixture receipt");
+          if (failure === "receipt") fs.writeFileSync(path.join(directory, entries[0]), "invalid fixture receipt");
+          if (failure === "index") fs.unlinkSync(path.join(directory, "send-index.db"));
           return operation === "create_thread" ? { threadId, hostId: "local", firstTurn: { status: "accepted" } } : { threadId, status: "accepted" };
         }
         throw new Error(`Unexpected operation ${operation}`);

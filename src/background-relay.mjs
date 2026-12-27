@@ -60,6 +60,7 @@ export class BackgroundRelay {
     this.scope = scope ?? createProjectScope(config.projectPolicy);
     this.checkout = checkout;
     this.env = { ...env };
+    this.workerRuntime = null;
     this.maxConcurrent = maxConcurrent;
     this.maxQueued = maxQueued;
     this.maxRecords = maxRecords;
@@ -74,6 +75,12 @@ export class BackgroundRelay {
     privateRelayDirectory(config.paths.jobs);
     this.retired = path.join(config.paths.jobs, "retired");
     privateRelayDirectory(this.retired);
+  }
+
+  get idle() {
+    if (this.active.size) return false;
+    for (const job of this.jobs.values()) if (job.status === "queued") return false;
+    return true;
   }
 
   persist(job) { writeRelayJson(path.join(this.config.paths.jobs, `${job.requestId}.json`), job); }
@@ -334,6 +341,12 @@ export class BackgroundRelay {
         }
         checkAccess();
       };
+      const runtime = await this.workerRuntime;
+      const workerEntry = runtime ? path.join(runtime.directory, "src", "background-relay-mcp.mjs")
+        : fileURLToPath(new URL("./background-relay-mcp.mjs", import.meta.url));
+      if (!fs.statSync(workerEntry, { throwIfNoEntry: false })?.isFile()) {
+        throw relayFailure("WORKER_RUNTIME_UNAVAILABLE", "The worker relay entry is unavailable during a package update");
+      }
       await beforeDispatch();
       const capability = { token: randomBytes(32).toString("base64url"), requestId: job.requestId, rootId: job.rootId, binding: job.binding, agent: job.agent };
       this.capabilities.set(job.workerId, capability);
@@ -351,7 +364,7 @@ export class BackgroundRelay {
       this.persist(job);
       const result = await this.adapters[job.agent].run({ executable: readiness.executable ?? provider.executable ?? undefined,
         cwd: job.binding.path, prompt, requestId: job.requestId, sessionId: job.logicalSessionId, env: workerEnv, beforeDispatch,
-        relayMcp: { command: process.execPath, args: [fileURLToPath(new URL("./background-relay-mcp.mjs", import.meta.url))], env: relayEnv }, signal,
+        relayMcp: { command: process.execPath, args: [workerEntry], env: relayEnv }, signal,
         onEvent: event => {
           if (event?.sessionId && RELAY_UUID.test(event.sessionId)) job.sessionId = event.sessionId;
           if (event?.type === "accepted") job.deliveryState = "sent";
@@ -405,6 +418,7 @@ export async function serveBackgroundRelay(relay, { protectPipe = protectCurrent
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   const sockets = new Set();
+  const replying = new Set();
   const provisional = new Set();
   let protectedEndpoint = process.platform !== "win32";
   const server = net.createServer(socket => {
@@ -420,7 +434,7 @@ export async function serveBackgroundRelay(relay, { protectPipe = protectCurrent
     sockets.add(socket);
     socket.setTimeout(5000, () => socket.destroy());
     socket.on("error", () => {});
-    socket.on("close", () => sockets.delete(socket));
+    socket.on("close", () => { sockets.delete(socket); replying.delete(socket); });
     const buffer = new LineBuffer();
     let handled = false;
     let hello;
@@ -446,6 +460,7 @@ export async function serveBackgroundRelay(relay, { protectPipe = protectCurrent
       }
       if (!verifyRelayOperation(secret, hello, challenge, frame)) { socket.destroy(); return; }
       handled = true;
+      replying.add(socket);
       socket.setTimeout(70000, () => socket.destroy());
       const request = frame.operation;
       const send = response => {
@@ -478,5 +493,9 @@ export async function serveBackgroundRelay(relay, { protectPipe = protectCurrent
     await new Promise(resolve => server.close(resolve));
     throw Object.assign(relayFailure("WORKER_ENDPOINT_PROTECTION_FAILED", "The independent relay endpoint could not verify its local-user access restrictions", "not_sent", "startup"), { cause });
   }
-  return { server, close: () => new Promise(resolve => { for (const socket of sockets) socket.destroy(); server.close(resolve); }) };
+  return { server, close: () => new Promise(resolve => {
+    const deadline = setTimeout(() => { for (const socket of replying) socket.destroy(); }, 1000);
+    server.close(() => { clearTimeout(deadline); resolve(); });
+    for (const socket of sockets) if (!replying.has(socket)) socket.destroy();
+  }) };
 }

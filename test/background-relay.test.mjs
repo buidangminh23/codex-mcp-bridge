@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { runBackgroundDaemon } from "../src/background-relay-daemon.mjs";
+import { monitorRelaySource, runBackgroundDaemon } from "../src/background-relay-daemon.mjs";
 import { desktopRelayEnvironments, relayHostEnabled } from "../src/desktop-relay-host.mjs";
 import { BackgroundRelay, serveBackgroundRelay } from "../src/background-relay.mjs";
 import { callBackgroundRelay, relayConnection } from "../src/background-relay-client.mjs";
@@ -386,6 +386,24 @@ test("worker deduplication binds the checkpoint revision and rejects malformed p
   await assert.rejects(box.send({ expectedRevision: "bad" }), { code: "WORKER_REQUEST_INVALID" });
 });
 
+test("workers get the pinned MCP entry and a missing entry fails before dispatch", async t => {
+  const box = await fixture(t);
+  const directory = path.join(box.directory, "snapshot");
+  const entry = path.join(directory, "src", "background-relay-mcp.mjs");
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, "export {};");
+  box.relay.workerRuntime = Promise.resolve({ directory });
+  const first = await box.send();
+  assert.equal((await box.wait(first.requestId)).status, "completed");
+  assert.deepEqual(box.runs[0].relayMcp.args, [entry]);
+  fs.unlinkSync(entry);
+  const second = await box.send();
+  const result = await box.wait(second.requestId);
+  assert.equal(result.diagnostic.code, "WORKER_RUNTIME_UNAVAILABLE");
+  assert.equal(result.sent, false);
+  assert.equal(box.runs.length, 1);
+});
+
 test("missing authentication fails before dispatch and persists a report readable after restart", async (t) => {
   const box = await fixture(t, { inspect: { claude: async () => ({ available: true, authenticated: false, ready: false, code: "CLAUDE_CLI_AUTH_REQUIRED", reason: "CLI login required" }) } });
   const job = await box.send();
@@ -515,6 +533,7 @@ test("malformed durable receipts fail visibly without replacing their evidence",
 test("draining refuses new work while finishing queued work already accepted", async (t) => {
   const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
   const first = await box.send();
+  assert.equal(box.relay.idle, false);
   await until(() => box.runs.length === 1);
   const second = await box.send({ agent: "codex" });
   assert.equal((await box.call("drain")).queued, 1);
@@ -526,6 +545,35 @@ test("draining refuses new work while finishing queued work already accepted", a
   await until(() => box.runs.length === 2);
   box.runs[1].finish();
   assert.equal((await box.wait(second.requestId)).status, "completed");
+  assert.equal(box.relay.idle, true);
+});
+
+test("relay shutdown flushes an authenticated receipt that is still being read", { timeout: 30000 }, async t => {
+  const box = await fixture(t, { hold: true });
+  const task = await box.send();
+  await until(() => box.runs.length === 1);
+  const serving = await serveBackgroundRelay(box.relay, { protectPipe: async () => {} });
+  const original = box.relay.handle.bind(box.relay);
+  let close;
+  let entered = false;
+  box.relay.handle = async request => {
+    const result = await original(request);
+    if (request.method === "read") {
+      entered = true;
+      close = serving.close();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    return result;
+  };
+  t.after(() => close ?? serving.close());
+  const connection = { endpoint: box.config.endpoint, token: box.config.token, workerId: null };
+  const receipt = callBackgroundRelay("read", { requestId: task.requestId, waitSec: 3 }, { connection });
+  box.runs[0].finish();
+  const result = await receipt;
+  assert.equal(entered, true);
+  assert.equal(result.status, "completed");
+  assert.equal(result.requestId, task.requestId);
+  await close;
 });
 
 test("Windows background relay protects its real pipe before accepting authenticated calls", { skip: process.platform !== "win32" }, async t => {
@@ -536,6 +584,36 @@ test("Windows background relay protects its real pipe before accepting authentic
   const status = await callBackgroundRelay("status", {}, { connection: { endpoint: box.config.endpoint, token: box.config.token, workerId: null } });
   assert.equal(status.transportReady, true);
   assert.equal(status.desktopRequired, false);
+});
+
+test("daemon source checks ignore incomplete npm trees and detect a finished replacement", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-publish-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.join(directory, "package");
+  const src = path.join(root, "src");
+  const manifest = path.join(root, "package.json");
+  const service = path.join(src, "background-relay-service.mjs");
+  const daemon = path.join(src, "background-relay-daemon.mjs");
+  const adapter = path.join(src, "background-antigravity-worker.mjs");
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(manifest, JSON.stringify({ version: "1.0.0" }));
+  for (const file of [service, daemon, adapter]) fs.writeFileSync(file, "export {};");
+  let installing = false;
+  const changed = monitorRelaySource(root, () => installing);
+  assert.equal(changed(), false);
+  fs.renameSync(root, path.join(directory, "old"));
+  assert.equal(changed(), false);
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(manifest, JSON.stringify({ version: "1.0.1" }));
+  fs.writeFileSync(service, "export {};");
+  assert.equal(changed(), false);
+  installing = true;
+  fs.writeFileSync(daemon, "export {};");
+  assert.equal(changed(), false);
+  fs.writeFileSync(adapter, "export {};");
+  assert.equal(changed(), false);
+  installing = false;
+  assert.equal(changed(), true);
 });
 
 test("the running daemon hosts a Codex account that enables its relay later", { skip: process.platform !== "win32", timeout: 60000 }, async t => {

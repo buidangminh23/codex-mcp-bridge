@@ -108,8 +108,9 @@ async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   runtime.assertCurrent();
   const accounts = readBridgeAccounts();
   assertAccountIdentity(context.accounts, accounts);
+  const selected = selectClaudeAccount(accounts, context.accounts.claude);
   await assertClaudeSenderContext(context.caller, {
-    account: selectClaudeAccount(accounts, context.accounts.claude).claude,
+    account: selected.claude, profiles: selected.claudeProfiles,
     ...(!verifyProcess ? { readAncestry: async () => context.caller.lineage } : {}),
   });
   context.signal?.throwIfAborted();
@@ -756,11 +757,13 @@ registerTool(
       "The thread keeps its full history, cwd and model. Use list_codex_threads first if you do not know the threadId. " +
       "Desktop-owned tasks must use Desktop native delivery; an open task is a valid destination. " +
       "A Desktop send prepares a durable deliveryId before dispatch. An ambiguous acknowledgement is marked unconfirmed, never accepted without evidence. If it times out, continue automatically with wait_codex_reply using that ID; never resend to obtain the answer. " +
+      "Reuse the same idempotencyKey for one Desktop action across retries. Identical prompts without a key reuse the original receipt for an hour after acceptance and while delivery is uncertain. " +
       "If legacy delivery reports an active writer, inspect codex_bridge_status and repair the native relay/configuration. " +
       "Do not close the task, create a replacement, or ask the user to copy the message manually.",
     inputSchema: {
       threadId: z.string().describe("Codex thread id (UUID) - get it from list_codex_threads"),
       prompt: z.string().describe(`The message to send to Codex as a new user turn. ${PROMPT_FIELD_HINT}`),
+      idempotencyKey: z.string().uuid().optional().describe("Stable UUID for a Desktop send to an existing task. Keep it on retries. Choose a fresh UUID only for an independent action."),
       timeoutSec: z
         .number()
         .int()
@@ -791,13 +794,18 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ threadId, prompt, timeoutSec, cwd, model, effort, name, openInApp, releaseAfterTurn }) => {
+  async ({ threadId, prompt, idempotencyKey, timeoutSec, cwd, model, effort, name, openInApp, releaseAfterTurn }) => {
+    if (idempotencyKey && !desktopTasksEnabled) return failure(Object.assign(new Error("Durable delivery keys require Desktop native delivery. No prompt was sent."), { code: "CODEX_DESKTOP_REQUIRED", sent: false }));
     const deadline = desktopTasksEnabled ? desktopOperation.getStore()?.deadline ?? Date.now() + DESKTOP_TOOL_BUDGET_MS : undefined;
     const replyBudgetMs = Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
     let replyDeadline;
     let acceptedDelivery;
     let deliveryId;
+    let reservation;
     let sendExpired = false;
+    const assertActive = () => {
+      if (sendExpired || Date.now() >= deadline) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
+    };
     return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async () => {
       const notes = [];
       const shouldOpen = openInApp ?? DEFAULT_OPEN_IN_APP;
@@ -806,12 +814,21 @@ registerTool(
         if (desktopTasksEnabled) {
           const workspace = cwd ? resolveWorkspacePath(cwd) : null;
           if (workspace) security.assertCwd(workspace.path);
-          const delivered = await desktopTasks.send({ threadId, prompt, cwd: workspace?.path, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name, deadline, ackTimeoutMs: replyBudgetMs, onPrepared: (prepared) => {
-            if (sendExpired) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
-            deliveryId = replyReceipts.create(prepared, desktopOperation.getStore());
-            replyDeadline = Math.min(deadline, Date.now() + replyBudgetMs);
-            acceptedDelivery = prepared;
-          } });
+          const options = { model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name };
+          const delivered = await desktopTasks.send({
+            threadId, prompt, cwd: workspace?.path, ...options, deadline, ackTimeoutMs: replyBudgetMs,
+            beforeDispatch: (prepared) => {
+              assertActive();
+              reservation = replyReceipts.reserveSend(prepared, desktopOperation.getStore(), { idempotencyKey, ...options });
+              if (reservation.duplicate) throw Object.assign(new Error("The original Codex delivery already exists."), { code: "CODEX_DELIVERY_DUPLICATE" });
+            },
+            onPrepared: (prepared) => {
+              assertActive();
+              deliveryId = reservation.id;
+              replyDeadline = Math.min(deadline, Date.now() + replyBudgetMs);
+              acceptedDelivery = prepared;
+            },
+          });
           acceptedDelivery = delivered;
           if (delivered.deliveryStatus === "accepted") replyReceipts.acknowledge(deliveryId, delivered, desktopOperation.getStore());
           notes.push(delivered.deliveryStatus === "unconfirmed" ? "Desktop delivery acknowledgement timed out; delivery is unconfirmed. Continue observing this receipt; do not resend." : "sent through Codex Desktop; no external app-server writer", `cwd: ${delivered.cwd}`);
@@ -883,8 +900,18 @@ registerTool(
         const held = shouldOpen && !shouldRelease && client.holdsThread(threadId) ? writerLockWarning(threadId) : "";
         return textResult(`${notes.length ? `${notes.join("\n")}\n` : ""}${body}${held}`, failed);
       } catch (err) {
+        if (err.code === "CODEX_DELIVERY_UNAVAILABLE") return failure(err, { deliveryState: "unknown" });
+        if (reservation?.duplicate) {
+          const deliveryStatus = reservation.delivered.deliveryStatus;
+          return {
+            ...textResult(`Existing Codex delivery. No additional prompt was sent. Inspect the original delivery with wait_codex_reply.\nthreadId: ${threadId}\ndeliveryId: ${reservation.id}\ndeliveryStatus: ${deliveryStatus}`),
+            structuredContent: { threadId, deliveryId: reservation.id, deliveryStatus, status: "existing", duplicate: true,
+              sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
+          };
+        }
         if (acceptedDelivery?.deliveryStatus === "accepted") return textResult(`threadId: ${threadId}\ndeliveryId: ${deliveryId}\nTask was accepted, but its reply receipt could not be updated: ${err.message}. Inspect the existing task; do not resend.`, true);
         if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
+        if (reservation) replyReceipts.releaseUnsent(reservation);
         return failure(err);
       }
     }, {
@@ -1257,6 +1284,10 @@ const queuedDelivery = desktopTasksEnabled && (!security.hardenedRoots.enabled |
   assertScope: (entry) => {
     security.hardenedRoots.assert(entry.sender.cwd, "Queued Codex sender working directory");
     security.hardenedRoots.assert(entry.recipient.cwd, "Queued Claude recipient working directory");
+    if (entry.scopeBindings && security.hardenedRoots.enabled) {
+      security.hardenedRoots.recheck(entry.scopeBindings.sender, "Original queued Codex sender working directory");
+      security.hardenedRoots.recheck(entry.scopeBindings.recipient, "Original queued Claude recipient working directory");
+    }
   },
   createPeer: (options) => new PeerEndpoint(options),
   schedule: (run) => reload.run(run),

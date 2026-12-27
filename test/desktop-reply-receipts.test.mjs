@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { it } from "node:test";
+import { randomUUID } from "node:crypto";
 import { DesktopReplyReceipts } from "../src/desktop-reply-receipts.mjs";
 
 function fixture(t) {
@@ -21,6 +22,81 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   const f = fixture(t);
   const id = f.store.create(f.delivered, f.context);
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
+});
+
+it("retains uncertain Codex writes beyond the one-hour accepted delivery window", t => {
+  const { store, delivered, context } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const original = store.reserveSend(prepared, context);
+  now += 3600001;
+  assert.equal(store.reserveSend(prepared, context).id, original.id);
+  store.acknowledge(original.id, { ...prepared, deliveryStatus: "accepted" }, context);
+  const later = store.reserveSend(prepared, context);
+  assert.notEqual(later.id, original.id);
+  const key = randomUUID();
+  const independent = store.reserveSend(prepared, context, { idempotencyKey: key });
+  store.acknowledge(independent.id, { ...prepared, deliveryStatus: "accepted" }, context);
+  now += 86400000;
+  assert.equal(store.reserveSend(prepared, context, { idempotencyKey: key }).id, independent.id);
+  assert.equal(store.read(original.id, context).deliveryStatus, "accepted");
+});
+
+it("reserves one native send per action before writing and keeps the original observation", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const other = new DesktopReplyReceipts({ directory });
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const first = store.reserveSend(prepared, context);
+  assert.equal(first.duplicate, false);
+  const retry = { ...prepared, previousTurnId: "later", responseObservation: { ...prepared.responseObservation, previousTurnId: "later" } };
+  const repeated = other.reserveSend(retry, context);
+  assert.equal(repeated.id, first.id);
+  assert.equal(repeated.duplicate, true);
+  assert.deepEqual(repeated.delivered, prepared);
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  store.acknowledge(first.id, accepted, context);
+  assert.deepEqual(other.reserveSend(retry, context).delivered, accepted);
+  assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 1);
+  const independent = other.reserveSend(retry, context, { idempotencyKey: randomUUID() });
+  assert.notEqual(independent.id, first.id);
+  assert.equal(other.reserveSend(retry, context).id, independent.id);
+});
+
+it("binds a Codex delivery key to the original prompt, thread, sender and accounts", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const options = { idempotencyKey: randomUUID(), name: "Original" };
+  const original = store.reserveSend(delivered, context, options);
+  const repeat = (d, c, opts) => new DesktopReplyReceipts({ directory }).reserveSend(d, c, opts);
+  assert.equal(repeat(delivered, context, { ...options, idempotencyKey: options.idempotencyKey.toUpperCase() }).id, original.id);
+  for (const args of [
+    [{ ...delivered, threadId: "another" }, context, options],
+    [{ ...delivered, responseObservation: { ...delivered.responseObservation, prompt: "another" } }, context, options],
+    [delivered, { ...context, accounts: { ...context.accounts, codex: "other" } }, options],
+    [delivered, { ...context, caller: { ...context.caller, taskId: "other" } }, options],
+    [delivered, context, { ...options, name: "Other name" }],
+  ]) assert.throws(() => repeat(...args), { code: "CODEX_DELIVERY_CONFLICT" });
+  fs.unlinkSync(path.join(directory, original.id + ".json"));
+  assert.throws(() => repeat(delivered, context, options), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+});
+
+it("releases only the matching unsent action and preserves the preceding and succeeding receipts", t => {
+  const { store, delivered, context } = fixture(t);
+  const original = store.reserveSend(delivered, context);
+  const options = { idempotencyKey: randomUUID() };
+  const failed = store.reserveSend(delivered, context, options);
+  store.releaseUnsent(failed);
+  assert.equal(store.reserveSend(delivered, context).id, original.id);
+  const retry = store.reserveSend(delivered, context, options);
+  assert.equal(retry.duplicate, false);
+  store.releaseUnsent(failed);
+  assert.equal(store.reserveSend(delivered, context, options).id, retry.id);
+  assert.equal(store.reserveSend(delivered, context).id, retry.id);
+  const later = store.reserveSend(delivered, context, { idempotencyKey: randomUUID() });
+  store.releaseUnsent(retry);
+  assert.equal(store.reserveSend(delivered, context).id, later.id);
+  store.releaseUnsent(later);
+  assert.equal(store.reserveSend(delivered, context).id, original.id);
 });
 
 it("removes receipts after 30 days and abandoned partial files after a day", (t) => {

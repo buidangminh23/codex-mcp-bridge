@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
 import { homeDir } from "./platform.mjs";
@@ -12,6 +12,9 @@ const LIMIT = 256 * 1024;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PENDING_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const IDENTICAL_SEND_MS = 60 * 60 * 1000;
+const digest = fields => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+const unavailable = () => Object.assign(new Error("The original Codex delivery could not be verified. Inspect the existing task and do not resend."), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
 function owner(context) {
@@ -63,6 +66,66 @@ export class DesktopReplyReceipts {
     }
     this.prune();
     return id;
+  }
+
+  #withSendIndex(callback) {
+    const directory = path.dirname(this.file(randomUUID(), true));
+    const file = path.join(directory, "send-index.db");
+    try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+    for (const candidate of [file, file + "-journal", file + "-wal", file + "-shm"]) {
+      const info = fs.lstatSync(candidate, { throwIfNoEntry: false });
+      if (!info && candidate !== file) continue;
+      if (!info?.isFile() || info.isSymbolicLink() || info.nlink !== 1 || process.platform !== "win32" && (info.uid !== process.getuid() || info.mode & 0o077)) throw unavailable();
+    }
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`PRAGMA busy_timeout=2000;
+        PRAGMA synchronous=FULL;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, explicit TEXT UNIQUE, implicit TEXT NOT NULL, binding TEXT NOT NULL, at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS same_prompt ON sends(implicit);
+        CREATE INDEX IF NOT EXISTS send_expiry ON sends(at);`);
+      const now = Date.now();
+      db.prepare("DELETE FROM sends WHERE at < ?").run(now - RETENTION_MS);
+      const result = callback(db, now);
+      db.exec("COMMIT");
+      return result;
+    } finally {
+      db.close();
+    }
+  }
+
+  reserveSend(delivered, context, { idempotencyKey, name, model, effort } = {}) {
+    const { taskId, claude, codex } = owner(context);
+    const prompt = delivered.responseObservation?.prompt;
+    if (typeof prompt !== "string" || !delivered.threadId) throw new Error("Missing Codex send identity");
+    const implicit = digest(["prompt", taskId, delivered.threadId, prompt]);
+    const key = idempotencyKey ? digest(["uuid", idempotencyKey.toLowerCase()]) : null;
+    const binding = digest([implicit, claude, codex, delivered.cwd, name, model, effort]);
+    return this.#withSendIndex((db, now) => {
+      const previous = key ? db.prepare("SELECT * FROM sends WHERE explicit = ?").get(key)
+        : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC LIMIT 1").get(implicit);
+      if (previous) {
+        if (previous.binding !== binding) throw Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
+        let original;
+        try { original = this.read(previous.id, context); } catch { throw unavailable(); }
+        if (original.threadId !== delivered.threadId || original.cwd !== delivered.cwd || original.responseObservation?.prompt !== prompt) throw unavailable();
+        if (key || original.deliveryStatus !== "accepted" || now - previous.at < IDENTICAL_SEND_MS) {
+          return { id: previous.id, delivered: original, duplicate: true };
+        }
+      }
+      const id = this.create(delivered, context);
+      db.prepare("INSERT INTO sends(id, explicit, implicit, binding, at) VALUES (?, ?, ?, ?, ?)").run(id, key, implicit, binding, now);
+      return { id, duplicate: false };
+    });
+  }
+
+  releaseUnsent(reservation) {
+    if (reservation && !reservation.duplicate) {
+      this.#withSendIndex(db => db.prepare("DELETE FROM sends WHERE id = ?").run(reservation.id));
+    }
   }
 
   prune(now = Date.now()) {

@@ -84,7 +84,7 @@ it("binds a Codex delivery key to the original prompt, thread, sender and accoun
   assert.throws(() => repeat(delivered, context, options), { code: "CODEX_DELIVERY_UNAVAILABLE" });
 });
 
-for (const damage of ["removed", "truncated", "replaced", "missing_table"]) {
+for (const damage of ["removed", "truncated", "unreadable", "replaced", "missing_table"]) {
   it(`blocks another native send if the original send index was ${damage}`, t => {
     const { directory, store, delivered, context } = fixture(t);
     const file = path.join(directory, "send-index.db");
@@ -93,6 +93,7 @@ for (const damage of ["removed", "truncated", "replaced", "missing_table"]) {
     const original = fs.readFileSync(file);
     if (damage === "removed") fs.unlinkSync(file);
     if (damage === "truncated") fs.truncateSync(file, 0);
+    if (damage === "unreadable") fs.writeFileSync(file, Buffer.alloc(original.length, 1));
     if (damage === "replaced") {
       const other = fixture(t);
       other.store.reserveSend(other.delivered, other.context);
@@ -105,7 +106,7 @@ for (const damage of ["removed", "truncated", "replaced", "missing_table"]) {
     }
     const restarted = new DesktopReplyReceipts({ directory });
     for (const key of [options, {}]) {
-      assert.throws(() => restarted.reserveSend(delivered, context, key), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+      assert.throws(() => restarted.reserveSend(delivered, context, key), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
     }
     assert.deepEqual(restarted.read(first.id, context), delivered);
     assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 1);
@@ -127,7 +128,7 @@ it("rejects an index marker replaced with identical bytes during verification", 
     if (path.basename(file) === "send-index.identity" && ++visits === 2) fs.renameSync(copy, marker);
     return info;
   });
-  assert.throws(() => store.reserveSend(delivered, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.throws(() => store.reserveSend(delivered, context), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
   mock.mock.restore();
   assert.equal(store.reserveSend(delivered, context).id, first.id);
 });

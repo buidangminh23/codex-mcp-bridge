@@ -45,10 +45,8 @@ function verifySendIndex(db, marker) {
   if (info) {
     if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size !== BigInt(identity.length) ||
         process.platform !== "win32" && (info.uid !== BigInt(process.getuid()) || info.mode & 0o077n)) throw unavailable();
-    try {
-      const stored = readRegularConfigFile(marker, { maxBytes: identity.length });
-      if (stored !== identity || !sameFile(info, lstatWithDeviceSync(marker, { bigint: true }))) throw unavailable();
-    } catch { throw unavailable(); }
+    const stored = readRegularConfigFile(marker, { maxBytes: identity.length });
+    if (stored !== identity || !sameFile(info, lstatWithDeviceSync(marker, { bigint: true }))) throw unavailable();
     return;
   }
   const temporary = `${marker}.${randomUUID()}.pending`;
@@ -103,6 +101,14 @@ export class DesktopReplyReceipts {
   }
 
   #withSendIndex(callback) {
+    try { return this.#transactSendIndex(callback); }
+    catch (error) {
+      if (error?.code === "CODEX_DELIVERY_CONFLICT" || error?.code === "CODEX_DELIVERY_UNAVAILABLE") throw error;
+      throw unavailable();
+    }
+  }
+
+  #transactSendIndex(callback) {
     const directory = path.dirname(this.file(randomUUID(), true));
     const file = path.join(directory, "send-index.db");
     const marker = path.join(directory, "send-index.identity");
@@ -141,8 +147,7 @@ export class DesktopReplyReceipts {
         : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC LIMIT 1").get(implicit);
       if (previous) {
         if (previous.binding !== binding) throw Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
-        let receipt;
-        try { receipt = this.#readReceipt(previous.id, context); } catch { throw unavailable(); }
+        const receipt = this.#readReceipt(previous.id, context);
         const original = receipt.delivered;
         if (original.threadId !== delivered.threadId || original.cwd !== delivered.cwd || original.responseObservation?.prompt !== prompt) throw unavailable();
         if (key || original.deliveryStatus !== "accepted" || !Number.isSafeInteger(receipt.acceptedAt) ||

@@ -7,6 +7,14 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (entry) => JSON.parse(fs.readFileSync(path.join(root, entry), "utf8"));
 
+test("the npm package includes the retry guidance linked from the delivery documentation", () => {
+  const pkg = read("package.json");
+  for (const entry of ["REFERENCE.md", "docs/daily-handoffs.md"]) {
+    assert.ok(pkg.files.includes(entry), `npm package must include ${entry}`);
+    assert.match(fs.readFileSync(path.join(root, entry), "utf8"), /idempotencyKey/);
+  }
+});
+
 test("portable and compatibility packages resolve the same production endpoint and skill", () => {
   const pkg = read("package.json");
   const manifest = read("plugin.json");

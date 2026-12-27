@@ -6,7 +6,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 ### Added
 
-- `send_to_claude_session` and `send_to_codex_thread` accept an optional `idempotencyKey` UUID. Keep it for retries of the same Desktop action. A separate intentional send can use a fresh key. [Delivery and retention rules](REFERENCE.md#retrying-an-existing-desktop-delivery) describe the fallback for callers without a key.
+- `send_to_claude_session` and `send_to_codex_thread` accept an optional `idempotencyKey` UUID. Keep it for retries of the same Desktop action. A separate intentional send can use a fresh key. The npm package now includes the [delivery and retention rules](https://github.com/buidangminh23/codex-mcp-bridge/blob/v3.1.0/REFERENCE.md#retrying-an-existing-desktop-delivery).
 
 ### Fixed
 
@@ -19,6 +19,15 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
 - Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
 - `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
+
+### Verification
+
+- Repeated 30 cases each on Windows and macOS with isolated receivers. The 3.0.2 baseline produced 36 excess writes. This version delivered exactly the expected count in all 60 cases, including distinct intentional messages.
+- Checked 64 cases over bidirectional SSH with synthetic endpoints, including lost acknowledgements and restarts. No test prompts went to live applications.
+
+### Limits
+
+- Duplicate protection depends on retained receipts on the sending host. A new key identifies a new action. If an outcome is uncertain, inspect the original receipt before taking further action.
 
 Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
 

@@ -24,6 +24,34 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
 });
 
+it("validates receipt roots before any offline send lookup", t => {
+  const { directory, context, delivered } = fixture(t);
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  const parent = path.parse(directory).root;
+  const traversal = directory + path.sep + ".." + path.sep + "other";
+  for (const root of ["relative", parent, traversal, directory + "\n"]) {
+    assert.throws(() => new DesktopReplyReceipts({ directory: root }), /local directory|Unsafe Desktop path/);
+  }
+  const previous = process.env.CODEX_HOME;
+  try {
+    process.env.CODEX_HOME = traversal;
+    assert.throws(() => new DesktopReplyReceipts(), /Unsafe Desktop path/);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  }
+  const nested = path.join(directory, "receipts");
+  const store = new DesktopReplyReceipts({ directory: nested });
+  assert.equal(store.findSend(query, context), null);
+  fs.mkdirSync(nested);
+  assert.equal(store.findSend(query, context), null);
+  fs.renameSync(nested, nested + ".saved");
+  assert.throws(() => store.findSend(query, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  fs.mkdirSync(nested);
+  assert.throws(() => store.findSend(query, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.deepEqual(fs.readdirSync(nested), []);
+});
+
 it("checks cached deliveries without creating or repairing an offline send index", t => {
   const { directory, store, context, delivered } = fixture(t);
   const idle = path.join(directory, "missing");

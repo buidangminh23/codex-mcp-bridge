@@ -3,7 +3,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
-import { homeDir } from "./platform.mjs";
+import { codexHome } from "./platform.mjs";
+import { desktopDirectory } from "./desktop-workspace.mjs";
 import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
@@ -117,19 +118,24 @@ function verifySendIndex(db, marker, readOnly = false) {
 export class DesktopReplyReceipts {
   #boundary;
   #prunedAt = 0;
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-reply-receipts") } = {}) {
-    this.directory = path.resolve(directory);
+  constructor({ directory = path.join(desktopDirectory(codexHome()), "bridge-reply-receipts") } = {}) {
+    this.directory = desktopDirectory(directory);
   }
 
-  file(id, create = false) {
-    if (typeof id !== "string" || !ID.test(id)) throw new Error("Invalid reply deliveryId");
+  #receiptDirectory({ create = false, optional = false } = {}) {
     if (create) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const info = fs.lstatSync(this.directory, { bigint: true });
+    const info = fs.lstatSync(this.directory, { bigint: true, throwIfNoEntry: !optional || Boolean(this.#boundary) });
+    if (!info) return null;
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Unsafe reply receipt directory");
     const canonical = fs.realpathSync.native(this.directory);
     if (this.#boundary && (this.#boundary.path !== canonical || !sameFileIdentity(this.#boundary, fileIdentity(info)))) throw new Error("Reply receipt directory changed");
     this.#boundary ??= { path: canonical, ...fileIdentity(info) };
-    return path.join(canonical, `${id}.json`);
+    return canonical;
+  }
+
+  file(id, create = false) {
+    if (typeof id !== "string" || !ID.test(id)) throw new Error("Invalid reply deliveryId");
+    return path.join(this.#receiptDirectory({ create }), `${id}.json`);
   }
 
   create(delivered, context) {
@@ -209,8 +215,8 @@ export class DesktopReplyReceipts {
   findSend({ threadId, prompt, cwd }, context, options) {
     try {
       const identity = sendIdentity(context, threadId, prompt, options);
-      if (!this.#boundary && !fs.lstatSync(this.directory, { throwIfNoEntry: false })) return null;
-      const directory = path.dirname(this.file(randomUUID()));
+      const directory = this.#receiptDirectory({ optional: true });
+      if (!directory) return null;
       const file = path.join(directory, "send-index.db");
       const marker = path.join(directory, "send-index.identity");
       if (!fs.lstatSync(file, { throwIfNoEntry: false }) && !fs.lstatSync(marker, { throwIfNoEntry: false })) return null;

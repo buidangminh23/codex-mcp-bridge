@@ -137,11 +137,17 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
   };
 
   const list = ({ strict = false } = {}) => {
-    if (!rootIsPrivate()) return [];
+    const unreadable = () => preflightFailure("CLAUDE_DELIVERY_STORE_UNREADABLE", "A Claude delivery record could not be verified. Inspect the existing receipts before any follow-up.");
+    if (!rootIsPrivate()) {
+      if (strict) throw unreadable();
+      return [];
+    }
     return fs.readdirSync(root).filter((name) => ENTRY_FILE.test(name)).map(name => {
       const entry = readFile(name);
-      if (!entry && strict && fs.existsSync(path.join(root, name))) {
-        throw preflightFailure("CLAUDE_DELIVERY_STORE_UNREADABLE", "A Claude delivery record could not be verified. Inspect the existing receipts before any follow-up.");
+      if (!entry && strict) {
+        try { fs.lstatSync(path.join(root, name)); }
+        catch (error) { if (error.code === "ENOENT") return null; }
+        throw unreadable();
       }
       return entry;
     }).filter(Boolean)
@@ -292,7 +298,7 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
   const claimNext = (taskId, sessionId, matches, awaitingReply) => {
     const key = crypto.createHash("sha256").update(taskId).digest("hex");
     return exclusively(`task-${key}`, () => {
-      const entries = list().filter(entry => !entry.direct && entry.recipient.taskId === taskId);
+      const entries = list({ strict: true }).filter(entry => !entry.direct && entry.recipient.taskId === taskId);
       if (entries.some(entry => entry.state === QUEUE_STATES.dispatching || awaitingReply(entry))) return null;
       const head = entries.find(entry => entry.state === QUEUE_STATES.queued && entry.expiresAt > now() && matches(entry));
       if (!head || !claim(head.id)) return null;
@@ -397,9 +403,30 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     return peer;
   };
 
-  const releasePeer = () => {
+  const stopPeer = () => {
     globalThis.clearTimeout(peerStopTimer);
-    peerStopTimer = globalThis.setTimeout(() => { try { peer?.stop(); } catch {} }, peerLingerMs);
+    try { peer?.stop(); } catch {}
+    peer = null;
+  };
+
+  const releasePeer = (entry) => {
+    if (stopped) return stopPeer();
+    globalThis.clearTimeout(peerStopTimer);
+    const until = now() + REPLY_WAIT_MS;
+    const check = () => {
+      const remaining = until - now();
+      if (peerLingerMs > 0 && remaining > 0 && !stopped) {
+        const receipt = store.read(entry.id);
+        if (receipt?.msgId === entry.msgId && (receipt.state === QUEUE_STATES.unknown ||
+          receipt.state === QUEUE_STATES.dispatching || receipt.state === QUEUE_STATES.sentUnconfirmed && !TERMINAL_CONTROLS.has(receipt.controlStatus))) {
+          peerStopTimer = globalThis.setTimeout(check, Math.max(1, Math.min(pollMs, remaining)));
+          peerStopTimer.unref?.();
+          return;
+        }
+      }
+      stopPeer();
+    };
+    peerStopTimer = globalThis.setTimeout(check, peerLingerMs);
     peerStopTimer.unref?.();
   };
 
@@ -446,7 +473,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
       else if (error?.deliveryUncertain) store.transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.unknown, reasonCode: error.code ?? "QUEUED_DELIVERY_UNCERTAIN", reason: "The write to the session started but did not finish. The message may have arrived, and it will not be sent again." });
       else failBeforeWrite(entry, error);
     } finally {
-      releasePeer();
+      releasePeer(entry);
     }
   };
 
@@ -510,6 +537,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     stop() {
       stopped = true;
       globalThis.clearTimeout(timer);
+      stopPeer();
     },
   };
 }

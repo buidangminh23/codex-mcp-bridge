@@ -167,6 +167,63 @@ test("an independent direct receipt cannot stall a different queued message", as
   assert.equal(store.enqueue(input).entry.id, direct.id);
 });
 
+test("a transient directory lookup failure cannot admit a second copy", t => {
+  const { root, store } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION };
+  const first = store.reserveDirect(input);
+  store.finishDirect(first.entry, "sent_unconfirmed");
+  const lstat = fs.lstatSync;
+  let checks = 0;
+  const mock = t.mock.method(fs, "lstatSync", (file, ...args) => {
+    if (file === store.root && ++checks === 2) throw Object.assign(new Error("temporarily locked"), { code: "EPERM" });
+    return lstat(file, ...args);
+  });
+  assert.throws(() => store.reserveDirect(input), { code: "CLAUDE_DELIVERY_STORE_UNREADABLE" });
+  mock.mock.restore();
+  assert.equal(store.list().length, 1);
+  assert.equal(store.reserveDirect(input).entry.id, first.entry.id);
+});
+
+test("a drain cannot overtake an unreadable dispatch", t => {
+  const { store, enqueue } = harness(t);
+  const head = enqueue("first").entry;
+  const later = enqueue("second").entry;
+  const claim = () => store.claimNext(TASK, SESSION, () => true, () => false);
+  assert.equal(claim().id, head.id);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === path.join(store.root, head.id + ".json")) throw Object.assign(new Error("temporarily locked"), { code: "EBUSY" });
+    return open(file, ...args);
+  });
+  assert.throws(claim, { code: "CLAUDE_DELIVERY_STORE_UNREADABLE" });
+  mock.mock.restore();
+  assert.equal(store.read(head.id).state, "dispatching");
+  assert.equal(store.read(later.id).state, "queued");
+});
+
+test("the receiver can refuse a held delivery after the first five seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, state, clock, drain, enqueue } = harness(t, { peerLingerMs: 5000 });
+  state.outcome = null;
+  const first = enqueue("held").entry;
+  enqueue("next");
+  await drain.tick();
+  const options = state.sends[0].options;
+  options.onDeliveryStatus({ status: "held" }, options.msgId);
+  clock.now += 6000;
+  t.mock.timers.tick(6000);
+  assert.equal(state.stopped, 0);
+  options.onDeliveryStatus({ status: "refused" }, options.msgId);
+  assert.equal(store.read(first.id).controlStatus, "refused");
+  await drain.tick();
+  assert.equal(state.sends.length, 2);
+  clock.now += 1800001;
+  t.mock.timers.tick(1800001);
+  assert.equal(state.stopped, 1);
+  drain.stop();
+  assert.equal(state.stopped, 1);
+});
+
 test("a queued recipient refusal survives a new reader and unblocks the next delivery", async t => {
   const { store, state, drain, enqueue } = harness(t);
   state.outcome = null;

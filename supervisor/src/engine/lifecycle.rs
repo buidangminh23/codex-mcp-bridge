@@ -127,8 +127,10 @@ impl Supervisor {
                 self.retry_at = Instant::now() + (self.schedule.poll * 5).min(Duration::from_secs(5));
                 return Ok(false);
             }
+            self.reason = Some("Preparing the updated runtime".to_owned());
             let key = self.spawn_worker(false, Some(observed))?;
             candidate = Some(key);
+            ensure!(self.active == Some(previous), "Original worker exited during preparation");
             let catalog = self.replacement(key)?;
             let old_catalog = self.rpc(previous, "tools/list", &json!({}), RPC_TIMEOUT)?;
             let changed = old_catalog != catalog;
@@ -137,10 +139,13 @@ impl Supervisor {
                 self.observe(previous)? == *observed,
                 "The installation or routing configuration changed before activation"
             );
-            ensure!(
-                self.requests.is_empty() && self.reverse.is_empty(),
-                "A request is still running; its worker is retained"
-            );
+            if !self.requests.is_empty() || !self.reverse.is_empty() {
+                self.reason = Some("A request is still running; its worker is retained".to_owned());
+                self.retry_at = Instant::now() + self.schedule.poll;
+                self.retire(key, RETIRE);
+                return Ok(false);
+            }
+            self.switching = true;
             quiesced = true;
             let mut exported = self.control(previous, "quiesce", Value::Null, RPC_TIMEOUT)?;
             self.control(key, "restore", exported["state"].take(), RPC_TIMEOUT)?;
@@ -162,7 +167,9 @@ impl Supervisor {
             Ok(false) => (),
             Err(error) => {
                 self.reason = Some(format!("Update deferred: {error}"));
-                self.retry_at = Instant::now() + self.schedule.poll.max(Duration::from_secs(5));
+                if self.failure.is_none() {
+                    self.retry_at = Instant::now() + self.schedule.poll.max(Duration::from_secs(5));
+                }
                 if let Some(key) = candidate {
                     self.retire(key, RETIRE);
                     if quiesced {
@@ -236,7 +243,7 @@ impl Supervisor {
             self.reason = Some("A request is still running; its worker is retained".to_owned());
             return Ok(());
         }
-        self.switching = true;
+        self.switching = self.worker(key)?.release.source.routing != latest.routing;
         self.replace(key, &latest)?;
         self.resume_queue()
     }

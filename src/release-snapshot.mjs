@@ -792,13 +792,20 @@ function prepareCandidate(root, cache, expectedRevision, lease, metadata, depend
 
 const PREPARATION_THREAD = "bridgeReleaseSnapshot";
 
-export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
+export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false, signal, workerModule = new URL(import.meta.url) } = {}) {
   return new Promise((resolve, reject) => {
-    const thread = new Worker(new URL(import.meta.url), { workerData: { [PREPARATION_THREAD]: { root, cache, expectedRevision } } });
+    signal?.throwIfAborted();
+    const thread = new Worker(workerModule, { workerData: { [PREPARATION_THREAD]: { root, cache, expectedRevision } } });
+    const abort = () => {
+      thread.unref();
+      reject(signal.reason);
+    };
     let release = null;
     thread.once("message", (message) => { release = message; });
     thread.once("error", reject);
     thread.once("exit", () => {
+      signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) return;
       if (!release) { reject(new Error("Runtime preparation stopped before it finished")); return; }
       if (!lease) { resolve(release); return; }
       let held;
@@ -811,6 +818,7 @@ export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedR
         reject(error);
       }
     });
+    signal?.addEventListener("abort", abort, { once: true });
   });
 }
 

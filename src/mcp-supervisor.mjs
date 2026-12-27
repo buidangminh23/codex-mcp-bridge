@@ -220,7 +220,16 @@ export async function runSupervisor(entry, options = {}) {
   process.stderr.on("error", () => {});
   let outputClosed = false;
   const output = (message) => { if (!outputClosed) process.stdout.write(`${JSON.stringify(message)}\n`); };
-  const snapshot = (source, settings) => Object.assign(createReleaseSnapshot(source, settings), { sourceRoot: source });
+  let active;
+  let preparing = new AbortController();
+  const snapshot = async (source, expectedRevision) => {
+    const previous = active?.release;
+    const helper = previous && path.join(previous.directory, "src", "release-snapshot.mjs");
+    const workerModule = helper && fs.existsSync(helper) && sourceRevision(previous.directory) === previous.revision ? helper : undefined;
+    const prepare = workerModule || !previous || source === root ? prepareReleaseSnapshot : createReleaseSnapshot;
+    const release = await prepare(source, { cache: snapshotRoot(env), expectedRevision, lease: true, signal: preparing.signal, workerModule });
+    return { ...release, sourceRoot: source };
+  };
   const workerEnv = (release) => {
     const claudeDataRoot = followed()?.claudeDataRoot;
     const repin = claudeDataRoot && env.CLAUDE_DESKTOP_USER_DATA !== undefined && env.CLAUDE_DESKTOP_USER_DATA !== claudeDataRoot && !claudeDataPinUsable(env);
@@ -237,7 +246,6 @@ export async function runSupervisor(entry, options = {}) {
   const inspectMs = Math.max(pollMs, supervisorInterval(env.CODEX_BRIDGE_RELOAD_INSPECT_MS, env.CODEX_BRIDGE_RELOAD_POLL_MS === undefined ? 30000 : pollMs));
   const settleMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_SETTLE_MS, 1500);
   const pruneDelayMs = supervisorInterval(env.CODEX_BRIDGE_RUNTIME_PRUNE_DELAY_MS, 60000);
-  let active;
   let initializeParams;
   let initializeResult;
   let initializeCatalog;
@@ -359,6 +367,7 @@ export async function runSupervisor(entry, options = {}) {
       }
       for (const [id, pending] of reverse) if (pending.worker === worker) reverse.delete(id);
       if (worker === active && !worker.retiring && !stopping) {
+        preparing?.abort(error);
         failure = `${error.message}; automatic replay is disabled because delivery state may be unknown`;
         if (canRecover()) {
           if (Date.now() - activeSince >= 60000) recoveryAttempts = 0;
@@ -383,10 +392,11 @@ export async function runSupervisor(entry, options = {}) {
     return worker;
   };
   const check = async () => {
-    if (switching || !ready || stopping) return;
+    if (preparing || switching || !ready || stopping) return;
     if (failure) {
       if (!canRecover() || recoveryAttempts >= recoveryLimit || Date.now() < recoveryAt) return;
       switching = true;
+      preparing = new AbortController();
       recoveryAttempts++;
       const previous = active;
       let candidate;
@@ -395,7 +405,7 @@ export async function runSupervisor(entry, options = {}) {
         workers.delete(previous);
         if (stopping) return;
         const source = currentRoot();
-        const release = snapshot(source, { expectedRevision: sourceRevision(source), lease: true });
+        const release = await snapshot(source, sourceRevision(source));
         candidate = spawn(release, routingConfiguration());
         const initialized = await candidate.rpc("initialize", initializeParams);
         if (initialized.protocolVersion !== initializeResult.protocolVersion || JSON.stringify(initialized.capabilities) !== JSON.stringify(initializeResult.capabilities)) {
@@ -434,6 +444,7 @@ export async function runSupervisor(entry, options = {}) {
         if (recoveryAttempts >= recoveryLimit) failure += "; recovery limit reached, reconnect MCP";
         log(failure);
       } finally {
+        preparing = null;
         switching = false;
       }
       return;
@@ -453,15 +464,22 @@ export async function runSupervisor(entry, options = {}) {
     if (revision === active.release.revision && routing === active.routingConfiguration) { reason = null; return; }
     if (Date.now() - observedAt < settleMs || Date.now() < retryAt) { reason ??= "Waiting for a complete, stable installation"; return; }
     if (active.clientPending.size || reverse.size) { reason = "A request is still running; its worker is retained"; return; }
-    switching = true;
+    preparing = new AbortController();
+    switching = active.routingConfiguration !== routing;
     let candidate;
     let quiesced = false;
     const previous = active;
     try {
       const state = await previous.control("inspect");
       if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; retryAt = Date.now() + Math.min(5000, pollMs * 5); return; }
-      const release = snapshot(source, { expectedRevision: revision, lease: true });
+      reason = "Preparing the updated runtime";
+      const release = await snapshot(source, revision);
+      if (previous.closed || failure) {
+        release.lease.release();
+        throw new Error("Original worker exited during preparation");
+      }
       candidate = spawn(release, routing);
+      preparing.signal.addEventListener("abort", () => { void candidate?.stop().catch(() => {}); }, { once: true });
       const initialized = await candidate.rpc("initialize", initializeParams);
       if (initialized.protocolVersion !== initializeResult.protocolVersion || JSON.stringify(initialized.capabilities) !== JSON.stringify(initializeResult.capabilities)) {
         throw new Error("The new MCP protocol or capabilities require an explicit client reconnect");
@@ -474,11 +492,20 @@ export async function runSupervisor(entry, options = {}) {
       if (catalogChanged && initializeResult.capabilities?.tools?.listChanged !== true) throw new Error("The replacement tool catalog requires an explicit client reconnect");
       if (sourceRevision(currentRoot()) !== revision) throw new Error("The installation changed before activation");
       if (routingConfiguration() !== routing) throw new Error("The routing configuration changed before activation");
+      if (previous.clientPending.size || reverse.size) {
+        reason = "A request is still running; its worker is retained";
+        retryAt = Date.now() + pollMs;
+        await candidate.stop();
+        workers.delete(candidate);
+        return;
+      }
+      switching = true;
       quiesced = true;
       const exported = await previous.control("quiesce");
       await candidate.control("restore", exported.state);
       await candidate.control("activate");
       if (stopping) throw new Error("The MCP client disconnected during activation");
+      if (previous.closed || failure) throw new Error("Original worker exited during activation");
       if (candidate.closed) throw new Error("The replacement worker exited during activation");
       active = candidate;
       candidate = null;
@@ -506,6 +533,7 @@ export async function runSupervisor(entry, options = {}) {
       }
       log(reason);
     } finally {
+      preparing = null;
       switching = false;
       for (const message of queue.splice(0)) dispatch(message);
     }
@@ -602,6 +630,7 @@ export async function runSupervisor(entry, options = {}) {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    preparing?.abort();
     clearInterval(timer);
     clearTimeout(pruneTimer);
     await Promise.allSettled([...workers].map((worker) => worker.stop(CLIENT_CLOSE_GRACE_MS)));
@@ -621,7 +650,10 @@ export async function runSupervisor(entry, options = {}) {
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void shutdown(); });
   const preparationStarted = performance.now();
   log(`preparing ${entry} runtime`);
-  const initial = Object.assign(await prepareReleaseSnapshot(root, { cache: snapshotRoot(env), lease: true }), { sourceRoot: root });
+  let initial;
+  try { initial = await snapshot(root); }
+  catch (error) { if (stopping) return; throw error; }
+  finally { preparing = null; }
   log(`prepared ${entry} runtime in ${Math.round(performance.now() - preparationStarted)} ms (${initial.copy})`);
   if (stopping) { initial.lease?.release(); return; }
   observed = initial.revision;

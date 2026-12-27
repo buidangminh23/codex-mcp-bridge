@@ -48,7 +48,9 @@ impl Supervisor {
                     ensure!(response.get("result").is_some(), "Missing worker RPC result");
                     return Ok(response["result"].take());
                 }
-                Event::Closed(owner, reason) if owner == source => {
+                Event::Closed(owner, reason)
+                    if owner == source || matches!(owner, Source::Worker(key) if self.active == Some(key)) =>
+                {
                     if let Source::Worker(key) = owner {
                         self.exited(key, reason)?;
                     }
@@ -86,7 +88,8 @@ impl Supervisor {
             self.await_result(Source::Worker(key), Wait::Lease, STARTUP_TIMEOUT, "runtime startup")?;
             Ok(key)
         })();
-        self.retiring.push(helper.retire(RETIRE));
+        let abandoned = self.stopping || (expected.is_some() && self.active.is_none());
+        self.retiring.push(helper.retire(if abandoned { RETIRE_TICK } else { RETIRE }));
         if result.is_err() {
             self.retire(key, RETIRE);
         }

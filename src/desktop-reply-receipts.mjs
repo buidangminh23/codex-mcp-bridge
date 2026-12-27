@@ -16,6 +16,7 @@ const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const IDENTICAL_SEND_MS = 60 * 60 * 1000;
 const digest = fields => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 const unavailable = () => Object.assign(new Error("The original Codex delivery could not be verified. Inspect the existing task and do not resend."), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+const conflict = () => Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
 function owner(context) {
@@ -143,17 +144,17 @@ export class DesktopReplyReceipts {
     const key = idempotencyKey ? digest(["uuid", idempotencyKey.toLowerCase()]) : null;
     const binding = digest([implicit, claude, codex, delivered.cwd, name, model, effort]);
     return this.#withSendIndex((db, now) => {
-      const previous = key ? db.prepare("SELECT * FROM sends WHERE explicit = ?").get(key)
-        : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC LIMIT 1").get(implicit);
-      if (previous) {
-        if (previous.binding !== binding) throw Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
+      const candidates = key ? db.prepare("SELECT * FROM sends WHERE explicit = ?").iterate(key)
+        : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC").iterate(implicit);
+      for (const previous of candidates) {
+        if (key && previous.binding !== binding) throw conflict();
         const receipt = this.#readReceipt(previous.id, context);
         const original = receipt.delivered;
         if (original.threadId !== delivered.threadId || original.cwd !== delivered.cwd || original.responseObservation?.prompt !== prompt) throw unavailable();
-        if (key || original.deliveryStatus !== "accepted" || !Number.isSafeInteger(receipt.acceptedAt) ||
-            now - Math.max(previous.at, receipt.acceptedAt) < IDENTICAL_SEND_MS) {
-          return { id: previous.id, delivered: original, duplicate: true };
-        }
+        if (!key && original.deliveryStatus === "accepted" && Number.isSafeInteger(receipt.acceptedAt) &&
+            now - Math.max(previous.at, receipt.acceptedAt) >= IDENTICAL_SEND_MS) continue;
+        if (previous.binding !== binding) throw conflict();
+        return { id: previous.id, delivered: original, duplicate: true };
       }
       const id = this.create(delivered, context);
       db.prepare("INSERT INTO sends(id, explicit, implicit, binding, at) VALUES (?, ?, ?, ?, ?)").run(id, key, implicit, binding, now);

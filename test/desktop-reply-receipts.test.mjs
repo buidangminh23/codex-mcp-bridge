@@ -44,7 +44,30 @@ it("retains uncertain Codex writes beyond the one-hour accepted delivery window"
   store.acknowledge(independent.id, { ...prepared, deliveryStatus: "accepted" }, context);
   now += 86400000;
   assert.equal(store.reserveSend(prepared, context, { idempotencyKey: key }).id, independent.id);
+  assert.equal(store.reserveSend(prepared, context).id, later.id);
   assert.equal(store.read(original.id, context).deliveryStatus, "accepted");
+});
+
+it("keeps an earlier uncertain send visible after a newer independent acceptance ages out", t => {
+  const { store, delivered, context, directory } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  const original = store.reserveSend(prepared, context);
+  const options = { idempotencyKey: randomUUID(), name: "Independent action" };
+  const newer = store.reserveSend(prepared, context, options);
+  store.acknowledge(newer.id, accepted, context);
+  assert.throws(() => store.reserveSend(prepared, context), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
+  now += 3600001;
+  const restarted = new DesktopReplyReceipts({ directory });
+  assert.equal(restarted.reserveSend(prepared, context).id, original.id);
+  assert.equal(restarted.reserveSend(prepared, context, options).id, newer.id);
+  assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 2);
+  restarted.acknowledge(original.id, accepted, context);
+  assert.equal(restarted.reserveSend(prepared, context).id, original.id);
+  now += 3600001;
+  assert.equal(restarted.reserveSend(prepared, context).duplicate, false);
 });
 
 it("reserves one native send per action before writing and keeps the original observation", t => {

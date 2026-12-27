@@ -64,6 +64,14 @@ message keeps its queue ID when the session reopens. Read that ID with
 `read_claude_delivery`. For a Codex task, use `wait_codex_reply` with the
 original `deliveryId`. Creation and Fleet operations still use `requestId`.
 
+If the Codex relay goes offline after a send, a retry can still report the
+original receipt and its last verified status. `accepted` confirms the send
+or task creation. It does not confirm a reply. `unconfirmed` means delivery
+is still uncertain. Wait for the same relay to reconnect, then call
+`wait_codex_reply` with that receipt. If the receipt is damaged or belongs
+to another sender or account, inspect the original task before taking
+further action. Do not submit a replacement.
+
 ## Continue an existing Claude task
 
 Use `list_claude_sessions` to verify the account, directory, task title,

@@ -170,6 +170,11 @@ async function additionalBridgeProcess({ home, env }) {
   return { client, pid: transport.pid };
 }
 
+async function offlineBridgeProcess(home, env) {
+  const missing = process.platform === "win32" ? env.CODEX_NATIVE_RELAY_SOCKET + "-down" : path.join(path.dirname(env.CODEX_NATIVE_RELAY_SOCKET), "off");
+  return additionalBridgeProcess({ home, env: { ...env, CODEX_NATIVE_RELAY_SOCKET: missing, CODEX_BRIDGE_RELAY_WAKE: "0" } });
+}
+
 async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({}), executorThreadId = "executor") {
   let relay;
   const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
@@ -746,6 +751,8 @@ describe("Desktop task MCP integration", () => {
         const duplicate = await simultaneous.client.callTool({ name: "start_codex_thread", arguments: { ...args, prompt: "Slightly edited private brief" } });
         assert.equal(duplicate.isError, true);
         assert.match(duplicate.content[0].text, /pending|already in progress/);
+        assert.equal(duplicate.structuredContent.diagnostic.deliveryState, "unknown");
+        assert.equal(duplicate.structuredContent.diagnostic.retrySafe, false);
         assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
         releaseCreate();
         const accepted = await first;
@@ -832,6 +839,182 @@ describe("Desktop task MCP integration", () => {
       assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
     });
   });
+
+  for (const tool of ["start_codex_thread", "delegate_to_codex"]) {
+    it(tool + " keeps a known creation receipt when the relay goes offline", async () => {
+      const threadId = randomUUID();
+      const requestId = randomUUID();
+      let writes = 0;
+      await withDesktopReceiptBridge(async ({ operation }, home) => {
+        if (operation === "list_projects") return { projects: [{ projectId: "project", projectKind: "local", hostId: "local", path: home }] };
+        if (operation === "create_thread") {
+          writes++;
+          return { threadId, hostId: "local", firstTurn: { status: "accepted" } };
+        }
+        if (operation === "read_thread") return { thread: { id: threadId, hostId: "local", cwd: home }, turns: [{ id: "current", status: "completed" }] };
+        if (operation === "wait_threads") return { polls: [{ thread: { id: threadId, hostId: "local", status: { type: "idle" } },
+          latestTurn: { id: "current", status: "completed" } }] };
+        throw new Error("Unexpected operation " + operation);
+      }, async ({ client, home, env, desktopFixture }) => {
+        const args = { cwd: home, requestId, name: "Offline creation", prompt: "Create exactly one local fixture" };
+        const call = (target, changes) => target.callTool({ name: tool, arguments: { ...args, ...changes } });
+        const original = await call(client);
+        assert.equal(writes, 1, JSON.stringify(original.structuredContent));
+        const [record] = creationReceipts(home);
+        assert.equal(record.state, "known");
+        assert.equal(record.threadId, threadId);
+        assert.ok(record.deliveryId);
+        const offline = await offlineBridgeProcess(home, env);
+        try {
+          const fresh = await call(offline.client, { requestId: randomUUID() });
+          assert.equal(fresh.structuredContent.diagnostic.deliveryState, "not_sent");
+          const retry = await call(offline.client, { requestId: requestId.toUpperCase() });
+          assert.equal(retry.isError, true);
+          const data = retry.structuredContent;
+          assert.equal(data.diagnostic.retrySafe, false, JSON.stringify(data.diagnostic));
+          assert.equal(data.diagnostic.deliveryState, "sent");
+          assert.equal(data.diagnostic.ids.requestId, requestId);
+          assert.equal(data.deliveryStatus, "accepted");
+          assert.equal(data.nextAction, "wait_codex_reply");
+          assert.equal(data.deliveryId, record.deliveryId);
+          assert.equal(data.threadId, threadId);
+          assert.ok(!JSON.stringify(retry).includes(args.prompt));
+          assert.equal(data.retrySafe, false);
+          assert.equal(data.sent, true);
+          assert.equal(data.requestId, requestId);
+          for (const changes of [{ prompt: args.prompt + "!" }, { name: "Other name" }, { model: "another" },
+            ...(tool === "delegate_to_codex" ? [{ effort: "low" }] : [])]) {
+            const changed = await call(offline.client, changes);
+            assert.equal(changed.isError, true);
+            assert.equal(changed.structuredContent.diagnostic.code, "CODEX_DELIVERY_CONFLICT");
+            assert.equal(changed.structuredContent.diagnostic.retrySafe, false);
+            assert.ok(!JSON.stringify(changed).includes(record.deliveryId));
+          }
+          const file = path.join(home, ".codex", "bridge-task-receipts", record.key + ".json");
+          const raw = fs.readFileSync(file);
+          try {
+            for (const state of ["unknown", "pending"]) {
+              fs.writeFileSync(file, JSON.stringify({ ...record, state, threadId: undefined }));
+              const pending = await call(offline.client);
+              assert.equal(pending.isError, true);
+              assert.equal(pending.structuredContent.deliveryId, record.deliveryId);
+              assert.equal(pending.structuredContent.deliveryStatus, "unconfirmed");
+              assert.equal(pending.structuredContent.sent, null);
+              assert.equal(pending.structuredContent.retrySafe, false);
+              assert.equal(pending.structuredContent.diagnostic.retrySafe, false);
+              assert.equal(pending.structuredContent.nextAction, "wait_codex_reply");
+            }
+            for (const invalid of ["{", JSON.stringify({ ...record, projectId: "moved" }), JSON.stringify({ ...record, deliveryId: randomUUID() }),
+              JSON.stringify({ ...record, accountContext: { ...record.accountContext, codex: "c".repeat(64) } })]) {
+              fs.writeFileSync(file, invalid);
+              const denied = await call(offline.client);
+              assert.equal(denied.isError, true);
+              assert.equal(denied.structuredContent.diagnostic.retrySafe, false);
+              assert.ok(!JSON.stringify(denied).includes(record.deliveryId));
+            }
+          } finally { fs.writeFileSync(file, raw); }
+          for (const responsePreferences of [undefined, { delivery: { type: "cursorPagination" } }]) {
+            const check = await offline.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId: record.deliveryId, responsePreferences } });
+            assert.equal(check.isError, true);
+            assert.equal(check.structuredContent.deliveryId, record.deliveryId);
+            assert.equal(check.structuredContent.deliveryStatus, "accepted");
+            assert.equal(check.structuredContent.retrySafe, false);
+            assert.equal(check.structuredContent.nextAction, "wait_codex_reply");
+          }
+          const restore = switchCallerSession(desktopFixture);
+          try {
+            const denied = await call(offline.client);
+            assert.equal(denied.isError, true);
+            assert.equal(denied.structuredContent.diagnostic.retrySafe, false);
+            assert.ok(!JSON.stringify(denied).includes(record.deliveryId));
+          } finally { restore(); }
+          assert.deepEqual(creationReceipts(home), [record]);
+          await call(client);
+          assert.equal(writes, 1);
+        } finally { await offline.client.close(); }
+      });
+    });
+  }
+
+  for (const acknowledged of [true, false]) {
+    it("keeps the original " + (acknowledged ? "accepted" : "unconfirmed") + " delivery when a reconnect cannot reach the relay", async () => {
+      let writes = 0;
+      await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+        if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: writes ? "current" : "previous", status: "completed" }] };
+        if (operation === "send_message_to_thread") {
+          writes++;
+          return { threadId: args.threadId, status: acknowledged ? "accepted" : "queued" };
+        }
+        if (operation === "wait_threads") return { polls: [{ thread: { id: args.targets[0].threadId, hostId: "local", status: { type: "idle" } },
+          latestTurn: { id: "current", status: "completed" } }] };
+        throw new Error("Unexpected operation " + operation);
+      }, async ({ client, home, env, desktopFixture }) => {
+        const idempotencyKey = randomUUID();
+        const args = { threadId: "target", prompt: "Keep one exact action", idempotencyKey, openInApp: false };
+        const send = (instance, changes) => instance.callTool({ name: "send_to_codex_thread", arguments: { ...args, ...changes } });
+        const initial = await send(client);
+        const { deliveryId, deliveryStatus } = initial.structuredContent;
+        assert.equal(deliveryStatus, acknowledged ? "accepted" : "unconfirmed");
+        assert.ok(deliveryId);
+        const offline = await offlineBridgeProcess(home, env);
+        try {
+          const fresh = await send(offline.client, { idempotencyKey: randomUUID() });
+          assert.equal(fresh.structuredContent.diagnostic.code, "RELAY_UNREACHABLE");
+          assert.equal(fresh.structuredContent.diagnostic.deliveryState, "not_sent");
+          for (const patch of [{}, { idempotencyKey: undefined }, { idempotencyKey: idempotencyKey.toUpperCase(), timeoutSec: 10, cwd: home }]) {
+            const result = await send(offline.client, patch);
+            assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+            const data = result.structuredContent;
+            assert.equal(data.deliveryId, deliveryId);
+            assert.equal(data.deliveryStatus, deliveryStatus);
+            assert.equal(data.sent, acknowledged ? true : null);
+            assert.equal(data.duplicate, true);
+            assert.equal(data.retrySafe, false);
+            assert.equal(data.nextAction, "wait_codex_reply");
+            assert.equal(data.assistantItems, undefined);
+            assert.doesNotMatch(JSON.stringify(result), /Keep one exact action/);
+          }
+          const conflict = await send(offline.client, { prompt: args.prompt + " " });
+          assert.equal(conflict.isError, true);
+          assert.equal(conflict.structuredContent.diagnostic.code, "CODEX_DELIVERY_CONFLICT");
+          const file = path.join(home, ".codex", "bridge-reply-receipts", deliveryId + ".json");
+          const raw = fs.readFileSync(file);
+          try {
+            const recorded = JSON.parse(raw);
+            for (const invalid of ["{", JSON.stringify({ ...recorded, delivered: { ...recorded.delivered, deliveryStatus: "invalid" } })]) {
+              fs.writeFileSync(file, invalid);
+              const denied = await send(offline.client);
+              assert.equal(denied.isError, true);
+              assert.equal(denied.structuredContent.diagnostic.retrySafe, false);
+              assert.ok(!JSON.stringify(denied).includes(deliveryId));
+            }
+          } finally { fs.writeFileSync(file, raw); }
+          assert.equal(conflict.structuredContent.diagnostic.retrySafe, false);
+          for (const responsePreferences of [undefined, { delivery: { type: "cursorPagination" } }]) {
+            const read = await offline.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, responsePreferences } });
+            assert.equal(read.isError, true);
+            const data = read.structuredContent;
+            assert.equal(data.diagnostic.code, "RELAY_UNREACHABLE");
+            assert.equal(data.diagnostic.retrySafe, false);
+            assert.equal(data.deliveryId, deliveryId);
+            assert.equal(data.deliveryStatus, deliveryStatus);
+            assert.equal(data.nextAction, "wait_codex_reply");
+            assert.equal(data.assistantItems, undefined);
+          }
+          const restore = switchCallerSession(desktopFixture);
+          try {
+            const denied = await send(offline.client);
+            assert.equal(denied.isError, true);
+            assert.equal(denied.structuredContent.diagnostic.retrySafe, false);
+            assert.ok(!JSON.stringify(denied).includes(deliveryId));
+          } finally { restore(); }
+          const resumed = await send(client);
+          assert.equal(resumed.structuredContent.deliveryId, deliveryId);
+          assert.equal(writes, 1);
+        } finally { await offline.client.close(); }
+      });
+    });
+  }
 
   it("shares a native delivery across concurrent MCP processes and ambiguous acknowledgements", async () => {
     const writes = [];

@@ -24,6 +24,63 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
 });
 
+it("checks cached deliveries without creating or repairing an offline send index", t => {
+  const { directory, store, context, delivered } = fixture(t);
+  const idle = path.join(directory, "missing");
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  assert.equal(new DesktopReplyReceipts({ directory: idle }).findSend(query, context), null);
+  assert.equal(fs.existsSync(idle), false);
+  assert.equal(store.findSend(query, context), null);
+  assert.deepEqual(fs.readdirSync(directory), []);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const idempotencyKey = randomUUID();
+  const pending = store.reserveSend(prepared, context, { idempotencyKey });
+  const again = new DesktopReplyReceipts({ directory });
+  const snapshot = () => fs.readdirSync(directory).sort().map(file => [file, fs.statSync(path.join(directory, file)).mtimeMs]);
+  const original = snapshot();
+  assert.equal(again.findSend(query, context, { idempotencyKey }).id, pending.id);
+  assert.equal(again.findSend(query, context).delivered.deliveryStatus, "unconfirmed");
+  assert.equal(again.findSend(query, context, { idempotencyKey: randomUUID() }), null);
+  assert.deepEqual(snapshot(), original);
+  const marker = path.join(directory, "send-index.identity");
+  fs.unlinkSync(marker);
+  assert.throws(() => again.findSend(query, context, { idempotencyKey }), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.equal(fs.existsSync(marker), false);
+});
+
+it("matches offline sends only inside the same receipt, account, caller, options and time window", t => {
+  const { directory, store, context, delivered } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  const idempotencyKey = randomUUID();
+  const options = { idempotencyKey, name: "Name", model: "fixture", effort: "high" };
+  const implicit = { ...options, idempotencyKey: undefined };
+  const pending = store.reserveSend({ ...delivered, deliveryStatus: "unconfirmed" }, context, options);
+  const find = (changes, sender = context, overrides) => store.findSend({ ...query, ...changes }, sender, { ...options, ...overrides });
+  assert.equal(find({ cwd: directory }, context, { idempotencyKey: idempotencyKey.toUpperCase() }).id, pending.id);
+  for (const changes of [{ prompt: query.prompt + " " }, { threadId: "another" }, { cwd: path.dirname(directory) }]) {
+    assert.throws(() => find(changes), { code: "CODEX_DELIVERY_CONFLICT" });
+  }
+  for (const changes of [{ name: "Renamed" }, { model: "other" }, { effort: "low" }]) {
+    assert.throws(() => find({}, context, changes), { code: "CODEX_DELIVERY_CONFLICT" });
+  }
+  for (const changed of [{ ...context, accounts: { ...context.accounts, codex: "c".repeat(64) } },
+    { ...context, caller: { ...context.caller, sessionId: "other" } }, { ...context, caller: { ...context.caller, taskId: "other" } }]) {
+    assert.throws(() => find({}, changed), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  }
+  now += 3600001;
+  assert.equal(find({}, context, implicit).id, pending.id);
+  store.acknowledge(pending.id, { ...delivered, deliveryStatus: "accepted" }, context);
+  assert.equal(find({}, context, implicit).delivered.deliveryStatus, "accepted");
+  now += 3600000;
+  assert.equal(find({}, context, implicit), null);
+  assert.equal(find({}).id, pending.id);
+  now += 30 * 86400000;
+  assert.equal(find({}), null);
+  assert.equal(store.read(pending.id, context).deliveryStatus, "accepted");
+});
+
 it("retains uncertain Codex writes beyond the one-hour accepted delivery window", t => {
   const { store, delivered, context } = fixture(t);
   let now = Date.now();

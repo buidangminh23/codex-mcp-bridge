@@ -202,12 +202,16 @@ test("an idle Claude session with an absent or unreadable transcript releases it
   assert.equal(missing.status, "uncertain");
   assert.match(missing.output, /missing/i);
   assert.equal(await visible(), 0);
-  const original = fs.readFileSync;
-  const blocked = t.mock.method(fs, "readFileSync", (candidate, ...args) => {
-    if (candidate === file) throw Object.assign(new Error("File is locked"), { code: "EACCES" });
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(file, "");
+  const resolved = fs.realpathSync.native(file);
+  const original = fs.openSync;
+  const blocked = t.mock.method(fs, "openSync", (candidate, ...args) => {
+    if (candidate === resolved) throw Object.assign(new Error("File is locked"), { code: "EACCES" });
     return original(candidate, ...args);
   });
   const unreadable = await read();
+  assert.ok(blocked.mock.calls.some(call => call.arguments[0] === resolved));
   assert.equal(unreadable.status, "uncertain");
   assert.match(unreadable.output, /unreadable/i);
   controls.busy = true;
@@ -216,7 +220,6 @@ test("an idle Claude session with an absent or unreadable transcript releases it
   t.mock.timers.tick(121000);
   assert.equal(await visible(), 1);
   blocked.mock.restore();
-  fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ uuid: receipt.msgId, message: { role: "user", content: "work" } }) + "\n");
   assert.equal((await read()).status, "running");
   fs.appendFileSync(file, JSON.stringify({ uuid: randomUUID(), parentUuid: receipt.msgId,

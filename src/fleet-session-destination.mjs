@@ -9,6 +9,7 @@ import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAc
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
+import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { captureCodexRolloutWatermark, replyHash, resolveCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
@@ -79,9 +80,11 @@ function codexStatus(thread) {
   return type === "idle" ? "idle" : type === "active" ? "running" : null;
 }
 
-function codexAdapter(cwd, deps, check) {
-  const { accounts, codex, watermark, observe } = deps;
-  const identity = requireBridgeAccounts(accounts());
+function codexAdapter(cwd, deps, check, storedIdentity) {
+  const { codex, watermark, observe } = deps;
+  const legacy = Boolean(storedIdentity?.claude);
+  const accounts = deps.accounts ?? (legacy ? readBridgeAccounts : () => ({ codex: readCodexAccountContext() }));
+  const identity = requireBridgeAccounts(accounts(), { providers: legacy ? ["claude", "codex"] : ["codex"] });
   const guard = async () => { await check(); assertAccountIdentity(identity, accounts()); };
   function remaining(deadline, cap = 8000) {
     if (deadline === undefined) return cap;
@@ -321,9 +324,12 @@ function claudeAdapter(cwd, deps, check) {
       };
       await confirm();
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
-      const missing = seen?.status === "missing" && !(deps.now() - binding.sentAt <= ARRIVAL_WAIT_MS);
       const session = await confirm();
-      if (missing && String(session.activity).toLowerCase() === "idle") return { status: "uncertain" };
+      const awaitingArrival = Number.isFinite(binding.sentAt) && deps.now() - binding.sentAt <= ARRIVAL_WAIT_MS;
+      if (!awaitingArrival && ["missing", "unreadable"].includes(seen?.status) && String(session.activity).toLowerCase() === "idle") {
+        const reason = seen.status === "missing" ? "The request is missing from the Claude transcript" : "The Claude transcript is unreadable";
+        return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
+      }
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
       if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };
       return { status: seen?.status === "interrupted" ? "uncertain" : "running" };
@@ -421,18 +427,18 @@ function ended(reason, fallback) {
 
 const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: antigravityAdapter };
 export function createSessionDestinations(overrides = {}) {
-  const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
+  const deps = { codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
     claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeProfiles: readClaudeAccountProfiles, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
     inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
     openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
     now: Date.now, pause: delay, ...overrides };
-  async function boundDestination(input, storedScope) {
+  async function boundDestination(input, receipt) {
     if (!agents.includes(input.target?.agent) || !uuid.test(input.target.id) || !fingerprint.test(input.target.accountFingerprint)
         || typeof input.target.taskId !== "string" || !input.target.taskId || typeof input.check !== "function"
         || input.target.scopeFingerprint !== undefined && !fingerprint.test(input.target.scopeFingerprint)) throw unavailable("The native recipient is not bound to a project and identity");
     const cwd = fs.realpathSync.native(input.cwd);
     const factory = factories[input.target.agent];
-    let scope = storedScope;
+    let scope = receipt?.projectScope;
     if (!scope) {
       const rows = await factory(cwd, deps, input.check).list(undefined, { deadline: input.deadline });
       const selected = matchTarget(rows, input.target);
@@ -442,7 +448,7 @@ export function createSessionDestinations(overrides = {}) {
     if (!scope || !sameProject(scope.sender.path, cwd)) throw unavailable("The destination checkout changed");
     const guard = async () => { await input.check(); recheckCheckoutScope(scope); };
     await guard();
-    return { scope, guard, destination: factory(scope.recipient.path, deps, guard) };
+    return { scope, guard, destination: factory(scope.recipient.path, deps, guard, receipt?.accountContext) };
   }
   return {
     sessionLength,
@@ -483,7 +489,7 @@ export function createSessionDestinations(overrides = {}) {
     },
     async readSessionReply(input) {
       if (!input.receipt || typeof input.receipt !== "object") return { status: "uncertain" };
-      const { destination, guard } = await boundDestination(input, input.receipt.projectScope);
+      const { destination, guard } = await boundDestination(input, input.receipt);
       const result = await destination.read(input, input.receipt);
       await guard();
       return result;

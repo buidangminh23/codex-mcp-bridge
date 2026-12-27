@@ -15,6 +15,11 @@ function identityError(message) {
   return Object.assign(new Error(message), { code: "INVALID_REPLY_IDENTITY" });
 }
 
+function canRestoreReceipt(receipt) {
+  return ["forwarded", "failed", "blocked"].includes(receipt.status)
+    || receipt.status === "unknown" && Number.isFinite(receipt.attemptedAt) && Number.isFinite(receipt.completedAt);
+}
+
 function failureState(error) {
   const code = typeof error?.code === "string" ? error.code : "FORWARD_OUTCOME_UNKNOWN";
   const uncertain = error?.reachedCompanion === true || error?.deliveryUncertain === true
@@ -113,7 +118,7 @@ export class ReplyForwarder {
   reloadReason() {
     const forwarding = this.forwardingReason();
     if (forwarding) return forwarding;
-    if ([...this.records.values()].some(({ receipt }) => ["queued", "sending", "unknown"].includes(receipt.status))) {
+    if ([...this.records.values()].some(({ receipt }) => !canRestoreReceipt(receipt))) {
       return "A reply forwarding outcome remains unconfirmed";
     }
     return null;
@@ -141,7 +146,7 @@ export class ReplyForwarder {
         || entry.receipt.msgId !== id || !validIdentity(entry.receipt.threadId)
         || entry.record.replyThreadId !== entry.receipt.threadId || (entry.record.inReplyTo ?? entry.record.msgId) !== id
         || typeof entry.record.text !== "string" || !entry.record.text.trim()
-        || !["forwarded", "failed", "blocked"].includes(entry.receipt.status)) throw new Error("Invalid or unconfirmed reply forwarding record");
+        || !canRestoreReceipt(entry.receipt)) throw new Error("Invalid or unfinished reply forwarding record");
       records.set(id, { record: Object.freeze(entry.record), receipt: entry.receipt });
     }
     this.records = records;

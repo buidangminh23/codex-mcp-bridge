@@ -8,11 +8,23 @@ import { test } from "node:test";
 import { createSessionDestinations } from "../src/fleet-session-destination.mjs";
 import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
 import { hash, SessionReceipts, targetSlot } from "../src/fleet-session-protocol.mjs";
+import { listFleetSessions } from "../src/fleet-sessions.mjs";
+import { NativeDesktopRelay } from "../src/native-relay.mjs";
+import { readTranscriptOutcome } from "../src/peer-protocol.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const providers = ["codex", "claude", "antigravity"];
 
-function fixture(t) {
+function isolatedEnv(t, key, value) {
+  const original = process.env[key];
+  process.env[key] = value;
+  t.after(() => {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  });
+}
+
+function fixture(t, overrides = {}) {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fleet-recipient-")));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const controls = { busy: false, account: "recipient", writes: [], prepared: [], rotate: false, substitute: false, nativeCwd: cwd };
@@ -41,6 +53,7 @@ function fixture(t) {
     watermark: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "available" }; },
     observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: controls.codexText ?? "native response", replySha256: digest(controls.substitute ? "another" : (controls.codexText ?? "native response").replace(/\r\n?/g, "\n").normalize("NFC")) }; },
     claudeAccount: account,
+    claudeProfiles: () => [],
     claudeSessions: () => [{ sessionId: taskId, entrypoint: "claude-desktop", alive: true, pid: 11, processStart: "native-process", socket: "native-socket", cwd: controls.nativeCwd, activity: status() }],
     claudeContext: () => ({ status: "matched", accountFingerprint: account().fingerprint, taskId: "local_" + taskId, cwd: controls.nativeCwd, title: "Existing task", permissionClass: "bypass" }),
     assertProcess() {}, inbound: directory => { assert.equal(directory, controls.nativeCwd); return { value: controls.inbound ?? "accept" }; },
@@ -73,6 +86,7 @@ function fixture(t) {
       if (controls.sidecarFailure) return { ...sidecarReceipt, ...controls.sidecarFailure };
       return { ...sidecarReceipt, status: "reply_received", result: { reply: "native response" }, replyObservation: { status: "reply_received", replySha256: digest(controls.substitute ? "another" : "native response") } };
     },
+    ...overrides,
   });
   async function inputFor(source, destination) {
     const { sessions } = await api.listSessionTargets(cwd);
@@ -122,6 +136,103 @@ test("a Claude message that never reached an idle session stops counting as runn
   assert.equal(await status(), "running");
   Object.assign(controls, { busy: false, arrived: true });
   assert.equal(await status(), "running");
+});
+
+test("an idle Claude session with an absent or unreadable transcript releases its slot and recovers a late reply without another write", async t => {
+  const { cwd, api, controls, inputFor } = fixture(t, { claudeReply: readTranscriptOutcome });
+  isolatedEnv(t, "CLAUDE_CONFIG_DIR", cwd);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const input = await inputFor("codex", "claude");
+  const { sender, target, requestId, prompt } = input;
+  sender.cwd = cwd;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-claude-receipts-"));
+  const store = new SessionReceipts("receiver", dir);
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const adapters = { ...api, dispatchSession: args => api.dispatchSession({ ...args, onPrepared(receipt) {
+    args.onPrepared(receipt);
+    input.onPrepared(receipt);
+  } }) };
+  const request = action => handleFleetSessionRequest({
+    version: 1, nonce: randomUUID(), cwd, repository: "origin/repo", action, agent: "claude",
+    sender, target, requestId, prompt, includeFreeBytes: false,
+  }, { authorize: () => cwd, identify: () => "origin/repo", adapters, receipts: () => Object.assign(Object.create(store), { close() {} }), env: {} });
+  const read = () => request("read");
+  const visible = async () => (await request("inspect")).targets.length;
+  assert.equal((await request("send")).status, "running");
+  const [receipt] = controls.prepared;
+  const directory = path.join(cwd, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+  const file = path.join(directory, input.target.id + ".jsonl");
+  assert.equal((await read()).status, "running");
+  t.mock.timers.tick(61000);
+  const missing = await read();
+  assert.equal(missing.status, "uncertain");
+  assert.match(missing.output, /missing/i);
+  assert.equal(await visible(), 0);
+  const original = fs.readFileSync;
+  const blocked = t.mock.method(fs, "readFileSync", (candidate, ...args) => {
+    if (candidate === file) throw Object.assign(new Error("File is locked"), { code: "EACCES" });
+    return original(candidate, ...args);
+  });
+  const unreadable = await read();
+  assert.equal(unreadable.status, "uncertain");
+  assert.match(unreadable.output, /unreadable/i);
+  controls.busy = true;
+  assert.equal((await read()).status, "running");
+  controls.busy = false;
+  t.mock.timers.tick(121000);
+  assert.equal(await visible(), 1);
+  blocked.mock.restore();
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ uuid: receipt.msgId, message: { role: "user", content: "work" } }) + "\n");
+  assert.equal((await read()).status, "running");
+  fs.appendFileSync(file, JSON.stringify({ uuid: randomUUID(), parentUuid: receipt.msgId,
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "late" }] } }) + "\n");
+  const late = await read();
+  assert.equal(late.status, "completed");
+  assert.equal(late.output, "late");
+  assert.equal(controls.writes.length, 1);
+});
+
+test("Codex inventory and handoffs only require Codex while old receipts keep their original account checks", async t => {
+  const verified = name => ({ status: "verified", fingerprint: digest(name) });
+  const accounts = { codex: verified("primary"), claude: { status: "signed_out" } };
+  const { cwd, api, controls, inputFor } = fixture(t, { accounts: () => accounts });
+  const inventory = await api.listSessionTargets(cwd, { agents: ["codex"] });
+  assert.equal(inventory.note, undefined);
+  assert.equal(inventory.sessions.length, 1);
+  const input = await inputFor("antigravity", "codex");
+  const { adapterReceipt: receipt } = await api.dispatchSession(input);
+  assert.deepEqual(receipt.accountContext, { codex: accounts.codex.fingerprint });
+  const read = (binding = receipt) => api.readSessionReply({ ...input, receipt: binding });
+  assert.equal((await read()).status, "completed");
+  accounts.claude = verified("old");
+  const legacy = { ...receipt, accountContext: { ...receipt.accountContext, claude: accounts.claude.fingerprint } };
+  assert.equal((await read(legacy)).status, "completed");
+  accounts.claude = verified("other");
+  await assert.rejects(read(legacy), /account/i);
+  assert.equal((await read()).status, "completed");
+  accounts.claude = { status: "signed_out" };
+  await assert.rejects(read(legacy), /account/i);
+  accounts.codex = verified("switched");
+  await assert.rejects(read(), /account/i);
+  assert.equal(controls.writes.length, 1);
+});
+
+test("the Fleet dashboard lists local Codex threads when Claude is signed out", async t => {
+  const { cwd } = fixture(t);
+  isolatedEnv(t, "CODEX_HOME", cwd);
+  isolatedEnv(t, "CLAUDE_DESKTOP_USER_DATA", path.join(cwd, "empty"));
+  const claims = Buffer.from(JSON.stringify({ sub: "user" })).toString("base64url");
+  fs.writeFileSync(path.join(cwd, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "account", id_token: "a." + claims + ".c" } }));
+  const thread = { kind: "codex", hostId: "local", id: randomUUID(), title: "Task", status: "idle", cwd };
+  t.mock.method(NativeDesktopRelay.prototype, "requestDesktop", async (operation, args, options) => {
+    assert.equal(operation, "list_threads");
+    assert.deepEqual(options.accountContext, { codex: digest(JSON.stringify(["codex", "account", "user"])) });
+    await options.beforeSend();
+    return { result: { threads: [thread], pinnedThreads: [] } };
+  });
+  const inventory = await listFleetSessions(cwd, { claude: () => ({ rows: [] }), antigravity: () => [] });
+  assert.deepEqual(inventory.sessions.map(row => row.id), [thread.id]);
 });
 
 test("a Codex reply keeps its text when it has CRLF line ends or decomposed letters", async t => {

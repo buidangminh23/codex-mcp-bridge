@@ -19,7 +19,7 @@ function fixture(t) {
   const thread = () => ({ id: threadId, cwd, kind: "codex", hostId: "local", projectId: "project", title: "New", status: { type: state.status } });
   const api = createSessionDestinations({
     now: () => state.clock, pause: async ms => { state.clock += ms; },
-    accounts: () => ({ codex: account(), claude: account() }),
+    accounts: () => ({ codex: account() }),
     openProject: async (directory, { beforeOpen }) => { await beforeOpen(); state.opened.push(directory); state.saved = true; },
     trust: (directory, { app, recheck }) => { recheck(); state.trusted.push([directory, app]); },
     codex: { async requestDesktop(op, args, opts) {
@@ -61,6 +61,7 @@ test("a Codex task is created once at the saved project and its first turn is th
   request.previous = { id: randomUUID(), title: "Earlier work" };
   const sent = await api.createSession(request);
   assert.equal(sent.status, "running");
+  assert.deepEqual(sent.adapterReceipt.accountContext, { codex: digest("recipient") });
   assert.equal(state.creations.length, 1);
   assert.equal(state.creations[0].receipt, request.requestId);
   assert.deepEqual(state.creations[0].args.target, { type: "project", projectId: "project", environment: { type: "local" } });

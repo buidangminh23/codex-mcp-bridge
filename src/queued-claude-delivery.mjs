@@ -177,16 +177,19 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const read = (id) => (typeof id === "string" && ENTRY_FILE.test(`${id}.json`) && rootIsPrivate() ? readFile(`${id}.json`) : null);
 
+  const locked = () => Object.assign(preflightFailure("CLAUDE_QUEUE_LOCKED",
+    "Another bridge process may be updating this delivery. Inspect the original receipt and do not resend."), { deliveryState: "unknown" });
+
   const exclusively = (id, action) => {
     let lock;
     try {
       lock = acquireFileLock(path.join(root, `${id}.lock`), { waitMs: LOCK_WAIT_MS, protectLiveOwner: true, unownedTimeoutMs: LOCK_STALE_MS });
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      throw preflightFailure("CLAUDE_QUEUE_LOCKED", "Another bridge process is updating the delivery queue. Nothing was queued by this attempt. Inspect the original receipt before retrying.");
+      throw locked();
     }
     try { return action(() => {
-      if (!lock.held()) throw preflightFailure("CLAUDE_QUEUE_LOCKED", "The delivery lock changed. Inspect the original receipt before any follow-up.");
+      if (!lock.held()) throw locked();
     }); }
     finally { lock.release(); }
   };
@@ -224,7 +227,18 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
       ...(direct ? { direct: true, msgId: id, sessionId, state: QUEUE_STATES.dispatching } : { state: QUEUE_STATES.queued, message }),
     };
     if (Buffer.byteLength(JSON.stringify(draft), "utf8") + ENTRY_UPDATE_HEADROOM_BYTES > QUEUE_LIMITS.maxEntryBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", "This message is too large for queued delivery once encoded. Nothing was queued or sent.");
-    return exclusively("enqueue", check => admit(draft, check));
+    const lookup = () => findDuplicate({ message, sender, recipient, idempotencyKey });
+    if (fs.existsSync(path.join(root, "enqueue.lock"))) {
+      const entry = lookup();
+      if (entry) return { entry, duplicate: true };
+    }
+    try { return exclusively("enqueue", check => admit(draft, check)); }
+    catch (error) {
+      if (error.code !== "CLAUDE_QUEUE_LOCKED") throw error;
+      const entry = lookup();
+      if (entry) return { entry, duplicate: true };
+      throw error;
+    }
   };
 
   const enqueue = input => reserve(input, false);

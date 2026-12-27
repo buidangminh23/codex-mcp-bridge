@@ -40,7 +40,7 @@ function readRetirement(directory, id) {
         && terminal.has(entry.status) && ["not_sent", "unknown", "sent"].includes(entry.deliveryState)
         && isDeepStrictEqual(entry, retirement(entry))) return entry;
   } catch (cause) {
-    if (cause.code === "WORKER_STORAGE_UNSAFE" || cause.code === "WORKER_STORAGE_CHANGED") throw Object.assign(cause, { deliveryState: "unknown", sent: null });
+    if (["WORKER_STORAGE_UNSAFE", "WORKER_STORAGE_CHANGED", "WORKER_STORAGE_TIMEOUT"].includes(cause.code)) throw Object.assign(cause, { deliveryState: "unknown", sent: null });
   }
   throw relayFailure("WORKER_RECEIPT_INVALID", "The expired worker receipt cannot be verified. The request has not been replayed.", "unknown", "storage");
 }
@@ -99,7 +99,7 @@ export class BackgroundRelay {
         job = JSON.parse(readRegularConfigFile(receiptFile, { maxBytes: 4 * 1024 * 1024, label: "Worker receipt" }));
       }
       catch (error) {
-        if (error.code === "WORKER_STORAGE_UNSAFE") throw error;
+        if (["WORKER_STORAGE_UNSAFE", "WORKER_STORAGE_CHANGED", "WORKER_STORAGE_TIMEOUT"].includes(error.code)) throw error;
         throw relayFailure("WORKER_RECEIPT_INVALID", "A stored worker receipt is malformed; it has not been overwritten");
       }
       if (!job || job.schemaVersion !== 1 || !validId(job.requestId) || file !== `${job.requestId}.json`

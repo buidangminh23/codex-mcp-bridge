@@ -4,7 +4,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { homeDir } from "./platform.mjs";
-import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
+import { fileIdentity, lstatWithDeviceSync, sameFileIdentity, storagePath } from "./file-identity.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
 import { isSharingViolation, replaceFileSync } from "./file-replace.mjs";
 
@@ -35,6 +35,7 @@ export function persistCreationOutcome(store, row) {
 // Stores only exact native creation requests and their results. A missing or
 // pending receipt never permits dispatch again, including after a restart.
 export class NativeCreationReceipts {
+  #directory;
   #key;
   #keyBoundary;
   #keyDirectoryBoundary;
@@ -44,10 +45,11 @@ export class NativeCreationReceipts {
   constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-native-creations"), accountProviders, legacyDirectory } = {}) {
     if (accountProviders !== undefined && !validProviders(accountProviders)) throw Error("Invalid receipt account providers");
     this.accountProviders = accountProviders ? Object.freeze([...accountProviders]) : null;
-    this.directory = path.resolve(directory);
+    this.#directory = storagePath(directory);
     this.#keyDirectory = path.join(path.dirname(this.directory), "bridge-native-creation-authority");
     if (legacyDirectory) this.#legacy = new NativeCreationReceipts({ directory: legacyDirectory, accountProviders });
   }
+  get directory() { return this.#directory; }
   #checkAccounts(accounts) {
     const providers = Object.keys(accounts ?? {}).sort();
     if (!validProviders(providers) || (this.accountProviders && !isDeepStrictEqual(providers, this.accountProviders))
@@ -187,15 +189,16 @@ export class NativeCreationReceipts {
   }
   file(id, create = true) {
     if (!creationIdValid(id)) throw Error("Invalid native creation receipt id");
-    if (create) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const st = fs.lstatSync(this.directory, { bigint: true, throwIfNoEntry: false });
+    const directory = storagePath(this.#directory);
+    if (create) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     if (!st && !create && !this.boundary) return null;
     if (!st) throw Error("Native creation receipt directory changed");
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error("Unsafe native creation receipt directory");
-    const canonical = fs.realpathSync.native(this.directory);
+    const canonical = fs.realpathSync.native(directory);
     if (this.boundary && (this.boundary.path !== canonical || !sameFileIdentity(this.boundary, fileIdentity(st)))) throw Error("Native creation receipt directory changed");
     this.boundary ??= { path: canonical, ...fileIdentity(st) };
-    this.directory = canonical;
+    this.#directory = canonical;
     return path.join(canonical, id + ".json");
   }
   read(id, accounts, hash) {
@@ -204,7 +207,7 @@ export class NativeCreationReceipts {
   }
   #readLegacy(id, accounts, hash) {
     if (!this.#legacy) return null;
-    const home = fs.lstatSync(path.dirname(this.#legacy.directory), { throwIfNoEntry: false });
+    const home = fs.lstatSync(storagePath(path.dirname(this.#legacy.directory)), { throwIfNoEntry: false });
     if (home && (home.isSymbolicLink() || !home.isDirectory())) throw Error("Unsafe legacy native creation home");
     return this.#legacy.#readCurrent(id, accounts, hash);
   }

@@ -44,6 +44,7 @@ import { releasePrivateSocketLinks, removeRelayFile, relayFileIdentity, staleSoc
 
 import { NativeCreationReceipts, creationIdValid, persistCreationOutcome } from "./native-creation-receipts.mjs";
 import { UNASSIGNED_WORKSPACE_GRACE_MS } from "./thread-delivery.mjs";
+import { storagePath } from "./file-identity.mjs";
 import { registerRemoteCodexTools } from "./remote-codex-tools.mjs";
 import { remoteCodexSocketPath, remoteDeliveryReceipts, remoteNativeAdapter, remoteRequestResponse } from "./remote-codex.mjs";
 
@@ -65,9 +66,9 @@ function boundRequest(payload) {
 }
 
 function accountCreationReceipts(env) {
-  const home = codexHome(env);
-  const legacyDirectory = codexAccountName(env) ? path.join(path.dirname(home), ".codex", "bridge-native-creations") : undefined;
-  return new NativeCreationReceipts({ directory: path.join(home, "bridge-native-creations"), legacyDirectory });
+  const home = storagePath(codexHome(env));
+  const legacyDirectory = codexAccountName(env) ? storagePath(".codex/bridge-native-creations", path.dirname(home)) : undefined;
+  return new NativeCreationReceipts({ directory: storagePath("bridge-native-creations", home), legacyDirectory });
 }
 
 function validProtocol(payload) {
@@ -271,12 +272,13 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
  */
 export async function handleRelayRequest(
   payload,
-  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = identity => checkRelayAccount(identity, env), authorize, creationReceipts = accountCreationReceipts(env), strict = hardenedBridgeEnabled(env) } = {},
+  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = identity => checkRelayAccount(identity, env), authorize, creationReceipts = accountCreationReceipts(env), strict: requireScope = false } = {},
 ) {
+  const strict = requireScope || hardenedBridgeEnabled(env);
   if (strict && (!boundRequest(payload) || !validProtocol(payload))) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 requests with account context", false);
   if (strict && typeof authorize !== "function") return errorResponse("NATIVE_SCOPE_UNVERIFIED", "Hardened relay requires verified current native project and task metadata; no dispatch was attempted", false);
   if (payload && typeof payload === "object" && Object.hasOwn(payload, "operation")) {
-    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict });
+    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts });
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
       Object.keys(payload).some((key) => !["v", "targetThreadId", "message", "accountContext"].includes(key)) || !validProtocol(payload)) {
@@ -331,8 +333,7 @@ export async function handleRelayRequest(
   }
 }
 
-async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict = hardenedBridgeEnabled(env) }) {
-  if (strict && !boundRequest(payload)) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 Desktop operations", false);
+async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts }) {
   if (Array.isArray(payload) || ![RELAY_PROTOCOL_VERSION, ACCOUNT_RELAY_PROTOCOL_VERSION].includes(payload.v) || !validProtocol(payload) ||
       Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext", "creationReceiptId"].includes(key))) {
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
@@ -359,7 +360,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       if (row?.workspaceCheck) {
         const { workspaceCheck, ...reservation } = row;
         const elapsed = Date.now() - workspaceCheck.startedAt;
-        if (!strict || row.state !== "pending" || !workspaceCheck.expected?.requestedProject ||
+        if (typeof authorize !== "function" || row.state !== "pending" || !workspaceCheck.expected?.requestedProject ||
             !Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= UNASSIGNED_WORKSPACE_GRACE_MS) {
           throw new NativeRelayError("Native creation workspace could not be verified within the assignment window. Inspect the existing task before continuing.", "NATIVE_SCOPE_UNVERIFIED");
         }
@@ -370,7 +371,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
           row = { ...reservation, state: "completed", result: checked.result };
           persistCreationOutcome(creationReceipts, row);
         }
-      } else if (strict) {
+      } else if (authorize) {
         const initial = await authorize(original);
         if (row?.state === "completed") await authorize({ ...original, phase: "return", expected: initial, result: row.result });
       }
@@ -379,7 +380,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
         result: { status: row?.state ?? "missing", ...(row?.state === "completed" ? { result: row.result } : {}), ...(row?.state === "failed" ? { error: row.error } : {}) } };
     }
     const request = { executorThreadId, targetThreadId: payload.arguments?.threadId, operation: payload.operation, arguments: payload.arguments, accountContext };
-    const authorization = strict ? await authorize(request) : null;
+    const authorization = await authorize?.(request);
     if (payload.operation === "send_message_to_thread" && payload.arguments.threadId === executorThreadId) {
       return errorResponse("RELAY_BAD_REQUEST", "The relay executor cannot receive its own relayed message");
     }
@@ -396,11 +397,11 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       arguments: payload.arguments,
     }, {
       accountContext,
-      ...(strict ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
+      ...(authorize ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
     });
     dispatched = true;
     const decoded = decodeNativeToolResult(nativeResult);
-    const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded, allowUnassigned: Boolean(creation) }) : null;
+    const checked = await authorize?.({ ...request, phase: "return", expected: authorization, result: decoded, allowUnassigned: Boolean(creation) });
     if (creation) {
       await assertAccount(accountContext);
       if (checked?.awaitingWorkspace) {
@@ -447,7 +448,7 @@ export class RelaySocketServer {
     creationReceipts = accountCreationReceipts(env),
     requireAccountContext = false,
     requestHandler,
-    strict = hardenedBridgeEnabled(env),
+    strict = false,
     protectSocket = protectCurrentUserPipe,
     restrictSocket = (target, expected) => {
       if (!IS_WINDOWS) verifyRelaySocketMode(target, expected);
@@ -465,7 +466,7 @@ export class RelaySocketServer {
     this.creationReceipts = creationReceipts;
     this.requireAccountContext = requireAccountContext;
     this.requestHandler = requestHandler;
-    this.strict = strict;
+    this.strict = strict || hardenedBridgeEnabled(env);
     this.protectSocket = protectSocket;
     this.restrictSocket = restrictSocket;
     this.log = logFn;
@@ -478,7 +479,7 @@ export class RelaySocketServer {
     this.refusal = RELAY_RELOADING_REFUSAL;
     this.closed = Promise.resolve();
     this.processHandlers = new Map();
-    this.aclReady = !IS_WINDOWS || !strict;
+    this.aclReady = !IS_WINDOWS || !this.strict;
     this.provisionalSockets = new Set();
     this.startGeneration = 0;
     this.startPromise = null;

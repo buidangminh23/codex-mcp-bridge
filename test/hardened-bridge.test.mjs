@@ -189,6 +189,21 @@ test("hardened roots that differ only by case are distinct when they are differe
   assert.throws(() => createHardenedRootPolicy(strictEnv(roots.join(path.delimiter))), /distinct directories/);
 });
 
+test("a hardened relay cannot be downgraded by a stale disabled option", async () => {
+  let calls = 0;
+  const options = {
+    env: { CODEX_BRIDGE_HARDENED: "1" }, strict: false,
+    resolveExecutor: () => ({ threadId: "executor" }), assertAccount: () => {},
+    dispatchDesktop: async () => { calls++; return { success: true, structuredContent: { projects: [] } }; },
+  };
+  const response = await handleRelayRequest({ v: 2, operation: "list_projects", arguments: {}, accountContext: accounts }, options);
+  assert.equal(response.error?.code, "NATIVE_SCOPE_UNVERIFIED");
+  assert.equal(calls, 0);
+  const server = new RelaySocketServer({ ...options, socketPath: "unused" });
+  assert.equal(server.strict, true);
+  assert.equal(server.aclReady, !IS_WINDOWS);
+});
+
 test("hardened relay rejects raw, accountless, and unverified frames before dispatch", async () => {
   let calls = 0;
   const options = { strict: true, dispatch: async () => { calls += 1; }, dispatchDesktop: async () => { calls += 1; } };

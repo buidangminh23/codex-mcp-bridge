@@ -455,6 +455,15 @@ it("treats Unicode quotation marks in Windows authority paths as literal data", 
   assert.equal(store.read(f.id, accounts, f.hash).state, "pending");
 });
 
+it("rejects ambiguous primary and legacy storage paths before opening a receipt", t => {
+  const f = fixture(t);
+  const outside = f.dir + path.sep + "account" + path.sep + ".." + path.sep + "other";
+  for (const options of [{ directory: outside }, { directory: f.store.directory, legacyDirectory: outside }]) {
+    assert.throws(() => new NativeCreationReceipts(options), /Invalid storage path/);
+  }
+  assert.equal(fs.existsSync(path.join(f.dir, "other")), false);
+});
+
 it("rejects a receipt directory whose identity differs only below Number precision", t => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.dir, "receipts"));

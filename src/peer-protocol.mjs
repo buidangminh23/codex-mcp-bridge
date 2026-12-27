@@ -10,6 +10,7 @@ import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
+import { lstatWithDeviceSync, sameFileIdentity, storagePath } from "./file-identity.mjs";
 
 const SOCKET_DIR = "/tmp/cc-socks";
 
@@ -82,6 +83,7 @@ function decodePeerAddress(from) {
 }
 
 export function peerKeyPath(pid, socket) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid peer process id");
   const pipe = /^[\\/]{2}[.?][\\/]pipe[\\/](?:(LOCAL)[\\/])?([^\\/]+)$/i.exec(socket);
   let canonical;
   if (pipe && !/[. ]$/.test(pipe[2]) && ![".", ".."].includes(pipe[2])) {
@@ -91,7 +93,7 @@ export function peerKeyPath(pid, socket) {
   } else {
     throw new Error("Refusing a non-local or non-canonical peer socket");
   }
-  return path.join(sessionsDir(), `${pid}.${crypto.createHash("sha256").update(canonical).digest("hex")}.key`);
+  return storagePath(`${pid}.${crypto.createHash("sha256").update(canonical).digest("hex")}.key`, sessionsDir());
 }
 
 function readPeerToken(socket) {
@@ -208,7 +210,7 @@ export function listClaudeSessions({ includeDead = false, includeBridges = false
     if (!file.endsWith(".json")) continue;
     const entry = readSessionEntry(path.join(dir, file));
     if (!entry) continue;
-    if (!entry?.pid || !entry?.messagingSocketPath) continue;
+    if (!Number.isSafeInteger(entry?.pid) || entry.pid <= 0 || !entry.messagingSocketPath) continue;
     if (entry.entrypoint === BRIDGE_ENTRYPOINT && !includeBridges) continue;
     const alive = isProcessAlive(entry.pid) && hasMessagingEndpoint(entry);
     if (!alive && !includeDead) continue;
@@ -307,20 +309,33 @@ function findTranscriptFile(sessionId, cwd) {
 }
 
 function containedTranscript(file) {
+  const root = fs.realpathSync.native(projectsDir());
+  const resolved = storagePath(fs.realpathSync.native(file), root);
+  if (path.basename(file) !== path.basename(resolved)) throw new Error("Transcript identity changed");
+  return resolved;
+}
+
+function readTranscriptText(file) {
+  const resolved = containedTranscript(file);
+  const before = lstatWithDeviceSync(resolved, { bigint: true });
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) throw new Error("Unsafe transcript file");
+  const fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
-    const root = fs.realpathSync.native(projectsDir());
-    const resolved = fs.realpathSync.native(file);
-    const relative = path.relative(root, resolved);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
-    return resolved;
-  } catch { return null; }
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameFileIdentity(before, opened)) throw new Error("Transcript changed while opening");
+    const text = fs.readFileSync(fd, "utf8");
+    const current = lstatWithDeviceSync(containedTranscript(file), { bigint: true });
+    if (!current.isFile() || current.nlink !== 1n || !sameFileIdentity(opened, current)) throw new Error("Transcript changed while reading");
+    return text;
+  } finally { fs.closeSync(fd); }
 }
 
 export function readTranscriptPermissionMode(sessionId, cwd) {
-  const candidate = findTranscriptFile(sessionId, cwd);
-  const file = candidate && containedTranscript(candidate);
+  const file = findTranscriptFile(sessionId, cwd);
   if (!file) return null;
-  const lines = fs.readFileSync(file, "utf8").split("\n");
+  let lines;
+  try { lines = readTranscriptText(file).split("\n"); }
+  catch { return null; }
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (!lines[index].includes('"permissionMode"')) continue;
     let entry;
@@ -332,8 +347,10 @@ export function readTranscriptPermissionMode(sessionId, cwd) {
 
 export function readTranscript(sessionId, cwd, limit = 10) {
   const file = findTranscriptFile(sessionId, cwd);
-  if (!file || !fs.existsSync(file)) return { file, messages: [] };
-  const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+  if (!file) return { file, messages: [] };
+  let lines;
+  try { lines = readTranscriptText(file).split("\n").filter(Boolean); }
+  catch { return { file, messages: [] }; }
   const messages = [];
   for (const line of lines) {
     let entry;
@@ -522,7 +539,7 @@ function readTranscriptRecords(file, msgId, expected = "peer", retry = true) {
   const duplicates = new Set();
   const transcriptIds = new Set();
   let root, absorbed, ambiguous = false, partial = false;
-  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+  for (const line of readTranscriptText(file).split("\n")) {
     if (!line.trim()) continue;
     let entry;
     try { entry = JSON.parse(line); } catch { partial = ambiguous = true; continue; }
@@ -1250,7 +1267,7 @@ export class PeerEndpoint {
       const file = findTranscriptFile(sessionId, cwd);
       if (!file) continue;
       let stamp;
-      try { const stat = fs.statSync(file, { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
+      try { const stat = fs.statSync(containedTranscript(file), { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
       catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
       let outcome;

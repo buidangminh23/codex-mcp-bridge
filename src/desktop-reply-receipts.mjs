@@ -6,6 +6,7 @@ import { creationRequestHash, creationIdValid } from "./native-creation-receipts
 import { homeDir } from "./platform.mjs";
 import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { readRegularConfigFile } from "./project-policy.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LIMIT = 256 * 1024;
@@ -40,11 +41,14 @@ function verifySendIndex(db, marker) {
   if (!hasTable.get("send_store")) throw unavailable();
   const identity = db.prepare("SELECT identity FROM send_store WHERE slot = 1").get()?.identity;
   if (typeof identity !== "string" || !ID.test(identity)) throw unavailable();
-  const info = fs.lstatSync(marker, { throwIfNoEntry: false });
+  const info = lstatWithDeviceSync(marker, { bigint: true, throwIfNoEntry: false });
   if (info) {
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size !== identity.length ||
-        process.platform !== "win32" && (info.uid !== process.getuid() || info.mode & 0o077) ||
-        fs.readFileSync(marker, "utf8") !== identity) throw unavailable();
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size !== BigInt(identity.length) ||
+        process.platform !== "win32" && (info.uid !== BigInt(process.getuid()) || info.mode & 0o077n)) throw unavailable();
+    try {
+      const stored = readRegularConfigFile(marker, { maxBytes: identity.length });
+      if (stored !== identity || !sameFile(info, lstatWithDeviceSync(marker, { bigint: true }))) throw unavailable();
+    } catch { throw unavailable(); }
     return;
   }
   const temporary = `${marker}.${randomUUID()}.pending`;

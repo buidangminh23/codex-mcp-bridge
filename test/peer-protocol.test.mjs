@@ -379,7 +379,28 @@ describe("Windows peer endpoint", { skip: isWindows ? false : "Windows named-pip
   });
 });
 
+it("rejects invalid process identities before constructing peer key paths", () => {
+  const socket = isWindows ? namedPipePath() : path.join(sandbox, "test.sock");
+  for (const pid of [0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1, "../entry", {}, null]) {
+    assert.throws(() => peerKeyPath(pid, socket), /process id/);
+  }
+});
+
 describe("transcript reading", () => {
+  it("keeps transcript reads inside the configured projects directory", t => {
+    const outside = path.join(sandbox, "other-transcripts");
+    const link = path.join(projectsDir, "linked-project");
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, link, isWindows ? "junction" : "dir");
+    t.after(() => fs.unlinkSync(link));
+    const root = { uuid: "request", message: { role: "user", content: "fixture" } };
+    const reply = { uuid: "answer", parentUuid: "request", message: { role: "assistant", stop_reason: "end_turn", content: "different profile" } };
+    fs.writeFileSync(path.join(outside, "linked-session.jsonl"), [root, reply].map(JSON.stringify).join("\n") + "\n");
+    assert.deepEqual(readTranscript("linked-session", "linked-project").messages, []);
+    assert.equal(readTranscriptReply("linked-session", "linked-project", "request"), null);
+    assert.deepEqual(readTranscriptOutcome("linked-session", "other", "request", { reportMissing: true }), { status: "unreadable" });
+  });
+
   it("rejects session path injection before any transcript file is read", (t) => {
     const outside = path.join(sandbox, "escaped-transcript.jsonl");
     const root = { uuid: "request", message: { role: "user", content: "outside transcript must remain unread" } };
@@ -442,8 +463,12 @@ describe("transcript reading", () => {
     assert.deepEqual(read({ reportMissing: true }), { status: "missing" });
     assert.equal(read(), null);
     assert.throws(() => read({ strict: true, reportMissing: true }), { code: "ENOENT" });
-    const original = fs.readFileSync;
-    t.mock.method(fs, "readFileSync", (file, ...args) => {
+    const denied = path.join(projectsDir, "unused", "missing-file.jsonl");
+    fs.mkdirSync(path.dirname(denied), { recursive: true });
+    fs.writeFileSync(denied, "");
+    t.after(() => fs.unlinkSync(denied));
+    const original = fs.openSync;
+    t.mock.method(fs, "openSync", (file, ...args) => {
       if (String(file).endsWith("missing-file.jsonl")) throw Object.assign(new Error("busy"), { code: "EACCES" });
       return original(file, ...args);
     });
@@ -474,17 +499,18 @@ describe("peer endpoint", () => {
   it("observes queued delivery statuses without consuming a direct reply or accepting a foreign receipt", async (t) => {
     const peer = new PeerEndpoint({ name: "queue-status", cwd: sandbox, signalExit: false });
     const target = isWindows ? namedPipePath() : path.join(sandbox, "queue-status.sock");
+    const keyFile = path.join(sessionsDir, path.basename(peerKeyPath(process.pid, target)));
     const receiver = net.createServer(socket => socket.resume());
     await new Promise((resolve, reject) => receiver.once("error", reject).listen(target, resolve));
     t.after(async () => {
       peer.stop();
       await Promise.all([peer.closed, new Promise(resolve => receiver.close(resolve))]);
       fs.rmSync(path.join(sessionsDir, "queue-status.json"), { force: true });
-      fs.rmSync(peerKeyPath(process.pid, target), { force: true });
+      fs.rmSync(keyFile, { force: true });
     });
     await peer.start();
     writeSession("queue-status", { pid: process.pid, messagingSocketPath: target });
-    fs.writeFileSync(peerKeyPath(process.pid, target), JSON.stringify({ peerToken: "7".repeat(32) }));
+    fs.writeFileSync(keyFile, JSON.stringify({ peerToken: "7".repeat(32) }));
     for (const terminal of ["refused", "denied", "dropped", "expired", "detail"]) {
       const msgId = randomUUID();
       const seen = [];
@@ -671,7 +697,7 @@ describe("peer endpoint", () => {
     let partial = true;
     t.mock.method(fs, "readFileSync", (filename, ...args) => {
       const text = original(filename, ...args);
-      if (filename !== file || !partial) return text;
+      if (!partial || typeof filename !== "number" || fs.fstatSync(filename, { bigint: true }).ino !== fs.statSync(file, { bigint: true }).ino) return text;
       partial = false;
       return text + '{"partial":';
     });

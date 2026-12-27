@@ -114,6 +114,24 @@ for (const damage of ["removed", "truncated", "replaced", "missing_table"]) {
   });
 }
 
+it("rejects an index marker replaced with identical bytes during verification", t => {
+  const { store, delivered, context, directory } = fixture(t);
+  const first = store.reserveSend(delivered, context);
+  const marker = path.join(directory, "send-index.identity");
+  const copy = path.join(directory, "replacement");
+  fs.copyFileSync(marker, copy);
+  const stat = fs.lstatSync;
+  let visits = 0;
+  const mock = t.mock.method(fs, "lstatSync", (file, ...options) => {
+    const info = stat(file, ...options);
+    if (path.basename(file) === "send-index.identity" && ++visits === 2) fs.renameSync(copy, marker);
+    return info;
+  });
+  assert.throws(() => store.reserveSend(delivered, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  mock.mock.restore();
+  assert.equal(store.reserveSend(delivered, context).id, first.id);
+});
+
 it("releases only the matching unsent action and preserves the preceding and succeeding receipts", t => {
   const { store, delivered, context } = fixture(t);
   const original = store.reserveSend(delivered, context);

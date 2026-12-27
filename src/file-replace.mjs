@@ -20,12 +20,14 @@ export function replaceFileSync(from, to, { platform = process.platform, delayMs
   }
 }
 
-export async function replaceFile(from, to, { platform = process.platform, delayMs = 50, rename = fsPromises.rename } = {}) {
+export async function replaceFile(from, to, { platform = process.platform, delayMs = 50, maxDelayMs = delayMs, rename = fsPromises.rename, wait = sleep } = {}) {
+  const jitter = Math.min(delayMs, maxDelayMs);
   for (let attempt = 1; ; attempt += 1) {
     try { return await rename(from, to); }
     catch (error) {
       if (attempt === ASYNC_ATTEMPTS || !isSharingViolation(error, platform)) throw error;
-      await sleep(delayMs * Math.random());
+      const backoff = Math.min(maxDelayMs - jitter, Math.floor((attempt - 1) / 8) * jitter);
+      await wait(backoff + jitter * Math.random());
     }
   }
 }

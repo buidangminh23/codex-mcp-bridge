@@ -16,6 +16,8 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Queued deliveries retain delayed recipient refusals. Transcript reading handles unrelated duplicate entries and retries an incomplete final line. Reload preserves verified pending replies from older clients without opening a composer. Uncertain reply forwarding no longer prevents a safe reload.
 - Native delivery waits for a stable response anchor, rejects unrelated turns and retains creation receipts when the final write fails. A slow workspace assignment can be checked again through the original receipt.
 - Peer messages preserve leading and trailing whitespace. Readiness now reports that Claude session creation is unavailable.
+- Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
+- Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
 - `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
 
 Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.

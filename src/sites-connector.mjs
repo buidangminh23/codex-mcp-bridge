@@ -339,7 +339,7 @@ export class SitesOperationJournal {
         try { await fs.writeFile(pending, "", { flag: "wx", mode: 0o600 }); }
         catch (error) { if (error.code !== "EEXIST") throw error; }
       }
-      await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`));
+      await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`), { maxDelayMs: 120 });
     } catch (error) {
       await fs.rm(temporary, { force: true });
       throw error;

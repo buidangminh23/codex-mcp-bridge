@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { it } from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
@@ -271,6 +271,102 @@ it("reads the whole installation only when a marker file changes or the long int
   await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
 });
 
+function holdPreparation(fixture) {
+  const id = createHash("sha256").update(fs.realpathSync.native(fixture.root)).digest("hex");
+  const lock = path.join(fixture.root, "cache", `.digests-${id}.json.lock`);
+  const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  fs.writeFileSync(lock, owner, { flag: "wx" });
+  const release = () => {
+    if (fs.existsSync(lock) && fs.readFileSync(lock, "utf8") === owner) fs.unlinkSync(lock);
+  };
+  const timeout = setTimeout(release, 12000);
+  return {
+    check: () => assert.equal(fs.readFileSync(lock, "utf8"), owner),
+    release() { clearTimeout(timeout); release(); },
+  };
+}
+
+async function duringPreparation(fixture, api, run) {
+  const held = holdPreparation(fixture);
+  try {
+    fixture.update("B");
+    const waiting = await eventually(api.call, ({ structuredContent: status }) =>
+      status.version === "B" || status.autoReload.reason === "Preparing the updated runtime", api.stderr);
+    assert.equal(waiting.structuredContent.version, "A");
+    await run(waiting.structuredContent.autoReload);
+    held.check();
+  } finally { held.release(); }
+}
+
+it("serves the old worker during runtime preparation and transfers writes once without reconnecting", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  const before = (await api.call()).structuredContent;
+  await duringPreparation(fixture, api, async reload => {
+    assert.equal(reload.workerPid, before.autoReload.workerPid);
+    await api.client.ping();
+    const written = await api.call("add", { value: "during-update" });
+    assert.equal(written.structuredContent.version, "A");
+  });
+  const ready = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.deepEqual(ready.structuredContent.records, ["during-update"]);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "during-update\n");
+  assert.equal(ready.structuredContent.autoReload.supervisorPid, before.autoReload.supervisorPid);
+  assert.notEqual(ready.structuredContent.autoReload.workerPid, before.autoReload.workerPid);
+  assert.equal(ready.structuredContent.autoReload.reloads, 1);
+});
+
+it("retains a reverse request accepted during runtime preparation until its client answers", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  const answer = Promise.withResolvers();
+  let pending;
+  let received = false;
+  api.client.setRequestHandler(ListRootsRequestSchema, () => {
+    received = true;
+    return answer.promise;
+  });
+  try {
+    await duringPreparation(fixture, api, async () => {
+      pending = api.call("reverse");
+      await eventually(api.call, () => received, api.stderr);
+    });
+    const retained = await eventually(api.call, value =>
+      value.structuredContent.autoReload.reason?.includes("request is still running"), api.stderr);
+    assert.equal(retained.structuredContent.version, "A");
+    assert.equal(retained.structuredContent.autoReload.reloads, 0);
+  } finally {
+    answer.resolve({ roots: [{ uri: "file:///during-update" }] });
+  }
+  const response = await pending;
+  assert.equal(response.structuredContent.version, "A");
+  assert.equal(response.structuredContent.roots.roots[0].uri, "file:///during-update");
+  const ready = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(ready.structuredContent.autoReload.reloads, 1);
+});
+
+it("recovers without replay if the active worker exits during runtime preparation", async t => {
+  const fixture = installation(t, "antigravity-bridge.mjs");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  const before = (await api.call()).structuredContent.autoReload;
+  await duringPreparation(fixture, api, async () => {
+    await assert.rejects(api.call("crash", { value: "uncertain" }), error => {
+      assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+      assert.equal(error.data.diagnostic.deliveryState, "unknown");
+      return true;
+    });
+    await eventually(api.stderr, output => /update deferred/i.test(output), api.stderr);
+  });
+  const result = await eventually(() => api.call().catch(() => null),
+    value => value?.structuredContent?.autoReload?.recoveries === 1, api.stderr);
+  const { version, autoReload } = result.structuredContent;
+  assert.equal(version, "B");
+  assert.equal(autoReload.supervisorPid, before.supervisorPid);
+  assert.notEqual(autoReload.workerPid, before.workerPid);
+  assert.equal(autoReload.reloads, 0);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "uncertain\n");
+});
+
 it("reports what changed in the tool list a client already holds", () => {
   const status = { name: "status", description: "old" };
   const removed = { name: "start_session" };
@@ -475,10 +571,11 @@ it("retains pending deliveries and waits until their original result is confirme
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "pending-message\n");
 });
 
-it("exits promptly once its MCP client closes stdin", async t => {
+for (const updating of [false, true]) it(`exits once its MCP client closes stdin ${updating ? "during blocked preparation" : "while idle"}`, async t => {
   const fixture = installation(t);
   const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), TEST_ENTRY: fixture.entry,
-    TEST_LEDGER: fixture.ledger, CODEX_HOME: path.join(fixture.root, ".codex") };
+    TEST_LEDGER: fixture.ledger, CODEX_HOME: path.join(fixture.root, ".codex"),
+    CODEX_BRIDGE_RELOAD_POLL_MS: "100", CODEX_BRIDGE_RELOAD_SETTLE_MS: "100" };
   delete env.CODEX_BRIDGE_DESKTOP_TASKS;
   const { command, args } = supervisorCommand(fixture, env);
   const supervisor = spawn(command, args, { env, windowsHide: true });
@@ -495,11 +592,24 @@ it("exits promptly once its MCP client closes stdin", async t => {
   const deadline = Date.now() + 12000;
   while (!output.includes('"id":1') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(output, /"id":1/);
-  const started = performance.now();
-  supervisor.stdin.end();
-  assert.equal(await closed, 0);
-  const elapsed = Math.round(performance.now() - started);
-  assert.ok(elapsed < 4000, `The supervisor exited ${elapsed} ms after its client closed stdin`);
+  const held = updating ? holdPreparation(fixture) : null;
+  try {
+    if (updating) {
+      fixture.update("B");
+      let id = 1;
+      await eventually(() => {
+        supervisor.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call",
+          params: { name: "codex_bridge_status", arguments: {} } }) + "\n");
+        return output;
+      }, text => text.includes("Preparing the updated runtime"));
+    }
+    const started = performance.now();
+    supervisor.stdin.end();
+    assert.equal(await closed, 0);
+    const elapsed = Math.round(performance.now() - started);
+    held?.check();
+    assert.ok(elapsed < 4000, `The supervisor exited ${elapsed} ms after its client closed stdin`);
+  } finally { held?.release(); }
 });
 
 for (const entry of ["index.mjs", "claude-bridge.mjs"]) {
@@ -1052,7 +1162,7 @@ it("a supervisor started from an older installation moves its worker to the reco
   await eventually(api.call, value => value.structuredContent.version === "C", api.stderr);
 });
 
-it("reloads and recovers a managed worker after the original package is removed", async t => {
+for (const partial of [false, true]) it(`reloads and recovers a managed worker after the original package is ${partial ? "partially " : ""}removed`, async t => {
   const fixture = installation(t, "antigravity-bridge.mjs");
   const install = (version, label) => {
     const root = path.join(fixture.root, label, "node_modules", "@minhspark", "codex-mcp-bridge");
@@ -1066,14 +1176,20 @@ it("reloads and recovers a managed worker after the original package is removed"
   };
   fixture.runtimeRoot = install("2.2.0", "A");
   fixture.script = path.join(fixture.runtimeRoot, "src", "mcp-supervisor.mjs");
-  fs.writeFileSync(fixture.launcher, `import { runSupervisor } from ${JSON.stringify(new URL("../src/mcp-supervisor.mjs", import.meta.url).href)}; await runSupervisor(${JSON.stringify(fixture.entry)}, { root: ${JSON.stringify(fixture.runtimeRoot)} });`);
+  if (!rustRequested) {
+    for (const file of fs.readdirSync(path.join(repository, "src"))) {
+      if (file.endsWith(".mjs") && file !== fixture.entry) fs.copyFileSync(path.join(repository, "src", file), path.join(fixture.runtimeRoot, "src", file));
+    }
+    fs.writeFileSync(fixture.launcher, `import { runSupervisor } from ${JSON.stringify(pathToFileURL(fixture.script).href)}; await runSupervisor(${JSON.stringify(fixture.entry)});`);
+  }
   const newer = install("2.3.0", "B");
   const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
   const before = await api.call();
   assert.equal(before.structuredContent.version, "A");
   const marker = path.join(fixture.root, ".codex", "bridge-current-install.json");
   fs.mkdirSync(path.dirname(marker), { recursive: true });
-  fs.rmSync(fixture.runtimeRoot, { recursive: true, force: true });
+  if (partial) fs.unlinkSync(path.join(fixture.runtimeRoot, "src", rustRequested ? "supervisor-prepare.mjs" : "file-lock.mjs"));
+  else fs.rmSync(fixture.runtimeRoot, { recursive: true, force: true });
   fs.writeFileSync(marker, JSON.stringify({ schemaVersion: 1, packageRoot: newer, version: "2.3.0" }));
   const moved = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
   assert.equal(moved.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);

@@ -2,6 +2,25 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.1.2] - 2026-12-27
+
+### Fixed
+
+- During a routine update with unchanged routing, the Rust supervisor and the Node fallback keep serving the current worker while the replacement prepares its files and checks its tool list.
+- Closing the client no longer waits for a busy cache lock. When an installation moves, the Node supervisor can start its helper from the verified runtime even if the original package was only partially removed.
+- Before transferring state, both supervisors check for requests that arrived during preparation. If a call or a request back to the client is still open, the original worker keeps it and the update retries on a later poll. If a recoverable worker exits during preparation, its recovery timer takes priority and the supervisor never replays a write.
+
+### Verification
+
+- The integration tests hold a real cache lock, call the old worker, and verify one write survives the switch on the same MCP connection. They also hold a client reply open, close the client or exit the worker during preparation, and remove the original installation in part or in full.
+
+### Limits
+
+- A running supervisor keeps its original executable until the client reconnects. Routing changes still pause dispatch during preparation. The supervisor briefly queues calls during state transfer.
+- If a previous runtime lacks a usable helper and the package moves, the Node fallback can still prepare an update synchronously. On macOS, the native relay continues to use the app-signed Node executable.
+
+Upgrade with `npm install --global @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
 ## [3.1.1] - 2026-12-27
 
 ### Fixed

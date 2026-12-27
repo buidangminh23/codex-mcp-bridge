@@ -873,6 +873,7 @@ describe("Desktop task MCP integration", () => {
         const changed = await send(client, key, "A different native action");
         assert.equal(changed.isError, true);
         assert.equal(changed.structuredContent.diagnostic.code, "CODEX_DELIVERY_CONFLICT");
+        assert.equal(changed.structuredContent.diagnostic.retrySafe, false);
         const changedTitle = await sibling.client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "One native action", name: "Must not be applied", idempotencyKey: key } });
         assert.equal(changedTitle.isError, true);
         assert.deepEqual(renames, []);
@@ -882,6 +883,71 @@ describe("Desktop task MCP integration", () => {
       }
     });
   });
+
+  for (const action of ["send", "create"]) for (const phase of ["observation", "receipt"]) {
+    it(`retains accepted Desktop ${action} metadata after ${phase} failure`, async () => {
+      const threadId = randomUUID();
+      const requestId = randomUUID();
+      const calls = [];
+      let originalId;
+      await withDesktopReceiptBridge(async ({ operation }, home) => {
+        calls.push(operation);
+        if (operation === "list_projects") return { projects: [{ projectId: "project", projectKind: "local", hostId: "local", path: home }] };
+        if (operation === "read_thread") return { thread: { id: threadId, hostId: "local", cwd: home }, turns: [{ id: "other-turn", status: "completed" }] };
+        if (operation === "wait_threads") return { polls: [{ thread: { id: action === "create" ? "other-task" : threadId, hostId: "local" }, latestTurn: { id: "new-turn", status: "completed" },
+          latestAssistantMessage: { turnId: "new-turn", phase: "final_answer", text: "PRIVATE_OTHER_REPLY" } }] };
+        if (operation === "create_thread" || operation === "send_message_to_thread") {
+          const directory = path.join(home, ".codex", "bridge-reply-receipts");
+          const entries = fs.readdirSync(directory).filter((name) => name.endsWith(".json"));
+          assert.equal(entries.length, 1);
+          originalId = entries[0].slice(0, -5);
+          if (phase === "receipt") fs.writeFileSync(path.join(directory, entries[0]), "invalid fixture receipt");
+          return operation === "create_thread" ? { threadId, hostId: "local", firstTurn: { status: "accepted" } } : { threadId, status: "accepted" };
+        }
+        throw new Error(`Unexpected operation ${operation}`);
+      }, async ({ client, home, server }) => {
+        const create = action === "create";
+        const call = () => client.callTool({ name: create ? "delegate_to_codex" : "send_to_codex_thread",
+          arguments: { prompt: "PRIVATE_PROMPT", openInApp: false, ...(create ? { cwd: home, name: "Accepted action", requestId } : { threadId, idempotencyKey: requestId }) } });
+        const result = await call();
+        assert.equal(result.isError, true, JSON.stringify(result));
+        assert.match(originalId, /^[a-f0-9-]{36}$/);
+        const { diagnostic, ...fields } = result.structuredContent;
+        assert.equal(fields.deliveryId, originalId, JSON.stringify(result));
+        assert.equal(fields.threadId, threadId);
+        assert.equal(fields.deliveryStatus, "accepted");
+        assert.equal(fields.responseStatus, "unavailable");
+        assert.equal(fields.sent, true);
+        assert.equal(fields.retrySafe, false);
+        assert.equal(diagnostic.code, phase === "receipt" ? "CODEX_REPLY_RECEIPT_UNAVAILABLE" : "CODEX_REPLY_OBSERVATION_FAILED");
+        assert.equal(fields.nextAction, phase === "receipt" ? "inspect_existing_task" : "wait_codex_reply");
+        assert.equal(diagnostic.phase, phase);
+        assert.equal(diagnostic.deliveryState, "sent");
+        assert.equal(diagnostic.sent, true);
+        assert.equal(diagnostic.retrySafe, false);
+        assert.equal(diagnostic.ids.threadId, threadId);
+        assert.equal(diagnostic.ids.deliveryId, originalId);
+        if (create) assert.equal(diagnostic.ids.requestId, requestId);
+        assert.match(result.content[0].text, /do not resend/i);
+        assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROMPT|PRIVATE_OTHER_REPLY/);
+        if (!create) {
+          const retry = await call();
+          if (phase === "receipt") {
+            assert.equal(retry.structuredContent.diagnostic.code, "CODEX_DELIVERY_UNAVAILABLE");
+            assert.equal(retry.structuredContent.diagnostic.retrySafe, false);
+          } else {
+            assert.equal(retry.structuredContent.duplicate, true);
+            assert.equal(retry.structuredContent.deliveryId, originalId);
+            assert.equal(retry.structuredContent.deliveryStatus, "accepted");
+          }
+        }
+        assert.equal(calls.filter((op) => op === (create ? "create_thread" : "send_message_to_thread")).length, 1);
+        assert.equal(calls.includes("wait_threads"), phase === "observation");
+        assert.equal(calls.includes("navigate_to_codex_page"), false);
+        assert.equal(server.connections, 0);
+      });
+    });
+  }
 
   it("returns the prepared deliveryId when a send fails after the prompt was written", async () => {
     let answer;

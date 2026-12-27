@@ -11,6 +11,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 ### Fixed
 
 - Direct and queued Claude deliveries now share a durable reservation. Concurrent bridge processes, reconnects and reopened sessions return the original receipt for matching work. A failed receipt lookup blocks another write. Codex task sends reserve the action before renaming the task or sending the prompt.
+- When Codex has accepted a task or message, a later reply or receipt error preserves its accepted status and delivery ID in the structured response. Conflicting keys and unreadable Claude reservations no longer suggest retrying the send.
 - Claude account discovery rejects conflicting profile claims. The selected Codex account now controls relay verification and receipt lookup. Codex-only Fleet operations work independently of Claude sign-in.
 - Fleet preserves uncertain outcomes after transport errors, invalid acknowledgements and restarts. Missing transcripts and unanswered requests no longer occupy an idle Claude session indefinitely. Late replies remain observable.
 - Queued deliveries retain delayed recipient refusals. Transcript reading handles unrelated duplicate entries and retries an incomplete final line. Reload preserves verified pending replies from older clients without opening a composer. Uncertain reply forwarding no longer prevents a safe reload.

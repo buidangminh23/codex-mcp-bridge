@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const diagnosticCode = (value) => typeof value === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(value) ? value : null;
+const INSPECT_ORIGINAL = new Set(["CODEX_DELIVERY_CONFLICT", "CLAUDE_DELIVERY_CONFLICT", "CLAUDE_QUEUE_BINDING_MISMATCH",
+  "CLAUDE_DELIVERY_STORE_UNREADABLE", "CLAUDE_DELIVERY_RESERVATION_CHANGED"]);
 const diagnosticId = (value) => typeof value === "string" && /^(?:[a-f0-9]{64}|(?:local_)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value) ? value : null;
 
 export function diagnosticText(value) {
@@ -41,6 +43,7 @@ export function bridgeDiagnostic(error, options = {}) {
     if (id) ids[key] = id;
   }
   const timestamp = previous?.timestamp;
+  const retrySafe = deliveryState === "not_sent" && code !== "PEER_REPLY_PENDING" && !INSPECT_ORIGINAL.has(code);
   return {
     schemaVersion: 1,
     reportId: diagnosticId(previous?.reportId) ?? randomUUID(),
@@ -55,9 +58,9 @@ export function bridgeDiagnostic(error, options = {}) {
     phase: name(previous?.phase ?? options.phase ?? error?.phase ?? error?.diagnostic?.stage, deliveryState === "not_sent" ? "preflight" : options.readOnly ? "inspection" : "delivery"),
     deliveryState,
     sent: deliveryState === "not_sent" ? false : deliveryState === "sent" ? true : null,
-    retrySafe: deliveryState === "not_sent" && code !== "PEER_REPLY_PENDING",
+    retrySafe,
     nextAction: code === "PEER_REPLY_PENDING" ? "Read read_claude_delivery with the original msgId. Wait for its correlated outcome; do not resend or start another bridge to bypass pending work."
-      : deliveryState === "not_sent" ? "Inspect the reported cause and bridge status before retrying. Do not open or create chats to load a relay."
+      : retrySafe ? "Inspect the reported cause and bridge status before retrying. Do not open or create chats to load a relay."
       : deliveryState === "not_applicable" ? "Inspect bridge status and include this diagnostic in the report."
       : "Inspect the original delivery receipt. Do not resend automatically or create a replacement chat.",
     reason: diagnosticText(previous?.reason ?? error?.preflight?.reason ?? error?.message ?? error),

@@ -190,7 +190,13 @@ async function connect(t, fixture, extraEnv = {}) {
   return { client, call, reaper, stderr: () => stderr };
 }
 
-async function eventually(read, predicate, errorDetails = () => "", { preparingWorker } = {}) {
+function isOfflineFixtureStatus(statusName, diagnostic) {
+  if (diagnostic?.operation !== statusName || diagnostic?.deliveryState !== "not_applicable") return false;
+  return statusName === "antigravity_bridge_status" && diagnostic.code === "ANTIGRAVITY_SIDECAR_UNAVAILABLE" ||
+    statusName === "agent_bridge_status" && diagnostic.code === "ANTIGRAVITY_SENDER_UNVERIFIED";
+}
+
+async function eventually(read, predicate, errorDetails = () => "", { preparingWorker, statusName } = {}) {
   const started = Date.now();
   let deadline = started + 12000;
   let value;
@@ -198,7 +204,8 @@ async function eventually(read, predicate, errorDetails = () => "", { preparingW
     value = await read();
     if (predicate(value)) return value;
     const reload = value?.structuredContent?.autoReload;
-    if (preparingWorker && reload?.workerPid === preparingWorker && !value.isError &&
+    if (preparingWorker && reload?.workerPid === preparingWorker &&
+        (!value.isError || isOfflineFixtureStatus(statusName, value.structuredContent.diagnostic)) &&
         reload.pending && reload.reason === "Preparing the updated runtime") {
       deadline = Math.min(started + 60000, Date.now() + 12000);
     }
@@ -226,6 +233,32 @@ it("allows only responsive preparation on the original worker to extend a real u
   }
   await assert.rejects(eventually(read({}, 7000, 3), ready), /Reload did not settle/);
   await assert.rejects(eventually(read({}, 10000, 7), ready, undefined, options), /Reload did not settle/);
+});
+
+it("tracks runtime preparation through only the expected offline Antigravity status errors", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ready = value => value.structuredContent.autoReload.reloads === 1;
+  for (const [operation, code] of [
+    ["antigravity_bridge_status", "ANTIGRAVITY_SIDECAR_UNAVAILABLE"],
+    ["agent_bridge_status", "ANTIGRAVITY_SENDER_UNVERIFIED"],
+  ]) {
+    const options = { preparingWorker: 123, statusName: operation };
+    const read = (overrides = {}, workerPid = 123) => {
+      let calls = 0;
+      return async () => {
+        now += 7000;
+        const diagnostic = { operation, code, deliveryState: "not_applicable", ...overrides };
+        const autoReload = { pending: true, reason: "Preparing the updated runtime", workerPid, reloads: ++calls === 3 ? 1 : 0 };
+        return { isError: true, structuredContent: { diagnostic, autoReload } };
+      };
+    };
+    await eventually(read(), ready, undefined, options);
+    for (const invalid of [read({ code: "RELOAD_FAILED" }), read({ operation: "another_tool" }), read({ deliveryState: "unknown" }), read({}, 321)]) {
+      await assert.rejects(eventually(invalid, ready, undefined, options), /Reload did not settle/);
+    }
+    await assert.rejects(eventually(read(), ready, undefined, { preparingWorker: 123 }), /Reload did not settle/);
+  }
 });
 
 it("bounds supervisor intervals without changing valid configuration", () => {
@@ -992,7 +1025,7 @@ for (const [entry, statusName] of REAL_ENTRIES) {
     assert.equal(before.structuredContent.autoReload.enabled,true);
     fs.appendFileSync(path.join(fixture.root,"src",entry),"\n");
     const after = await eventually(() => api.call(statusName), value => value.structuredContent?.autoReload?.reloads === 1,
-      api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid });
+      api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName });
     assert.equal(after.structuredContent.autoReload.supervisorPid,before.structuredContent.autoReload.supervisorPid);
     assert.notEqual(after.structuredContent.autoReload.workerPid,before.structuredContent.autoReload.workerPid);
     if (entry.startsWith("antigravity")) assert.equal(after.structuredContent.autoReload.routingConfiguration, null);
@@ -1055,7 +1088,7 @@ it("retains open Antigravity CLI pipes across updates and reads crashed deliveri
   assert.equal(JSON.parse(deferred.content[0].text).cli.activeSessions, 1);
   await api.call("close_antigravity_cli_session", { conversationId }, metadata);
   await eventually(api.call, value => value.structuredContent.autoReload.reloads === 1,
-    api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid });
+    api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName: "antigravity_bridge_status" });
   assert.equal(JSON.parse((await read(request.requestId)).content[0].text).result.response, "fixture reply");
   await api.call("start_antigravity_cli_session", request, metadata);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "sent\n");

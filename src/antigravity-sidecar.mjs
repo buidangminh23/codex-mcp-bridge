@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
-import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, isDeliverableAntigravityStatus, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { isMainModule } from "./install-paths.mjs";
 import { homeDir } from "./platform.mjs";
@@ -158,7 +158,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (!request || typeof request !== "object") throw new Error("Invalid sidecar request");
     if (request.instanceId !== undefined && request.instanceId !== instanceId) throw Object.assign(new Error("The selected Antigravity sidecar changed"), { deliveryState: "not_sent" });
     if (request.operation === "fleet-status") return { instanceId };
-    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 1, createsConversations: true, modelSelectionSupported: true };
+    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 2, midTurnDelivery: true, createsConversations: true, modelSelectionSupported: true };
     if (["human-inspect", "human-send", "human-receipt"].includes(request.operation)) {
       const operation = request.operation.slice("human-".length);
       const target = humanDeliveryInput(request, operation);
@@ -168,7 +168,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         const records = (await list({ surface: "desktop", conversationId: target.conversationId })).filter((record) => record.conversationId === target.conversationId);
         if (records.length !== 1 || records[0].surface !== "desktop" || humanWorkspace(records[0].cwd) !== target.cwd) throw Object.assign(new Error("Exact Antigravity conversation and workspace are unavailable"), { code: "ANTIGRAVITY_RECIPIENT_MISSING", deliveryState: "not_sent" });
         const record = records[0];
-        if (record.status !== "CASCADE_RUN_STATUS_IDLE") throw Object.assign(new Error("Antigravity conversation is busy; no message was sent"), { code: "ANTIGRAVITY_RECIPIENT_BUSY", deliveryState: "not_sent" });
+        if (!isDeliverableAntigravityStatus(record.status)) throw Object.assign(new Error("Antigravity conversation state cannot be verified; no message was sent"), { code: "ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN", deliveryState: "not_sent" });
         const metadata = sanitizeAntigravityMetadata(await runNative({ command: "metadata", conversationId: target.conversationId, env }), target.conversationId, record);
         await checkParent();
         return publicConversation({ ...record, ...metadata, available: true });

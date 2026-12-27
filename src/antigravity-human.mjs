@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { callAntigravityDesktop } from "./antigravity-ipc.mjs";
+import { isDeliverableAntigravityStatus } from "./antigravity-desktop.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const HUMAN_SENDER = Object.freeze({ provider: "human-web", id: "minh-spark-company" });
@@ -50,7 +51,7 @@ async function callHuman(operation, input, options = {}) {
     }
     throw error;
   }
-  if (status?.available !== true || status.humanDispatchVersion !== 1) throw invalid("The app-launched Antigravity sidecar must be updated to support human dashboard messages", "ANTIGRAVITY_HUMAN_UNSUPPORTED");
+  if (status?.available !== true || !Number.isInteger(status.humanDispatchVersion) || status.humanDispatchVersion < 1) throw invalid("The app-launched Antigravity sidecar must be updated to support human dashboard messages", "ANTIGRAVITY_HUMAN_UNSUPPORTED");
   const result = await call({ operation: `human-${operation}`, ...target });
   if (operation !== "inspect") {
     try {
@@ -61,7 +62,7 @@ async function callHuman(operation, input, options = {}) {
       throw error;
     }
   }
-  if (!result || result.conversationId !== target.conversationId || humanWorkspace(result.cwd) !== target.cwd || result.surface !== "desktop" || result.available !== true || result.status !== "CASCADE_RUN_STATUS_IDLE") throw invalid("Native conversation does not match the requested idle workspace", "ANTIGRAVITY_HUMAN_TARGET_MISMATCH");
+  if (!result || result.conversationId !== target.conversationId || humanWorkspace(result.cwd) !== target.cwd || result.surface !== "desktop" || result.available !== true || !isDeliverableAntigravityStatus(result.status)) throw invalid("Native conversation does not match the requested workspace", "ANTIGRAVITY_HUMAN_TARGET_MISMATCH");
   return result;
 }
 

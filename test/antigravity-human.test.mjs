@@ -13,14 +13,14 @@ async function fixture(t) {
   fs.chmodSync(directory, 0o700);
   let handler;
   const conversationId = randomUUID();
-  const state = { sends: 0, busy: false, project: "project", alive: true, error: null, duplicate: false };
+  const state = { sends: 0, busy: false, statusOverride: null, project: "project", alive: true, error: null, duplicate: false };
   const record = { conversationId, cwd: directory, surface: "desktop", projectId: "project", status: "CASCADE_RUN_STATUS_IDLE" };
   const sidecar = await startAntigravitySidecar({
     directory,
     env: { ANTIGRAVITY_AGENTAPI_EXE: "native", ANTIGRAVITY_LS_ADDRESS: "native", ANTIGRAVITY_CSRF_TOKEN: "private" },
     createParentGuard: async () => async () => { if (!state.alive) throw Object.assign(new Error("parent gone"), { deliveryState: "not_sent" }); },
     serve: async (fn) => { handler = fn; return { close: async () => {} }; },
-    list: async () => state.duplicate ? [record, record] : [{ ...record, status: state.busy ? "busy" : record.status }],
+    list: async () => state.duplicate ? [record, record] : [{ ...record, status: state.statusOverride ?? (state.busy ? "busy" : record.status) }],
     runNative: async ({ command, prompt, expectedCwd }) => {
       if (command === "metadata") return { metadata: { workspaceUris: [pathToFileURL(directory).href], projectId: state.project } };
       state.sends++;
@@ -66,17 +66,25 @@ test("human transport uses fixed identity, native workspace and durable idempote
   assert.equal(f.state.sends, 1);
 });
 
-test("human preflight rejects busy, changed project and ambiguous recipient without native send", async t => {
+test("human preflight accepts busy recipients and rejects unknown state, changed project and ambiguous recipient", async t => {
   const f = await fixture(t);
-  for (const key of ["busy", "duplicate", "project"]) {
-    f.state[key] = key === "project" ? "changed" : true;
+  for (const key of ["unknown", "duplicate", "project"]) {
+    if (key === "unknown") f.state.statusOverride = "unknown";
+    else f.state[key] = key === "project" ? "changed" : true;
     await assert.rejects(inspectHumanConversation(f.target, f.options));
     const request = f.submission();
     await sendHumanMessage(request, f.options);
     assert.equal((await settled(f, request)).status, "failed");
-    f.state[key] = key === "project" ? "project" : false;
+    if (key === "unknown") f.state.statusOverride = null;
+    else f.state[key] = key === "project" ? "project" : false;
   }
   assert.equal(f.state.sends, 0);
+  f.state.busy = true;
+  assert.equal((await inspectHumanConversation(f.target, f.options)).available, true);
+  const busyRequest = f.submission();
+  await sendHumanMessage(busyRequest, f.options);
+  assert.equal((await settled(f, busyRequest)).status, "accepted");
+  assert.equal(f.state.sends, 1);
 });
 
 test("human API rejects spoofed identity and unrelated receipt before exposing it", async t => {

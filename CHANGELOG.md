@@ -2,6 +2,28 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.0] - 2026-12-27
+
+### Added
+
+- Antigravity Desktop conversations accept bridge and human-dashboard messages while a turn is already running (`CASCADE_RUN_STATUS_RUNNING` or `busy`) instead of failing with `ANTIGRAVITY_RECIPIENT_BUSY`. Deliveries sent while busy record `deliveredWhileBusy: true` on the accepted receipt; conversations whose state cannot be verified still fail with `ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN` before dispatch.
+- Sidecar `status` reports `midTurnDelivery: true` and bumps `humanDispatchVersion` to `2`. `antigravity-human` accepts `humanDispatchVersion >= 1` for backward compatibility with older sidecars.
+- `antigravity_bridge_status` with `includeSummary: true` now includes `desktop.busy` alongside `desktop.total` and `desktop.idle`.
+
+### Changed
+
+- `send_to_antigravity_conversation` automatic target selection (when `conversationId` is omitted) still prefers a single idle conversation in the exact `cwd`, and falls back to the single running deliverable Desktop conversation there when none are idle.
+- Native reply observation treats notices from background tasks launched earlier in the same execution as continuations while no final reply has been produced yet, so mid-turn deliveries do not fail with `ANTIGRAVITY_REPLY_INTERLEAVED`. Once a final reply exists, prior-launch notices still end observation without replacing that reply.
+
+### Verification
+
+- Added and updated unit tests covering mid-turn delivery on Desktop, unknown-state refusal, prior-launch notice continuation (and non-replacement after a final reply), human-dashboard busy inspect/send, and worktree auto-selection fallback. All 183 targeted Antigravity tests, the full test suite (3,218 passed on the full run; 3 parallel-load flakes passed 149/149 when rerun isolated), and `npm run lint:boundaries` pass.
+
+### Limits
+
+- Cross-host fleet delivery and bridge-owned Antigravity CLI streaming sessions still require idle recipients.
+- Restart Antigravity (or reload the sidecar) so the app-launched sidecar picks up version 3.2.0.
+
 ## [3.1.5] - 2026-12-27
 
 ### Fixed

@@ -91,21 +91,34 @@ test("native send refuses changed workspace or project metadata before mutation"
   assert.equal(calls, 1);
 });
 
-test("native send refuses busy and unavailable recipients", async (t) => {
+test("native send refuses unavailable recipients and unknown state", async (t) => {
   const f = fixture(t);
   let calls = 0;
-  for (const records of [[], [{ ...f.row, status: "busy" }]]) {
-    await assert.rejects(runAgentApi({ command: "send", conversationId: ID, prompt: "test", expectedCwd: f.cwd, env: f.env, list: async () => records, run: async () => { calls++; } }));
-  }
+  await assert.rejects(runAgentApi({ command: "send", conversationId: ID, prompt: "test", expectedCwd: f.cwd, env: f.env, list: async () => [], run: async () => { calls++; } }), { code: "ANTIGRAVITY_RECIPIENT_MISSING" });
+  await assert.rejects(runAgentApi({ command: "send", conversationId: ID, prompt: "test", expectedCwd: f.cwd, env: f.env, list: async () => [{ ...f.row, status: "unknown" }], run: async () => { calls++; } }), { code: "ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN" });
   assert.equal(calls, 0);
 });
 
-test("native send detects a recipient becoming busy after metadata lookup", async (t) => {
+test("native send accepts a recipient that becomes busy after metadata lookup", async (t) => {
   const f = fixture(t);
   let inventories = 0;
-  let calls = 0;
-  await assert.rejects(runAgentApi({ command: "send", conversationId: ID, prompt: "test", expectedCwd: f.cwd, env: f.env, list: async () => [{ ...f.row, status: ++inventories === 1 ? "CASCADE_RUN_STATUS_IDLE" : "busy" }], run: async () => { calls++; return { stdout: JSON.stringify({ metadata: { workspaceUris: [f.uri], projectId: "project" } }) }; } }), { code: "ANTIGRAVITY_RECIPIENT_BUSY" });
-  assert.equal(calls, 1);
+  const commands = [];
+  const result = await runAgentApi({
+    command: "send",
+    conversationId: ID,
+    prompt: "test",
+    expectedCwd: f.cwd,
+    env: f.env,
+    list: async () => [{ ...f.row, status: ++inventories === 1 ? "CASCADE_RUN_STATUS_IDLE" : "busy" }],
+    run: async (_exe, args) => {
+      commands.push(args[1]);
+      if (args[1] === "get-conversation-metadata") return { stdout: JSON.stringify({ metadata: { workspaceUris: [f.uri], projectId: "project" } }) };
+      return { stdout: JSON.stringify({ success: true }) };
+    },
+  });
+  assert.equal(result.status, "accepted");
+  assert.equal(result.deliveredWhileBusy, true);
+  assert.deepEqual(commands, ["get-conversation-metadata", "send-message"]);
 });
 
 test("native API requires managed sidecar context and rejects shell shims", async (t) => {
@@ -918,4 +931,25 @@ test("varints above MAX_SAFE_INTEGER are tolerated in unconsumed fields and reje
   const bad = await f.observe();
   assert.equal(bad.status, "accepted");
   assert.equal(bad.replyObservation.code, "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED");
+});
+
+test("native reply observation seeds prior background launches in the same execution for mid-turn deliveries", async (t) => {
+  const f = transcriptFixture(t);
+  f.insert(nativeStep({ index: 0, type: 14, executionId: OTHER_ID, time: 1793706599000 }));
+  f.insert(nativeStep({ index: 1, type: 132, status: 3, executionId: OTHER_ID, time: 1793706599200 }));
+  f.insert(nativeStep({ index: 2, type: 101, executionId: OTHER_ID, time: 1793706600000 }));
+  f.insert(nativeStep({ index: 3, type: 101, executionId: OTHER_ID, sender: `${ID}/task-1`, prompt: "background task finished", time: 1793706600400 }));
+  f.insert(nativeStep({ index: 4, type: 15, status: 3, executionId: OTHER_ID, response: "mid-turn reply", time: 1793706601000 }));
+  const ok = await f.observe();
+  assert.equal(ok.status, "reply_received", JSON.stringify(ok.replyObservation));
+  assert.equal(ok.result.response, "mid-turn reply");
+
+  const control = transcriptFixture(t);
+  control.insert(nativeStep({ index: 0, type: 14, executionId: OTHER_ID, time: 1793706599000 }));
+  control.insert(nativeStep({ index: 2, type: 101, executionId: OTHER_ID, time: 1793706600000 }));
+  control.insert(nativeStep({ index: 3, type: 101, executionId: OTHER_ID, sender: `${ID}/task-1`, prompt: "background task finished", time: 1793706600400 }));
+  control.insert(nativeStep({ index: 4, type: 15, status: 3, executionId: OTHER_ID, response: "mid-turn reply", time: 1793706601000 }));
+  const interleaved = await control.observe();
+  assert.equal(interleaved.status, "accepted");
+  assert.equal(interleaved.replyObservation.code, "ANTIGRAVITY_REPLY_INTERLEAVED");
 });

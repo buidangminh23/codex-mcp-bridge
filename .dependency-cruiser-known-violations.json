@@ -1,0 +1,102 @@
+[
+  {
+    "type": "cycle",
+    "from": "src/antigravity-desktop.mjs",
+    "to": "src/antigravity-sender-context.mjs",
+    "unresolvedTo": "./antigravity-sender-context.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "no-circular"
+    },
+    "cycle": [
+      {
+        "name": "src/antigravity-sender-context.mjs",
+        "dependencyTypes": [
+          "local",
+          "import"
+        ]
+      },
+      {
+        "name": "src/antigravity-desktop.mjs",
+        "dependencyTypes": [
+          "local",
+          "dynamic-import"
+        ]
+      }
+    ]
+  },
+  {
+    "type": "dependency",
+    "from": "src/antigravity-outbound-bridge.mjs",
+    "to": "src/background-relay-mcp.mjs",
+    "unresolvedTo": "./background-relay-mcp.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "server-entries-are-leaves"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/claude-bridge.mjs",
+    "to": "src/background-relay-mcp.mjs",
+    "unresolvedTo": "./background-relay-mcp.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "server-entries-are-leaves"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/desktop-relay-host.mjs",
+    "to": "src/native-relay-companion.mjs",
+    "unresolvedTo": "./native-relay-companion.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "server-entries-are-leaves"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/index.mjs",
+    "to": "src/background-relay-mcp.mjs",
+    "unresolvedTo": "./background-relay-mcp.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "server-entries-are-leaves"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/sites-connector.mjs",
+    "to": "src/native-relay-companion.mjs",
+    "unresolvedTo": "./native-relay-companion.mjs",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "server-entries-are-leaves"
+    }
+  }
+]

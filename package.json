@@ -79,6 +79,7 @@
     "install:antigravity": "node scripts/install-antigravity-bridge.mjs",
     "app-server": "codex app-server --listen ws://127.0.0.1:8791",
     "test": "node scripts/run-tests.mjs",
+    "lint:boundaries": "npx --yes dependency-cruiser@18.9.1 src --config .dependency-cruiser.cjs --ignore-known .dependency-cruiser-known-violations.json",
     "check": "node scripts/check.mjs",
     "check:claude": "node scripts/check-claude-bridge.mjs",
     "smoke": "node scripts/smoke.mjs",

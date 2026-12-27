@@ -10,6 +10,7 @@ export function registerDesktopReadTools(registerTool, {
   assertThreadAccess, normalizeThreadCwd, textResult, replyResult, failure,
 }) {
   const snapshots = new ResponseSnapshots();
+  const pendingAuthorizations = new WeakMap();
   const invalid = (message) => Object.assign(new Error(message), { code: "INVALID_RESPONSE_PREFERENCES" });
   const receiptHash = (delivered) => createHash("sha256").update(JSON.stringify(delivered)).digest("hex");
   const binding = (operation) => {
@@ -18,12 +19,29 @@ export function registerDesktopReadTools(registerTool, {
   };
   const selector = (values) => Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined));
 
+  function receiptBinding(original) {
+    const auth = { receiptHash: receiptHash(original) };
+    if (original.deliveryStatus === "unconfirmed" && !original.creationObservation) {
+      auth.acknowledgedHash = receiptHash({ ...original, deliveryStatus: "accepted" });
+    }
+    return auth;
+  }
+
+  function verifiedReceipt(auth, deliveryId, context) {
+    const delivered = replyReceipts.read(deliveryId, context);
+    const current = receiptHash(delivered);
+    if (current === auth.acknowledgedHash) {
+      auth.receiptHash = current;
+      delete auth.acknowledgedHash;
+    }
+    if (current !== auth.receiptHash) throw new Error("Reply observation binding changed; cached content was withheld");
+    return delivered;
+  }
+
   async function authorize(auth, deliveryId) {
     const context = operationContext();
     await assertOperation(context);
-    if (deliveryId && receiptHash(replyReceipts.read(deliveryId, context)) !== auth.receiptHash) {
-      throw new Error("Reply observation binding changed; cached content was withheld");
-    }
+    const receipt = deliveryId ? verifiedReceipt(auth, deliveryId, context) : undefined;
     if (auth.projectScope) recheckProjectScope(auth.projectScope);
     if (auth.scopeBinding) security.hardenedRoots.recheck(auth.scopeBinding);
     if (auth.threadId) {
@@ -32,24 +50,29 @@ export function registerDesktopReadTools(registerTool, {
       if (auth.scopeBinding) security.hardenedRoots.recheck(auth.scopeBinding);
     }
     await assertOperation(context);
+    return receipt;
   }
 
   async function authorization(threadId, cwd, deliveryId, originalReceipt) {
     const inspected = threadId ? await desktopTasks.inspect(threadId, cwd, { deadline: operationContext().deadline }) : null;
     return { threadId, cwd: inspected?.thread.cwd ?? cwd, projectScope: inspected?.projectScope ?? captureDesktopProjectScope(operationContext().caller.cwd, cwd),
-      scopeBinding: inspected?.scopeBinding ?? (security.hardenedRoots?.mode === "project-policy" ? security.hardenedRoots.capture(cwd) : undefined), ...(deliveryId ? { receiptHash: receiptHash(originalReceipt) } : {}) };
+      scopeBinding: inspected?.scopeBinding ?? (security.hardenedRoots?.mode === "project-policy" ? security.hardenedRoots.capture(cwd) : undefined),
+      ...(deliveryId ? receiptBinding(originalReceipt) : {}) };
   }
 
   async function continuation(preferences, owner, selection, deliveryId) {
-    const cached = snapshots.inspect(preferences, owner, selection);
-    await authorize(cached.authorization, deliveryId);
+    const { entry } = snapshots.lookup(preferences, owner, selection);
+    const auth = pendingAuthorizations.get(entry) ?? JSON.parse(entry.authorization);
+    if (auth.acknowledgedHash) pendingAuthorizations.set(entry, auth);
+    await authorize(auth, deliveryId);
     const result = snapshots.continue({ preferences, binding: owner, selection });
-    await authorize(cached.authorization, deliveryId);
+    await authorize(auth, deliveryId);
     return result;
   }
 
   async function respond({ preferences, owner, selection, metadata, items, auth, deliveryId }) {
-    await authorize(auth, deliveryId);
+    const receipt = await authorize(auth, deliveryId);
+    if (metadata.deliveryStatus === "unconfirmed" && receipt?.deliveryStatus === "accepted") metadata = { ...metadata, deliveryStatus: "accepted" };
     const result = snapshots.respond({ preferences, binding: owner, selection, metadata, items, authorization: auth });
     await authorize(auth, deliveryId);
     return result;
@@ -135,17 +158,19 @@ registerTool(
     if (!desktopTasksEnabled) return failure(new Error("Reply continuations require Desktop native delivery"));
     const context = operationContext();
     let delivered = replyReceipts.read(deliveryId, context);
+    const pending = delivered.deliveryStatus === "unconfirmed" && !delivered.creationObservation ? receiptBinding(delivered) : null;
     if (delivered.creationObservation) {
       const resolved = await desktopTasks.resolveCreation(delivered, { deadline: context.deadline });
       if (!resolved) return replyResult(delivered, deliveryId, { threadId: null, status: "timeout", responseStatus: "unavailable", text: "" });
       delivered = resolved;
     }
     const { threadId } = delivered;
-    const expired = () => replyResult(delivered, deliveryId, { threadId, status: "timeout", responseStatus: "unavailable", text: "" });
+    const finish = result => replyResult(pending ? verifiedReceipt(pending, deliveryId, context) : delivered, deliveryId, result);
+    const expired = () => finish({ threadId, status: "timeout", responseStatus: "unavailable", text: "" });
     return desktopTasks.withThread(threadId, async () => {
       await desktopTasks.inspect(threadId, delivered.cwd, { deadline: context.deadline });
       const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, context.deadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
-      return replyResult(delivered, deliveryId, result);
+      return finish(result);
     }, { deadline: context.deadline, onDeadline: expired });
   },
 );

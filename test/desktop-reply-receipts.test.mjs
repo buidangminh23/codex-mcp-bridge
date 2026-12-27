@@ -117,6 +117,87 @@ it("reserves one native send per action before writing and keeps the original ob
   assert.equal(other.reserveSend(retry, context).id, independent.id);
 });
 
+for (const explicit of [true, false]) {
+  it(`serializes receipt publication with ${explicit ? "keyed" : "implicit"} retries after an unsent reservation`, t => {
+    const { store, delivered, context, directory } = fixture(t);
+    const options = explicit ? { idempotencyKey: randomUUID() } : {};
+    const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+    const accepted = { ...prepared, deliveryStatus: "accepted" };
+    const withdrawn = store.reserveSend(prepared, context, options);
+    store.releaseUnsent(withdrawn);
+    const current = store.reserveSend(prepared, context, options);
+    assert.notEqual(current.id, withdrawn.id);
+    const file = store.file(current.id);
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const peer = new DatabaseSync(path.join(directory, "send-index.db"));
+    const rename = fs.renameSync;
+    let locked;
+    try {
+      peer.exec("PRAGMA busy_timeout=0");
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (to === file) {
+          try {
+            peer.exec("BEGIN IMMEDIATE; ROLLBACK");
+            locked = false;
+          } catch (error) {
+            if (error.errcode !== 5) throw error;
+            locked = true;
+          }
+        }
+        return rename(from, to);
+      });
+      store.acknowledge(current.id, accepted, context);
+      assert.equal(locked, true);
+      peer.exec("BEGIN IMMEDIATE; ROLLBACK");
+    } finally {
+      peer.close();
+    }
+    const restarted = new DesktopReplyReceipts({ directory });
+    assert.deepEqual(restarted.reserveSend(prepared, context, options), { id: current.id, duplicate: true, delivered: accepted });
+  });
+}
+
+it("keeps public receipt reads separate from acknowledgement publication", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const { id } = store.reserveSend(prepared, context);
+  const file = store.file(id);
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const peer = new DatabaseSync(path.join(directory, "send-index.db"));
+  const open = fs.openSync;
+  let checked = false;
+  try {
+    peer.exec("PRAGMA busy_timeout=0");
+    t.mock.method(fs, "openSync", (name, ...args) => {
+      if (name === file) {
+        checked = true;
+        assert.throws(() => peer.exec("BEGIN EXCLUSIVE"), { errcode: 5 });
+      }
+      return open(name, ...args);
+    });
+    assert.deepEqual(store.read(id, context), prepared);
+    assert.equal(checked, true);
+    peer.exec("BEGIN EXCLUSIVE; ROLLBACK");
+  } finally {
+    peer.close();
+  }
+});
+
+it("does not replace an indexed receipt without its send index", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  const { id } = store.reserveSend(prepared, context);
+  const file = path.join(directory, "send-index.db");
+  fs.renameSync(file, file + ".saved");
+  assert.throws(() => store.acknowledge(id, accepted, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.deepEqual(store.read(id, context), prepared);
+  assert.equal(fs.existsSync(file), false);
+  fs.renameSync(file + ".saved", file);
+  store.acknowledge(id, accepted, context);
+  assert.deepEqual(store.reserveSend(prepared, context), { id, delivered: accepted, duplicate: true });
+});
+
 it("binds a Codex delivery key to the original prompt, thread, sender and accounts", t => {
   const { directory, store, delivered, context } = fixture(t);
   const options = { idempotencyKey: randomUUID(), name: "Original" };

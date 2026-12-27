@@ -43,7 +43,8 @@ export function bridgeDiagnostic(error, options = {}) {
     if (id) ids[key] = id;
   }
   const timestamp = previous?.timestamp;
-  const retrySafe = deliveryState === "not_sent" && code !== "PEER_REPLY_PENDING" && !INSPECT_ORIGINAL.has(code);
+  const retrySafe = deliveryState === "not_sent" && previous?.retrySafe !== false && options.retrySafe !== false
+    && code !== "PEER_REPLY_PENDING" && !INSPECT_ORIGINAL.has(code);
   return {
     schemaVersion: 1,
     reportId: diagnosticId(previous?.reportId) ?? randomUUID(),
@@ -69,7 +70,9 @@ export function bridgeDiagnostic(error, options = {}) {
 }
 
 export function withBridgeDiagnostic(result, error, options = {}) {
-  const diagnostic = bridgeDiagnostic({ ...error, cause: error?.cause, message: error?.message ?? String(error ?? "Bridge operation failed"), diagnostic: result?.structuredContent?.diagnostic ?? result?.diagnostic ?? error?.diagnostic }, options);
+  const diagnostic = bridgeDiagnostic({ ...error, cause: error?.cause, message: error?.message ?? String(error ?? "Bridge operation failed"), diagnostic: result?.structuredContent?.diagnostic ?? result?.diagnostic ?? error?.diagnostic }, {
+    ...options, retrySafe: result?.structuredContent?.receipt?.retrySafe === false ? false : options.retrySafe,
+  });
   const report = ["Bridge diagnostic (include this block in a bug report)", `${diagnostic.code} | ${diagnostic.component} / ${diagnostic.operation}`,
     `Bridge ${diagnostic.version} | ${diagnostic.platform} | Node ${diagnostic.nodeVersion}`,
     `Phase: ${diagnostic.phase} | Delivery: ${diagnostic.deliveryState} | Sent: ${diagnostic.sent ?? "unconfirmed"}`,

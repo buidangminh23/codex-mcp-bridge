@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildFrame, parseFrame, peerKeyPath } from "../src/peer-protocol.mjs";
 import { editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
-import { createQueuedDeliveryStore } from "../src/queued-claude-delivery.mjs";
+import { createQueuedDeliveryStore, QUEUE_LIMITS } from "../src/queued-claude-delivery.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_SECTIONS } from "../src/prompt-guidance.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -481,11 +481,58 @@ describe("Claude Desktop account switching", () => {
       assert.equal(received.length, 4);
       assert.equal(new Set(received.map((message) => message.msgId)).size, 4);
       for (const destination of destinations) fs.rmSync(path.join(registry, destination.accountId + ".json"));
-      for (const notRunning of [await send("auto", undefined, false), await send(destinations[0].sessionId, destinations[0].taskId)]) {
+      for (const notRunning of [
+        await send("auto", undefined, false, undefined, "Fresh offline request"),
+        await send(destinations[0].sessionId, destinations[0].taskId, undefined, crypto.randomUUID(), "Fresh offline request"),
+      ]) {
         assert.equal(notRunning.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", notRunning.content?.[0]?.text);
         assert.equal(notRunning.structuredContent.preflight.sent, false);
+        assert.equal(notRunning.structuredContent.diagnostic.retrySafe, true);
         assert.match(notRunning.content[0].text, OPEN_SESSION_TEXT);
       }
+      const replay = (target, taskId, key = restartedId, message = "After restart") => send(target, taskId, undefined, key, message);
+      const sourceId = restarted.structuredContent.receipt.msgId;
+      for (const retry of [
+        await replay(destinations[0].sessionId, destinations[0].taskId, restartedId.toUpperCase()),
+        await replay("auto", destinations[0].taskId),
+        await replay("auto", undefined),
+        await send(destinations[0].sessionId, destinations[0].taskId, undefined, undefined, "After restart"),
+      ]) {
+        const receipt = retry.structuredContent.receipt;
+        assert.equal(receipt?.msgId, sourceId, retry.content[0].text);
+        assert.equal(receipt.duplicate, true);
+        assert.equal(receipt.retrySafe, false);
+        assert.equal(receipt.nextAction, "read_claude_delivery");
+        assert.equal(receipt.reply, undefined);
+      }
+      const fresh = await replay(destinations[0].sessionId, destinations[0].taskId, crypto.randomUUID());
+      assert.equal(fresh.structuredContent.diagnostic.deliveryState, "not_sent");
+      assert.equal(fresh.structuredContent.diagnostic.retrySafe, true);
+      const blockedRetry = async (call, code) => {
+        const result = await call;
+        assert.equal(result.isError, true);
+        assert.equal(result.structuredContent.diagnostic.code, code);
+        assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+        assert.ok(!JSON.stringify(result).includes(sourceId));
+        if (code !== "CLAUDE_DELIVERY_CONFLICT") {
+          assert.equal(result.structuredContent.diagnostic.deliveryState, "unknown");
+          assert.doesNotMatch(JSON.stringify(result), OPEN_SESSION_TEXT);
+          assert.match(result.content[0].text, /do not resend/i);
+        }
+      };
+      await blockedRetry(replay(destinations[0].sessionId, destinations[0].taskId, restartedId, "Changed prompt"), "CLAUDE_DELIVERY_CONFLICT");
+      await blockedRetry(replay(oldSessionId, destinations[0].taskId), "CLAUDE_SESSION_NOT_READY");
+      await blockedRetry(send("auto", undefined, false, undefined, "After restart"), "CLAUDE_SESSION_NOT_READY");
+      const taskFile = path.join(userData, "claude-code-sessions", destinations[0].accountId, "55555555-5555-4555-8555-555555555555", destinations[0].taskId + ".json");
+      fs.renameSync(taskFile, taskFile + ".test");
+      try {
+        await blockedRetry(replay("auto", destinations[0].taskId), "CLAUDE_DESKTOP_TASK_UNVERIFIED");
+      } finally { fs.renameSync(taskFile + ".test", taskFile); }
+      activate(destinations[1]);
+      try {
+        await blockedRetry(replay("auto", undefined), "CLAUDE_DELIVERY_CONFLICT");
+      } finally { activate(destinations[0]); }
+      assert.equal(received.length, 4);
       const idleStatus = await client.callTool({ name: "claude_bridge_status", arguments: {}, _meta: meta });
       assert.equal(idleStatus.structuredContent.readiness.visibleProjectStartSupported, false);
       assert.equal(idleStatus.structuredContent.diagnostic.code, "CLAUDE_SESSION_NOT_READY");
@@ -540,6 +587,19 @@ describe("Claude Desktop account switching", () => {
       }
       const queue = createQueuedDeliveryStore({ root: path.join(home, ".claude", "bridge-delivery-queue") });
       const original = queue.read(queued.structuredContent.receipt.queueId);
+      const earlier = createQueuedDeliveryStore({ root: queue.root, now: () => Date.now() - QUEUE_LIMITS.ttlMs - 1000 });
+      const expired = earlier.enqueue({ ...original, idempotencyKey: crypto.randomUUID(), message: "Expired offline request" }).entry;
+      for (const result of [
+        await client.callTool({ name: "read_claude_delivery", arguments: { msgId: expired.id }, _meta: meta }),
+        await replay("auto", destinations[0].taskId, expired.idempotencyKey, expired.message),
+      ]) {
+        const { receipt, diagnostic } = result.structuredContent;
+        assert.equal(receipt?.status, "expired", result.content[0].text);
+        assert.equal(receipt.queueId, expired.id);
+        assert.equal(receipt.retrySafe, false);
+        assert.equal(diagnostic.retrySafe, false);
+        assert.match(diagnostic.nextAction, /do not resend/i);
+      }
       const retryQueue = queueSend;
       const sessionId = destinations[0].sessionId;
       const msgId = crypto.randomUUID();

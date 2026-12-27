@@ -35,7 +35,7 @@ void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageRepor
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
 const EXISTING_SESSION_ROUTING = "For an already-open Claude Code conversation, call list_claude_sessions with the intended expectedCwd, verify the returned title, cwd, sessionId and native taskId, then call send_to_claude_session with that exact session identity and expectedTaskId. Use read_claude_transcript when conversation context needs verification; no visual UI verification is required for a verified live session. ";
-const OPEN_SESSION_REQUIRED = "This bridge never creates a Claude session and never uses the Claude composer: every message goes directly to an already-open session. Use target auto with the exact expectedCwd, also for independent new work. When no session is open there, sending returns CLAUDE_SESSION_NOT_READY with sent false: ask the user to open a Claude Code session in that exact folder, then send again. target new is not supported. ";
+const OPEN_SESSION_REQUIRED = "This bridge never creates a Claude session and never uses the Claude composer: every message goes directly to an already-open session. Use target auto with the exact expectedCwd, also for independent new work. When no session is open there, a fresh send returns CLAUDE_SESSION_NOT_READY with sent false: ask the user to open a Claude Code session in that exact folder. Retry only when diagnostic.retrySafe is true. On a duplicate or uncertain delivery, inspect the original receipt and do not resend. target new is not supported. ";
 const NO_UI_DELIVERY_FALLBACK = "Do not use Computer Use, browser automation, OS scripting, clipboard paste, or clicks and typing in Claude to select or deliver to an existing conversation. Never open an app or an old, new, empty or failed chat to load a relay outside the bridge. If bridge tools are unavailable or session, account, scope or permission checks block sending, report the exact unavailable tool or blocked reason and use bridge diagnostics and never fall back to submitting the prompt through the UI. Include the Bridge diagnostic block when reporting errors. ";
 
 const log = (msg) => process.stderr.write(`[claude-bridge] ${msg}\n`);
@@ -152,13 +152,34 @@ async function queueDormantDelivery(error, { message, idempotencyKey, expectedCw
   return { ...textResult(`Queued for Claude Desktop task "${entry.recipient.title ?? entry.recipient.taskId}" because its session is not running. Nothing was opened and nothing has been sent yet.\nThe codex-bridge inside that session delivers this when the user next opens the session, if it can verify the session and the recipient's crossSessionInbound setting is still accept. It expires at ${new Date(entry.expiresAt).toISOString()}.\nQueue id: ${entry.id}\nDo not resend. Inspect read_claude_delivery with this queue id.`), structuredContent: { receipt } };
 }
 
-function duplicateReceipt(entry, sender) {
-  const existing = readStoredReceipt(entry.id, { duplicate: true, sender });
+const unavailableDestinations = new Set(["CLAUDE_SESSION_NOT_READY", "CLAUDE_SESSION_NOT_FOUND", "CLAUDE_SESSION_AMBIGUOUS", "CLAUDE_DESKTOP_TASK_UNVERIFIED"]);
+
+async function offlineReceipt(error, { target, expectedTaskId, expectedCwd, message, idempotencyKey, accounts, meta }) {
+  const code = error?.preflight?.code;
+  if (!unavailableDestinations.has(code) || !expectedCwd) return null;
+  const unconfirmed = () => failure(Object.assign(preflightFailure(code,
+    "The original Claude delivery could not be verified for this destination. No additional message was sent. Inspect the original receipt with read_claude_delivery and do not resend."), {
+    deliveryState: "unknown", phase: "recipient_discovery",
+  }));
+  let sender;
+  try {
+    sender = await assertSender(meta);
+    runtime.assertCurrent();
+    assertAccountIdentity(requireBridgeAccounts(accounts));
+  } catch { return unconfirmed(); }
+  const entry = queuedDeliveries.findDuplicate(deliveryInput({ message, idempotencyKey, expectedCwd, sender, accounts, taskId: expectedTaskId }));
+  if (!entry) return null;
+  if ((!expectedTaskId && !idempotencyKey) || code !== "CLAUDE_SESSION_NOT_READY" || (target !== "auto" && target.trim() !== entry.sessionId)) return unconfirmed();
+  return duplicateReceipt(entry, sender, { metadataOnly: true });
+}
+
+function duplicateReceipt(entry, sender, { metadataOnly = false } = {}) {
+  const existing = readStoredReceipt(entry.id, { duplicate: true, sender, metadataOnly });
   if (!existing) throw Object.assign(new Error("The original Claude receipt cannot be verified. Inspect the original task and do not resend."), { code: "CLAUDE_RECEIPT_UNAVAILABLE", deliveryState: "unknown" });
   return existing;
 }
 
-function readStoredReceipt(id, { duplicate = false, sender } = {}) {
+function readStoredReceipt(id, { duplicate = false, sender, metadataOnly = false } = {}) {
   if (!desktopOnly) return null;
   const entry = queuedDeliveries.peek(id);
   if (!entry || !sameAccountIdentity({ claude: entry.recipient.accountFingerprint, codex: entry.sender.accountFingerprint }, readBridgeAccounts())) return null;
@@ -167,9 +188,9 @@ function readStoredReceipt(id, { duplicate = false, sender } = {}) {
   if (entry.direct || entry.scopeBindings) {
     try { recheckScopeBindings(entry.scopeBindings); } catch { return null; }
   }
-  const live = entry.direct ? readReceipt(id) : null;
+  const live = !metadataOnly && entry.direct ? readReceipt(id) : null;
   const terminal = ["refused", "denied", "dropped", "expired"].includes(entry.controlStatus);
-  const outcome = !live && !terminal && entry.sessionId && entry.msgId && !entry.failedBeforeWrite
+  const outcome = !metadataOnly && !live && !terminal && entry.sessionId && entry.msgId && !entry.failedBeforeWrite
     ? readTranscriptOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId) : null;
   const queued = publicQueueReceipt(entry);
   const direct = entry.direct ? {
@@ -512,6 +533,8 @@ registerTool(
       }).catch(async (error) => {
         const queued = await queueDormantDelivery(error, { message, idempotencyKey, expectedCwd, sender: recoverySender, bindings: recoveryBindings, accounts, meta: extra?._meta });
         if (queued) return { queued };
+        const original = await offlineReceipt(error, { target, expectedTaskId, expectedCwd, message, idempotencyKey, accounts, meta: extra?._meta });
+        if (original) return { queued: original };
         throw error;
       }) : { session: findClaudeSession(target, { desktopOnly }) };
       if (resolved.queued) return resolved.queued;

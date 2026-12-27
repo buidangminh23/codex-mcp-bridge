@@ -8,11 +8,12 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 
 - A retry of a Codex Desktop message can recover the original delivery ID and last known acceptance state while the relay is unreachable. A failed connection on the retry no longer tells the caller that an earlier delivery was safe to repeat.
 - Task creation and reply checks keep the original receipt across outages. A pending action stays unconfirmed. For an indexed delivery, a missing, damaged or mismatched receipt blocks automatic retries.
-- Receipt lookup checks the caller, both accounts, workspace and original action. It uses a read-only transaction and never creates or repairs the send index during recovery.
+- A retry after a Claude session closes can recover its receipt without reading the reply. An ambiguous destination, stale session or missing task cannot turn an earlier send into a safe retry. A diagnostic now respects a receipt that forbids resending.
+- Receipt lookup checks the caller, both accounts, workspace and original action. Codex recovery uses a read-only transaction and never creates or repairs the send index.
 
 ### Verification
 
-- Isolated Windows and macOS tests cover a disconnected relay before and after a send, late acknowledgement, process restart, repeated and conflicting requests, separate accounts and concurrent callers. The tests use simulated receivers.
+- Isolated Windows and macOS tests cover a disconnected relay before and after a send, late acknowledgement, process restart, repeated and conflicting requests, separate accounts and concurrent callers. They also cover closed Claude sessions, expired receipts, stale targets and requests with or without a key. The tests use simulated receivers.
 
 ### Limits
 

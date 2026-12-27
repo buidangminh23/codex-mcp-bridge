@@ -230,6 +230,52 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
   const enqueue = input => reserve(input, false);
   const reserveDirect = input => reserve(input, true);
 
+  const protectedAt = (entry, at) => NO_RESEND_STATES.has(entry.state)
+    && !(entry.state === QUEUE_STATES.sentUnconfirmed && at - entry.updatedAt > DELIVERED_DEDUPE_MS)
+    && settled(entry, at)?.state !== QUEUE_STATES.expired;
+
+  const findMatch = (entries, draft) => {
+    const { createdAt } = draft;
+    const duplicate = draft.idempotencyKey
+      ? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey && !entry.failedBeforeWrite)
+        ?? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey)
+      : entries.findLast(entry => entry.dedupeKey === draft.dedupeKey && protectedAt(entry, createdAt));
+    if (duplicate) {
+      if (duplicate.dedupeKey !== draft.dedupeKey || duplicate.sender.threadId !== draft.sender.threadId || duplicate.recipient.taskId !== draft.recipient.taskId
+        || ["sender", "recipient"].some(role => duplicate[role].accountFingerprint !== draft[role].accountFingerprint || duplicate[role].cwd !== draft[role].cwd)) {
+        if (draft.idempotencyKey) throw preflightFailure("CLAUDE_DELIVERY_CONFLICT", "This idempotencyKey already identifies a different Claude delivery. Keep the original message, sender, task, accounts and working directories.");
+        throw preflightFailure("CLAUDE_QUEUE_BINDING_MISMATCH", "A matching Claude request belongs to a different account or working directory. Inspect the original task before any follow-up.");
+      }
+      if (!duplicate.failedBeforeWrite) return duplicate;
+    }
+    return null;
+  };
+
+  const findDuplicate = ({ message, sender, recipient, idempotencyKey }) => {
+    const key = idempotencyKey?.toLowerCase();
+    if (!fs.lstatSync(root, { throwIfNoEntry: false })) return null;
+    const createdAt = now();
+    const entries = list({ strict: true }).filter(entry => !entry.direct || entry.state === QUEUE_STATES.dispatching ||
+      createdAt - entry.updatedAt <= QUEUE_LIMITS.terminalRetentionMs);
+    if (!key && !recipient.taskId) {
+      const keys = new Map();
+      return entries.findLast(entry => {
+        if (entry.sender.threadId !== sender.threadId || entry.sender.cwd !== sender.cwd || entry.recipient.cwd !== recipient.cwd
+          || entry.sender.accountFingerprint !== sender.accountFingerprint || entry.recipient.accountFingerprint !== recipient.accountFingerprint
+          || !protectedAt(entry, createdAt)) return false;
+        const { taskId } = entry.recipient;
+        if (!keys.has(taskId)) keys.set(taskId, dedupeKey({ sender, recipient: entry.recipient, message }));
+        return entry.dedupeKey === keys.get(taskId);
+      }) ?? null;
+    }
+    if (!recipient.taskId) {
+      const original = entries.findLast(entry => entry.idempotencyKey === key && !entry.failedBeforeWrite);
+      if (!original) return null;
+      recipient = { ...recipient, taskId: original.recipient.taskId };
+    }
+    return findMatch(entries, { createdAt, sender, recipient, idempotencyKey: key, dedupeKey: dedupeKey({ sender, recipient, message }) });
+  };
+
   const admit = (draft, check) => {
     const { recipient, createdAt } = draft;
     const entries = list({ strict: true }).filter(entry => {
@@ -243,19 +289,8 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
       });
       return read(entry.id) !== null;
     });
-    const repeatable = (entry) => entry.state === QUEUE_STATES.sentUnconfirmed && createdAt - entry.updatedAt > DELIVERED_DEDUPE_MS;
-    const duplicate = draft.idempotencyKey
-      ? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey && !entry.failedBeforeWrite)
-        ?? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey)
-      : entries.findLast(entry => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
-    if (duplicate) {
-      if (duplicate.dedupeKey !== draft.dedupeKey || duplicate.sender.threadId !== draft.sender.threadId || duplicate.recipient.taskId !== draft.recipient.taskId
-        || ["sender", "recipient"].some(role => duplicate[role].accountFingerprint !== draft[role].accountFingerprint || duplicate[role].cwd !== draft[role].cwd)) {
-        if (draft.idempotencyKey) throw preflightFailure("CLAUDE_DELIVERY_CONFLICT", "This idempotencyKey already identifies a different Claude delivery. Keep the original message, sender, task, accounts and working directories.");
-        throw preflightFailure("CLAUDE_QUEUE_BINDING_MISMATCH", "A matching Claude request belongs to a different account or working directory. Inspect the original task before any follow-up.");
-      }
-      if (!duplicate.failedBeforeWrite) return { entry: duplicate, duplicate: true };
-    }
+    const duplicate = findMatch(entries, draft);
+    if (duplicate) return { entry: duplicate, duplicate: true };
     const active = entries.filter(entry => !entry.direct && ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
     if (!draft.direct && (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient)) {
       throw preflightFailure("CLAUDE_QUEUE_FULL", "The queue for this Claude Desktop session is full. Nothing was queued or sent. Ask the user to open the session so the queue can drain.");
@@ -363,7 +398,7 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const pending = () => list().filter((entry) => entry.state === QUEUE_STATES.queued && entry.expiresAt > now());
 
-  return { root, enqueue, reserveDirect, finishDirect, recordStatus, read, peek, list, pending, update, transition, claim, claimNext, release, sweep };
+  return { root, enqueue, findDuplicate, reserveDirect, finishDirect, recordStatus, read, peek, list, pending, update, transition, claim, claimNext, release, sweep };
 }
 
 export function queuedDeliveryText(entry) {

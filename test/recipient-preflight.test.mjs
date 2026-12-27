@@ -54,6 +54,22 @@ it("never suggests retrying when a key or prior receipt needs inspection", () =>
   assert.equal(bridgeDiagnostic(preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Missing text.")).retrySafe, true);
 });
 
+it("respects a retry veto when the original receipt excludes retries", () => {
+  for (const status of ["expired", "refused", "send_failed"]) {
+    const receipt = { status, sent: false, retrySafe: false };
+    const error = new Error("Inspect the receipt");
+    const blocked = withBridgeDiagnostic({ content: [], structuredContent: { receipt } }, error, { deliveryState: "not_sent" });
+    for (const result of [blocked, withBridgeDiagnostic(blocked, error)]) {
+      const { diagnostic } = result.structuredContent;
+      assert.equal(diagnostic.deliveryState, "not_sent");
+      assert.equal(diagnostic.retrySafe, false, status);
+      assert.match(diagnostic.nextAction, /do not resend/i);
+    }
+    const previous = blocked.structuredContent.diagnostic;
+    assert.equal(bridgeDiagnostic({ diagnostic: previous }).retrySafe, false);
+  }
+});
+
 it("keeps a pending original message inspectable without encouraging a resend", () => {
   const msgId = "94fcf128-7244-4dba-a046-0941c1bc05fa";
   const error = Object.assign(new Error("An earlier message still awaits a reply"), { code: "PEER_REPLY_PENDING", sent: false, msgId });

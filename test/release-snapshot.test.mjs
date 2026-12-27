@@ -346,8 +346,8 @@ function fakeLease(cache, key, pid, ageMs) {
   return file;
 }
 
-function realCache(t) {
-  const fixture = installation(t);
+function realCache(t, manifest) {
+  const fixture = installation(t, manifest);
   const snapshot = createReleaseSnapshot(fixture.root, { cache: fixture.cache });
   return { fixture, snapshot, cache: path.dirname(snapshot.directory) };
 }
@@ -703,7 +703,7 @@ it("keeps every runtime when running processes cannot be listed", async t => {
 it("keeps a runtime referenced by a real running process command line", { timeout: 120000 }, async t => {
   try { await runningCommandLines(); }
   catch (error) { return t.skip(`Process listing is unavailable: ${error.message}`); }
-  const { snapshot, cache } = realCache(t);
+  const { snapshot, cache } = realCache(t, { name: `@fixture/bridge-${randomUUID()}` });
   age(snapshot.directory, 2 * DAY);
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", path.join(snapshot.directory, "src", "index.mjs")], { stdio: "ignore", windowsHide: true });
   t.after(() => child.kill());

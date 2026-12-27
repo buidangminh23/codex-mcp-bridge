@@ -297,15 +297,20 @@ export function assertClaudeSessionProcess(session) {
  */
 function findTranscriptFile(sessionId, cwd) {
   if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || /[^a-zA-Z0-9_-]/.test(sessionId)) return null;
-  const dir = projectsDir();
-  const guess = path.join(dir, String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
+  const dir = path.resolve(projectsDir());
+  const inProject = project => storagePath(path.join(project, `${sessionId}.jsonl`), dir);
+  const guess = inProject(String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-"));
   if (fs.existsSync(guess)) return guess;
   if (!fs.existsSync(dir)) return guess;
+  let found;
   for (const project of fs.readdirSync(dir)) {
-    const candidate = path.join(dir, project, `${sessionId}.jsonl`);
-    if (fs.existsSync(candidate)) return candidate;
+    const candidate = inProject(project);
+    if (!fs.existsSync(candidate)) continue;
+    const real = containedTranscript(candidate);
+    if (found && found.real !== real) throw new Error("Ambiguous Claude transcript location");
+    found ??= { real, candidate };
   }
-  return guess;
+  return found?.candidate ?? guess;
 }
 
 function containedTranscript(file) {
@@ -331,11 +336,12 @@ function readTranscriptText(file) {
 }
 
 export function readTranscriptPermissionMode(sessionId, cwd) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return null;
   let lines;
-  try { lines = readTranscriptText(file).split("\n"); }
-  catch { return null; }
+  try {
+    const file = findTranscriptFile(sessionId, cwd);
+    if (!file) return null;
+    lines = readTranscriptText(file).split("\n");
+  } catch { return null; }
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (!lines[index].includes('"permissionMode"')) continue;
     let entry;
@@ -346,11 +352,12 @@ export function readTranscriptPermissionMode(sessionId, cwd) {
 }
 
 export function readTranscript(sessionId, cwd, limit = 10) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return { file, messages: [] };
-  let lines;
-  try { lines = readTranscriptText(file).split("\n").filter(Boolean); }
-  catch { return { file, messages: [] }; }
+  let file = null, lines;
+  try {
+    file = findTranscriptFile(sessionId, cwd);
+    if (!file) return { file, messages: [] };
+    lines = readTranscriptText(file).split("\n").filter(Boolean);
+  } catch { return { file, messages: [] }; }
   const messages = [];
   for (const line of lines) {
     let entry;
@@ -1264,11 +1271,13 @@ export class PeerEndpoint {
     for (const [msgId, pending] of this.pendingMessages) {
       if (!pending.transcriptSession) continue;
       const { sessionId, cwd } = pending.transcriptSession;
-      const file = findTranscriptFile(sessionId, cwd);
-      if (!file) continue;
       let stamp;
-      try { const stat = fs.statSync(containedTranscript(file), { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
-      catch { continue; }
+      try {
+        const file = findTranscriptFile(sessionId, cwd);
+        if (!file) continue;
+        const stat = fs.statSync(containedTranscript(file), { bigint: true });
+        stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+      } catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
       let outcome;
       try { outcome = transcriptOutcome(sessionId, cwd, msgId, { strict: true }, pending.transcriptAnchor); }

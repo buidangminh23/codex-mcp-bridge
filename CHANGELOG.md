@@ -17,6 +17,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Native delivery waits for a stable response anchor, rejects unrelated turns and retains creation receipts when the final write fails. A slow workspace assignment can be checked again through the original receipt.
 - Peer messages preserve leading and trailing whitespace. Readiness now reports that Claude session creation is unavailable.
 - Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
+- Claude transcript lookup rejects ambiguous project matches and tolerates temporary directory read failures. Setup checks configuration paths and registration names, and Windows verifies the private helper before each use. Delivery locks reject linked files.
 - Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
 - `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
 

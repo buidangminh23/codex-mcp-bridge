@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { lstatWithDeviceSync } from "../src/file-identity.mjs";
+import { lstatWithDeviceSync, storagePath } from "../src/file-identity.mjs";
+import { bridgeServerName, setBridgeRegistration } from "../src/claude-code-registration.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +20,8 @@ import { supervisorCommand, supervisorNode } from "../src/supervisor-command.mjs
 exitForVersionRequest(import.meta.url);
 
 const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? activeClaudeDesktopConfigPath());
+const configOverride = process.env.CLAUDE_DESKTOP_CONFIG ?? activeClaudeDesktopConfigPath();
+const cfgPath = storagePath(path.resolve(configOverride), path.isAbsolute(configOverride) ? undefined : process.cwd());
 const entryOption = process.argv.indexOf("--entry-name");
 const requestedEntryName = entryOption < 0 ? undefined : process.argv[entryOption + 1];
 if (entryOption >= 0 && !["codex-bridge", "codex-bridge-desktop"].includes(requestedEntryName)) throw new Error("--entry-name must be codex-bridge or codex-bridge-desktop");
@@ -120,7 +122,7 @@ const bridgeEntries = Object.keys(cfg.mcpServers).filter((name) => KNOWN_ENTRY_N
 if (bridgeEntries.length > 1 || requestedEntryName && bridgeEntries.some((name) => name !== requestedEntryName)) {
   throw new Error(`Claude Desktop already has several bridge entries (${bridgeEntries.join(", ")}); remove all but one and re-run. No configuration was changed.`);
 }
-const entryName = requestedEntryName ?? bridgeEntries[0] ?? "codex-bridge";
+const entryName = bridgeServerName(requestedEntryName ?? bridgeEntries[0] ?? "codex-bridge");
 if ((requestedEntryName || setup) && cfg.mcpServers[entryName] !== undefined) {
   const existing = cfg.mcpServers[entryName];
   const script = existing?.args?.[0];
@@ -149,7 +151,7 @@ const kept = Object.keys(previousEnv).filter(
     !(desktopEnabled && name === "CODEX_BRIDGE_AUTOSTART"),
 );
 
-cfg.mcpServers[entryName] = {
+setBridgeRegistration(cfg, entryName, {
   ...previousEntry,
   ...supervisorCommand({ root, entry: "index.mjs", node: nodeBin, registration: previousEntry }),
   env: {
@@ -195,7 +197,7 @@ cfg.mcpServers[entryName] = {
       ? { CLAUDE_DESKTOP_USER_DATA: process.env.CLAUDE_DESKTOP_USER_DATA }
       : {}),
   },
-};
+});
 if (setup) cfg.preferences = { ...cfg.preferences, menuBarEnabled: true };
 
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers[entryName].env }) });

@@ -387,6 +387,30 @@ it("rejects invalid process identities before constructing peer key paths", () =
 });
 
 describe("transcript reading", () => {
+  it("does not select an arbitrary transcript when fallback finds the same session in two projects", t => {
+    for (const project of ["copy-one", "copy-two"]) {
+      const folder = path.join(projectsDir, project);
+      fs.mkdirSync(folder);
+      const file = path.join(folder, "shared-name.jsonl");
+      fs.writeFileSync(file, JSON.stringify({ uuid: "request", message: { role: "user", content: project } }) + "\n");
+      t.after(() => { fs.unlinkSync(file); fs.rmdirSync(folder); });
+    }
+    assert.equal(readTranscript("shared-name", "copy-one").messages[0].text, "copy-one");
+    assert.deepEqual(readTranscript("shared-name", "other").messages, []);
+    assert.deepEqual(readTranscriptOutcome("shared-name", "other", "request", { reportMissing: true }), { status: "unreadable" });
+  });
+
+  it("tolerates project listing errors while distinguishing them from missing transcripts", t => {
+    const listing = fs.readdirSync;
+    t.mock.method(fs, "readdirSync", (dir, ...options) => {
+      if (dir === projectsDir) throw Object.assign(new Error("Unavailable"), { code: "EACCES" });
+      return listing(dir, ...options);
+    });
+    assert.deepEqual(readTranscript("no-project-file", "other").messages, []);
+    assert.deepEqual(readTranscriptOutcome("no-project-file", "other", "request", { reportMissing: true }), { status: "unreadable" });
+    assert.throws(() => readTranscriptOutcome("no-project-file", "other", "request", { strict: true }), { code: "EACCES" });
+  });
+
   it("keeps transcript reads inside the configured projects directory", t => {
     const outside = path.join(sandbox, "other-transcripts");
     const link = path.join(projectsDir, "linked-project");
@@ -1844,10 +1868,10 @@ describe("peer endpoint", () => {
     ];
     for (const [name, rows] of cases) {
       fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
-      assert.equal(readTranscriptReply("boundaries", "unused", "request"), null, name);
+      assert.equal(readTranscriptReply("boundaries", "correlation-boundaries", "request"), null, name);
     }
     fs.writeFileSync(file, [root, { uuid: "other", parentUuid: "root", type: "attachment", attachment: { type: "queued_command", prompt: "new question" } }, answer].map((row) => JSON.stringify(row)).join("\n") + "\n");
-    assert.equal(readTranscriptReply("boundaries", "unused", "request")?.text, "answer", "a separate command branch must not cut the original branch");
+    assert.equal(readTranscriptReply("boundaries", "correlation-boundaries", "request")?.text, "answer", "a separate command branch must not cut the original branch");
   });
 
   it("correlates native Desktop compaction through the exact preserved peer ancestry", () => {

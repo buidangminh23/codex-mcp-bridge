@@ -33,6 +33,19 @@ function configurationObject(value, label) {
   return value;
 }
 
+export function bridgeServerName(name) {
+  if (typeof name !== "string" || !name.trim() || name === "prototype" || Object.hasOwn(Object.prototype, name)) {
+    throw new Error("Invalid or reserved MCP server name");
+  }
+  return name;
+}
+
+export function setBridgeRegistration(config, name, entry) {
+  const servers = new Map(Object.entries(config.mcpServers ?? {}));
+  servers.set(bridgeServerName(name), entry);
+  config.mcpServers = Object.fromEntries(servers);
+}
+
 function initialBridgeEntry(entry, root, node, label, env) {
   configurationObject(entry, label);
   if (entry.type !== undefined && entry.type !== "stdio" || ["url", "serverUrl", "httpUrl"].some((key) => entry[key] !== undefined)) {
@@ -54,6 +67,7 @@ function initialBridgeEntry(entry, root, node, label, env) {
 }
 
 export function planInitialCodeRegistration({ code, desktop, root, node, environment = {}, name = "codex-bridge", setup = false, dryRun = true }) {
+  bridgeServerName(name);
   configurationObject(code, "Claude Code configuration");
   configurationObject(desktop, "Claude Desktop configuration");
   configurationObject(environment, "Bridge environment");
@@ -87,8 +101,7 @@ export function planInitialCodeRegistration({ code, desktop, root, node, environ
   const replacement = { ...source, type: "stdio", ...launcher, env: values };
   const updated = structuredClone(code);
   const updatedDesktop = structuredClone(desktop);
-  updated.mcpServers ??= {};
-  updated.mcpServers[name] = replacement;
+  setBridgeRegistration(updated, name, replacement);
   const changes = [];
   const notices = [];
   if (inheritedShared) notices.push("Preserved the existing shared native bridge settings in the new user-level Code entry");
@@ -100,8 +113,10 @@ export function planInitialCodeRegistration({ code, desktop, root, node, environ
     if (Object.hasOwn(updatedDesktop.mcpServers, destination)) {
       throw new Error(`Shared Desktop ${destination} already exists; resolve the name collision before installation`);
     }
-    updatedDesktop.mcpServers[destination] = shared;
-    delete updatedDesktop.mcpServers[name];
+    const servers = new Map(Object.entries(updatedDesktop.mcpServers));
+    servers.delete(name);
+    servers.set(destination, shared);
+    updatedDesktop.mcpServers = Object.fromEntries(servers);
     changes.push({ kind: "rename-shared-desktop-entry", from: name, to: destination });
   }
   const sources = bridgeSources(source);
@@ -116,6 +131,7 @@ export function planInitialCodeRegistration({ code, desktop, root, node, environ
 }
 
 export function planCodeRegistration({ code, desktop, policyFile, name = "codex-bridge", env = process.env }) {
+  bridgeServerName(name);
   if (!path.isAbsolute(policyFile)) throw new Error("Shared project policy path must be absolute");
   const source = code.mcpServers?.[name];
   if (!supervisorNode(source, "index.mjs", { env })) throw new Error(`Expected an existing supervised ${name} Code registration; no configuration was changed`);
@@ -125,7 +141,7 @@ export function planCodeRegistration({ code, desktop, policyFile, name = "codex-
   const replacement = { ...source, env: { ...source.env, CODEX_BRIDGE_PROJECT_POLICY: policyFile } };
   // The explicitly selected shared policy becomes the scope authority. Keep legacy
   // roots intact for rollback, and preserve every other setting and restriction.
-  updated.mcpServers[name] = replacement;
+  setBridgeRegistration(updated, name, replacement);
   const changes = [{ kind: "user-code-entry", name }];
   const comparable = (entry) => {
     const normalized = structuredClone(entry);
@@ -160,6 +176,7 @@ export function planCodeRegistration({ code, desktop, policyFile, name = "codex-
 }
 
 export function checkCodeRegistration({ code, desktop, name = "codex-bridge", env = process.env }) {
+  bridgeServerName(name);
   const entry = code.mcpServers?.[name];
   const issues = [];
   if (!supervisorNode(entry, "index.mjs", { env })) issues.push("User-level Claude Code bridge is missing or does not use the supervisor");

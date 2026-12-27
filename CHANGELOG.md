@@ -2,6 +2,22 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.1.5] - 2026-12-27
+
+### Fixed
+
+- A retry of a Codex Desktop message can recover the original delivery ID and last known acceptance state while the relay is unreachable. A failed connection on the retry no longer tells the caller that an earlier delivery was safe to repeat.
+- Task creation and reply checks keep the original receipt across outages. A pending action stays unconfirmed. For an indexed delivery, a missing, damaged or mismatched receipt blocks automatic retries.
+- Receipt lookup checks the caller, both accounts, workspace and original action. It uses a read-only transaction and never creates or repairs the send index during recovery.
+
+### Verification
+
+- Isolated Windows and macOS tests cover a disconnected relay before and after a send, late acknowledgement, process restart, repeated and conflicting requests, separate accounts and concurrent callers. The tests use simulated receivers.
+
+### Limits
+
+- Recovery requires the same local receipt store and original caller. Keep the original idempotency key or creation request ID across retries. An accepted receipt does not confirm a reply.
+
 ## [3.1.4] - 2026-12-27
 
 ### Fixed

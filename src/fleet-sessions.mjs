@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listAntigravityConversations } from "./antigravity-desktop.mjs";
 import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions } from "./peer-protocol.mjs";
 import { RELAY_UUID } from "./background-relay-config.mjs";
@@ -40,7 +41,7 @@ function sameProject(row, cwd, authorize) {
 }
 
 async function codexSnapshot() {
-  const accountContext = requireBridgeAccounts(readBridgeAccounts());
+  const accountContext = requireBridgeAccounts({ codex: readCodexAccountContext() }, { providers: ["codex"] });
   const { result } = await new NativeDesktopRelay().requestDesktop("list_threads", { limit: 50 }, {
     accountContext, beforeSend: () => assertAccountIdentity(accountContext), timeoutMs: 5000,
   });

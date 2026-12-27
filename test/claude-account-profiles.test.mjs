@@ -79,6 +79,33 @@ it("does not replace a mismatched or unreadable first-account record with anothe
   assert.equal(sender.status, "unavailable");
 });
 
+it("requires one account owner on both sides even when a matching profile was selected", async (t) => {
+  const box = sandbox(t);
+  box.write("Claude-Acc2", IDS[1]);
+  box.write("Claude-Acc3", IDS[2]);
+  const accounts = box.read();
+  const selected = selectClaudeAccount(accounts, accounts.claudeProfiles[0].fingerprint);
+  for (const current of [accounts, selected]) {
+    for (const owners of [[IDS[0], IDS[1]], [IDS[1], IDS[2]], IDS]) {
+      assert.equal((await caller(current, owners)).status, "ambiguous");
+      const read = (_session, account) => ({ status: owners.includes(account.accountId) ? "matched" : "missing" });
+      assert.equal(matchClaudeAccount(current, {}, read), null);
+    }
+    assert.equal((await caller(current, [IDS[0]])).accountFingerprint, accounts.claude.fingerprint);
+  }
+});
+
+it("retains each profile exactly once when selecting a secondary window", (t) => {
+  const box = sandbox(t);
+  box.write("Claude-Acc2", IDS[1]);
+  box.write("Claude-Acc3", IDS[2]);
+  const accounts = box.read();
+  const secondary = selectClaudeAccount(accounts, accounts.claudeProfiles[0].fingerprint);
+  assert.deepEqual(secondary.claudeProfiles, [accounts.claude, accounts.claudeProfiles[1]]);
+  assert.equal(selectClaudeAccount(secondary, accounts.claude.fingerprint).claude, accounts.claude);
+  assert.equal(accounts.claude.accountId, IDS[0]);
+});
+
 it("maps a receiving session to the account that owns it", (t) => {
   const box = sandbox(t);
   box.write("Claude-Acc2", IDS[1]);

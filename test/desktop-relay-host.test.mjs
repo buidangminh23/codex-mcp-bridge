@@ -7,8 +7,10 @@ import { randomUUID } from "node:crypto";
 import { it } from "node:test";
 
 import { desktopAppServerCandidates, desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost } from "../src/desktop-relay-host.mjs";
-import { accountRelaySocketPath, relaySocketPath } from "../src/native-relay.mjs";
-import { createRelayServers } from "../src/native-relay-companion.mjs";
+import { accountRelaySocketPath, NativeDesktopRelay, relaySocketPath } from "../src/native-relay.mjs";
+import { createRelayServers, handleRelayRequest, RelaySocketServer } from "../src/native-relay-companion.mjs";
+import { readCodexAccountContext } from "../src/codex-account-context.mjs";
+import { creationRequestHash, NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 
 const socketName = (directory, name) => process.platform === "win32" ? `\\\\.\\pipe\\relay-host-${randomUUID()}` : path.join(directory, name);
 
@@ -19,7 +21,7 @@ function environment(t) {
   return { directory, env: { ...process.env, CODEX_HOME: directory, CODEX_NATIVE_RELAY_SOCKET: socketName(directory, "relay.sock") } };
 }
 
-function nativeDesktop(t, directory) {
+function nativeDesktop(t, directory, respond = () => ({ projects: [] })) {
   const pipe = socketName(directory, "native.sock");
   const sockets = new Set();
   const server = net.createServer((socket) => {
@@ -33,7 +35,7 @@ function nativeDesktop(t, directory) {
         const length = buffer.readUInt32LE(0);
         const request = JSON.parse(buffer.subarray(4, length + 4).toString("utf8"));
         buffer = buffer.subarray(length + 4);
-        const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { success: true, structuredContent: { projects: [] } } }));
+        const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { success: true, structuredContent: respond(request.params) } }));
         const header = Buffer.alloc(4);
         header.writeUInt32LE(body.length);
         socket.write(Buffer.concat([header, body]));
@@ -62,6 +64,95 @@ async function eventually(predicate, detail = () => "") {
   }
   assert.fail(`Condition did not settle ${detail()}`);
 }
+
+function namedAccount(t) {
+  const { directory, env: base } = environment(t);
+  const previous = process.env.CODEX_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  });
+  const primary = path.join(directory, ".codex");
+  const secondary = path.join(directory, ".codex-acc2");
+  for (const home of [primary, secondary]) {
+    fs.mkdirSync(home);
+    const account = path.basename(home);
+    const claims = Buffer.from(JSON.stringify({ sub: account })).toString("base64url");
+    fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: account, id_token: `test.${claims}.test` } }), { mode: 0o600 });
+  }
+  process.env.CODEX_HOME = primary;
+  const env = { ...base, HOME: directory, USERPROFILE: directory, CODEX_HOME: secondary, CODEX_RELAY_ID: "executor" };
+  const accounts = { codex: readCodexAccountContext({ env }).fingerprint };
+  const args = { prompt: "Synthetic job", target: { type: "project", projectId: "project", environment: { type: "local" } } };
+  const id = randomUUID();
+  const poll = { v: 2, operation: "get_creation_receipt", arguments: { receiptId: id, requestHash: creationRequestHash(args) }, accountContext: accounts };
+  return { directory, primary, secondary, env, accounts, args, id, poll };
+}
+
+it("checks the hosted account on the native write and retains its protocol 2 receipt after companion takeover", async t => {
+  const f = namedAccount(t);
+  const operations = [];
+  const desktop = nativeDesktop(t, f.directory, ({ tool }) => {
+    operations.push(tool);
+    return tool === "create_thread" ? { threadId: "created", hostId: "local" } : { projects: [] };
+  });
+  await desktop.listen();
+  const host = startDesktopRelayHost({ env: f.env, enabled: true, pollMs: 25, drainMs: 200, alive: () => true,
+    discover: async () => ({ pipe: desktop.pipe, pid: 4242 }) });
+  t.after(() => host.stop());
+  await eventually(() => canConnect(accountRelaySocketPath(f.env)));
+  const client = new NativeDesktopRelay({ env: f.env });
+  const options = { accountContext: f.accounts, timeoutMs: 10000 };
+  for (const home of [f.primary, f.secondary, f.primary]) {
+    process.env.CODEX_HOME = home;
+    const reply = await client.requestDesktop("list_projects", {}, options);
+    assert.deepEqual(reply.result, { projects: [] });
+  }
+  const delivered = await client.requestDesktop("create_thread", f.args, { ...options, creationReceiptId: f.id });
+  assert.equal(delivered.result.threadId, "created");
+  assert.equal(fs.existsSync(path.join(f.primary, "bridge-native-creations")), false);
+  await host.stop();
+  process.env.CODEX_HOME = f.secondary;
+  const { accountRelay } = createRelayServers({ nativeTools: {}, env: f.env, signalExit: false });
+  assert.equal(accountRelay.socketPath, accountRelaySocketPath(f.env));
+  const observed = await handleRelayRequest(f.poll, accountRelay);
+  assert.equal(observed.result?.status, "completed", JSON.stringify(observed.error));
+  assert.equal(observed.result.result.threadId, "created");
+  assert.deepEqual(operations, ["list_projects", "list_projects", "list_projects", "create_thread"]);
+});
+
+it("keeps a directly configured relay bound to its supplied environment", async t => {
+  const f = namedAccount(t);
+  const relay = new RelaySocketServer({ env: f.env, socketPath: accountRelaySocketPath(f.env),
+    dispatchDesktop: async () => ({ success: true, structuredContent: { threadId: "created", hostId: "local" } }) });
+  const created = await handleRelayRequest({ ...f.poll, operation: "create_thread", arguments: f.args, creationReceiptId: f.id }, relay);
+  assert.equal(created.ok, true, JSON.stringify(created.error));
+  assert.equal(created.executorThreadId, "executor");
+  assert.equal(fs.existsSync(path.join(f.primary, "bridge-native-creations")), false);
+  assert.equal(fs.existsSync(path.join(f.secondary, "bridge-native-creations", f.id + ".json")), true);
+});
+
+it("reads a signed legacy account receipt from the default home without allowing a duplicate creation", async t => {
+  const f = namedAccount(t);
+  const original = new NativeCreationReceipts({ directory: path.join(f.primary, "bridge-native-creations") });
+  const row = original.reserve(f.id, f.args, f.accounts, "executor");
+  original.write({ ...row, state: "completed", result: { threadId: "legacy", hostId: "local" } });
+  process.env.CODEX_HOME = f.secondary;
+  const { accountRelay } = createRelayServers({ nativeTools: {}, env: f.env, signalExit: false });
+  const store = accountRelay.creationReceipts;
+  const reply = await handleRelayRequest(f.poll, accountRelay);
+  assert.equal(reply.result?.status, "completed", JSON.stringify(reply.error));
+  assert.equal(reply.result.result.threadId, "legacy");
+  assert.throws(() => store.reserve(f.id, f.args, f.accounts, "executor"));
+  assert.throws(() => store.read(f.id, { codex: "c".repeat(64) }, row.hash), /binding mismatch/);
+  assert.throws(() => store.read(f.id, f.accounts, "d".repeat(64)), /binding mismatch/);
+  assert.equal(fs.existsSync(store.file(f.id)), false);
+  fs.writeFileSync(store.file(f.id), "{");
+  assert.throws(() => store.read(f.id, f.accounts, row.hash));
+  fs.unlinkSync(store.file(f.id));
+  fs.renameSync(f.primary, f.primary + "-moved");
+  assert.throws(() => store.reserve(f.id, f.args, f.accounts, "executor"), /changed/);
+});
 
 it("keeps the relay ready through Desktop with no conversation hosting it", async (t) => {
   const { directory, env } = environment(t);

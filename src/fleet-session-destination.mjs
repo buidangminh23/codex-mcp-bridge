@@ -9,6 +9,7 @@ import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAc
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
 import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
+import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { captureCodexRolloutWatermark, replyHash, resolveCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
@@ -29,6 +30,7 @@ const fingerprint = /^[a-f0-9]{64}$/;
 const agents = ["codex", "claude", "antigravity"];
 const REFUSAL_WAIT_MS = 5000;
 const ARRIVAL_WAIT_MS = 60000;
+const IDLE_REPLY_WAIT_MS = 30 * 60 * 1000;
 const SIDECAR_STATUS_TIMEOUT_MS = 5000;
 const PERMANENT_ANTIGRAVITY_STOP_CODES = new Set(["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]);
 const unavailable = message => Object.assign(new Error(message), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
@@ -79,9 +81,11 @@ function codexStatus(thread) {
   return type === "idle" ? "idle" : type === "active" ? "running" : null;
 }
 
-function codexAdapter(cwd, deps, check) {
-  const { accounts, codex, watermark, observe } = deps;
-  const identity = requireBridgeAccounts(accounts());
+function codexAdapter(cwd, deps, check, storedIdentity) {
+  const { codex, watermark, observe } = deps;
+  const legacy = Boolean(storedIdentity?.claude);
+  const accounts = deps.accounts ?? (legacy ? readBridgeAccounts : () => ({ codex: readCodexAccountContext() }));
+  const identity = requireBridgeAccounts(accounts(), { providers: legacy ? ["claude", "codex"] : ["codex"] });
   const guard = async () => { await check(); assertAccountIdentity(identity, accounts()); };
   function remaining(deadline, cap = 8000) {
     if (deadline === undefined) return cap;
@@ -321,9 +325,16 @@ function claudeAdapter(cwd, deps, check) {
       };
       await confirm();
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
-      const missing = seen?.status === "missing" && !(deps.now() - binding.sentAt <= ARRIVAL_WAIT_MS);
       const session = await confirm();
-      if (missing && String(session.activity).toLowerCase() === "idle") return { status: "uncertain" };
+      if (String(session.activity).toLowerCase() === "idle") {
+        const sentAt = Number.isFinite(binding.sentAt) ? binding.sentAt : input.reservedAt;
+        const age = Number.isFinite(sentAt) ? deps.now() - sentAt : Infinity;
+        let reason;
+        if (age > ARRIVAL_WAIT_MS && seen?.status === "missing") reason = "The request is missing from the Claude transcript";
+        if (age > ARRIVAL_WAIT_MS && seen?.status === "unreadable") reason = "The Claude transcript is unreadable";
+        if (age > IDLE_REPLY_WAIT_MS && !seen) reason = "Claude is idle and the delivered request has no verified reply";
+        if (reason) return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
+      }
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
       if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };
       return { status: seen?.status === "interrupted" ? "uncertain" : "running" };
@@ -421,18 +432,18 @@ function ended(reason, fallback) {
 
 const factories = { codex: codexAdapter, claude: claudeAdapter, antigravity: antigravityAdapter };
 export function createSessionDestinations(overrides = {}) {
-  const deps = { accounts: readBridgeAccounts, codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
+  const deps = { codex: new NativeDesktopRelay(), watermark: captureCodexRolloutWatermark, observe: resolveCodexNativeDispatchResponse,
     claudeSessions: listClaudeSessions, claudeAccount: readClaudeAccountContext, claudeProfiles: readClaudeAccountProfiles, claudeContext: readClaudeDesktopContext, assertProcess: assertClaudeSessionProcess,
     inbound: readClaudeInboundPolicy, peer: options => new PeerEndpoint(options), claudeReply: readTranscriptOutcome, antigravity: callAntigravityDesktop,
     openProject: openCodexDesktopProject, trust: trustDesktopWorkspace,
     now: Date.now, pause: delay, ...overrides };
-  async function boundDestination(input, storedScope) {
+  async function boundDestination(input, receipt) {
     if (!agents.includes(input.target?.agent) || !uuid.test(input.target.id) || !fingerprint.test(input.target.accountFingerprint)
         || typeof input.target.taskId !== "string" || !input.target.taskId || typeof input.check !== "function"
         || input.target.scopeFingerprint !== undefined && !fingerprint.test(input.target.scopeFingerprint)) throw unavailable("The native recipient is not bound to a project and identity");
     const cwd = fs.realpathSync.native(input.cwd);
     const factory = factories[input.target.agent];
-    let scope = storedScope;
+    let scope = receipt?.projectScope;
     if (!scope) {
       const rows = await factory(cwd, deps, input.check).list(undefined, { deadline: input.deadline });
       const selected = matchTarget(rows, input.target);
@@ -442,7 +453,7 @@ export function createSessionDestinations(overrides = {}) {
     if (!scope || !sameProject(scope.sender.path, cwd)) throw unavailable("The destination checkout changed");
     const guard = async () => { await input.check(); recheckCheckoutScope(scope); };
     await guard();
-    return { scope, guard, destination: factory(scope.recipient.path, deps, guard) };
+    return { scope, guard, destination: factory(scope.recipient.path, deps, guard, receipt?.accountContext) };
   }
   return {
     sessionLength,
@@ -483,7 +494,7 @@ export function createSessionDestinations(overrides = {}) {
     },
     async readSessionReply(input) {
       if (!input.receipt || typeof input.receipt !== "object") return { status: "uncertain" };
-      const { destination, guard } = await boundDestination(input, input.receipt.projectScope);
+      const { destination, guard } = await boundDestination(input, input.receipt);
       const result = await destination.read(input, input.receipt);
       await guard();
       return result;

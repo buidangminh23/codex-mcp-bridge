@@ -23,6 +23,7 @@ const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 export const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY"]);
 const RESTART_NOTICE = "[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.";
+const RESUME_NOTICE = "[Notice] All your background tasks have been stopped due to server restart. Interrupted subagents are being resumed automatically and may report back on their own. Please resume your work and restart tasks as needed.";
 
 function transcriptFailure(code = "ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED") {
   return Object.assign(new Error("Native Antigravity reply observation is unavailable; retain the original receipt and do not resend."), { code });
@@ -292,6 +293,10 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
       const metaStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata FROM steps WHERE idx = ?");
       const executions = new Set([root.executionId]);
+      let activeExecutionId = root.executionId;
+      let resumed = false;
+      let interruption = null;
+      const ownsExecution = (id) => resumed ? id === activeExecutionId : executions.has(id);
       const launches = new Set();
       let reply = null;
       let oversizedReply = false;
@@ -319,7 +324,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
               if (header.step_type === 15) {
                 if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
                 const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
-                if (!executions.has(meta.executionId)) {
+                if (!ownsExecution(meta.executionId)) {
                   ended = true;
                   if (!launches.size) break;
                   continue;
@@ -335,7 +340,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
               if (header.step_type === LAUNCH_STEP_TYPE) {
                 if (retainedReplyBytes + header.metadata_bytes > TRANSCRIPT_BYTE_LIMIT) throw transcriptFailure("ANTIGRAVITY_TRANSCRIPT_LIMIT");
                 const meta = decodeNativeStepMetadata(metaStmt.get(header.idx));
-                if (!executions.has(meta.executionId)) {
+                if (!ownsExecution(meta.executionId)) {
                   ended = true;
                   if (!launches.size) break;
                   continue;
@@ -360,12 +365,27 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
           }
           const notice = backgroundNotice(step, launches, conversationId);
           if (ended) {
-            if (notice?.startsTurn) return { interleaved: true };
+            if (notice?.startsTurn || (notice?.resumesTurn && !reply)) return { interleaved: true };
+            continue;
+          }
+          if (notice?.resumesTurn) {
+            const interrupted = interruption?.index === step.index - 1;
+            if (interrupted && interruption.reply) reply = interruption.reply;
+            if (!interrupted || reply || oversizedReply || step.status !== 3 || !UUID.test(step.executionId) || executions.has(step.executionId)) {
+              ended = true;
+              break;
+            }
+            resumed = true;
+            activeExecutionId = step.executionId;
+            executions.add(activeExecutionId);
+            interruption = null;
+            if (step.createdAt !== null) lastStepAt = Math.max(lastStepAt ?? 0, step.createdAt);
             continue;
           }
           if (notice) {
             if (step.executionId) executions.add(step.executionId);
             if (notice.startsTurn) {
+              if (step.executionId) activeExecutionId = step.executionId;
               reply = null;
               oversizedReply = false;
               hasTurnActivity = false;
@@ -373,8 +393,9 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
             }
             continue;
           }
-          if (step.type === 101 && !reply && executions.has(step.executionId)) return { interleaved: true };
-          if (step.type === 14 || step.type === 101 || !executions.has(step.executionId)) {
+          const message = step.type === 14 || step.type === 101;
+          if (message && !reply && (resumed || interruption || (step.type === 101 && executions.has(step.executionId)))) return { interleaved: true };
+          if (message || !ownsExecution(step.executionId)) {
             ended = true;
             if (!launches.size) break;
             continue;
@@ -387,6 +408,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
           if (IN_PROGRESS_STEP_STATUSES.has(step.status)) hasUnfinishedStep = true;
           const stepTime = step.completedAt ?? step.finishedAt ?? step.createdAt;
           if (stepTime !== null) lastStepAt = Math.max(lastStepAt ?? 0, stepTime);
+          interruption = step.status === 6 && step.executionId === activeExecutionId ? { index: step.index, reply } : null;
           const finished = step.type === 15 && step.status === 3 && step.response && !step.hasTools && step.stopReason === 2
             && step.finishedAt !== null && step.completedAt !== null && step.finishedAt >= root.createdAt && step.completedAt >= step.finishedAt;
           reply = finished ? step : null;
@@ -513,6 +535,7 @@ function backgroundNotice(step, launches, conversationId) {
   const { sender, hidden, content, recipient } = step.message;
   if (recipient !== conversationId) return null;
   if (hidden && sender === "system" && content === RESTART_NOTICE) return { startsTurn: false };
+  if (content === RESUME_NOTICE) return hidden && sender === "system" ? { resumesTurn: true } : null;
   if (launches.has(sender)) return { startsTurn: !hidden || UUID.test(sender) };
   const subagent = sender === "system" ? content.match(SUBAGENT_NOTICE)?.[1] : undefined;
   return subagent && launches.has(subagent) ? { startsTurn: true } : null;

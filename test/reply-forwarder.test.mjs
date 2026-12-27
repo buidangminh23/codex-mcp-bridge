@@ -121,6 +121,41 @@ it("keeps uncertain outcomes inspectable and never retries them", async () => {
   assert.equal(f.timers.size, 0);
 });
 
+it("reloads a timed-out receipt without forwarding it again or losing the original route and limits", async () => {
+  let writes = 0;
+  const first = fixture({ maxPerSession: 2, deliver: async () => {
+    writes++;
+    throw Object.assign(new Error("No acknowledgement"), { code: "ETIMEDOUT" });
+  } });
+  first.forwarder.enqueue(reply("lost"), "original-task");
+  assert.throws(() => first.forwarder.exportReloadState(), /active or queued/);
+  await first.next();
+  const receipt = first.forwarder.read("lost");
+  assert.equal(receipt.status, "unknown");
+  assert.equal(first.forwarder.reloadReason(), null);
+  const state = first.forwarder.exportReloadState();
+  for (const change of [{ status: "queued" }, { status: "sending" }, { completedAt: null }, { attemptedAt: null }]) {
+    const incomplete = structuredClone(state);
+    Object.assign(incomplete.records[0][1].receipt, change);
+    assert.throws(() => fixture().forwarder.restoreReloadState(incomplete), /Invalid/);
+  }
+  const next = fixture({ minIntervalMs: 0 });
+  next.forwarder.restoreReloadState(state);
+  assert.deepEqual(next.forwarder.enqueue(reply("lost"), "original-task"), receipt);
+  assert.throws(() => next.forwarder.enqueue(reply("lost", "other-task"), "other-task"), /redirected/);
+  assert.equal(next.forwarder.status().unknown, 1);
+  assert.equal(next.timers.size, 0);
+  assert.equal(writes, 1);
+  next.forwarder.enqueue(reply("new"), "original-task");
+  await next.next();
+  assert.deepEqual(next.calls.map(call => [call.record.inReplyTo, call.at]), [["new", 5000]]);
+  assert.equal(next.forwarder.enqueue(reply("over-limit"), "original-task").status, "blocked");
+  const last = fixture();
+  last.forwarder.restoreReloadState(next.forwarder.exportReloadState());
+  assert.deepEqual(last.forwarder.read("lost"), receipt);
+  assert.equal(last.forwarder.status().attempts, 2);
+});
+
 it("marks known no-dispatch failures separately and continues with other replies", async () => {
   let attempts = 0;
   const f = fixture({ deliver: async () => {
@@ -198,6 +233,7 @@ it("lets an in-flight native outcome settle on close and preserves the unsent qu
   f.forwarder.enqueue(reply("b"), "original-task");
   await f.next();
   assert.equal(f.forwarder.read("a").status, "sending");
+  assert.throws(() => f.forwarder.exportReloadState(), /active or queued/);
   f.forwarder.close();
   assert.equal(f.forwarder.read("a").status, "sending");
   assert.equal(f.forwarder.read("b").status, "blocked");

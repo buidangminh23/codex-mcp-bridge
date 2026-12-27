@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, validName, validText } from "./fleet-session-protocol.mjs";
+import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, unconfirmedDelivery, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -55,16 +55,18 @@ async function exchange(host, frame) {
   const args = fleetSshArgs(host, "fleet-session-host");
   const data = JSON.stringify(frame);
   if (Buffer.byteLength(data) > 256 * 1024) throw fail("INPUT", "Fleet session frame exceeds its size limit");
-  const unavailable = () => fail("TRANSPORT", "SSH did not confirm this session operation. Inspect the original receipt before retrying");
+  const unavailable = (started = true) => started
+    ? unconfirmedDelivery(fail("TRANSPORT", "SSH did not confirm this session operation. Inspect the original receipt before retrying"))
+    : Object.assign(fail("TRANSPORT", "SSH could not start."), { nativeWriteStarted: false });
   const response = await new Promise((resolve, reject) => {
     const child = execFile("ssh", args, { encoding: "utf8", shell: false, windowsHide: true, timeout: 45000, maxBuffer: 2 * 1024 * 1024 },
-      (error, stdout) => error ? reject(unavailable()) : resolve(stdout));
-    child.stdin.on("error", () => reject(unavailable()));
-    child.stdin.end(data + "\n");
+      (error, stdout) => error ? reject(unavailable(Boolean(child.pid))) : resolve(stdout));
+    child.stdin?.on("error", () => reject(unavailable(Boolean(child.pid))));
+    child.stdin?.end(data + "\n");
   });
   let parsed;
   try { parsed = JSON.parse(response); } catch { throw unavailable(); }
-  if (parsed.version !== 1 || parsed.nonce !== frame.nonce) throw unavailable();
+  if (parsed?.version !== 1 || parsed.nonce !== frame.nonce) throw unavailable();
   if (parsed.error) {
     const error = new Error(String(parsed.error.message).slice(0, 512));
     error.code = String(parsed.error.code).slice(0, 80);
@@ -114,6 +116,7 @@ function describe(requestId, route, result) {
 
 const REFUSAL_SETTLE_MS = 15 * 60 * 1000;
 const REFUSALS = ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"];
+const EXISTING_RECEIPT_ERRORS = ["FLEET_SESSION_OWNER", "FLEET_SESSION_COLLISION", "FLEET_SESSION_EXPIRED"];
 
 export function createFleetSessionRouter({ config = sessionHostConfiguration, authorize = authorizedProject, identify = repositoryIdentity,
   capture = captureProjectScope, recheck = recheckProjectScope, contact = exchange, receipts = () => new SessionReceipts("source"), env = process.env } = {}) {
@@ -122,9 +125,9 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
     const sender = senderIdentity(raw);
     if (typeof checkSender !== "function" || !RELAY_UUID.test(requestId ?? "") || !validName(host) || agent !== "auto" && !BACKGROUND_AGENTS.includes(agent)
       || sessionId !== undefined && !RELAY_UUID.test(sessionId) || action === "send" && (typeof prompt !== "string" || !prompt.trim())) throw fail("INPUT", "Invalid session delivery parameters");
-    if (action === "send" && Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw fail("INPUT", `The prompt exceeds ${MAX_PROMPT_BYTES} UTF-8 bytes. Nothing was sent. Shorten it or put the details in a project file`);
+    let mayHaveDispatched = false;
     const checkCancellation = () => {
-      if (signal?.aborted) throw fail("CANCELLED", "The fleet request was cancelled before dispatch.");
+      if (signal?.aborted) throw fail("CANCELLED", mayHaveDispatched ? "Stopped waiting for the original fleet receipt." : "The fleet request was cancelled before dispatch.");
     };
     checkCancellation();
     await checkSender();
@@ -148,12 +151,17 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       if (!sameRoute) throw fail("CONFIG", "The original destination host profile changed");
     };
     const store = receipts();
+    let dispatch = false, resent = false;
+    const recordUncertain = (deliveryState, extra) => {
+      if (dispatch || resent) store.update(requestId, "uncertain", { status: "uncertain", deliveryState, ...extra }, "reserved");
+    };
     try {
       let row = store.get(requestId, owner, digest);
-      let dispatch = false;
+      mayHaveDispatched = Boolean(row);
       const sendFields = { prompt };
       if (!row) {
         if (action !== "send") throw fail("MISSING", "No session receipt exists for this caller and request ID");
+        if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw fail("INPUT", `The prompt exceeds ${MAX_PROMPT_BYTES} UTF-8 bytes. Nothing was sent. Shorten it or put the details in a project file`);
         const createAgent = sessionId === undefined ? creatingAgent(agent, sender) : null;
         const settings = config(cwd);
         const hosts = settings.hosts.filter(h => host === "auto" || h.id === host);
@@ -179,6 +187,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         await check(route);
         checkCancellation();
         dispatch = store.reserve(requestId, owner, digest, route);
+        mayHaveDispatched = !dispatch;
         row = store.get(requestId, owner, digest);
       }
       const route = row.route;
@@ -188,15 +197,19 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       const sendAction = route.create ? "create" : "send";
       const frame = { version: 1, nonce: randomUUID(), action: dispatch ? sendAction : "read", cwd: route.host.cwd, repository,
         sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId: row.id, ...(dispatch ? sendFields : {}) };
-      let result, resent = false;
+      let result;
       checkCancellation();
+      mayHaveDispatched = true;
       try {
-        try { result = await contact(route.host, frame); }
+        try {
+          result = await contact(route.host, frame);
+          if (frame.action === "read" && row.result?.deliveryState === "not_sent") store.claimRetry(row.id);
+        }
         catch (error) {
           if (action !== "send" || frame.action !== "read" || error.code !== "FLEET_SESSION_MISSING" || !(Date.now() - route.sentAt < RESEND_MS)) throw error;
           await check(route);
           checkCancellation();
-          if (!store.retryUnconfirmed(row.id, describe(requestId, route, { status: "uncertain" }))) throw error;
+          if (!store.claimRetry(row.id)) throw error;
           resent = true;
           result = await contact(route.host, { ...frame, nonce: randomUUID(), action: sendAction, prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
         }
@@ -214,23 +227,31 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         await check(route);
         const current = store.get(requestId, owner);
         if (settled(current)) return describe(requestId, route, current.result);
+        const refusal = REFUSALS.includes(error.code);
+        if ((dispatch || resent) && !refusal && current.state === "reserved" && error.nativeWriteStarted === false) {
+          mayHaveDispatched = false;
+          throw error;
+        }
         if (error.code === "FLEET_SESSION_CANCELLED") throw error;
-        if (!resent && error.code === "FLEET_SESSION_MISSING" && Date.now() - current.result?.refusedAt > REFUSAL_SETTLE_MS) {
+        if (!resent && error.code === "FLEET_SESSION_MISSING" && current.result?.deliveryState === "not_sent"
+            && Date.now() - current.result.refusedAt > REFUSAL_SETTLE_MS) {
           const refused = describe(requestId, route, { status: "failed", output: "Nothing was sent. The destination refused this request and has no receipt for it" });
           store.update(row.id, refused.status, refused, "uncertain");
           return describe(requestId, route, store.get(row.id, owner).result);
         }
-        const refusal = REFUSALS.includes(error.code);
         const declined = dispatch && current.state === "reserved" && refusal;
-        const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
-        if (resent && refusal) store.retryUnconfirmed(row.id, { ...reply, refusedAt: Date.now() });
+        const reason = declined ? error.message : unconfirmedDelivery(error).message;
+        const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(reason).slice(0,512), ...(known ? { target: known } : {}) });
         if (declined) {
           store.update(row.id, reply.status, reply, "reserved");
           const latest = store.get(row.id, owner);
           if (settled(latest)) return describe(requestId, route, latest.result);
           return { ...reply, status: "uncertain" };
         }
-        return reply;
+        if (resent && refusal) recordUncertain("not_sent", { refusedAt: Date.now() });
+        else recordUncertain("unknown");
+        const code = /^(?:FLEET_SESSION|BRIDGE_ACCOUNT)_[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : "FLEET_SESSION_TRANSPORT";
+        return { ...reply, code };
       }
       await check(route);
       const expected = route.target ?? { agent: route.create.agent, id: known?.id };
@@ -243,6 +264,11 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         throw fail("RECEIPT", "The destination returned a different session receipt");
       }
       return describe(requestId, route, latest);
+    } catch (error) {
+      try { recordUncertain(mayHaveDispatched ? "unknown" : "not_sent"); }
+      catch (storageError) { throw unconfirmedDelivery(storageError); }
+      if (mayHaveDispatched || EXISTING_RECEIPT_ERRORS.includes(error?.code)) throw unconfirmedDelivery(error);
+      throw error;
     } finally { store.close(); }
   }
   return { send: input => run("send", input), read: input => run("read", input) };

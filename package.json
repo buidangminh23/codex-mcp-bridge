@@ -1,6 +1,6 @@
 {
   "name": "@minhspark/codex-mcp-bridge",
-  "version": "3.0.2",
+  "version": "3.1.0",
   "description": "Connect Claude, Codex, and Antigravity through MCP, with native Desktop handoffs and bridge-owned Antigravity CLI sessions.",
   "keywords": [
     "mcp",
@@ -56,6 +56,7 @@
     ".mcp.json",
     "glama.json",
     "README.md",
+    "REFERENCE.md",
     "LICENSE",
     "CHANGELOG.md",
     "docs/daily-handoffs.md",

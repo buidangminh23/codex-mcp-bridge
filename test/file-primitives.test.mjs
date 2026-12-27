@@ -27,6 +27,24 @@ test("a replacement blocked by another Windows process is retried a bounded numb
   assert.equal(calls, 1);
 });
 
+test("a receipt survives a multi-second Windows reader without replaying the operation", async () => {
+  let elapsed = 0, calls = 0;
+  const delays = [];
+  await replaceFile("pending", "receipt", {
+    platform: "win32", maxDelayMs: 120,
+    wait(ms) { delays.push(ms); elapsed += ms; },
+    async rename(from, to) {
+      calls++;
+      assert.deepEqual([from, to], ["pending", "receipt"]);
+      if (elapsed < 5200) throw busy();
+    },
+  });
+  assert.ok(calls <= 120);
+  assert.equal(delays.length, calls - 1);
+  assert.ok(delays.every(ms => ms >= 0 && ms <= 120));
+  assert.ok(delays[0] <= 50 && delays.at(-1) >= 70);
+});
+
 test("a synchronous replacement keeps both files when it cannot succeed", t => {
   const directory = sandbox(t);
   const target = path.join(directory, "target");

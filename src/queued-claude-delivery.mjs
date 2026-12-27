@@ -5,8 +5,9 @@ import path from "node:path";
 
 import { accountIdentity, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
-import { preflightFailure } from "./recipient-preflight.mjs";
+import { diagnosticText, preflightFailure } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const SCHEMA_VERSION = 1;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -39,6 +40,8 @@ export const QUEUE_STATES = Object.freeze({
 
 const ACTIVE_STATES = new Set([QUEUE_STATES.queued, QUEUE_STATES.dispatching]);
 const NO_RESEND_STATES = new Set([...ACTIVE_STATES, QUEUE_STATES.sentUnconfirmed, QUEUE_STATES.unknown]);
+const TERMINAL_CONTROLS = new Set(["refused", "denied", "expired", "dropped"]);
+const PEER_CONTROLS = new Set(["delivered", "held", ...TERMINAL_CONTROLS]);
 const DELIVERED_DEDUPE_MS = 60 * 60 * 1000;
 const LOCK_WAIT_MS = 2000;
 const LOCK_STALE_MS = 10000;
@@ -55,7 +58,7 @@ function writeAtomic(file, value) {
   try {
     const handle = fs.openSync(temp, "wx", 0o600);
     try {
-      fs.writeFileSync(handle, JSON.stringify(value));
+      fs.writeFileSync(handle, JSON.stringify({ ...value, identityHash: deliveryIdentityHash(value) }));
       fs.fsyncSync(handle);
     } finally {
       fs.closeSync(handle);
@@ -71,11 +74,23 @@ function dedupeKey(entry) {
   return crypto.createHash("sha256").update(JSON.stringify([entry.sender.threadId, entry.recipient.taskId, entry.message])).digest("hex");
 }
 
+function deliveryIdentityHash(entry) {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    entry.id, entry.createdAt, entry.expiresAt, entry.direct, entry.dedupeKey, entry.idempotencyKey,
+    entry.sender.threadId, entry.sender.accountFingerprint, entry.sender.cwd,
+    entry.recipient.taskId, entry.recipient.accountFingerprint, entry.recipient.cwd,
+  ])).digest("hex");
+}
+
 function validEntry(entry) {
   return entry?.schemaVersion === SCHEMA_VERSION
     && typeof entry.id === "string"
     && Object.values(QUEUE_STATES).includes(entry.state)
     && Number.isSafeInteger(entry.createdAt)
+    && Number.isSafeInteger(entry.updatedAt)
+    && typeof entry.dedupeKey === "string" && /^[a-f0-9]{64}$/.test(entry.dedupeKey)
+    && (entry.idempotencyKey === undefined || typeof entry.idempotencyKey === "string" && ENTRY_FILE.test(`${entry.idempotencyKey}.json`))
+    && (entry.failedBeforeWrite === undefined || entry.failedBeforeWrite === true && entry.direct === true && entry.state === QUEUE_STATES.refused)
     && (entry.order === undefined || Number.isSafeInteger(entry.order) && entry.order >= 0)
     && Number.isSafeInteger(entry.expiresAt)
     && typeof entry.recipient?.taskId === "string"
@@ -83,12 +98,15 @@ function validEntry(entry) {
     && typeof entry.recipient?.accountFingerprint === "string"
     && typeof entry.sender?.threadId === "string"
     && typeof entry.sender?.accountFingerprint === "string"
-    && (!ACTIVE_STATES.has(entry.state) || typeof entry.message === "string");
+    && (entry.direct === true
+      ? entry.state !== QUEUE_STATES.queued && entry.msgId === entry.id && typeof entry.sessionId === "string"
+      : !ACTIVE_STATES.has(entry.state) || typeof entry.message === "string" && entry.dedupeKey === dedupeKey(entry));
 }
 
 export function publicQueueReceipt(entry) {
-  const { message: _message, dedupeKey: _dedupeKey, msgId: _msgId, order: _order, ...visible } = entry;
-  return { ...visible, queueId: entry.id, status: entry.state, sent: entry.state === QUEUE_STATES.sentUnconfirmed ? true : entry.state === QUEUE_STATES.dispatching || entry.state === QUEUE_STATES.unknown ? null : false };
+  const { message: _message, dedupeKey: _dedupeKey, msgId: _msgId, order: _order, scopeBindings: _bindings, controlStatus, ...visible } = entry;
+  return { ...visible, queueId: entry.id, status: controlStatus ?? entry.state, retrySafe: false,
+    sent: entry.state === QUEUE_STATES.sentUnconfirmed ? true : entry.state === QUEUE_STATES.dispatching || entry.state === QUEUE_STATES.unknown ? null : false };
 }
 
 export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".claude", "bridge-delivery-queue"), now = Date.now, log = () => {} } = {}) {
@@ -112,8 +130,10 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
       const stat = fs.fstatSync(handle);
       if (!stat.isFile() || stat.size > QUEUE_LIMITS.maxEntryBytes) return null;
       if (process.platform !== "win32" && stat.uid !== process.getuid()) return null;
-      const entry = JSON.parse(fs.readFileSync(handle, "utf8"));
-      return validEntry(entry) && `${entry.id}.json` === name ? entry : null;
+      const { identityHash, ...entry } = JSON.parse(fs.readFileSync(handle, "utf8"));
+      if (!validEntry(entry) || `${entry.id}.json` !== name) return null;
+      if (identityHash === undefined) return entry.direct || entry.idempotencyKey ? null : entry;
+      return deliveryIdentityHash(entry) === identityHash ? entry : null;
     } catch {
       return null;
     } finally {
@@ -130,9 +150,21 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     }
   };
 
-  const list = () => {
-    if (!rootIsPrivate()) return [];
-    return fs.readdirSync(root).filter((name) => ENTRY_FILE.test(name)).map(readFile).filter(Boolean)
+  const list = ({ strict = false } = {}) => {
+    const unreadable = () => preflightFailure("CLAUDE_DELIVERY_STORE_UNREADABLE", "A Claude delivery record could not be verified. Inspect the existing receipts before any follow-up.");
+    if (!rootIsPrivate()) {
+      if (strict) throw unreadable();
+      return [];
+    }
+    return fs.readdirSync(root).filter((name) => ENTRY_FILE.test(name)).map(name => {
+      const entry = readFile(name);
+      if (!entry && strict) {
+        try { fs.lstatSync(path.join(root, name)); }
+        catch (error) { if (error.code === "ENOENT") return null; }
+        throw unreadable();
+      }
+      return entry;
+    }).filter(Boolean)
       .sort((a, b) => a.createdAt - b.createdAt || (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id));
   };
 
@@ -145,37 +177,18 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const read = (id) => (typeof id === "string" && ENTRY_FILE.test(`${id}.json`) && rootIsPrivate() ? readFile(`${id}.json`) : null);
 
-  const lockOwner = (file) => {
-    try { return fs.readFileSync(file, "utf8"); } catch { return null; }
-  };
-
-  const takeStaleLock = (lock) => {
-    const observed = fs.statSync(lock, { bigint: true, throwIfNoEntry: false });
-    if (!observed || Date.now() - Number(observed.mtimeMs) <= LOCK_STALE_MS) return false;
-    const aside = `${lock}.${crypto.randomUUID()}.tmp`;
-    try { fs.renameSync(lock, aside); } catch { return false; }
-    const moved = fs.statSync(aside, { bigint: true });
-    const stale = moved.dev === observed.dev && moved.ino === observed.ino;
-    if (!stale) { try { fs.linkSync(aside, lock); } catch {} }
-    fs.rmSync(aside, { force: true });
-    return stale;
-  };
-
   const exclusively = (id, action) => {
-    const lock = path.join(root, `${id}.lock`);
-    const token = crypto.randomUUID();
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try { fs.writeFileSync(lock, token, { flag: "wx", mode: 0o600 }); break; }
-      catch (error) {
-        if (error.code !== "EEXIST" && !(process.platform === "win32" && error.code === "EPERM")) throw error;
-        if (takeStaleLock(lock)) continue;
-        if (Date.now() > deadline) throw preflightFailure("CLAUDE_QUEUE_LOCKED", "Another bridge process is updating the delivery queue. Nothing was queued. Retry this request.");
-        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-      }
+    let lock;
+    try {
+      lock = acquireFileLock(path.join(root, `${id}.lock`), { waitMs: LOCK_WAIT_MS, protectLiveOwner: true, unownedTimeoutMs: LOCK_STALE_MS });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      throw preflightFailure("CLAUDE_QUEUE_LOCKED", "Another bridge process is updating the delivery queue. Nothing was queued by this attempt. Inspect the original receipt before retrying.");
     }
-    try { return action(); }
-    finally { if (lockOwner(lock) === token) fs.rmSync(lock, { force: true }); }
+    try { return action(() => {
+      if (!lock.held()) throw preflightFailure("CLAUDE_QUEUE_LOCKED", "The delivery lock changed. Inspect the original receipt before any follow-up.");
+    }); }
+    finally { lock.release(); }
   };
 
   const transition = (entry, from, patch) => read(entry.id)?.state !== from ? null : exclusively(entry.id, () => {
@@ -198,35 +211,82 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     return { ...visible, ...patch };
   };
 
-  const enqueue = ({ message, sender, recipient }) => {
-    if (Buffer.byteLength(message, "utf8") > QUEUE_LIMITS.maxMessageBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", `This message exceeds the ${QUEUE_LIMITS.maxMessageBytes} byte limit for queued delivery. Nothing was queued or sent.`);
+  const reserve = ({ message, sender, recipient, idempotencyKey, sessionId, scopeBindings }, direct) => {
+    if (!direct && Buffer.byteLength(message, "utf8") > QUEUE_LIMITS.maxMessageBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", `This message exceeds the ${QUEUE_LIMITS.maxMessageBytes} byte limit for queued delivery. Nothing was queued or sent.`);
     ensureRoot();
     const createdAt = now();
-    const draft = { schemaVersion: SCHEMA_VERSION, id: crypto.randomUUID(), state: QUEUE_STATES.queued, createdAt, updatedAt: createdAt, expiresAt: createdAt + QUEUE_LIMITS.ttlMs, message, sender, recipient };
-    draft.dedupeKey = dedupeKey(draft);
+    const id = crypto.randomUUID();
+    const draft = {
+      schemaVersion: SCHEMA_VERSION, id, createdAt, updatedAt: createdAt, expiresAt: createdAt + QUEUE_LIMITS.ttlMs,
+      sender, recipient, dedupeKey: dedupeKey({ sender, recipient, message }),
+      ...(idempotencyKey ? { idempotencyKey: idempotencyKey.toLowerCase() } : {}),
+      ...(scopeBindings ? { scopeBindings } : {}),
+      ...(direct ? { direct: true, msgId: id, sessionId, state: QUEUE_STATES.dispatching } : { state: QUEUE_STATES.queued, message }),
+    };
     if (Buffer.byteLength(JSON.stringify(draft), "utf8") + ENTRY_UPDATE_HEADROOM_BYTES > QUEUE_LIMITS.maxEntryBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", "This message is too large for queued delivery once encoded. Nothing was queued or sent.");
-    return exclusively("enqueue", () => admit(draft, recipient, createdAt));
+    return exclusively("enqueue", check => admit(draft, check));
   };
 
-  const admit = (draft, recipient, createdAt) => {
-    const entries = list();
+  const enqueue = input => reserve(input, false);
+  const reserveDirect = input => reserve(input, true);
+
+  const admit = (draft, check) => {
+    const { recipient, createdAt } = draft;
+    const entries = list({ strict: true }).filter(entry => {
+      if (!entry.direct || createdAt - entry.updatedAt <= QUEUE_LIMITS.terminalRetentionMs) return true;
+      if (entry.state === QUEUE_STATES.dispatching) {
+        transition(entry, entry.state, settled(entry, createdAt));
+        return true;
+      }
+      exclusively(entry.id, () => {
+        if (read(entry.id)?.updatedAt === entry.updatedAt) fs.rmSync(fileFor(entry.id), { force: true });
+      });
+      return read(entry.id) !== null;
+    });
     const repeatable = (entry) => entry.state === QUEUE_STATES.sentUnconfirmed && createdAt - entry.updatedAt > DELIVERED_DEDUPE_MS;
-    const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
+    const duplicate = draft.idempotencyKey
+      ? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey && !entry.failedBeforeWrite)
+        ?? entries.findLast(entry => entry.idempotencyKey === draft.idempotencyKey)
+      : entries.findLast(entry => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
     if (duplicate) {
-      if (duplicate.sender.threadId !== draft.sender.threadId || duplicate.recipient.taskId !== draft.recipient.taskId
+      if (duplicate.dedupeKey !== draft.dedupeKey || duplicate.sender.threadId !== draft.sender.threadId || duplicate.recipient.taskId !== draft.recipient.taskId
         || ["sender", "recipient"].some(role => duplicate[role].accountFingerprint !== draft[role].accountFingerprint || duplicate[role].cwd !== draft[role].cwd)) {
+        if (draft.idempotencyKey) throw preflightFailure("CLAUDE_DELIVERY_CONFLICT", "This idempotencyKey already identifies a different Claude delivery. Keep the original message, sender, task, accounts and working directories.");
         throw preflightFailure("CLAUDE_QUEUE_BINDING_MISMATCH", "A matching Claude request belongs to a different account or working directory. Inspect the original task before any follow-up.");
       }
-      return { entry: duplicate, duplicate: true };
+      if (!duplicate.failedBeforeWrite) return { entry: duplicate, duplicate: true };
     }
-    const active = entries.filter((entry) => ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
-    if (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient) {
+    const active = entries.filter(entry => !entry.direct && ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
+    if (!draft.direct && (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient)) {
       throw preflightFailure("CLAUDE_QUEUE_FULL", "The queue for this Claude Desktop session is full. Nothing was queued or sent. Ask the user to open the session so the queue can drain.");
     }
     const previous = entries.findLast(entry => entry.createdAt === createdAt);
     if (previous) draft.order = (previous.order ?? 0) + 1;
+    check();
     writeAtomic(fileFor(draft.id), draft);
     return { entry: draft, duplicate: false };
+  };
+
+  const finishDirect = (entry, outcome) => {
+    if (!entry.direct || entry.msgId !== entry.id) return null;
+    if (outcome === "send_failed") return transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.refused, failedBeforeWrite: true });
+    if (outcome === "unknown") return transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.unknown, reason: UNKNOWN_REASON });
+    if (outcome !== QUEUE_STATES.sentUnconfirmed) throw new Error("Invalid direct delivery outcome");
+    return transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.sentUnconfirmed, sentAt: now() });
+  };
+
+  const recordStatus = (entry, receipt, msgId) => {
+    if (!msgId || msgId !== entry.msgId || !PEER_CONTROLS.has(receipt?.status)) return null;
+    return exclusively(entry.id, () => {
+      const current = read(entry.id);
+      if (current?.msgId !== msgId || TERMINAL_CONTROLS.has(current.controlStatus)
+        || ![QUEUE_STATES.dispatching, QUEUE_STATES.sentUnconfirmed, QUEUE_STATES.unknown].includes(current.state)) return null;
+      return update(current, {
+        state: QUEUE_STATES.sentUnconfirmed, sentAt: current.sentAt ?? now(), controlStatus: receipt.status,
+        reason: receipt.reason ? diagnosticText(receipt.reason).slice(0, 512) : undefined,
+        reasonCode: receipt.status === "delivered" ? undefined : "CLAUDE_INBOUND_" + receipt.status.toUpperCase(),
+      });
+    });
   };
 
   const claim = (id) => {
@@ -252,7 +312,7 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
   const claimNext = (taskId, sessionId, matches, awaitingReply) => {
     const key = crypto.createHash("sha256").update(taskId).digest("hex");
     return exclusively(`task-${key}`, () => {
-      const entries = list().filter(entry => entry.recipient.taskId === taskId);
+      const entries = list({ strict: true }).filter(entry => !entry.direct && entry.recipient.taskId === taskId);
       if (entries.some(entry => entry.state === QUEUE_STATES.dispatching || awaitingReply(entry))) return null;
       const head = entries.find(entry => entry.state === QUEUE_STATES.queued && entry.expiresAt > now() && matches(entry));
       if (!head || !claim(head.id)) return null;
@@ -303,7 +363,7 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const pending = () => list().filter((entry) => entry.state === QUEUE_STATES.queued && entry.expiresAt > now());
 
-  return { root, enqueue, read, peek, list, pending, update, transition, claim, claimNext, release, sweep };
+  return { root, enqueue, reserveDirect, finishDirect, recordStatus, read, peek, list, pending, update, transition, claim, claimNext, release, sweep };
 }
 
 export function queuedDeliveryText(entry) {
@@ -357,9 +417,30 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     return peer;
   };
 
-  const releasePeer = () => {
+  const stopPeer = () => {
     globalThis.clearTimeout(peerStopTimer);
-    peerStopTimer = globalThis.setTimeout(() => { try { peer?.stop(); } catch {} }, peerLingerMs);
+    try { peer?.stop(); } catch {}
+    peer = null;
+  };
+
+  const releasePeer = (entry) => {
+    if (stopped) return stopPeer();
+    globalThis.clearTimeout(peerStopTimer);
+    const until = now() + REPLY_WAIT_MS;
+    const check = () => {
+      const remaining = until - now();
+      if (peerLingerMs > 0 && remaining > 0 && !stopped) {
+        const receipt = store.read(entry.id);
+        if (receipt?.msgId === entry.msgId && (receipt.state === QUEUE_STATES.unknown ||
+          receipt.state === QUEUE_STATES.dispatching || receipt.state === QUEUE_STATES.sentUnconfirmed && !TERMINAL_CONTROLS.has(receipt.controlStatus))) {
+          peerStopTimer = globalThis.setTimeout(check, Math.max(1, Math.min(pollMs, remaining)));
+          peerStopTimer.unref?.();
+          return;
+        }
+      }
+      stopPeer();
+    };
+    peerStopTimer = globalThis.setTimeout(check, peerLingerMs);
     peerStopTimer.unref?.();
   };
 
@@ -381,6 +462,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
       await endpoint.send(session.socket, queuedDeliveryText(entry), {
         msgId,
         permissionMode: null,
+        onDeliveryStatus: (receipt, id) => store.recordStatus(entry, receipt, id),
         beforeSend: async () => {
           const identity = await readIdentity();
           if (stopped) throw Object.assign(new Error("The queued delivery drain stopped."), { code: "QUEUED_DRAIN_STOPPED" });
@@ -405,12 +487,12 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
       else if (error?.deliveryUncertain) store.transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.unknown, reasonCode: error.code ?? "QUEUED_DELIVERY_UNCERTAIN", reason: "The write to the session started but did not finish. The message may have arrived, and it will not be sent again." });
       else failBeforeWrite(entry, error);
     } finally {
-      releasePeer();
+      releasePeer(entry);
     }
   };
 
   const awaitingReply = (entry) => {
-    if (entry.state !== QUEUE_STATES.sentUnconfirmed || now() - entry.sentAt > REPLY_WAIT_MS) return false;
+    if (entry.state !== QUEUE_STATES.sentUnconfirmed || TERMINAL_CONTROLS.has(entry.controlStatus) || now() - entry.sentAt > REPLY_WAIT_MS) return false;
     const outcome = readOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId);
     return !outcome?.reply && outcome?.status !== "interrupted";
   };
@@ -469,6 +551,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     stop() {
       stopped = true;
       globalThis.clearTimeout(timer);
+      stopPeer();
     },
   };
 }

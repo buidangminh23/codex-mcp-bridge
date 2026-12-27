@@ -56,6 +56,250 @@ test("queued delivery is off in hardened mode and through its opt-out", () => {
   assert.equal(queuedDeliveryEnabled({ CODEX_BRIDGE_HARDENED: "1" }), false);
 });
 
+function deliveryInput(root, message = "A repeatable request") {
+  return {
+    message,
+    sender: { threadId: "01a00000-0000-7000-8000-000000000001", turnId: "turn-1", cwd: root, accountFingerprint: CODEX_ACCOUNT },
+    recipient: { taskId: TASK, title: "Target", cwd: root, accountFingerprint: ACCOUNT },
+  };
+}
+
+test("open and closed routes share the original receipt before, during and after a drain", async t => {
+  const { root, store, drain, state, clock } = harness(t);
+  const input = deliveryInput(root);
+  const queued = store.enqueue(input).entry;
+  const retry = () => createQueuedDeliveryStore({ root: store.root, now: () => clock.now }).reserveDirect({ ...input, sessionId: SESSION });
+  assert.equal(retry().entry.id, queued.id);
+  const claimed = store.claimNext(TASK, SESSION, () => true, () => false);
+  assert.equal(retry().entry.id, queued.id);
+  store.transition(claimed, "dispatching", { state: "queued", msgId: undefined });
+  store.release(queued.id);
+  await drain.tick();
+  assert.equal(state.sends.length, 1);
+  const repeated = store.reserveDirect({ ...input, sessionId: SESSION, sender: { ...input.sender, turnId: "turn-2" } });
+  assert.equal(repeated.duplicate, true);
+  assert.equal(repeated.entry.id, queued.id);
+  assert.equal(store.list().length, 1);
+});
+
+test("a direct reservation is durable without storing the text or being eligible for draining", async t => {
+  const { root, store, clock, drain, state } = harness(t);
+  const input = { ...deliveryInput(root, "private direct-only content"), sessionId: SESSION };
+  const other = createQueuedDeliveryStore({ root: store.root, now: () => clock.now });
+  const first = store.reserveDirect(input);
+  const id = first.entry.id;
+  assert.equal(first.duplicate, false);
+  assert.equal(first.entry.msgId, id);
+  assert.equal(first.entry.direct, true);
+  assert.equal(other.read(id).state, "dispatching");
+  assert.equal(JSON.stringify(other.read(id)).includes(input.message), false);
+  assert.equal(other.reserveDirect(input).entry.id, id);
+  assert.equal(other.enqueue(input).entry.id, id);
+  clock.now += 300001;
+  await drain.tick();
+  assert.equal(other.peek(id).state, "unknown");
+  assert.equal(other.reserveDirect(input).entry.id, id);
+  assert.equal(state.sends.length, 0);
+  assert.deepEqual(store.pending(), []);
+});
+
+test("idempotency keys bind the original body, task, sender, accounts and directories across routes", t => {
+  const { root, store, clock } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  const { entry } = store.reserveDirect(input);
+  store.finishDirect(entry, "sent_unconfirmed");
+  clock.now += 3600001;
+  assert.equal(store.enqueue(input).entry.id, entry.id);
+  assert.equal(store.reserveDirect({ ...input, sessionId: "reopened" }).entry.id, entry.id);
+  for (const change of [
+    { message: input.message + "!" },
+    { sender: { ...input.sender, threadId: crypto.randomUUID() } },
+    { recipient: { ...input.recipient, taskId: "local_" + crypto.randomUUID() } },
+    ...["recipient", "sender"].flatMap(role => ["cwd", "accountFingerprint"].map(key => ({ [role]: { ...input[role], [key]: "other" } }))),
+  ]) {
+    assert.throws(() => store.reserveDirect({ ...input, ...change }), error => error.code === "CLAUDE_DELIVERY_CONFLICT" && !JSON.stringify(error).includes(entry.id));
+    assert.throws(() => store.enqueue({ ...input, ...change }), { code: "CLAUDE_DELIVERY_CONFLICT" });
+  }
+  const next = store.reserveDirect({ ...input, idempotencyKey: crypto.randomUUID() });
+  assert.notEqual(next.entry.id, entry.id);
+  assert.equal(next.duplicate, false);
+  assert.equal(store.reserveDirect({ ...input, idempotencyKey: undefined }).entry.id, next.entry.id);
+});
+
+test("only pre-write failures release a direct attempt, and uncertain attempts cannot be replayed", async t => {
+  const { root, store, drain, state } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  const first = store.reserveDirect(input).entry;
+  store.finishDirect(first, "send_failed");
+  const retry = store.reserveDirect(input);
+  assert.equal(retry.duplicate, false);
+  assert.notEqual(first.id, retry.entry.id);
+  store.finishDirect(retry.entry, "unknown");
+  assert.equal(store.reserveDirect(input).entry.id, retry.entry.id);
+  assert.equal(store.enqueue(input).entry.id, retry.entry.id);
+  await drain.tick();
+  assert.equal(state.sends.length, 0);
+});
+
+test("a clock adjustment cannot make a pre-write failure hide a later dispatch", t => {
+  const { root, store, clock } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  const first = store.reserveDirect(input).entry;
+  store.finishDirect(first, "send_failed");
+  clock.now -= 5000;
+  const second = store.reserveDirect(input).entry;
+  store.finishDirect(second, "sent_unconfirmed");
+  assert.equal(store.enqueue(input).entry.id, second.id);
+  assert.equal(store.reserveDirect(input).entry.id, second.id);
+  assert.equal(store.list().length, 2);
+});
+
+test("an independent direct receipt cannot stall a different queued message", async t => {
+  const { root, store, drain, state, enqueue } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION };
+  state.outcome = null;
+  const direct = store.reserveDirect(input).entry;
+  store.finishDirect(direct, "sent_unconfirmed");
+  const queued = enqueue("A separate action").entry;
+  await drain.tick();
+  assert.equal(state.sends.length, 1);
+  assert.equal(store.read(queued.id).state, "sent_unconfirmed");
+  assert.equal(store.enqueue(input).entry.id, direct.id);
+});
+
+test("a transient directory lookup failure cannot admit a second copy", t => {
+  const { root, store } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION };
+  const first = store.reserveDirect(input);
+  store.finishDirect(first.entry, "sent_unconfirmed");
+  const lstat = fs.lstatSync;
+  let checks = 0;
+  const mock = t.mock.method(fs, "lstatSync", (file, ...args) => {
+    if (file === store.root && ++checks === 2) throw Object.assign(new Error("temporarily locked"), { code: "EPERM" });
+    return lstat(file, ...args);
+  });
+  assert.throws(() => store.reserveDirect(input), { code: "CLAUDE_DELIVERY_STORE_UNREADABLE" });
+  mock.mock.restore();
+  assert.equal(store.list().length, 1);
+  assert.equal(store.reserveDirect(input).entry.id, first.entry.id);
+});
+
+for (const fault of ["digest", "timestamp", "changed_digest", "failed_flag", "key", "queued_body"]) {
+  test(`a damaged Claude delivery cannot be admitted or dispatched again: ${fault}`, t => {
+    const { root, store } = harness(t);
+    const input = { ...deliveryInput(root), sessionId: SESSION, ...(fault === "key" ? { idempotencyKey: crypto.randomUUID() } : {}) };
+    const entry = (fault === "queued_body" ? store.enqueue(input) : store.reserveDirect(input)).entry;
+    if (entry.direct) store.finishDirect(entry, "sent_unconfirmed");
+    const file = path.join(store.root, entry.id + ".json");
+    const saved = fs.readFileSync(file, "utf8");
+    const record = JSON.parse(saved);
+    if (fault === "digest") delete record.dedupeKey;
+    if (fault === "timestamp") delete record.updatedAt;
+    if (fault === "changed_digest") record.dedupeKey = "1".repeat(64);
+    if (fault === "failed_flag") record.failedBeforeWrite = true;
+    if (fault === "key") record.idempotencyKey = crypto.randomUUID();
+    if (fault === "queued_body") record.message += " altered";
+    fs.writeFileSync(file, JSON.stringify(record));
+    const restarted = createQueuedDeliveryStore({ root: store.root });
+    for (const attempt of [
+      () => restarted.enqueue(input),
+      () => restarted.reserveDirect(input),
+      () => restarted.claimNext(TASK, SESSION, () => true, () => false),
+    ]) assert.throws(attempt, { code: "CLAUDE_DELIVERY_STORE_UNREADABLE", sent: false });
+    fs.writeFileSync(file, saved);
+    assert.equal(store.reserveDirect(input).entry.id, entry.id);
+    assert.equal(store.list().length, 1);
+  });
+}
+
+test("a previous release's intact queued delivery still blocks a direct retry", t => {
+  const { root, store } = harness(t);
+  const input = deliveryInput(root);
+  const { entry } = store.enqueue(input);
+  fs.writeFileSync(path.join(store.root, entry.id + ".json"), JSON.stringify(entry));
+  assert.equal(store.reserveDirect({ ...input, sessionId: SESSION }).entry.id, entry.id);
+});
+
+test("a drain cannot overtake an unreadable dispatch", t => {
+  const { store, enqueue } = harness(t);
+  const head = enqueue("first").entry;
+  const later = enqueue("second").entry;
+  const claim = () => store.claimNext(TASK, SESSION, () => true, () => false);
+  assert.equal(claim().id, head.id);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (file, ...args) => {
+    if (file === path.join(store.root, head.id + ".json")) throw Object.assign(new Error("temporarily locked"), { code: "EBUSY" });
+    return open(file, ...args);
+  });
+  assert.throws(claim, { code: "CLAUDE_DELIVERY_STORE_UNREADABLE" });
+  mock.mock.restore();
+  assert.equal(store.read(head.id).state, "dispatching");
+  assert.equal(store.read(later.id).state, "queued");
+});
+
+test("the receiver can refuse a held delivery after the first five seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, state, clock, drain, enqueue } = harness(t, { peerLingerMs: 5000 });
+  state.outcome = null;
+  const first = enqueue("held").entry;
+  enqueue("next");
+  await drain.tick();
+  const options = state.sends[0].options;
+  options.onDeliveryStatus({ status: "held" }, options.msgId);
+  clock.now += 6000;
+  t.mock.timers.tick(6000);
+  assert.equal(state.stopped, 0);
+  options.onDeliveryStatus({ status: "refused" }, options.msgId);
+  assert.equal(store.read(first.id).controlStatus, "refused");
+  await drain.tick();
+  assert.equal(state.sends.length, 2);
+  clock.now += 1800001;
+  t.mock.timers.tick(1800001);
+  assert.equal(state.stopped, 1);
+  drain.stop();
+  assert.equal(state.stopped, 1);
+});
+
+test("a queued recipient refusal survives a new reader and unblocks the next delivery", async t => {
+  const { store, state, drain, enqueue } = harness(t);
+  state.outcome = null;
+  const first = enqueue("first").entry;
+  enqueue("second");
+  await drain.tick();
+  const options = state.sends[0].options;
+  options.onDeliveryStatus({ status: "denied", reason: "wrong target" }, crypto.randomUUID());
+  assert.equal(store.read(first.id).state, "sent_unconfirmed");
+  options.onDeliveryStatus({ status: "refused", reason: "declined" }, options.msgId);
+  options.onDeliveryStatus({ status: "delivered" }, options.msgId);
+  const receipt = publicQueueReceipt(createQueuedDeliveryStore({ root: store.root }).read(first.id));
+  assert.equal(receipt.status, "refused");
+  assert.equal(receipt.sent, true);
+  assert.equal(receipt.reason, "declined");
+  assert.equal(receipt.retrySafe, false);
+  assert.equal(enqueue("first").entry.id, first.id);
+  await drain.tick();
+  assert.equal(state.sends.length, 2);
+});
+
+test("a refusal during a write wins over its completion for both delivery paths", async t => {
+  const { root, store, enqueue, drain } = harness(t, {
+    createPeer: () => ({
+      async start() {}, stop() {},
+      async send(socket, text, options) {
+        await options.beforeSend();
+        options.onDeliveryStatus({ status: "denied", reason: "recipient refused" }, options.msgId);
+      },
+    }),
+  });
+  const q = enqueue("queued").entry;
+  await drain.tick();
+  assert.equal(publicQueueReceipt(store.read(q.id)).status, "denied");
+  const d = store.reserveDirect({ ...deliveryInput(root), sessionId: SESSION }).entry;
+  store.recordStatus(d, { status: "dropped", reason: "not accepted" }, d.msgId);
+  store.finishDirect(d, "sent_unconfirmed");
+  assert.equal(store.read(d.id).controlStatus, "dropped");
+});
+
 test("a retried enqueue returns the same entry and never exposes the body in a receipt", (t) => {
   const { enqueue } = harness(t);
   const first = enqueue();
@@ -91,21 +335,22 @@ test("a retried enqueue rejects changed account and workspace bindings without r
   }
 });
 
-test("bridges that queue the same message at once store it once", async (t) => {
+for (const routes of ["queued", "mixed", "direct"]) test(`simultaneous ${routes} requests store one delivery across bridge workers`, async (t) => {
   const { root, store } = harness(t);
   const gate = new Int32Array(new SharedArrayBuffer(8));
   const source = `
-    const { workerData: { gate, module, root, input }, parentPort } = require("node:worker_threads");
+    const { workerData: { gate, module, root, input, direct }, parentPort } = require("node:worker_threads");
     import(module).then(({ createQueuedDeliveryStore }) => {
       const store = createQueuedDeliveryStore({ root });
       Atomics.add(gate, 0, 1);
       Atomics.wait(gate, 1, 0);
-      parentPort.postMessage(store.enqueue(input).entry.id);
+      parentPort.postMessage((direct ? store.reserveDirect(input) : store.enqueue(input)).entry.id);
     });`;
   const input = { message: "Queued brief", sender: { threadId: "01a00000-0000-7000-8000-000000000001", turnId: "turn-1", cwd: root, accountFingerprint: CODEX_ACCOUNT }, recipient: { taskId: TASK, title: "Target", cwd: root, accountFingerprint: ACCOUNT } };
   const workerData = { gate, root: path.join(root, "queue"), module: new URL("../src/queued-claude-delivery.mjs", import.meta.url).href, input };
-  const ids = Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
-    const worker = new Worker(source, { eval: true, workerData });
+  const ids = Array.from({ length: 6 }, (_, index) => new Promise((resolve, reject) => {
+    const direct = routes === "direct" || routes === "mixed" && index % 2 === 1;
+    const worker = new Worker(source, { eval: true, workerData: { ...workerData, input: { ...input, sessionId: SESSION }, direct } });
     worker.once("message", resolve);
     worker.once("error", reject);
   }));
@@ -128,6 +373,19 @@ test("a lock left by a stopped bridge is taken over, and a fresh one reports tha
   assert.equal(enqueue().duplicate, false);
   assert.deepEqual(fs.readdirSync(path.dirname(lock)).filter((name) => !name.endsWith(".json")), []);
   assert.equal(store.list().length, 1);
+});
+
+test("a paused live bridge retains its send lock beyond the stale timeout", t => {
+  const { root, store } = harness(t);
+  fs.mkdirSync(store.root, { recursive: true, mode: 0o700 });
+  const lock = path.join(store.root, "enqueue.lock");
+  const content = JSON.stringify({ pid: process.pid, token: crypto.randomUUID() });
+  fs.writeFileSync(lock, content);
+  const old = new Date(Date.now() - 20 * 60 * 1000);
+  fs.utimesSync(lock, old, old);
+  assert.throws(() => store.reserveDirect({ ...deliveryInput(root), sessionId: SESSION }), { code: "CLAUDE_QUEUE_LOCKED" });
+  assert.equal(fs.readFileSync(lock, "utf8"), content);
+  assert.deepEqual(store.list(), []);
 });
 
 test("enqueue enforces the size and per-recipient limits", (t) => {

@@ -16,7 +16,7 @@ import { assertRecipientClass, preflightFailure, withBridgeDiagnostic } from "./
 import { resolveCodexSenderContext } from "./codex-sender-context.mjs";
 import { ReplyForwarder } from "./reply-forwarder.mjs";
 import { assertRoutingReload, clientReloadReason, createReloadControl, exitWhenClientCloses } from "./reload-control.mjs";
-import { assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, claudeAccounts, matchClaudeAccount, namedClaudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount, selectNamedClaudeAccount } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, bindUnsolicitedClaudeMessageAccount, claudeAccounts, inspectClaudeAccountMatch, matchClaudeAccount, namedClaudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, sameAccountIdentity, selectClaudeAccount, selectNamedClaudeAccount } from "./bridge-account-context.mjs";
 import { createQueuedDeliveryStore, publicQueueReceipt, QUEUE_STATES, queuedDeliveryEnabled } from "./queued-claude-delivery.mjs";
 import { recoverClaudeDesktopSession, resolveClaudeDesktopSession, sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { createHardenedRootPolicy, rootPolicyAccessScope } from "./hardened-root-policy.mjs";
@@ -30,7 +30,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.0.2";
+const VERSION = "3.1.0";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -129,44 +129,68 @@ const queuedDeliveries = createQueuedDeliveryStore({ log });
 
 const queueBlockedByRoots = () => rootPolicy.enabled && rootPolicy.mode !== "project-policy";
 
-async function queueDormantDelivery(error, { message, expectedCwd, sender, bindings, accounts, meta }) {
+function deliveryInput({ message, idempotencyKey, expectedCwd, sender, bindings, accounts, taskId, title }) {
+  return {
+    message, idempotencyKey, scopeBindings: bindings,
+    sender: { threadId: sender.threadId, turnId: sender.turnId, cwd: sender.cwd, accountFingerprint: accounts.codex.fingerprint },
+    recipient: { taskId, title: title ?? null, cwd: expectedCwd, accountFingerprint: accounts.claude.fingerprint },
+  };
+}
+
+async function queueDormantDelivery(error, { message, idempotencyKey, expectedCwd, sender, bindings, accounts, meta }) {
   if (error?.preflight?.code !== "CLAUDE_SESSION_NOT_READY" || !error.taskId || !sender || queueBlockedByRoots() || !queuedDeliveryEnabled()) return null;
   if (readClaudeInboundPolicy(expectedCwd).value !== "accept") return null;
   recheckScopeBindings(bindings);
   const active = await assertSender(meta);
   if (JSON.stringify(active) !== JSON.stringify(sender)) throw preflightFailure("CODEX_SENDER_CONTEXT_CHANGED", "The sender's active turn or permissions changed before this message could be queued.");
   assertAccountIdentity(requireBridgeAccounts(accounts));
-  const { entry, duplicate } = queuedDeliveries.enqueue({
-    message,
-    sender: { threadId: active.threadId, turnId: active.turnId, cwd: active.cwd, accountFingerprint: accounts.codex.fingerprint },
-    recipient: { taskId: error.taskId, title: error.title ?? null, cwd: expectedCwd, accountFingerprint: accounts.claude.fingerprint },
-  });
-  if (duplicate) {
-    const existing = readQueuedReceipt(entry.id, { duplicate });
-    if (!existing) throw preflightFailure("CLAUDE_QUEUE_RECEIPT_UNAVAILABLE", "The original queued receipt cannot be verified. Inspect the original task before any follow-up.");
-    return existing;
-  }
+  const { entry, duplicate } = queuedDeliveries.enqueue(deliveryInput({
+    message, idempotencyKey, expectedCwd, sender: active, bindings, accounts, taskId: error.taskId, title: error.title,
+  }));
+  if (duplicate) return duplicateReceipt(entry, active);
   const receipt = { ...publicQueueReceipt(entry), duplicate, nextAction: "read_claude_delivery" };
   return { ...textResult(`Queued for Claude Desktop task "${entry.recipient.title ?? entry.recipient.taskId}" because its session is not running. Nothing was opened and nothing has been sent yet.\nThe codex-bridge inside that session delivers this when the user next opens the session, if it can verify the session and the recipient's crossSessionInbound setting is still accept. It expires at ${new Date(entry.expiresAt).toISOString()}.\nQueue id: ${entry.id}\nDo not resend. Inspect read_claude_delivery with this queue id.`), structuredContent: { receipt } };
 }
 
-function readQueuedReceipt(id, { duplicate = false } = {}) {
-  if (!desktopOnly || queueBlockedByRoots()) return null;
+function duplicateReceipt(entry, sender) {
+  const existing = readStoredReceipt(entry.id, { duplicate: true, sender });
+  if (!existing) throw Object.assign(new Error("The original Claude receipt cannot be verified. Inspect the original task and do not resend."), { code: "CLAUDE_RECEIPT_UNAVAILABLE", deliveryState: "unknown" });
+  return existing;
+}
+
+function readStoredReceipt(id, { duplicate = false, sender } = {}) {
+  if (!desktopOnly) return null;
   const entry = queuedDeliveries.peek(id);
   if (!entry || !sameAccountIdentity({ claude: entry.recipient.accountFingerprint, codex: entry.sender.accountFingerprint }, readBridgeAccounts())) return null;
+  if (entry.direct ? sender?.status !== "verified" || sender.threadId !== entry.sender.threadId || sender.cwd !== entry.sender.cwd : queueBlockedByRoots()) return null;
   if (rootPolicy.enabled && !(rootPolicy.allows(entry.sender.cwd) && rootPolicy.allows(entry.recipient.cwd))) return null;
-  const outcome = entry.state === QUEUE_STATES.sentUnconfirmed ? readTranscriptOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId) : null;
+  if (entry.direct || entry.scopeBindings) {
+    try { recheckScopeBindings(entry.scopeBindings); } catch { return null; }
+  }
+  const live = entry.direct ? readReceipt(id) : null;
+  const terminal = ["refused", "denied", "dropped", "expired"].includes(entry.controlStatus);
+  const outcome = !live && !terminal && entry.sessionId && entry.msgId && !entry.failedBeforeWrite
+    ? readTranscriptOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId) : null;
+  const queued = publicQueueReceipt(entry);
+  const direct = entry.direct ? {
+    msgId: entry.id, sessionId: entry.sessionId, entrypoint: "claude-desktop", taskId: entry.recipient.taskId, title: entry.recipient.title,
+    cwd: entry.recipient.cwd, senderThreadId: entry.sender.threadId, senderTurnId: entry.sender.turnId,
+    ...(entry.idempotencyKey ? { idempotencyKey: entry.idempotencyKey } : {}),
+    status: entry.failedBeforeWrite ? "send_failed" : queued.status, sent: queued.sent, sentAt: entry.sentAt ?? null,
+    reason: entry.reason ?? null, reasonCode: entry.reasonCode, pending: !terminal && !entry.failedBeforeWrite,
+    ...live, retrySafe: false,
+  } : null;
   const receipt = {
-    ...publicQueueReceipt(entry),
+    ...(direct ?? queued),
     ...(duplicate ? { duplicate, nextAction: "read_claude_delivery" } : {}),
-    ...(outcome?.reply ? { status: "reply_received", reply: outcome.reply.text, source: outcome.reply.source, ...(outcome.reply.absorbed ? { replyAbsorbed: true } : {}) } : {}),
-    ...(outcome?.status === "interrupted" ? { status: "interrupted", outcome: "unknown", reasonCode: outcome.reasonCode, reason: outcome.reason } : {}),
+    ...(outcome?.reply ? { status: "reply_received", pending: false, sent: true, reply: outcome.reply.text, source: outcome.reply.source, ...(outcome.reply.absorbed ? { replyAbsorbed: true } : {}) } : {}),
+    ...(outcome?.status === "interrupted" ? { status: "interrupted", pending: false, outcome: "unknown", reasonCode: outcome.reasonCode, reason: outcome.reason } : {}),
   };
-  const prefix = duplicate ? "Existing Claude queue receipt. No additional message was queued or sent. Do not resend.\n" : "";
+  const prefix = duplicate ? "Existing Claude delivery receipt. No additional message was queued or sent. Do not resend.\n" : "";
   const result = { ...textResult(prefix + JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
-  if (![QUEUE_STATES.refused, QUEUE_STATES.expired, QUEUE_STATES.unknown, "interrupted"].includes(receipt.status)) return result;
-  return withBridgeDiagnostic({ ...result, isError: true }, new Error(receipt.reason ?? `Queued delivery status: ${receipt.status}`), {
-    component: "claude-bridge", operation: duplicate ? "send_to_claude_session" : "read_claude_delivery", code: receipt.reasonCode ?? `CLAUDE_QUEUE_${receipt.status.toUpperCase()}`,
+  if (!["refused", "expired", "unknown", "held", "denied", "dropped", "interrupted", "send_failed"].includes(receipt.status) && !(receipt.status === "sent_unconfirmed" && receipt.reasonCode)) return result;
+  return withBridgeDiagnostic({ ...result, isError: true }, new Error(receipt.reason ?? `Claude delivery status: ${receipt.status}`), {
+    component: "claude-bridge", operation: duplicate ? "send_to_claude_session" : "read_claude_delivery", code: receipt.reasonCode ?? `CLAUDE_${entry.direct ? "" : "QUEUE_"}${receipt.status.toUpperCase()}`,
     deliveryState: receipt.sent === false ? "not_sent" : "unknown", msgId: entry.id,
   });
 }
@@ -193,17 +217,25 @@ function formatSessionRow(s) {
 
 function withDesktopContext(session, accounts = readBridgeAccounts(), readContext = (entry, account) => readClaudeDesktopContext(entry, { account })) {
   return session.entrypoint === "claude-desktop"
-    ? { ...session, desktop: matchClaudeAccount(accounts, session, readContext)?.context ?? readContext(session, accounts.claude), inbound: readClaudeInboundPolicy(session.cwd) } : session;
+    ? { ...session, desktop: inspectClaudeAccountMatch(accounts, session, readContext).context, inbound: readClaudeInboundPolicy(session.cwd) } : session;
+}
+
+function selectedDesktopContext(accounts, session) {
+  const match = inspectClaudeAccountMatch(accounts, session);
+  if (match.status === "ambiguous" || match.context?.diagnostic) throw preflightFailure("CLAUDE_DESKTOP_TASK_UNVERIFIED", match.context.reason);
+  if (match.account && match.account.fingerprint !== accounts.claude.fingerprint) {
+    return { status: "missing", reason: "The session belongs to a different Claude account." };
+  }
+  return match.context;
 }
 
 function ownerOfRequest(accounts, { target, expectedTaskId, claudeAccount }) {
   if (claudeAccount !== undefined) return selectNamedClaudeAccount(accounts, claudeAccount);
   if (!accounts.claudeProfiles.length) return accounts;
   if (expectedTaskId !== undefined) {
-    const owner = claudeAccounts(accounts).find((account) => {
-      try { return readClaudeDesktopTasks({ account }).some((task) => task.taskId === expectedTaskId); } catch { return false; }
-    });
-    return owner ? selectClaudeAccount(accounts, owner.fingerprint) : accounts;
+    const owners = claudeAccounts(accounts).filter((account) => readClaudeDesktopTasks({ account }).some((task) => task.taskId === expectedTaskId));
+    if (new Set(owners.map(owner => owner.fingerprint)).size > 1) throw preflightFailure("CLAUDE_DESKTOP_TASK_UNVERIFIED", "Several signed-in Claude accounts claim this task. No message was queued or sent.");
+    return owners.length ? selectClaudeAccount(accounts, owners[0].fingerprint) : accounts;
   }
   if (["auto", "new"].includes(target)) return accounts;
   const needle = target.trim();
@@ -416,7 +448,7 @@ registerTool(
       EXISTING_SESSION_ROUTING +
       NO_UI_DELIVERY_FALLBACK +
       OPEN_SESSION_REQUIRED +
-      "A socket write alone does not confirm that Claude received the message. Set waitSec to 0 to send without confirmation. " +
+      "A socket write alone does not confirm that Claude received the message. Set waitSec to 0 to send without confirmation. Keep the same idempotencyKey for the same Desktop action across retries and restarts. Repeated identical messages without an ID reuse the existing receipt while queued, dispatching or uncertain and for an hour after a write. " +
       "Every send to a running session is refused while earlier messages to that session still await replies, including waitSec 0; " +
       "wait for those replies and read_claude_inbox before trying again. Desktop-only mode refuses CLI or unknown " +
       "entrypoints, partial names, ambiguous targets, and a missing or mismatched expectedCwd or expectedTaskId before sending. Use target auto and expectedCwd for automatic current-account discovery; expectedTaskId is optional only when auto finds exactly one matching task. " +
@@ -424,6 +456,7 @@ registerTool(
     inputSchema: {
       target: z.string().describe("Use auto to reach the only open session in expectedCwd, or an exact session identity to continue a task. New sessions cannot be created."),
       message: z.string().describe(`The message text to deliver. ${PROMPT_FIELD_HINT}`),
+      idempotencyKey: z.string().uuid().optional().describe("Stable UUID for one Desktop delivery. Reuse it for retries with the same message, sender and destination. Use a fresh UUID only for a separate intentional action."),
       expectedCwd: z.string().optional().describe("Exact absolute project directory independently verified by the caller; required in Desktop-only mode"),
       expectedTaskId: z.string().optional().describe("Exact native Claude Desktop task ID from list_claude_sessions; verify its returned title and cwd, using read_claude_transcript for context when needed. No UI interaction is required."),
       claudeAccount: z.string().optional().describe("With several signed-in Claude Desktop windows, the account to use for auto: a name or fingerprint from claudeAccounts in list_claude_sessions. Omit it for the main window."),
@@ -442,13 +475,14 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ target, message, waitSec, expectedCwd, expectedTaskId, claudeAccount }, extra) => {
+  async ({ target, message, idempotencyKey, waitSec, expectedCwd, expectedTaskId, claudeAccount }, extra) => {
     try {
       if (claudeAccount !== undefined && (!desktopOnly || expectedTaskId !== undefined || target !== "auto")) {
         throw preflightFailure("CLAUDE_ACCOUNT_SELECTION_INVALID", "claudeAccount selects the window for auto without expectedTaskId in Desktop mode. An exact session or task already identifies its account.");
       }
       if (target.trim().toLowerCase() === "new") throw preflightFailure("CLAUDE_DESKTOP_START_UNAVAILABLE", "The bridge cannot create a Claude session. Use target auto with the exact expectedCwd to reach a session that is already open there, or ask the user to open one.");
       if (!message.trim()) throw preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Supply a nonempty message.");
+      if (idempotencyKey && !desktopOnly) throw preflightFailure("CLAUDE_DESKTOP_REQUIRED", "Durable delivery keys require a verified Desktop sender and recipient.");
       runtime.assertCurrent();
       const accounts = desktopOnly ? ownerOfRequest(readBridgeAccounts(), { target, expectedTaskId, claudeAccount }) : null;
       const selectedAccounts = desktopOnly ? requireBridgeAccounts(accounts) : null;
@@ -456,9 +490,13 @@ registerTool(
       let recoveryBindings = null;
       const resolved = desktopOnly ? await recoverClaudeDesktopSession({ target, expectedCwd, expectedTaskId,
         sessions: listClaudeSessions().filter((entry) => entry.pid !== process.pid), account: accounts.claude,
-        readContext: (entry, account) => readClaudeDesktopContext(entry, { account }),
+        readContext: (entry) => selectedDesktopContext(accounts, entry),
       }, {
-        listTasks: () => readClaudeDesktopTasks({ account: accounts.claude }),
+        listTasks: () => {
+          const current = ownerOfRequest(readBridgeAccounts(), { target, expectedTaskId, claudeAccount });
+          if (current.claude.fingerprint !== selectedAccounts.claude) throw preflightFailure("CLAUDE_DESKTOP_TASK_UNVERIFIED", "The owner of the saved Claude task changed.");
+          return readClaudeDesktopTasks({ account: current.claude });
+        },
         listSessions: () => listClaudeSessions().filter((entry) => entry.pid !== process.pid),
         beforeInspect: async () => {
           const currentSender = await assertSender(extra?._meta);
@@ -472,7 +510,7 @@ registerTool(
           if (JSON.stringify(currentSender) !== JSON.stringify(recoverySender)) throw new Error("The sending turn changed during Desktop recovery");
         },
       }).catch(async (error) => {
-        const queued = await queueDormantDelivery(error, { message, expectedCwd, sender: recoverySender, bindings: recoveryBindings, accounts, meta: extra?._meta });
+        const queued = await queueDormantDelivery(error, { message, idempotencyKey, expectedCwd, sender: recoverySender, bindings: recoveryBindings, accounts, meta: extra?._meta });
         if (queued) return { queued };
         throw error;
       }) : { session: findClaudeSession(target, { desktopOnly }) };
@@ -498,8 +536,23 @@ registerTool(
       const wait = waitSec ?? 180;
       const desktop = session.entrypoint === "claude-desktop";
       const text = desktop ? desktopText(message) : message;
+      const reservation = desktopOnly ? queuedDeliveries.reserveDirect({
+        ...deliveryInput({ message, idempotencyKey, expectedCwd, sender, bindings: scopeBindings, accounts, taskId: selectedTaskId, title: session.desktop.title }),
+        sessionId: session.sessionId,
+      }) : null;
+      if (reservation?.duplicate) return duplicateReceipt(reservation.entry, sender);
+      const entry = reservation?.entry;
+      let written = false;
       const { msgId, reply, delivery } = await peer.sendAndWait(session.socket, text, {
         timeoutMs: wait * 1000,
+        ...(entry ? {
+          msgId: entry.id,
+          onSent: () => {
+            written = true;
+            queuedDeliveries.finishDirect(entry, QUEUE_STATES.sentUnconfirmed);
+          },
+          onDeliveryStatus: (control, id) => queuedDeliveries.recordStatus(entry, control, id),
+        } : {}),
         ...(selectedAccounts ? { accountContext: selectedAccounts } : {}),
         ...(sender ? { permissionMode: sender.mode, replyThreadId: sender.threadId, senderReview: sender.review, senderApprovalPolicy: sender.approvalPolicy } : {}),
         ...(desktop ? { recipient: { permissionMode: session.desktop.permissionMode ?? null, permissionClass: session.desktop.permissionClass ?? null, inboundPolicy: session.inbound?.value ?? null } } : {}),
@@ -518,7 +571,7 @@ registerTool(
           assertSessionRoot(current);
           if (desktopOnly) {
             assertClaudeSessionProcess(current);
-            const refreshed = withDesktopContext(current, selectClaudeAccount(readBridgeAccounts(), selectedAccounts.claude));
+            const refreshed = { ...current, desktop: selectedDesktopContext(selectClaudeAccount(readBridgeAccounts(), selectedAccounts.claude), current), inbound: readClaudeInboundPolicy(current.cwd) };
             assertDesktopTask(refreshed, selectedTaskId);
             const active = await assertSender(extra?._meta);
             if (rootPolicy.enabled) {
@@ -531,12 +584,23 @@ registerTool(
             }
             assertRecipientClass(refreshed, active);
             assertAccountIdentity(selectedAccounts);
+            const reserved = queuedDeliveries.peek(entry.id);
+            if (reserved?.state !== QUEUE_STATES.dispatching || reserved.msgId !== entry.id || reserved.dedupeKey !== entry.dedupeKey) {
+              throw preflightFailure("CLAUDE_DELIVERY_RESERVATION_CHANGED", "The original reservation changed. Inspect the existing delivery before any follow-up.");
+            }
           }
         },
         ...(desktop ? { transcriptSession: session } : {}),
+      }).catch(error => {
+        if (entry && !written) {
+          try { queuedDeliveries.finishDirect(entry, error.deliveryUncertain ? QUEUE_STATES.unknown : "send_failed"); }
+          catch { log("Could not finalize a Claude delivery reservation. Automatic resend remains blocked."); }
+        }
+        throw error;
       });
       const status = reply ? "reply_received" : delivery?.status ?? (wait === 0 ? "sent_unconfirmed" : "reply_timeout");
       const receipt = { status, msgId, target: session.name ?? String(session.pid), sessionId: session.sessionId, cwd: session.cwd, entrypoint: session.entrypoint, waitSec: wait,
+        ...(entry ? { retrySafe: false, ...(entry.idempotencyKey ? { idempotencyKey: entry.idempotencyKey } : {}) } : {}),
         ...(delivery?.status === "interrupted" ? { pending: false, outcome: "unknown", waitEnded: true,
           taskCancelled: false, retrySafe: false, nextAction: "inspect_existing_task_then_follow_up",
           reason: delivery.reason, interruption: { reasonCode: delivery.reasonCode, source: delivery.source,
@@ -591,14 +655,17 @@ registerTool(
   "read_claude_delivery",
   {
     title: "Inspect a Claude message receipt without resending",
-    description: "Read the latest recipient control receipt or correlated reply for a message sent by this MCP process, or the state of a queued delivery by its queue id. An interrupted receipt ends only reply waiting: task outcome remains unknown and background work may still run. Inspect the existing task before any scoped follow-up; never resend the original action automatically. Ordinary timeouts remain pending. Unknown IDs do not prove non-delivery; retain the original receipt after a reconnect and inspect the existing Claude session before any resend.",
+    description: "Read the latest recipient control receipt or correlated reply by message ID, or a queued delivery by queue ID. Desktop receipts remain available to the original sender after reconnecting. An interrupted receipt ends only reply waiting: task outcome remains unknown and background work may still run. Inspect the existing task before any scoped follow-up; never resend the original action automatically. Ordinary timeouts remain pending. Unknown IDs do not prove non-delivery.",
     inputSchema: { msgId: z.string().describe("The original message ID returned by send_to_claude_session") },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
-  async ({ msgId }) => {
+  async ({ msgId }, extra) => {
     const receipt = readReceipt(msgId);
-    const queued = receipt ? null : readQueuedReceipt(msgId);
-    if (queued) return queued;
+    if (!receipt && desktopOnly) {
+      const direct = queuedDeliveries.peek(msgId)?.direct;
+      const stored = readStoredReceipt(msgId, { sender: direct ? await readSender(extra?._meta) : null });
+      if (stored) return stored;
+    }
     if (!receipt) return failure(Object.assign(new Error("This MCP process has no receipt for that message ID. It may belong to a previous process; do not infer failure or resend. Inspect the original delivery through bridge diagnostics."), { code: "CLAUDE_RECEIPT_UNAVAILABLE", msgId, deliveryState: "unknown" }));
     const result = { ...textResult(JSON.stringify(receipt, null, 2)), structuredContent: { receipt } };
     if (["send_failed", "held", "refused", "denied", "expired", "dropped", "interrupted"].includes(receipt.status) || receipt.status === "sent_unconfirmed" && receipt.reasonCode) {
@@ -775,7 +842,7 @@ registerTool(
       ];
       const state = runtime.status();
       lines.push(`runtime pid:   ${state.pid}`, `loaded source: ${state.revision}`, `disk source:   ${state.diskRevision ?? "unreadable"}`, `runtime state: ${state.current ? "current" : `STALE - ${state.reason}; reconnect this MCP server in the existing task`}`);
-      const readiness = { receivingEndpoints: eligible.length, silentColdStartSupported: false, visibleProjectStartSupported: desktopOnly && !queueBlockedByRoots() && ["win32", "darwin"].includes(process.platform), recoveryOpensChats: false, scope: "discovered-sessions-only", ready: state.current && !projectPolicy?.error && eligible.length > 0 };
+      const readiness = { receivingEndpoints: eligible.length, silentColdStartSupported: false, visibleProjectStartSupported: false, recoveryOpensChats: false, scope: "discovered-sessions-only", ready: state.current && !projectPolicy?.error && eligible.length > 0 && (!desktopOnly || sender?.status === "verified" && accounts.codex.status === "verified") };
       const output = { ...textResult(lines.join("\n"), !state.current || Boolean(projectPolicy?.error)), structuredContent: { readiness, runtime: state, accounts: { claude: publicAccountState(accounts.claude), codex: publicAccountState(accounts.codex) }, discovery, replyForwarding: visibleForwarding, ...(projectPolicy ? { projectPolicy } : {}), ...(sender ? { sender } : {}) } };
       return eligible.length ? output : withBridgeDiagnostic(output, new Error(missingDesktopSession), { component: "claude-bridge", operation: "claude_bridge_status", code: "CLAUDE_SESSION_NOT_READY", readOnly: true });
     } catch (err) {

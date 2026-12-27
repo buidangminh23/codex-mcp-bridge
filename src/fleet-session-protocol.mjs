@@ -6,6 +6,12 @@ import { BACKGROUND_AGENTS, privateRelayDirectory, relayFailure, RELAY_UUID } fr
 import { assertPrivateRelayFile } from "./background-relay-storage.mjs";
 
 export const fail = (code, message) => relayFailure("FLEET_SESSION_" + code, message);
+
+export function unconfirmedDelivery(cause) {
+  const reason = String(cause?.preflight?.reason ?? cause?.message ?? "").replace(/\b(?:No message|Nothing) was sent(?:[.;]|$)/gi, "").trim();
+  return Object.assign(relayFailure(cause?.code ?? "FLEET_SESSION_UNCONFIRMED", reason || "The remote delivery could not be confirmed", "unknown", "delivery"), { cause });
+}
+
 export const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const validName = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
 export const validDigest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -263,11 +269,10 @@ export class SessionReceipts {
     }
     return Boolean(inserted.changes);
   }
-  retryUnconfirmed(id, result) {
+  claimRetry(id) {
     id = this.resolveId(id);
-    return Boolean(this.db.prepare(`UPDATE deliveries SET state='uncertain',result=? WHERE id=? AND closedAt IS NULL
-      AND (state='reserved' OR (state='uncertain' AND json_extract(result,'$.retryable')=1))`)
-      .run(JSON.stringify({ ...result, retryable: true }), id).changes);
+    return Boolean(this.db.prepare(`UPDATE deliveries SET state='reserved',result=NULL WHERE id=? AND closedAt IS NULL
+      AND state='uncertain' AND json_extract(result,'$.deliveryState')='not_sent'`).run(id).changes);
   }
   update(id, status, result, from = null, token = null) {
     id = this.resolveId(id);

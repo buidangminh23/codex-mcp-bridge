@@ -263,6 +263,26 @@ describe("native Codex response observation", () => {
     assert.match(f.read(mark).reason, /check=dispatch_correlation/);
   });
 
+  for (const variant of ["started_during_inspect", "identical_earlier_dispatch", "intervening_context", "intervening_start"]) {
+    it(`binds an active turn at the verified rollout boundary: ${variant}`, (t) => {
+      const f = fixture(t);
+      const records = f.turn();
+      f.append(records.slice(0, 2));
+      if (variant === "identical_earlier_dispatch") f.append([f.turn()[2]]);
+      if (variant === "intervening_context") f.append(f.turn({ turnId: EXECUTOR_ID }).slice(0, 2));
+      const mark = f.capture();
+      if (variant === "intervening_start") f.append([f.turn({ turnId: EXECUTOR_ID })[0]]);
+      f.append(records.slice(2));
+      const ambiguous = variant.startsWith("intervening");
+      const previousTurnId = variant === "started_during_inspect" ? PREVIOUS_TURN_ID : TURN_ID;
+      for (const result of [f.read(mark, { previousTurnId }), f.resolve(mark, { previousTurnId })]) {
+        assert.equal(result.status, ambiguous ? "unavailable" : "completed", result.reason);
+        assert.equal(result.text, ambiguous ? "" : "Received safely");
+        assert.equal(result.responseScope, ambiguous ? undefined : "same_turn_final");
+      }
+    });
+  }
+
   it("observes a same-turn final after the exact peer dispatch and preserves distinct peer messages", (t) => {
     const f = fixture(t);
     const records = f.turn();
@@ -344,6 +364,90 @@ describe("native Codex response observation", () => {
     assert.match(read().reason, /exact native dispatch/);
   });
 
+  for (const kind of ["user", "event", "unbound_user", "unbound_agent", "agent", "other_turn", "early_turn", "duplicate"]) {
+    it(`withholds a superseded or ambiguous creation reply: ${kind}`, (t) => {
+      const f = fixture(t);
+      const records = f.turn();
+      records[2].payload.name = "create_thread";
+      const next = {
+        user: { type: "response_item", payload: { type: "message", role: "user", turn_id: TURN_ID } },
+        event: { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID } },
+        unbound_user: { type: "event_msg", payload: { type: "user_message", message: "Replace this task" } },
+        unbound_agent: { type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "send_message_to_thread", output: "Replace this task" } },
+        agent: f.turn({ prompt: "Replace the original task" })[2],
+        other_turn: f.turn({ turnId: EXECUTOR_ID })[0],
+      }[kind];
+      if (next) records.splice(3, 0, next);
+      if (kind === "early_turn") records.splice(1, 0, f.turn({ turnId: EXECUTOR_ID })[0]);
+      if (kind === "duplicate") {
+        const another = f.turn({ turnId: EXECUTOR_ID });
+        another[2].payload.name = "create_thread";
+        records.push(...another);
+      }
+      f.append(records);
+      for (const turnId of [TURN_ID, null]) {
+        const result = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+        assert.equal(result.status, "unavailable", result.reason);
+        assert.equal(result.text, "");
+        assert.equal(result.replySha256, null);
+      }
+    });
+  }
+
+  for (const operation of ["create_thread", "send_message_to_thread"]) {
+    it(`accepts only a matching Claude observation notification after ${operation}`, (t) => {
+      const notice = "[Bridge notification about Claude reply observation; not a Claude reply]";
+      for (const variant of ["valid", "other_sender", "only_header", "unknown_code", "invalid_id"]) {
+        const f = fixture(t);
+        const mark = f.capture();
+        const records = f.turn();
+        records[2].payload.name = operation;
+        const code = variant === "unknown_code" ? "UNKNOWN" : "CLAUDE_REPLY_INTERRUPTED";
+        const msgId = variant === "invalid_id" ? "invalid" : crypto.randomUUID();
+        const prompt = variant === "only_header" ? notice : `${notice}\n\n[Bridge delivery status: ${code}]\nMessage id: ${msgId}\nReply waiting ended.`;
+        const relay = f.turn({ prompt, executorThreadId: variant === "other_sender" ? PREVIOUS_TURN_ID : EXECUTOR_ID })[2];
+        records.splice(3, 0, relay);
+        f.append(records);
+        const result = operation === "create_thread"
+          ? readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: null, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env })
+          : f.resolve(mark);
+        assert.equal(result.status, variant === "valid" ? "completed" : "unavailable", variant + " " + result.reason);
+        assert.equal(result.text, variant === "valid" ? "Received safely" : "");
+      }
+    });
+  }
+
+  for (const variant of ["cancelled", "twice", "with_input", "with_output", "other_id", "other_cwd", "no_start", "incomplete", "before_dispatch", "send"]) {
+    it(`ignores only a verified empty cancellation while a creation reply is pending: ${variant}`, (t) => {
+      const f = fixture(t);
+      const mark = f.capture();
+      const records = f.turn();
+      if (variant !== "send") records[2].payload.name = "create_thread";
+      const other = f.turn({ turnId: EXECUTOR_ID });
+      const interruption = other.slice(0, 2);
+      if (variant === "with_input") interruption.push({ type: "event_msg", payload: { type: "user_message", turn_id: EXECUTOR_ID } });
+      if (variant === "with_output") interruption.push(other[3]);
+      if (variant === "other_cwd") interruption[1].payload.cwd = f.home;
+      if (variant === "no_start") interruption.shift();
+      if (variant !== "incomplete") interruption.push({ type: "event_msg", payload: {
+        type: "turn_aborted", turn_id: variant === "other_id" ? PREVIOUS_TURN_ID : EXECUTOR_ID, reason: "user_cancelled",
+      } });
+      if (variant === "twice") {
+        interruption.push(...f.turn({ turnId: PREVIOUS_TURN_ID }).slice(0, 2),
+          { type: "event_msg", payload: { type: "turn_aborted", turn_id: PREVIOUS_TURN_ID, reason: "user_cancelled" } });
+      }
+      records.splice(variant === "before_dispatch" ? 2 : 3, 0, ...interruption);
+      f.append(records);
+      const recoverable = variant === "cancelled" || variant === "twice";
+      for (const turnId of variant === "send" ? [TURN_ID] : [TURN_ID, null]) {
+        const result = variant === "send" ? f.resolve(mark)
+          : readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+        assert.equal(result.status, recoverable ? "completed" : "unavailable", result.reason);
+        assert.equal(result.text, recoverable ? "Received safely" : "");
+      }
+    });
+  }
+
   it("resolves a late create_thread turn from the rollout and ignores aborted follow-up turns", (t) => {
     const f = fixture(t);
     const createdTurnId = TURN_ID;
@@ -423,6 +527,20 @@ describe("native Codex response observation", () => {
     assert.match(f.read(watermark).reason, /multiple rollout segments/);
     fs.unlinkSync(f.file);
     assert.match(f.read(watermark).reason, /disappeared/);
+  });
+
+  it("does not accumulate unrelated turn boundaries after a historical creation completed", (t) => {
+    const f = fixture(t);
+    const created = f.turn();
+    created[2].payload.name = "create_thread";
+    f.append(created);
+    const later = f.turn({ turnId: PREVIOUS_TURN_ID });
+    f.append([later[0]]);
+    fs.appendFileSync(f.file, line(later[1]).repeat(65537));
+    const result = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: TURN_ID, expectedCwd: f.cwd,
+      executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
   });
 
   it("streams histories above 16 MiB while retaining exact prefix and reply verification", (t) => {

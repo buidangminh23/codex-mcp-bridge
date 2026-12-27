@@ -43,6 +43,7 @@ export const WORKSPACE_UNASSIGNED = "DESKTOP_WORKSPACE_UNASSIGNED";
 export const UNASSIGNED_WORKSPACE_GRACE_MS = 120000;
 const RELEASE_STATUSES = new Set(["completed", "interrupted", "failed"]);
 const UNMATCHED_REPLY_GRACE_MS = 3000;
+const ROLLOUT_RETRY_DELAYS_MS = [40, 120, 340, 800];
 const STALE_PROJECT_LOCK_MS = 300000;
 const METADATA_READ_OPTIONS = { includeOutputs: false, maxOutputCharsPerItem: 1 };
 
@@ -654,13 +655,31 @@ export class DesktopTaskDelivery {
     }
   }
 
-  async send({ threadId, prompt, cwd, model, effort, name, deadline, onPrepared, ackTimeoutMs }) {
-    const inspected = await this.inspect(threadId, cwd, { deadline });
+  async send({ threadId, prompt, cwd, model, effort, name, deadline, beforeDispatch, onPrepared, ackTimeoutMs }) {
+    let inspected = await this.inspect(threadId, cwd, { deadline });
     const scopeBinding = this.security.hardenedRoots?.mode === "project-policy" ? this.security.hardenedRoots.capture(inspected.thread.cwd) : undefined;
-    if (name) await this.request("set_thread_title", { threadId, title: name.trim().slice(0, 200) }, { deadline, projectScope: inspected.projectScope, scopeBinding });
     const expectedCwd = realpathSync.native(inspected.thread.cwd);
     const accountContext = this.accountContext?.();
-    const watermark = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+    const captureDeadline = Math.min(deadline ?? Infinity, this.now() + 3000);
+    let watermark = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+    for (const delay of ROLLOUT_RETRY_DELAYS_MS) {
+      if (watermark.status !== "unavailable" || !isTransientRolloutRead(watermark.reason) &&
+          !/Multiple rollouts require|rollout is empty/.test(watermark.reason)) break;
+      const remaining = captureDeadline - this.now();
+      if (remaining <= 0) break;
+      await this.sleep(Math.min(delay, remaining));
+      if (this.now() >= captureDeadline) break;
+      const refreshed = await this.inspect(threadId, expectedCwd, { deadline });
+      if (refreshed.executorThreadId !== inspected.executorThreadId || accountContext && !sameAccountContext(accountContext, this.accountContext())) {
+        throw Object.assign(new Error("The native executor or account changed during rollout verification. No prompt was sent."), { sent: false });
+      }
+      inspected = refreshed;
+      const next = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+      watermark = next.status === "available" ? next : { ...next, blockDispatch: true };
+    }
+    if (watermark.blockDispatch || isTransientRolloutRead(watermark.reason)) {
+      throw Object.assign(new Error("The pre-send Codex rollout could not be verified. No prompt was sent."), { code: "DESKTOP_ROLLOUT_UNVERIFIED", sent: false });
+    }
     // Preserve the exact pre-send observation before any possibly ambiguous write.
     // An unconfirmed receipt permits observation, never resending or an approval bypass.
     const delivered = {
@@ -672,6 +691,8 @@ export class DesktopTaskDelivery {
         accountContext: accountContext ? { ...accountContext } : null, watermark,
       },
     };
+    if (beforeDispatch) await beforeDispatch(delivered);
+    if (name) await this.request("set_thread_title", { threadId, title: name.trim().slice(0, 200) }, { deadline, projectScope: inspected.projectScope, scopeBinding });
     let envelope;
     try { envelope = await this.request("send_message_to_thread", {
       threadId, prompt,
@@ -788,6 +809,10 @@ export class DesktopTaskDelivery {
       }
     };
     const pause = () => this.sleep(Math.min(1500, timeoutMs - (this.now() - startedAt)));
+    const uncorrelated = (observationReason) => ({
+      threadId, turnId: null, status: "observation_unavailable", responseStatus: "unavailable", observationStatus: "unavailable",
+      observationReason, text: "", assistantItems: [], replySha256: null, responseSource: null, activity: [], errors: [], durationMs: this.now() - startedAt,
+    });
     for (;;) {
       if (this.now() - startedAt >= timeoutMs) return expired();
       let response;
@@ -862,11 +887,7 @@ export class DesktopTaskDelivery {
             }
             const status = typeof snapshot.thread.status === "string" ? snapshot.thread.status : snapshot.thread.status?.type;
             if (status === "idle" && snapshot.latestTurn?.id === unmatchedTerminal.id && snapshot.latestTurn.status === unmatchedTerminal.status) {
-              return {
-                threadId, turnId: null, status: "observation_unavailable", responseStatus: "unavailable", observationStatus: "unavailable",
-                observationReason: "Codex Desktop reports an idle task, but its latest finished turn could not be correlated to this delivery after the rollout grace period. Inspect the existing task and receipt; do not resend the prompt.",
-                text: "", assistantItems: [], replySha256: null, responseSource: null, activity: [], errors: [], durationMs: this.now() - startedAt,
-              };
+            return uncorrelated("Codex Desktop reports an idle task, but its latest finished turn could not be correlated to this delivery after the rollout grace period. Inspect the existing task and receipt; do not resend the prompt.");
             }
             unmatchedTerminal = null;
           }
@@ -891,6 +912,10 @@ export class DesktopTaskDelivery {
           }
           deferredTurn = null;
           const responseStatus = observed.status;
+        if (responseObservation?.watermark?.status === "unavailable" && responseStatus === "unavailable" &&
+            !observed.dispatchObserved && status === "completed") {
+          return uncorrelated("No trusted pre-send rollout watermark is available for this delivery. Inspect the existing task and receipt; do not resend the prompt.");
+        }
           if (existingTurn && !observed.dispatchObserved && !["completed", "completed_no_reply"].includes(responseStatus)) {
             turnId = null;
             if (this.now() - startedAt >= timeoutMs) return expired();

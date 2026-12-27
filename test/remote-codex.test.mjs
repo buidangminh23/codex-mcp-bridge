@@ -8,9 +8,10 @@ import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { handleRemoteRequest, validateRemoteRequest, remoteSshArguments, exchangeRemoteRequest, readRemoteProfile, repositoryIdentity, forwardRemoteRequest, remoteRequestResponse, remoteNativeAdapter } from "../src/remote-codex.mjs";
-import { RelaySocketServer } from "../src/native-relay-companion.mjs";
+import { createRelayServers, RelaySocketServer } from "../src/native-relay-companion.mjs";
 import { registerRemoteCodexTools } from "../src/remote-codex-tools.mjs";
 import { NativeCreationReceipts, creationRequestHash } from "../src/native-creation-receipts.mjs";
+import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 
 const ROOT = path.resolve(os.tmpdir(), "remote-codex-project");
 const TARGET = randomUUID(), SENDER = randomUUID(), EXECUTOR = randomUUID();
@@ -55,6 +56,38 @@ function fixture(overrides = {}) {
   };
   return { options, calls, rows, project, thread, accounts, sends: () => calls.filter((call) => call.operation === "send_message_to_thread") };
 }
+
+test("remote delivery verifies and rechecks the receiving home independently of the daemon account", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "remote-account-"));
+  const previous = process.env.CODEX_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  process.env.CODEX_HOME = path.join(directory, "signed-out");
+  const env = { CODEX_HOME: directory };
+  const write = account => {
+    const claims = Buffer.from(JSON.stringify({ sub: account })).toString("base64url");
+    fs.writeFileSync(path.join(directory, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: account, id_token: `test.${claims}.test` } }), { mode: 0o600 });
+  };
+  write("secondary");
+  const f = fixture({ env, readAccounts: undefined, assertAccounts: undefined });
+  const input = request();
+  const delivered = await handleRemoteRequest(input, f.options);
+  assert.equal(delivered.status, "submitted");
+  assert.equal(f.rows.get(input.requestId).accounts.codex, readCodexAccountContext({ env }).fingerprint);
+  process.env.CODEX_HOME = directory;
+  assert.equal((await handleRemoteRequest(input, f.options)).duplicate, true);
+  const dispatch = f.options.relay.requestDesktop;
+  f.options.relay.requestDesktop = async (...args) => {
+    const response = await dispatch(...args);
+    write("switched");
+    return response;
+  };
+  await assert.rejects(handleRemoteRequest(request(), f.options), { code: "REMOTE_ACCOUNT_CHANGED" });
+  assert.equal(f.sends().length, 1);
+});
 
 test("remote delivery permits different Codex accounts and preserves the real sender", async () => {
   const f = fixture(), input = request();
@@ -186,6 +219,56 @@ test("refuses the internal relay executor as a target", async () => {
   const f = fixture({ executor: () => TARGET });
   await assert.rejects(handleRemoteRequest(request(), f.options), { code: "REMOTE_THREAD_MISMATCH" });
   assert.equal(f.sends().length, 0);
+});
+
+test("keeps a deferred remote result between requests to the same companion", async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "remote-codex-deferred-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(cwd);
+  execFileSync("git", ["init", "--quiet", cwd], { windowsHide: true });
+  execFileSync("git", ["-C", cwd, "config", "remote.origin.url", "https://example.com/org/repo.git"], { windowsHide: true });
+  const env = { CODEX_HOME: root, CODEX_RELAY_ID: EXECUTOR, CODEX_BRIDGE_ALLOWED_ROOTS: cwd };
+  const claims = Buffer.from(JSON.stringify({ sub: "receiver" })).toString("base64url");
+  fs.writeFileSync(path.join(root, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "receiver", id_token: `test.${claims}.test` } }), { mode: 0o600 });
+  const f = fixture();
+  f.project.path = cwd;
+  f.thread.cwd = cwd;
+  const nativeTools = { async dispatchDesktop({ operation, arguments: args }, options) {
+    const { result } = await f.options.relay.requestDesktop(operation, args, options);
+    return { success: true, structuredContent: result };
+  } };
+  const { remoteRelay } = createRelayServers({ nativeTools, env, signalExit: false });
+  const input = { ...request(), cwd };
+  const open = fs.openSync;
+  const blocked = t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+    if (flags === "wx" && String(file).endsWith(".pending")) throw Object.assign(Error("Storage full"), { code: "ENOSPC" });
+    return open(file, flags, ...rest);
+  });
+  const delivered = await remoteRelay.requestHandler(input);
+  assert.equal(delivered.result?.status, "submitted", JSON.stringify(delivered.error));
+  blocked.mock.restore();
+  const recovered = await remoteRelay.requestHandler(input);
+  assert.deepEqual(recovered.result, { ...delivered.result, duplicate: true });
+  assert.equal(f.sends().length, 1);
+});
+
+test("retains a confirmed remote send after a denied receipt replacement", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-codex-denied-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "receipts"), input = request();
+  const receipts = new NativeCreationReceipts({ directory, accountProviders: ["codex"] });
+  const write = receipts.write.bind(receipts);
+  t.mock.method(receipts, "write", (row, exclusive) => {
+    if (row.state === "completed") throw Object.assign(Error("Replacement denied"), { code: "EPERM" });
+    return write(row, exclusive);
+  });
+  const f = fixture({ receipts });
+  const result = await handleRemoteRequest(input, f.options);
+  assert.equal(result.status, "submitted");
+  f.options.receipts = new NativeCreationReceipts({ directory, accountProviders: ["codex"] });
+  assert.deepEqual(await handleRemoteRequest(input, f.options), { ...result, duplicate: true });
+  assert.equal(f.calls.filter(({ operation }) => operation === "send_message_to_thread").length, 1);
 });
 
 test("signed receipts survive receiver restart and bind both accounts and the request", async (t) => {

@@ -7,6 +7,7 @@ import test from "node:test";
 import { fleetSender, registerFleetSessionTools } from "../src/fleet-session-tools.mjs";
 import { createFleetSessionRouter } from "../src/fleet-session-routing.mjs";
 import { hash, senderIdentity, SessionReceipts } from "../src/fleet-session-protocol.mjs";
+import { preflightFailure } from "../src/recipient-preflight.mjs";
 
 const id = randomUUID();
 const requestId = randomUUID();
@@ -55,6 +56,37 @@ test("pending work is polled through its original receipt without sending a seco
   assert.equal((await tools.send_to_fleet_session({ requestId, prompt: "hello", waitSec: 1 })).structuredContent.output, "ok");
   assert.equal(sends, 1);
   assert.equal(reads, 1);
+});
+
+test("a failed authorization check while polling a running send cannot authorize a second send", async () => {
+  const identity = () => fleetSender("codex", { ...verified, threadId: id, turnId: id }, account);
+  let sends = 0;
+  const tools = fixture(identity, {
+    async sendFleetSession() { sends++; return { requestId, status: "running" }; },
+    async readFleetSession() { throw preflightFailure("BRIDGE_ACCOUNT_CHANGED", "The account changed"); },
+  });
+  const result = await tools.send_to_fleet_session({ requestId, prompt: "hello", waitSec: 1 });
+  const diagnostic = result.structuredContent.diagnostic;
+  assert.equal(diagnostic.code, "BRIDGE_ACCOUNT_CHANGED");
+  assert.equal(diagnostic.deliveryState, "unknown");
+  assert.equal(diagnostic.retrySafe, false);
+  assert.equal(diagnostic.sent, null);
+  assert.doesNotMatch(JSON.stringify(result), /No message was sent/);
+  assert.equal(sends, 1);
+});
+
+test("a runtime change after dispatch withholds the output without repeating a stale preflight assurance", async () => {
+  let changed = false;
+  const tools = fixture(() => {
+    if (changed) throw new Error("Routing configuration changed. No message was sent; reconnect first.");
+    return fleetSender("codex", { ...verified, threadId: id, turnId: id }, account);
+  }, {
+    async sendFleetSession() { changed = true; return { requestId, status: "completed", output: "private reply" }; },
+  });
+  const result = await tools.send_to_fleet_session({ requestId, prompt: "hello", waitSec: 0 });
+  assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+  assert.match(result.structuredContent.diagnostic.reason, /configuration changed/);
+  assert.doesNotMatch(JSON.stringify(result), /No message was sent|private reply/);
 });
 
 test("sender cancellation is honored during verification and propagated through routing", async () => {
@@ -201,6 +233,12 @@ test("over-long prompt reusing requestId checks send digest and lowercased IDs m
   });
   assert.equal(mismatchedLong.isError, true);
   assert.equal(mismatchedLong.structuredContent.diagnostic.code, "FLEET_SESSION_OWNER");
+  assert.equal(mismatchedLong.structuredContent.diagnostic.retrySafe, false);
+  const mismatchedBytes = await handlers.get("send_to_fleet_session")({
+    requestId: shortReqId, host: "mac", agent: "antigravity", sessionId: targetSessionId, prompt: "漢".repeat(22000), waitSec: 0,
+  });
+  assert.equal(mismatchedBytes.structuredContent.diagnostic.code, "FLEET_SESSION_OWNER");
+  assert.equal(mismatchedBytes.structuredContent.diagnostic.retrySafe, false);
 
   const matchedLong = await handlers.get("send_to_fleet_session")({
     requestId: longReqId, host: "mac", agent: "antigravity", sessionId: targetSessionId, prompt: longPrompt, waitSec: 0,

@@ -833,6 +833,56 @@ describe("Desktop task MCP integration", () => {
     });
   });
 
+  it("shares a native delivery across concurrent MCP processes and ambiguous acknowledgements", async () => {
+    const writes = [];
+    const renames = [];
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: "old-turn", status: "completed" }] };
+      if (operation === "set_thread_title") {
+        renames.push(args.title);
+        return { threadId: args.threadId };
+      }
+      if (operation === "send_message_to_thread") {
+        writes.push(args.prompt);
+        return { threadId: args.threadId, status: "queued" };
+      }
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client, home, env }) => {
+      const sibling = await additionalBridgeProcess({ home, env });
+      const send = (instance, idempotencyKey, prompt = "One native action") => instance.callTool({
+        name: "send_to_codex_thread", arguments: { threadId: "task", prompt, openInApp: false, idempotencyKey },
+      });
+      try {
+        const results = await Promise.all([send(client), send(sibling.client)]);
+        assert.equal(writes.length, 1);
+        const ids = results.map(result => result.structuredContent?.deliveryId);
+        assert.ok(ids[0], JSON.stringify(results));
+        assert.equal(ids[0], ids[1]);
+        assert.equal(results.filter(result => result.structuredContent?.duplicate).length, 1);
+        const repeated = await send(client);
+        assert.equal(repeated.structuredContent.deliveryId, ids[0]);
+        assert.equal(repeated.structuredContent.status, "existing");
+        assert.equal(repeated.structuredContent.sent, null);
+        assert.equal(repeated.structuredContent.retrySafe, false);
+        assert.equal(repeated.structuredContent.nextAction, "wait_codex_reply");
+        const key = randomUUID();
+        const second = await send(client, key);
+        assert.notEqual(second.structuredContent.deliveryId, ids[0]);
+        const retry = await send(sibling.client, key);
+        assert.equal(retry.structuredContent.deliveryId, second.structuredContent.deliveryId);
+        const changed = await send(client, key, "A different native action");
+        assert.equal(changed.isError, true);
+        assert.equal(changed.structuredContent.diagnostic.code, "CODEX_DELIVERY_CONFLICT");
+        const changedTitle = await sibling.client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "One native action", name: "Must not be applied", idempotencyKey: key } });
+        assert.equal(changedTitle.isError, true);
+        assert.deepEqual(renames, []);
+        assert.equal(writes.length, 2);
+      } finally {
+        await sibling.client.close();
+      }
+    });
+  });
+
   it("returns the prepared deliveryId when a send fails after the prompt was written", async () => {
     let answer;
     const calls = [];
@@ -843,7 +893,7 @@ describe("Desktop task MCP integration", () => {
       if (operation === "wait_threads") return { polls: [{ thread: { id: "task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "old-turn", status: "completed" } }] };
       throw new Error(`Unexpected operation ${operation}`);
     }, async ({ client }) => {
-      const send = () => client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "Original work", openInApp: false } });
+      const send = () => client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "Original work", openInApp: false, idempotencyKey: randomUUID() } });
       for (const [respond, reason] of [
         [() => { throw Object.assign(new Error("Malformed relay answer"), { code: "RELAY_BAD_RESPONSE" }); }, /Malformed relay answer/],
         [({ threadId }) => ({ threadId, status: "queued" }), /Desktop send is not confirmed/],
@@ -1193,7 +1243,7 @@ describe("Desktop task MCP integration", () => {
     const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-concurrency-${randomUUID()}` : path.join(socketRoot, "d.sock");
     try {
       await withBridge(() => { throw new Error("Desktop sends must not reach the app-server"); }, async ({ client, server }) => {
-        const send = (threadId) => client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt: "Task", openInApp: false } });
+        const send = (threadId) => client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt: "Task", openInApp: false, idempotencyKey: randomUUID() } });
         const first = send("same");
         await Promise.race([firstWaiting, first.then((response) => assert.fail(`Desktop send returned before observation: ${JSON.stringify(response)}`))]);
         const second = send("same");

@@ -3,7 +3,7 @@ import os from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS } from "./fleet-session-protocol.mjs";
+import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, unconfirmedDelivery } from "./fleet-session-protocol.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 
 const uuid = z.string().uuid();
@@ -38,6 +38,8 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
     register(name, { title, description, inputSchema,
       annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: true } }, async (args, extra) => {
       let started = false;
+      let receipt;
+      const diagnostic = { component: "fleet-session", operation: name, requestId: args.requestId, readOnly };
       try {
         const checkCancellation = () => {
           if (extra?.signal?.aborted) throw Object.assign(new Error("The fleet request was cancelled before dispatch."), { code: "FLEET_SESSION_CANCELLED", deliveryState: "not_sent" });
@@ -54,7 +56,6 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
         const origin = { sender: original.sender, checkSender, requestId: args.requestId, signal: extra?.signal };
         await checkSender();
         checkCancellation();
-        let receipt;
         if (!readOnly && fleetHandoffHeader(original.sender, args.requestId).length + args.prompt.length > MAX_FLEET_PROMPT_CHARS) {
           if (typeof readFleetSession === "function") {
             try { receipt = await readFleetSession({ ...route, ...origin }); }
@@ -76,10 +77,13 @@ export function registerFleetSessionTools(register, { identify, loadRouter = () 
           throw Object.assign(new Error("The returned receipt did not match this handoff."), { code: "FLEET_RECEIPT_INVALID" });
         }
         const failed = ["uncertain", "failed"].includes(receipt.status);
-        return { content: [{ type: "text", text: JSON.stringify(receipt) }], structuredContent: receipt, ...(failed ? { isError: true } : {}) };
+        const result = { content: [{ type: "text", text: JSON.stringify(receipt) }], structuredContent: receipt, ...(failed ? { isError: true } : {}) };
+        if (receipt.status !== "uncertain") return result;
+        return withBridgeDiagnostic(result, new Error(receipt.output || "The remote delivery could not be confirmed"),
+          { ...diagnostic, code: receipt.code ?? "FLEET_SESSION_UNCONFIRMED", deliveryState: "unknown" });
       } catch (error) {
-        if (started && !error.deliveryState) error.deliveryState = "unknown";
-        return withBridgeDiagnostic({ isError: true, content: [] }, error, { component: "fleet-session", operation: name, requestId: args.requestId, readOnly });
+        const failure = started && (receipt || !error?.deliveryState) ? unconfirmedDelivery(error) : error;
+        return withBridgeDiagnostic({ isError: true, content: [] }, failure, diagnostic);
       }
     });
   }

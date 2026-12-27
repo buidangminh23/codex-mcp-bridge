@@ -7,7 +7,7 @@ import childProcess, { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { it } from "node:test";
 import { NativeCreationReceipts, creationRequestHash } from "../src/native-creation-receipts.mjs";
-import { handleRelayRequest, RelaySocketServer } from "../src/native-relay-companion.mjs";
+import { createNativeScopeAuthorizer, handleRelayRequest, RelaySocketServer } from "../src/native-relay-companion.mjs";
 import { NativeDesktopRelay } from "../src/native-relay.mjs";
 
 const accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
@@ -50,6 +50,135 @@ it("retains late native creation results after the caller's socket timeout and a
   assert.equal(duplicate.ok, false);
   assert.equal(f.calls(), 1);
 });
+for (const scenario of ["temporary", "root", "expired", "conflict", "account", "tampered", "replaced", "outside"]) {
+  it(`verifies the eventual saved project before releasing a new task: ${scenario}`, async t => {
+    const f = fixture(t);
+    const cwd = path.join(f.dir, "project"), child = path.join(cwd, "assigning");
+    fs.mkdirSync(child, { recursive: true });
+    const env = { CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: cwd, CODEX_BRIDGE_DESKTOP_TASKS: "1",
+      CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0" };
+    let assigned = false;
+    const dispatchDesktop = async ({ operation, arguments: input }, options) => {
+      await options.beforeSend?.();
+      if (operation === "create_thread") return f.deps.dispatchDesktop();
+      if (operation === "list_projects") return { success: true, structuredContent: {
+        projects: [{ projectId: "project", projectKind: "local", hostId: "local", path: cwd }],
+      } };
+      assert.equal(operation, "read_thread");
+      const pending = input.threadId === "new-thread" && !assigned;
+      const temporary = scenario === "root" ? path.parse(cwd).root : scenario === "outside" ? f.dir : child;
+      return { success: true, structuredContent: { thread: { id: input.threadId, kind: "codex", hostId: "local",
+        cwd: pending ? temporary : cwd, projectId: pending && scenario === "conflict" ? "other" : "project" } } };
+    };
+    const deps = { ...f.deps, env, dispatchDesktop, authorize: createNativeScopeAuthorizer({ env, dispatchDesktop }) };
+    const created = await handleRelayRequest(f.create, deps);
+    assert.equal(created.ok, false);
+    assert.notEqual(created.error.sent, false);
+    assert.equal(JSON.stringify(created).includes("new-thread"), false);
+    if (scenario === "outside" || scenario === "conflict") {
+      assigned = true;
+      assert.equal((await handleRelayRequest(f.poll, deps)).result.status, "failed");
+      assert.equal(f.calls(), 1);
+      return;
+    }
+    assert.equal(created.error.code, "NATIVE_DELIVERY_UNCONFIRMED");
+    const waiting = await handleRelayRequest(f.poll, deps);
+    assert.deepEqual(waiting.result, { status: "pending" });
+    assert.equal(JSON.stringify(waiting).includes("new-thread"), false);
+    const restarted = { ...deps, creationReceipts: new NativeCreationReceipts({ directory: f.store.directory }),
+      authorize: createNativeScopeAuthorizer({ env, dispatchDesktop }) };
+    if (scenario === "expired") {
+      const later = Date.now() + 121000;
+      t.mock.method(Date, "now", () => later);
+    }
+    if (scenario === "account") restarted.assertAccount = () => { throw Error("changed"); };
+    if (scenario === "tampered") {
+      const file = f.store.file(f.id);
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("new-thread", "other-task"));
+    }
+    if (scenario === "replaced") {
+      fs.renameSync(cwd, cwd + "-old");
+      fs.mkdirSync(cwd);
+      restarted.authorize = createNativeScopeAuthorizer({ env, dispatchDesktop });
+    }
+    assigned = scenario !== "expired";
+    const recovered = await handleRelayRequest(f.poll, restarted);
+    if (["temporary", "root"].includes(scenario)) {
+      assert.equal(recovered.result.status, "completed");
+      assert.equal(recovered.result.result.threadId, "new-thread");
+      assert.equal((await handleRelayRequest(f.poll, restarted)).result.status, "completed");
+    } else {
+      assert.ok(!recovered.ok || recovered.result.status === "failed");
+      assert.equal(JSON.stringify(recovered).includes("new-thread"), false);
+    }
+    assert.equal((await handleRelayRequest(f.create, restarted)).ok, false);
+    assert.equal(f.calls(), 1);
+  });
+}
+
+it("recovers a signed creation result after a denied final replacement and a restart", async t => {
+  const f = fixture(t);
+  const write = f.store.write.bind(f.store);
+  t.mock.method(f.store, "write", (row, exclusive) => {
+    if (row.state === "completed") throw Object.assign(Error("Replacement denied"), { code: "EPERM" });
+    return write(row, exclusive);
+  });
+  const created = await handleRelayRequest(f.create, f.deps);
+  assert.equal(created.result.threadId, "new-thread");
+  const restarted = { ...f.deps, creationReceipts: new NativeCreationReceipts({ directory: f.store.directory }) };
+  for (const deps of [f.deps, restarted]) {
+    const reply = await handleRelayRequest(f.poll, deps);
+    assert.equal(reply.result.status, "completed");
+    assert.equal(reply.result.result.threadId, "new-thread");
+    assert.equal((await handleRelayRequest(f.create, deps)).ok, false);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(f.store.file(f.id), "utf8")).state, "completed");
+  assert.equal((await handleRelayRequest(f.poll, { ...restarted, resolveExecutor: () => ({ threadId: "other" }) })).ok, false);
+  const altered = { ...f.poll, accountContext: { ...accounts, codex: "d".repeat(64) } };
+  assert.equal((await handleRelayRequest(altered, { ...restarted, assertAccount() {} })).ok, false);
+  f.revoke();
+  assert.equal((await handleRelayRequest(f.poll, restarted)).ok, false);
+  assert.equal(f.calls(), 1);
+});
+
+it("withholds a modified recovery result even with an intact reservation", async t => {
+  const f = fixture(t);
+  const write = f.store.write.bind(f.store);
+  t.mock.method(f.store, "write", (row, exclusive) => {
+    if (row.state === "completed") throw Object.assign(Error("Replacement denied"), { code: "EPERM" });
+    return write(row, exclusive);
+  });
+  await handleRelayRequest(f.create, f.deps);
+  const file = f.store.file(f.id) + ".result";
+  const row = JSON.parse(fs.readFileSync(file, "utf8"));
+  row.result.threadId = "unowned";
+  fs.writeFileSync(file, JSON.stringify(row));
+  const reply = await handleRelayRequest(f.poll, f.deps);
+  assert.equal(reply.ok, false);
+  assert.match(reply.error.message, /signature/);
+  assert.equal(f.calls(), 1);
+});
+
+it("holds a verified result while storage is full and repairs it on a later receipt lookup", async t => {
+  const f = fixture(t);
+  const open = fs.openSync;
+  const blocked = t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+    if (flags === "wx" && String(file).endsWith(".pending")) throw Object.assign(Error("Storage full"), { code: "ENOSPC" });
+    return open(file, flags, ...rest);
+  });
+  const created = await handleRelayRequest(f.create, f.deps);
+  assert.equal(created.result.threadId, "new-thread");
+  const recovered = await handleRelayRequest(f.poll, f.deps);
+  assert.equal(recovered.result.status, "completed");
+  assert.equal(recovered.result.result.threadId, "new-thread");
+  blocked.mock.restore();
+  assert.equal((await handleRelayRequest(f.poll, f.deps)).result.status, "completed");
+  const restarted = { ...f.deps, creationReceipts: new NativeCreationReceipts({ directory: f.store.directory }) };
+  assert.equal((await handleRelayRequest(f.poll, restarted)).result.result.threadId, "new-thread");
+  assert.equal((await handleRelayRequest(f.create, restarted)).ok, false);
+  assert.equal(f.calls(), 1);
+});
+
 it("recovers a Codex-only native creation after restart without accepting a different account set", async t => {
   const f = fixture(t);
   const accountContext = { codex: accounts.codex };
@@ -324,6 +453,15 @@ it("treats Unicode quotation marks in Windows authority paths as literal data", 
   const store = new NativeCreationReceipts({ directory: path.join(directory, "receipts") });
   store.reserve(f.id, args, accounts, "executor");
   assert.equal(store.read(f.id, accounts, f.hash).state, "pending");
+});
+
+it("rejects ambiguous primary and legacy storage paths before opening a receipt", t => {
+  const f = fixture(t);
+  const outside = f.dir + path.sep + "account" + path.sep + ".." + path.sep + "other";
+  for (const options of [{ directory: outside }, { directory: f.store.directory, legacyDirectory: outside }]) {
+    assert.throws(() => new NativeCreationReceipts(options), /Invalid storage path/);
+  }
+  assert.equal(fs.existsSync(path.join(f.dir, "other")), false);
 });
 
 it("rejects a receipt directory whose identity differs only below Number precision", t => {

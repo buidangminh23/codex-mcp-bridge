@@ -142,7 +142,7 @@ export class DesktopReceiptStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await replaceFile(temporary, path.join(this.directory, `${key}.json`));
+      await replaceFile(temporary, path.join(this.directory, `${key}.json`), { maxDelayMs: 120 });
       if (process.platform !== "win32") {
         const directory = await fs.open(this.directory, "r");
         try {

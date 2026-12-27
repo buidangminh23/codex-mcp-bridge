@@ -19,6 +19,9 @@ import {
   NativeRelayError,
   RELAY_PROTOCOL_VERSION,
   ACCOUNT_RELAY_PROTOCOL_VERSION,
+  checkRelayAccount,
+  codexAccountName,
+  codexHome,
   accountRelaySocketPath,
   relayAccountContext,
   relaySocketPath,
@@ -39,13 +42,15 @@ import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { releasePrivateSocketLinks, removeRelayFile, relayFileIdentity, staleSocketIdentity, verifyRelaySocketMode } from "./native-relay-files.mjs";
 
-import { NativeCreationReceipts, creationIdValid } from "./native-creation-receipts.mjs";
+import { NativeCreationReceipts, creationIdValid, persistCreationOutcome } from "./native-creation-receipts.mjs";
+import { UNASSIGNED_WORKSPACE_GRACE_MS } from "./thread-delivery.mjs";
+import { storagePath } from "./file-identity.mjs";
 import { registerRemoteCodexTools } from "./remote-codex-tools.mjs";
-import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } from "./remote-codex.mjs";
+import { remoteCodexSocketPath, remoteDeliveryReceipts, remoteNativeAdapter, remoteRequestResponse } from "./remote-codex.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.0.2";
+const VERSION = "3.1.0";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function errorResponse(code, message, sent, details) {
@@ -58,6 +63,12 @@ const RELAY_STOPPING_REFUSAL = Object.freeze({ code: "RELAY_STOPPING", message: 
 
 function boundRequest(payload) {
   return payload?.v === ACCOUNT_RELAY_PROTOCOL_VERSION;
+}
+
+function accountCreationReceipts(env) {
+  const home = storagePath(codexHome(env));
+  const legacyDirectory = codexAccountName(env) ? storagePath(".codex/bridge-native-creations", path.dirname(home)) : undefined;
+  return new NativeCreationReceipts({ directory: storagePath("bridge-native-creations", home), legacyDirectory });
 }
 
 function validProtocol(payload) {
@@ -101,22 +112,26 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
       projects.filter((other) => other.projectId === candidate.projectId).length === 1
       && projects.filter((other) => other.root.path === candidate.root.path).length === 1);
   };
-  const projectForThread = (thread, projects) => {
+  const validateThread = (thread, threadId, projects, awaitingProject) => {
+    if (thread?.id !== threadId || thread.kind !== "codex" || thread.hostId !== "local") fail("Native task metadata does not prove the exact allowed local task");
+    if (awaitingProject) {
+      if (thread.projectId !== undefined && thread.projectId !== awaitingProject.projectId) fail("Native creation project identity changed");
+      if (typeof thread.cwd === "string" && path.isAbsolute(thread.cwd) && path.parse(thread.cwd).root === thread.cwd) return null;
+    }
     const root = roots.capture(thread.cwd, "Native task working directory");
     const matching = projects.filter((project) => project.root.path === root.path);
+    if (awaitingProject && !matching.length && thread.projectId === awaitingProject.projectId) {
+      const relative = path.relative(awaitingProject.root.path, root.path);
+      if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) return null;
+    }
     if (matching.length !== 1) fail("Native task does not map to exactly one allowed local saved project");
     if (thread.projectId !== undefined && thread.projectId !== matching[0].projectId) fail("Native task project identity conflicts with its saved project directory");
-    return { root, project: matching[0] };
+    return { threadId, kind: thread.kind, hostId: thread.hostId, root, projectId: matching[0].projectId };
   };
-  const validateThread = (thread, threadId, projects) => {
-    if (thread?.id !== threadId || thread.kind !== "codex" || thread.hostId !== "local") fail("Native task metadata does not prove the exact allowed local task");
-    const scope = projectForThread(thread, projects);
-    return { threadId, kind: thread.kind, hostId: thread.hostId, root: scope.root, projectId: scope.project.projectId };
-  };
-  const threadFor = async (executorThreadId, threadId, accountContext, projects) => {
+  const threadFor = async (executorThreadId, threadId, accountContext, projects, awaitingProject) => {
     if (typeof threadId !== "string" || !threadId) fail("Operation has no target task");
     const result = await call(executorThreadId, "read_thread", { threadId, hostId: "local", includeTurns: false }, accountContext);
-    return validateThread(result?.thread, threadId, projects);
+    return validateThread(result?.thread, threadId, projects, awaitingProject);
   };
   const targetIds = (operation, args, targetThreadId) => {
     if (["read_thread", "send_message_to_thread", "navigate_to_codex_page", "set_thread_title"].includes(operation)) return [targetThreadId ?? args?.threadId];
@@ -233,8 +248,12 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
         const createdId = result?.threadId;
         if (typeof createdId !== "string" || !createdId.trim()) throw new NativeRelayError("Native creation did not return a confirmed task id; inspect the existing outcome before any further creation", "NATIVE_DELIVERY_UNCONFIRMED");
         if (result.hostId !== undefined && result.hostId !== "local") fail("Native creation result does not identify the requested local host");
-        const created = await threadFor(request.executorThreadId, createdId, request.accountContext, current.projects);
+        if (createdId === request.executorThreadId || result.conversationId !== undefined && result.conversationId !== createdId ||
+            result.projectId !== undefined && result.projectId !== current.requestedProject.projectId) fail("Native creation result has contradictory task or project identity");
+        const created = await threadFor(request.executorThreadId, createdId, request.accountContext, current.projects,
+          request.allowUnassigned ? current.requestedProject : undefined);
         roots.recheck(current.requestedProject.root, "Creation project directory");
+        if (!created) return { awaitingWorkspace: true };
         if (created.projectId !== current.requestedProject.projectId || created.root.path !== current.requestedProject.root.path
             || created.root.identity !== current.requestedProject.root.identity) fail("Created task does not belong to the requested saved project");
       }
@@ -253,12 +272,13 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
  */
 export async function handleRelayRequest(
   payload,
-  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = assertAccountIdentity, authorize, creationReceipts = new NativeCreationReceipts(), strict = hardenedBridgeEnabled(env) } = {},
+  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = identity => checkRelayAccount(identity, env), authorize, creationReceipts = accountCreationReceipts(env), strict: requireScope = false } = {},
 ) {
+  const strict = requireScope || hardenedBridgeEnabled(env);
   if (strict && (!boundRequest(payload) || !validProtocol(payload))) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 requests with account context", false);
   if (strict && typeof authorize !== "function") return errorResponse("NATIVE_SCOPE_UNVERIFIED", "Hardened relay requires verified current native project and task metadata; no dispatch was attempted", false);
   if (payload && typeof payload === "object" && Object.hasOwn(payload, "operation")) {
-    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict });
+    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts });
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
       Object.keys(payload).some((key) => !["v", "targetThreadId", "message", "accountContext"].includes(key)) || !validProtocol(payload)) {
@@ -313,8 +333,7 @@ export async function handleRelayRequest(
   }
 }
 
-async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict = hardenedBridgeEnabled(env) }) {
-  if (strict && !boundRequest(payload)) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 Desktop operations", false);
+async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts }) {
   if (Array.isArray(payload) || ![RELAY_PROTOCOL_VERSION, ACCOUNT_RELAY_PROTOCOL_VERSION].includes(payload.v) || !validProtocol(payload) ||
       Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext", "creationReceiptId"].includes(key))) {
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
@@ -335,10 +354,24 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
     const executorThreadId = resolveExecutor(env).threadId;
     if (payload.operation === "get_creation_receipt") {
       if (!accountContext) throw new NativeRelayError("Creation receipts require bound accounts", "RELAY_BAD_REQUEST");
-      const row = creationReceipts.read(payload.arguments.receiptId, accountContext, payload.arguments.requestHash);
+      let row = creationReceipts.read(payload.arguments.receiptId, accountContext, payload.arguments.requestHash);
       if (row && row.executorThreadId !== executorThreadId) throw new NativeRelayError("Creation receipt executor changed", "NATIVE_SCOPE_UNVERIFIED");
       const original = row ? { executorThreadId, operation: "create_thread", arguments: row.args, accountContext } : { executorThreadId, operation: "list_projects", arguments: {}, accountContext };
-      if (strict) {
+      if (row?.workspaceCheck) {
+        const { workspaceCheck, ...reservation } = row;
+        const elapsed = Date.now() - workspaceCheck.startedAt;
+        if (typeof authorize !== "function" || row.state !== "pending" || !workspaceCheck.expected?.requestedProject ||
+            !Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= UNASSIGNED_WORKSPACE_GRACE_MS) {
+          throw new NativeRelayError("Native creation workspace could not be verified within the assignment window. Inspect the existing task before continuing.", "NATIVE_SCOPE_UNVERIFIED");
+        }
+        const checked = await authorize({ ...original, phase: "return", expected: workspaceCheck.expected, result: workspaceCheck.result, allowUnassigned: true });
+        if (!checked?.awaitingWorkspace) {
+          if (!checked?.result || checked.result.threadId !== workspaceCheck.result.threadId) throw new NativeRelayError("Native creation identity changed", "NATIVE_SCOPE_UNVERIFIED");
+          await assertAccount(accountContext);
+          row = { ...reservation, state: "completed", result: checked.result };
+          persistCreationOutcome(creationReceipts, row);
+        }
+      } else if (authorize) {
         const initial = await authorize(original);
         if (row?.state === "completed") await authorize({ ...original, phase: "return", expected: initial, result: row.result });
       }
@@ -347,7 +380,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
         result: { status: row?.state ?? "missing", ...(row?.state === "completed" ? { result: row.result } : {}), ...(row?.state === "failed" ? { error: row.error } : {}) } };
     }
     const request = { executorThreadId, targetThreadId: payload.arguments?.threadId, operation: payload.operation, arguments: payload.arguments, accountContext };
-    const authorization = strict ? await authorize(request) : null;
+    const authorization = await authorize?.(request);
     if (payload.operation === "send_message_to_thread" && payload.arguments.threadId === executorThreadId) {
       return errorResponse("RELAY_BAD_REQUEST", "The relay executor cannot receive its own relayed message");
     }
@@ -364,15 +397,20 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       arguments: payload.arguments,
     }, {
       accountContext,
-      ...(strict ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
+      ...(authorize ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
     });
     dispatched = true;
     const decoded = decodeNativeToolResult(nativeResult);
-    const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
+    const checked = await authorize?.({ ...request, phase: "return", expected: authorization, result: decoded, allowUnassigned: Boolean(creation) });
     if (creation) {
       await assertAccount(accountContext);
-      try { creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded }); }
-      catch (error) { process.stderr.write(`Could not persist the completed native creation receipt: ${error.code ?? "WRITE_FAILED"}\n`); }
+      if (checked?.awaitingWorkspace) {
+        const { executor, requestedProject } = authorization;
+        const expected = { executor, targets: [], requestedProject: { projectId: requestedProject.projectId, root: requestedProject.root } };
+        persistCreationOutcome(creationReceipts, { ...creation, workspaceCheck: { expected, result: decoded, startedAt: Date.now() } });
+        return errorResponse("NATIVE_DELIVERY_UNCONFIRMED", "Desktop has not assigned the verified project yet. Check the original creation receipt. Do not resend.");
+      }
+      persistCreationOutcome(creationReceipts, { ...creation, state: "completed", result: checked?.result ?? decoded });
     }
     return {
       ok: true,
@@ -383,8 +421,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
     };
     } catch (error) {
       if (creation) {
-        try { creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } }); }
-        catch (cause) { process.stderr.write(`Could not persist the failed native creation receipt: ${cause.code ?? "WRITE_FAILED"}\n`); }
+        persistCreationOutcome(creationReceipts, { ...creation, state: "failed", error: { code: errorCode(error), message: error.message } });
       }
       throw error;
     }
@@ -401,16 +438,17 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
  */
 export class RelaySocketServer {
   constructor({
+    env = process.env,
     socketPath,
     dispatch,
     dispatchDesktop,
-    resolveExecutor = resolveRelayThreadId,
-    assertAccount = assertAccountIdentity,
+    resolveExecutor = () => resolveRelayThreadId(env),
+    assertAccount = identity => checkRelayAccount(identity, env),
     authorize,
-    creationReceipts = new NativeCreationReceipts(),
+    creationReceipts = accountCreationReceipts(env),
     requireAccountContext = false,
     requestHandler,
-    strict = hardenedBridgeEnabled(),
+    strict = false,
     protectSocket = protectCurrentUserPipe,
     restrictSocket = (target, expected) => {
       if (!IS_WINDOWS) verifyRelaySocketMode(target, expected);
@@ -418,6 +456,7 @@ export class RelaySocketServer {
     signalExit = true,
     log: logFn = () => {},
   } = {}) {
+    this.env = env;
     this.socketPath = socketPath;
     this.dispatch = dispatch;
     this.dispatchDesktop = dispatchDesktop;
@@ -427,7 +466,7 @@ export class RelaySocketServer {
     this.creationReceipts = creationReceipts;
     this.requireAccountContext = requireAccountContext;
     this.requestHandler = requestHandler;
-    this.strict = strict;
+    this.strict = strict || hardenedBridgeEnabled(env);
     this.protectSocket = protectSocket;
     this.restrictSocket = restrictSocket;
     this.log = logFn;
@@ -440,7 +479,7 @@ export class RelaySocketServer {
     this.refusal = RELAY_RELOADING_REFUSAL;
     this.closed = Promise.resolve();
     this.processHandlers = new Map();
-    this.aclReady = !IS_WINDOWS || !strict;
+    this.aclReady = !IS_WINDOWS || !this.strict;
     this.provisionalSockets = new Set();
     this.startGeneration = 0;
     this.startPromise = null;
@@ -698,6 +737,7 @@ export class RelaySocketServer {
       return;
     }
     const response = await handleRelayRequest(payload, {
+      env: this.env,
       dispatch: this.dispatch,
       dispatchDesktop: this.dispatchDesktop,
       resolveExecutor: this.resolveExecutor,
@@ -903,7 +943,7 @@ export function createRelayServers({ nativeTools, env = process.env, signalExit 
   if (hardened && !desktopTasksConfigured(env)) throw new Error("CODEX_BRIDGE_HARDENED=1 requires CODEX_BRIDGE_DESKTOP_TASKS=1; legacy relay listeners are disabled");
   const dispatch = (args, options) => nativeTools.dispatch(args, options);
   const dispatchDesktop = (args, options) => nativeTools.dispatchDesktop(args, options);
-  const shared = { signalExit, log: logFn, resolveExecutor: () => resolveRelayThreadId(env), assertAccount: (identity) => assertAccountIdentity(identity, readBridgeAccounts({ env, identity })) };
+  const shared = { env, signalExit, log: logFn, creationReceipts: accountCreationReceipts(env) };
   const relay = new RelaySocketServer({ socketPath: relaySocketPath(env), dispatch, dispatchDesktop, ...shared });
   const desktopRelay = desktopTaskSocketPath(env) === relay.socketPath ? relay : new RelaySocketServer({ socketPath: desktopTaskSocketPath(env), dispatchDesktop, ...shared });
   const accountRelay = new RelaySocketServer({
@@ -916,9 +956,10 @@ export function createRelayServers({ nativeTools, env = process.env, signalExit 
     ...shared,
   });
   const strictDesktop = hardened && desktopTasksConfigured(env);
+  const remote = { env, relay: remoteNativeAdapter(nativeTools, env), receipts: remoteDeliveryReceipts(env) };
   const remoteRelay = new RelaySocketServer({
     socketPath: remoteCodexSocketPath(env), strict: true,
-    requestHandler: (request) => remoteRequestResponse(request, { env, relay: remoteNativeAdapter(nativeTools, env) }),
+    requestHandler: (request) => remoteRequestResponse(request, remote),
     ...shared,
   });
   return { relay, desktopRelay, accountRelay, remoteRelay, strictDesktop, relays: strictDesktop ? [accountRelay, remoteRelay] : [relay, desktopRelay, accountRelay, remoteRelay] };

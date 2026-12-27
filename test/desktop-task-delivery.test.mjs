@@ -11,7 +11,7 @@ import { NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 import { handleRelayRequest, createNativeScopeAuthorizer } from "../src/native-relay-companion.mjs";
 import { NativeRelayError } from "../src/native-relay.mjs";
 import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
-import { captureCodexRolloutWatermark } from "../src/codex-native-response.mjs";
+import { captureCodexRolloutWatermark, resolveCodexNativeDispatchResponse } from "../src/codex-native-response.mjs";
 import { createProjectScope, editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
 
 function fixture(t, { dispatch, now = Date.now, sleep, beforeRequest, beforeWrite, accountContext, senderContext, captureResponse, readResponse, inspectResponse, resolveResponse, securityFactory, openProject } = {}) {
@@ -897,6 +897,97 @@ describe("Desktop creation receipts and deadlines", () => {
       assert.equal(sent, false);
     });
   }
+
+  for (const variant of ["finishes", "partial", "ambiguous", "deadline"]) {
+    it(`requires a stable pre-send rollout before mutating the task: ${variant}`, async (t) => {
+      const threadId = randomUUID(), turnId = randomUUID(), executorThreadId = randomUUID();
+      let time = 0, prepared, sends = 0;
+      const f = fixture(t, {
+        now: () => time,
+        sleep: async (ms) => {
+          assert.ok(ms > 0);
+          time += ms;
+          assert.ok(time <= 3000);
+          if (variant === "finishes") fs.appendFileSync(file, "\n");
+        },
+        captureResponse: (args) => captureCodexRolloutWatermark(args, { env }),
+        resolveResponse: (args) => resolveCodexNativeDispatchResponse(args, { env }),
+        dispatch({ operation, args }) {
+          const thread = { id: threadId, hostId: "local", cwd: f.cwd, status: sends ? "idle" : "active" };
+          const latestTurn = { id: turnId, status: sends ? "completed" : "inProgress" };
+          if (operation === "read_thread") return { thread, turns: [latestTurn] };
+          if (operation === "wait_threads") return { polls: [{ thread, latestTurn }] };
+          if (operation === "set_thread_title") return { success: true };
+          if (operation === "send_message_to_thread") {
+            sends++;
+            fs.appendFileSync(file, [
+              { type: "response_item", payload: { type: "function_call_output", turn_id: turnId, namespace: "codex_app", name: operation,
+                output: `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${args.prompt}</input>\n</codex_delegation>` } },
+              { type: "response_item", payload: { type: "message", id: randomUUID(), role: "assistant", phase: "final_answer", turn_id: turnId, content: [{ type: "output_text", text: "Verified" }] } },
+              { type: "event_msg", payload: { type: "task_complete", turn_id: turnId } },
+            ].map((record) => JSON.stringify(record) + "\n").join(""));
+            return { threadId, status: "accepted" };
+          }
+        },
+      });
+      const request = f.delivery.relay.requestDesktop;
+      f.delivery.relay.requestDesktop = async (...args) => ({ ...await request(...args), executorThreadId });
+      const env = { CODEX_HOME: path.join(f.directory, "codex") };
+      const directory = path.join(env.CODEX_HOME, "sessions", "2026", "09", "29");
+      fs.mkdirSync(directory, { recursive: true });
+      const file = path.join(directory, `rollout-2026-09-29T00-00-00-${threadId}.jsonl`);
+      fs.writeFileSync(file, [
+        { type: "session_meta", payload: { id: threadId, originator: "Codex Desktop", source: "vscode", cwd: f.cwd } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+        { type: "turn_context", payload: { turn_id: turnId, cwd: f.cwd } },
+      ].map((record) => JSON.stringify(record)).join("\n"));
+      if (variant === "ambiguous") {
+        fs.appendFileSync(file, "\n");
+        fs.copyFileSync(file, file.replace("00-00-00", "00-00-01"));
+      }
+      const send = f.delivery.send({ threadId, cwd: f.cwd, prompt: "Observe exactly this", name: "Task",
+        deadline: variant === "deadline" ? 20 : 5000, onPrepared(value) { prepared = value; } });
+      if (variant !== "finishes") {
+        await assert.rejects(send, (error) => error.sent === false && /No prompt was sent/.test(error.message));
+        assert.equal(prepared, undefined);
+        assert.equal(f.calls.some(({ operation }) => operation !== "read_thread"), false);
+        if (variant === "deadline") assert.ok(time <= 20);
+        return;
+      }
+      const delivered = await send;
+      assert.equal(prepared.responseObservation.watermark.status, "available");
+      assert.ok(time > 0);
+      const result = await f.delivery.wait(threadId, { ...delivered, timeoutMs: 5000 });
+      assert.equal(result.status, "completed", result.observationReason);
+      assert.equal(result.text, "Verified");
+      assert.equal(result.turnId, turnId);
+      assert.equal(sends, 1);
+    });
+  }
+
+  it("reports an unavailable binding for a finished same-turn legacy receipt without resending", async (t) => {
+    let time = 0;
+    const f = fixture(t, {
+      now: () => time,
+      sleep: async (ms) => { time += ms; },
+      dispatch({ operation }) {
+        if (operation === "wait_threads") return { polls: [{ thread: { id: "task", hostId: "local", status: "idle" }, latestTurn: { id: "turn", status: "completed" } }] };
+      },
+    });
+    f.setState("idle", "completed");
+    for (let index = 0; index < 2; index++) {
+      const result = await f.delivery.wait("task", { timeoutMs: 5000, previousTurnId: "turn", responseObservation: {
+        threadId: "task", expectedCwd: f.cwd, previousTurnId: "turn", executorThreadId: "executor-thread", prompt: "request",
+        watermark: { status: "unavailable", reason: "The rollout has an incomplete final record" },
+      } });
+      assert.equal(result.status, "observation_unavailable");
+      assert.match(result.observationReason, /watermark.*do not resend/i);
+      assert.equal(result.turnId, null);
+      assert.equal(result.text, "");
+    }
+    assert.equal(time, 0);
+    assert.equal(f.calls.some(({ operation }) => operation === "send_message_to_thread"), false);
+  });
 
   it("keeps rollout history local and sends only the explicitly requested prompt", async (t) => {
     const threadId = "01a08745-d26e-7db2-aa9c-0758d52ea3e0";
@@ -1877,19 +1968,20 @@ describe("Desktop workspace not yet assigned after creation", () => {
   }
 });
 
-for (const scenario of ["valid", "restart", "tampered", "unsigned"]) {
+for (const scenario of ["valid", "restart", "tampered", "unsigned", "assigning"]) {
   it(`authenticates native ownership recovery through the strict companion: ${scenario}`, async () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pr100-receipt-gate-')));
   const cwd = path.join(root, 'project'), policy = path.join(root, 'policy.json');
   const accounts = { claude: 'a'.repeat(64), codex: 'b'.repeat(64) }, executor = 'executor', victim = 'victim', created = 'legitimate-created';
-  let count = 0, prepared;
+  let count = 0, prepared, assigned = scenario !== "assigning";
   try {
     fs.mkdirSync(cwd); updateProjectPolicy(policy, p => editProjectGrant(p, 'allow-project', cwd));
     const env = { CODEX_BRIDGE_PROJECT_POLICY: policy, CODEX_BRIDGE_ALLOWED_ROOTS: '', CODEX_BRIDGE_THREAD_POLICY: 'owned' };
     const nativeResult = structuredContent => ({ success: true, structuredContent });
     const dispatchDesktop = async ({ operation, arguments: args }) => {
       if (operation === 'list_projects') return nativeResult({ projects: [{ projectId: 'p', projectKind: 'local', hostId: 'local', path: cwd }] });
-      if (operation === 'read_thread') return nativeResult({ thread: { id: args.threadId, kind: 'codex', hostId: 'local', cwd, projectId: 'p' }, turns: [] });
+      if (operation === 'read_thread') return nativeResult({ thread: { id: args.threadId, kind: 'codex', hostId: 'local',
+        cwd: args.threadId === created && !assigned ? path.parse(cwd).root : cwd, projectId: 'p' }, turns: [] });
       if (operation === 'create_thread') { count++; return nativeResult({ threadId: created, hostId: 'local', firstTurn: { status: 'accepted' } }); }
       throw Error(operation);
     };
@@ -1898,12 +1990,16 @@ for (const scenario of ["valid", "restart", "tampered", "unsigned"]) {
     const relay = { requestDesktop: async (operation, args, options) => {
       const payload = { v: 2, operation, arguments: args, accountContext: accounts, ...(options.creationReceiptId ? { creationReceiptId: options.creationReceiptId } : {}) };
       const r = await handleRelayRequest(payload, { dispatchDesktop, resolveExecutor: () => ({ threadId: executor }), env, assertAccount: () => {}, authorize, creationReceipts: natives, strict: true });
-      if (!r.ok) throw Error(JSON.stringify(r));
+      if (!r.ok) throw new NativeRelayError(r.error.message, r.error.code, { reachedCompanion: r.error.sent !== false });
       if (operation === 'create_thread') throw Object.assign(Error('lost ack'), { code: 'RELAY_TIMEOUT', reachedCompanion: true });
       return r;
     } };
     const security = new BridgeSecurityPolicy(env), delivery = new DesktopTaskDelivery({ relay, security, accountContext: () => accounts, receipts });
-    await delivery.create({ cwd, prompt: 'original authentic prompt', onPrepared: d => { prepared = d; return randomUUID(); } });
+    const initial = await delivery.create({ cwd, prompt: 'original authentic prompt', onPrepared: d => { prepared = d; return randomUUID(); } });
+    assert.equal(initial.deliveryStatus, "unconfirmed");
+    assert.equal(initial.threadId, null);
+    assert.equal(security.isThreadAuthorized(created, cwd), false);
+    assigned = true;
     const c = prepared.creationObservation, file = natives.file(c.receiptId), row = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (scenario === 'tampered') row.result.threadId = victim;
     if (scenario === 'unsigned') delete row.signature;

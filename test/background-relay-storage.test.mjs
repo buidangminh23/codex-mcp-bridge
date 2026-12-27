@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 import { protectPrivateRelayDirectory, assertPrivateRelayDirectory, assertPrivateRelayFile, assertPrivateRelayFiles, beginPrivateRelayWrite, bindPrivateRelayWrite, finishPrivateRelayWrite, abortPrivateRelayWrite } from "../src/background-relay-storage.mjs";
 
 const readback = kind => ({ ownerTrusted: true, allowedPrincipalsOnly: true, currentUserFullControl: true, protected: true, noReparse: true, kind });
@@ -111,6 +112,47 @@ test("Windows ACL helper uses literal arguments and validates every security rea
   assert.throws(() => assertPrivateRelayDirectory(target, { platform: "win32", run: () => "invalid" }), { code: "WORKER_STORAGE_UNSAFE" });
   assert.throws(() => assertPrivateRelayDirectory(target, { platform: "win32", run: () => ({ status: 1, stdout: JSON.stringify(readback("directory")) }) }), { code: "WORKER_STORAGE_UNSAFE" });
   assert.throws(() => assertPrivateRelayDirectory(target, { platform: "win32", run: () => { throw new Error("sensitive diagnostic"); } }), error => error.code === "WORKER_STORAGE_UNSAFE" && !error.message.includes("sensitive"));
+});
+
+test("Windows storage distinguishes helper timeouts from unsafe permissions and verifies again", t => {
+  for (const check of [protectPrivateRelayDirectory, assertPrivateRelayDirectory]) {
+    const directory = temporary(t);
+    let attempts = 0;
+    const run = () => {
+      if (++attempts === 1) throw Object.assign(new Error("private details"), { code: "ETIMEDOUT" });
+      return JSON.stringify(readback("directory"));
+    };
+    const options = { platform: "win32", run };
+    assert.throws(() => check(directory, options), error => {
+      assert.equal(error.code, "WORKER_STORAGE_TIMEOUT");
+      assert.doesNotMatch(error.message, /private details/);
+      const diagnostic = bridgeDiagnostic(error);
+      assert.equal(diagnostic.deliveryState, "unknown");
+      assert.equal(diagnostic.retrySafe, false);
+      return true;
+    });
+    assert.ok(check(directory, options).isDirectory());
+    assert.ok(assertPrivateRelayDirectory(directory, options).isDirectory());
+    assert.equal(attempts, 2);
+  }
+});
+
+test("Windows storage keeps a timed out batch unverified until the full check succeeds", t => {
+  const directory = temporary(t);
+  const files = [path.join(directory, "one"), path.join(directory, "two")];
+  for (const file of files) fs.writeFileSync(file, "fixture");
+  let attempts = 0;
+  const run = (command, args, options) => {
+    const names = JSON.parse(options.input).files;
+    assert.deepEqual(names, ["one", "two"]);
+    if (++attempts === 1) throw Object.assign(new Error("private details"), { code: "ETIMEDOUT" });
+    return JSON.stringify({ directory: readback("directory"), files: names.map(name => ({ name, state: readback("file") })) });
+  };
+  const options = { platform: "win32", run };
+  assert.throws(() => assertPrivateRelayFiles(files, options), { code: "WORKER_STORAGE_TIMEOUT", deliveryState: "unknown", sent: null });
+  assert.equal(assertPrivateRelayFiles(files, options).length, 2);
+  for (const file of files) assert.ok(assertPrivateRelayFile(file, options).isFile());
+  assert.equal(attempts, 2);
 });
 
 test("Windows cached validation is invalidated by replacement and metadata changes", t => {

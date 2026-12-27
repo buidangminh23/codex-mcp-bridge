@@ -64,6 +64,19 @@ message keeps its queue ID when the session reopens. Read that ID with
 `read_claude_delivery`. For a Codex task, use `wait_codex_reply` with the
 original `deliveryId`. Creation and Fleet operations still use `requestId`.
 
+If the Codex relay goes offline after a send, a retry can still report the
+original receipt and its last verified status. `accepted` confirms the send
+or task creation. It does not confirm a reply. `unconfirmed` means delivery
+is still uncertain. Wait for the same relay to reconnect, then call
+`wait_codex_reply` with that receipt. If the receipt is damaged or belongs
+to another sender or account, inspect the original task before taking
+further action. Do not submit a replacement.
+
+If Claude disconnects, a matching retry can return the original receipt
+without a reply. Use `read_claude_delivery` with the original ID. If the exact
+destination is uncertain, the diagnostic reports `retrySafe: false`. A failed
+attempt to reconnect does not establish that the first send failed.
+
 ## Continue an existing Claude task
 
 Use `list_claude_sessions` to verify the account, directory, task title,
@@ -86,9 +99,11 @@ can return `status: "queued"` and `sent: false` when the recipient's
 `crossSessionInbound` is `accept` and queueing is enabled. Keep the `queueId`
 and [check the queue](../REFERENCE.md#queued-delivery-to-a-dormant-session).
 The message waits for the same task to open. Do not resend it.
-`CLAUDE_SESSION_NOT_READY` with `sent: false` means the requested endpoint
-is unavailable and the message was not queued. Reconnect that task before
-retrying. For `CLAUDE_SESSION_NOT_FOUND`, verify the exact identity again.
+On a fresh request, `CLAUDE_SESSION_NOT_READY` with `sent: false` means the
+requested endpoint is unavailable and this attempt did not queue a message.
+Check the original receipt before retrying. Retry only if the diagnostic
+reports `retrySafe: true` and the same task is available again.
+For `CLAUDE_SESSION_NOT_FOUND`, verify the exact identity again.
 
 Peer messages include the bridge's advertised name through Claude's supported
 `from-name` envelope field. Claude determines the native wording and verifies

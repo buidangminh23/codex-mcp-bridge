@@ -3,7 +3,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
-import { homeDir } from "./platform.mjs";
+import { codexHome } from "./platform.mjs";
+import { desktopDirectory } from "./desktop-workspace.mjs";
 import { fileIdentity, lstatWithDeviceSync, sameFileIdentity } from "./file-identity.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
@@ -16,6 +17,7 @@ const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const IDENTICAL_SEND_MS = 60 * 60 * 1000;
 const digest = fields => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 const unavailable = () => Object.assign(new Error("The original Codex delivery could not be verified. Inspect the existing task and do not resend."), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+export { unavailable as unavailableDelivery };
 const conflict = () => Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
@@ -26,6 +28,14 @@ function owner(context) {
     throw new Error("Reply continuation requires a verified sender and both accounts");
   }
   return { sessionId, taskId, claude, codex };
+}
+
+function sendIdentity(context, threadId, prompt, { idempotencyKey, name, model, effort } = {}) {
+  const { taskId, claude, codex } = owner(context);
+  if (typeof prompt !== "string" || !threadId) throw new Error("Missing Codex send identity");
+  const implicit = digest(["prompt", taskId, threadId, prompt]);
+  const key = idempotencyKey ? digest(["uuid", idempotencyKey.toLowerCase()]) : null;
+  return { threadId, prompt, implicit, key, bind: cwd => digest([implicit, claude, codex, cwd, name, model, effort]) };
 }
 
 function* sendCandidates(db, key, implicit) {
@@ -71,10 +81,10 @@ function lockReceiptRead(directory) {
   }
 }
 
-function verifySendIndex(db, marker) {
+function verifySendIndex(db, marker, readOnly = false) {
   const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   if (!hasTable.get("sends")) {
-    if (fs.lstatSync(marker, { throwIfNoEntry: false }) || hasTable.get("send_store")) throw unavailable();
+    if (readOnly || fs.lstatSync(marker, { throwIfNoEntry: false }) || hasTable.get("send_store")) throw unavailable();
     db.exec(`CREATE TABLE sends (id TEXT PRIMARY KEY, explicit TEXT UNIQUE, implicit TEXT NOT NULL, binding TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX same_prompt ON sends(implicit);
       CREATE INDEX send_expiry ON sends(at);
@@ -93,6 +103,7 @@ function verifySendIndex(db, marker) {
     if (stored !== identity || !sameFile(info, lstatWithDeviceSync(marker, { bigint: true }))) throw unavailable();
     return;
   }
+  if (readOnly) throw unavailable();
   const temporary = `${marker}.${randomUUID()}.pending`;
   try {
     fs.writeFileSync(temporary, identity, { flag: "wx", mode: 0o600, flush: true });
@@ -107,19 +118,24 @@ function verifySendIndex(db, marker) {
 export class DesktopReplyReceipts {
   #boundary;
   #prunedAt = 0;
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-reply-receipts") } = {}) {
-    this.directory = path.resolve(directory);
+  constructor({ directory = path.join(desktopDirectory(codexHome()), "bridge-reply-receipts") } = {}) {
+    this.directory = desktopDirectory(directory);
   }
 
-  file(id, create = false) {
-    if (typeof id !== "string" || !ID.test(id)) throw new Error("Invalid reply deliveryId");
+  #receiptDirectory({ create = false, optional = false } = {}) {
     if (create) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const info = fs.lstatSync(this.directory, { bigint: true });
+    const info = fs.lstatSync(this.directory, { bigint: true, throwIfNoEntry: !optional || Boolean(this.#boundary) });
+    if (!info) return null;
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Unsafe reply receipt directory");
     const canonical = fs.realpathSync.native(this.directory);
     if (this.#boundary && (this.#boundary.path !== canonical || !sameFileIdentity(this.#boundary, fileIdentity(info)))) throw new Error("Reply receipt directory changed");
     this.#boundary ??= { path: canonical, ...fileIdentity(info) };
-    return path.join(canonical, `${id}.json`);
+    return canonical;
+  }
+
+  file(id, create = false) {
+    if (typeof id !== "string" || !ID.test(id)) throw new Error("Invalid reply deliveryId");
+    return path.join(this.#receiptDirectory({ create }), `${id}.json`);
   }
 
   create(delivered, context) {
@@ -179,24 +195,77 @@ export class DesktopReplyReceipts {
     }
   }
 
-  reserveSend(delivered, context, { idempotencyKey, name, model, effort } = {}) {
-    const { taskId, claude, codex } = owner(context);
-    const prompt = delivered.responseObservation?.prompt;
-    if (typeof prompt !== "string" || !delivered.threadId) throw new Error("Missing Codex send identity");
-    const implicit = digest(["prompt", taskId, delivered.threadId, prompt]);
-    const key = idempotencyKey ? digest(["uuid", idempotencyKey.toLowerCase()]) : null;
-    const binding = digest([implicit, claude, codex, delivered.cwd, name, model, effort]);
-    return this.#withSendIndex((db, now) => {
-      for (const previous of sendCandidates(db, key, implicit)) {
-        if (key && previous.binding !== binding) throw conflict();
-        const receipt = this.#readReceipt(previous.id, context);
-        const original = receipt.delivered;
-        if (original.threadId !== delivered.threadId || original.cwd !== delivered.cwd || original.responseObservation?.prompt !== prompt) throw unavailable();
-        if (!key && original.deliveryStatus === "accepted" && Number.isSafeInteger(receipt.acceptedAt) &&
-            now - Math.max(previous.at, receipt.acceptedAt) >= IDENTICAL_SEND_MS) continue;
-        if (previous.binding !== binding) throw conflict();
-        return { id: previous.id, delivered: original, duplicate: true };
+  #existingSend(db, now, context, identity, cwd, binding = cwd && identity.bind(cwd)) {
+    const { key, implicit, threadId, prompt, bind } = identity;
+    for (const previous of sendCandidates(db, key, implicit)) {
+      if (previous.at < now - RETENTION_MS) continue;
+      const cached = binding ? null : this.#readReceipt(previous.id, context);
+      const matches = previous.binding === (binding ?? bind(cached.delivered.cwd));
+      if (key && !matches) throw conflict();
+      const { delivered: original, acceptedAt } = cached ?? this.#readReceipt(previous.id, context);
+      if (original.threadId !== threadId || (cwd && original.cwd !== cwd) || original.responseObservation?.prompt !== prompt) throw unavailable();
+      if (!key && original.deliveryStatus === "accepted" && Number.isSafeInteger(acceptedAt) &&
+          now - Math.max(previous.at, acceptedAt) >= IDENTICAL_SEND_MS) continue;
+      if (!matches) throw conflict();
+      return { id: previous.id, delivered: original, duplicate: true };
+    }
+    return null;
+  }
+
+  findSend({ threadId, prompt, cwd }, context, options) {
+    try {
+      const identity = sendIdentity(context, threadId, prompt, options);
+      const directory = this.#receiptDirectory({ optional: true });
+      if (!directory) return null;
+      const file = path.join(directory, "send-index.db");
+      const marker = path.join(directory, "send-index.identity");
+      if (!fs.lstatSync(file, { throwIfNoEntry: false }) && !fs.lstatSync(marker, { throwIfNoEntry: false })) return null;
+      const db = openSendIndex(file, true);
+      try {
+        db.exec("PRAGMA busy_timeout=2000; BEGIN");
+        verifySendIndex(db, marker, true);
+        return this.#existingSend(db, Date.now(), context, identity, cwd);
+      } finally {
+        db.close();
       }
+    } catch (error) {
+      if (error?.code === "CODEX_DELIVERY_CONFLICT") throw error;
+      throw unavailable();
+    }
+  }
+
+  async findCreation(tasks, context, { cwd, prompt, name, model, effort, requestId, deliveryId }) {
+    const key = deliveryId ? this.read(deliveryId, context).creationObservation?.receiptKey : tasks.key({ cwd, prompt, name, requestId }).key;
+    if (!key) throw unavailable();
+    const record = await tasks.read(key);
+    if (!record || record.state === "not_sent") {
+      if (deliveryId) throw unavailable();
+      return null;
+    }
+    if (!record.deliveryId || (deliveryId && deliveryId !== record.deliveryId)) throw unavailable();
+    const original = this.read(record.deliveryId, context);
+    const binding = original.creationObservation;
+    if (!binding || binding.receiptKey !== key || record.cwd !== original.cwd ||
+        record.accountContext?.codex !== context.accounts.codex || record.accountContext?.claude !== context.accounts.claude ||
+        record.projectId !== binding.args.target?.projectId || record.promptHash !== tasks.key({ cwd: original.cwd, prompt: binding.args.prompt }).promptHash) {
+      throw unavailable();
+    }
+    if (!deliveryId && (cwd !== original.cwd || prompt !== binding.args.prompt ||
+        (name?.normalize("NFC").trim().replace(/\s+/g, " ") || undefined) !== record.name ||
+        (model || undefined) !== binding.args.model || (effort || undefined) !== binding.args.thinking)) throw conflict();
+    const known = record.state === "known";
+    return { id: record.deliveryId, requestId: record.requestId, delivered: {
+      cwd: original.cwd, threadId: known ? record.threadId : null, deliveryStatus: known ? "accepted" : "unconfirmed",
+    } };
+  }
+
+  reserveSend(delivered, context, options) {
+    const identity = sendIdentity(context, delivered.threadId, delivered.responseObservation?.prompt, options);
+    const { key, implicit } = identity;
+    const binding = identity.bind(delivered.cwd);
+    return this.#withSendIndex((db, now) => {
+      const previous = this.#existingSend(db, now, context, identity, delivered.cwd, binding);
+      if (previous) return previous;
       const id = this.create(delivered, context);
       db.prepare("INSERT INTO sends(id, explicit, implicit, binding, at) VALUES (?, ?, ?, ?, ?)").run(id, key, implicit, binding, now);
       return { id, duplicate: false };

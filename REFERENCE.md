@@ -687,11 +687,11 @@ In Desktop task mode on Windows or macOS, `send_to_claude_session` takes a nonem
 
 | Target | Behavior |
 | --- | --- |
-| `"auto"` without `expectedTaskId` | Use the only live Claude Desktop Code session at that path. If none is open, nothing is sent and the result is `CLAUDE_SESSION_NOT_READY`. Multiple matches require a specific task. |
+| `"auto"` without `expectedTaskId` | Use the only live Claude Desktop Code session at that path. If none is open, a fresh request returns `CLAUDE_SESSION_NOT_READY`. Multiple matches require a specific task. |
 | `"auto"` with `expectedTaskId` | Rediscover only this task or use its [dormant queue](#queued-delivery-to-a-dormant-session) when eligible. |
 | Exact session ID, PID or name with `expectedTaskId` | Require a unique matching endpoint and the specified native task. |
 
-`target: "new"` is refused with `CLAUDE_DESKTOP_START_UNAVAILABLE`. An exact identity or pinned task never starts a replacement conversation. `list_claude_sessions` includes saved tasks whose Code processes are dormant. If the pinned endpoint is unavailable and no queue entry can be created, `CLAUDE_SESSION_NOT_READY` reports `sent: false`. A stale exact identity can return `CLAUDE_SESSION_NOT_FOUND` while another session is running there. Check the original task before retrying.
+`target: "new"` is refused with `CLAUDE_DESKTOP_START_UNAVAILABLE`. An exact identity or pinned task never starts a replacement conversation. `list_claude_sessions` includes saved tasks whose Code processes are dormant. If the pinned endpoint is unavailable and no queue entry can be created, a fresh request returns `CLAUDE_SESSION_NOT_READY` with `sent: false`. A stale exact identity can return `CLAUDE_SESSION_NOT_FOUND` while another session is running there. Check the original task before retrying. A matching retry can return an existing receipt when the session is closed. If the destination is uncertain, follow `diagnostic.retrySafe` and inspect the original receipt. A `sent: false` preflight only describes the current attempt.
 
 On macOS, two Claude Desktop accounts can be open at once when the second one is a separate copy of the app started with its own `--user-data-dir`, in a folder named like `Claude-Second` next to the main `Claude` data folder. `list_claude_sessions` lists the signed-in accounts under `claudeAccounts`. To reach a session in the second window, pass its `name` or `fingerprint` as `claudeAccount` with `target: "auto"`; without it the main window is used. Exact sessions and `expectedTaskId` already identify their account and do not accept `claudeAccount`.
 
@@ -724,7 +724,7 @@ Claude's [inbound permission controls](https://code.claude.com/docs/en/cross-ses
 
 ### Queued delivery to a dormant session
 
-When `send_to_claude_session` uses `target: "auto"` with the exact `expectedTaskId` of a verified dormant task, an effective `crossSessionInbound` of `accept` allows queued delivery if the queue is enabled. The bridge verifies the sending turn and returns `status: "queued"` with `sent: false`. Nothing opens or wakes the task. If queueing is unavailable, the pinned request returns `CLAUDE_SESSION_NOT_READY` and never starts a replacement.
+When `send_to_claude_session` uses `target: "auto"` with the exact `expectedTaskId` of a verified dormant task, an effective `crossSessionInbound` of `accept` allows queued delivery if the queue is enabled. The bridge verifies the sending turn and returns `status: "queued"` with `sent: false`. Nothing opens or wakes the task. If queueing is unavailable, a fresh pinned request returns `CLAUDE_SESSION_NOT_READY` and never starts a replacement.
 
 The `codex-bridge` process inside that session delivers the message when the session next starts. It proves its identity through its own process ancestry, so no outside process acts for it. Before writing it checks the task, account, directory and the `accept` setting again. A task in another directory or a setting other than `accept` ends the entry as `refused`, and nothing is redirected. The frame carries no `from-mode`, because the sending turn has ended, and it tells the recipient that the text comes from another agent, may be stale, and how to answer with `send_to_codex_thread`.
 

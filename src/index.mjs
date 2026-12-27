@@ -41,7 +41,7 @@ import { bridgeReadiness } from "./bridge-readiness.mjs";
 import { captureDesktopProjectScope } from "./project-scope.mjs";
 import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
-import { DesktopReplyReceipts } from "./desktop-reply-receipts.mjs";
+import { DesktopReplyReceipts, unavailableDelivery } from "./desktop-reply-receipts.mjs";
 import { registerDesktopReadTools } from "./desktop-read-tools.mjs";
 import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { PROJECT_SETUP_TOOLS, registerProjectOnboardingTools } from "./project-onboarding-tools.mjs";
@@ -53,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.1.4";
+const VERSION = "3.1.5";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -300,8 +300,83 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
     threadId ? "Task was accepted; do not resend. Resolve the verification error, then continue observing with wait_codex_reply and this deliveryId." : "Do not resend or create again. Continue observing with wait_codex_reply and this deliveryId.");
   return {
     ...textResult(lines.join("\n"), true),
-    structuredContent: { ...failure(err, { deliveryState: threadId ? "sent" : "unknown", readOnly: false, requestId, deliveryId, threadId }).structuredContent, threadId, deliveryStatus: threadId ? "accepted" : "unconfirmed", ...(deliveryId ? { deliveryId } : {}), nextAction: deliveryId ? "wait_codex_reply" : "none" },
+    structuredContent: {
+      ...failure(err, { deliveryState: threadId ? "sent" : "unknown", readOnly: false, requestId, deliveryId, threadId }).structuredContent,
+      threadId, deliveryStatus: threadId ? "accepted" : "unconfirmed", sent: threadId ? true : null, retrySafe: false,
+      ...(requestId ? { requestId } : {}), ...(deliveryId ? { deliveryId } : {}), nextAction: deliveryId ? "wait_codex_reply" : "none",
+    },
   };
+}
+
+function existingDelivery({ id, delivered }, offline = false) {
+  const { threadId, deliveryStatus } = delivered;
+  const guidance = offline ? " The relay is offline. Wait for it to reconnect and do not resend." : "";
+  return {
+    ...textResult(`Existing Codex delivery. No additional prompt was sent.${guidance} Inspect the original delivery with wait_codex_reply.\nthreadId: ${threadId}\ndeliveryId: ${id}\ndeliveryStatus: ${deliveryStatus}`),
+    structuredContent: { threadId, deliveryId: id, deliveryStatus, status: "existing", duplicate: true,
+      sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
+  };
+}
+
+const relayInterruptions = new Set(["RELAY_UNREACHABLE", "RELAY_RELOADING", "RELAY_STOPPING", "RELAY_TIMEOUT", "NATIVE_PIPE_UNAVAILABLE", "DESKTOP_RESPONSE_DEADLINE"]);
+
+async function savedDelivery(context, input) {
+  if (context.name === "wait_codex_reply") {
+    const delivered = replyReceipts.read(input.deliveryId, context);
+    if (!delivered.creationObservation) return { id: input.deliveryId, delivered };
+    return replyReceipts.findCreation(desktopTasks.receipts, context, { deliveryId: input.deliveryId });
+  }
+  const cwd = input.cwd ? realpathSync.native(resolveWorkspacePath(input.cwd).path) : undefined;
+  const options = { name: input.name, model: input.model ?? DEFAULT_MODEL, effort: input.effort ?? DEFAULT_EFFORT };
+  if (context.name !== "send_to_codex_thread") {
+    return replyReceipts.findCreation(desktopTasks.receipts, context, { cwd, prompt: input.prompt, requestId: input.requestId, ...options });
+  }
+  return replyReceipts.findSend({ threadId: input.threadId, prompt: input.prompt, cwd }, context,
+    { idempotencyKey: input.idempotencyKey, ...options });
+}
+
+async function runDesktopTool(context, handler, args) {
+  const observing = context.name === "wait_codex_reply";
+  if (!observing && !["send_to_codex_thread", "start_codex_thread", "delegate_to_codex"].includes(context.name)) return handler(...args);
+  let result;
+  try {
+    result = await handler(...args);
+  } catch (error) {
+    if (!observing) throw error;
+    result = failure(error, { deliveryId: args[0].deliveryId });
+    if (!relayInterruptions.has(result.structuredContent?.diagnostic?.code)) throw error;
+  }
+  if (!result.isError || context.dispatched || result.structuredContent?.deliveryId) return result;
+  const { code, retrySafe } = result.structuredContent?.diagnostic ?? {};
+  const interrupted = relayInterruptions.has(code);
+  const [input] = args;
+  if (!interrupted && (!retrySafe || !input.prompt?.trim() || (input.cwd && !existsSync(input.cwd)))) return result;
+  let saved;
+  try {
+    saved = await savedDelivery(context, input);
+    if (!saved) return result;
+    const { threadId, cwd, deliveryStatus } = saved.delivered;
+    if (!["accepted", "unconfirmed"].includes(deliveryStatus)) throw new Error("Invalid saved delivery status");
+    security.assertCwd(cwd);
+    if (threadId) security.assertThread(threadId, cwd);
+    captureDesktopProjectScope(context.caller.cwd, cwd);
+  } catch (error) {
+    if (interrupted) {
+      if (error?.code === "CODEX_DELIVERY_CONFLICT") return failure(error);
+      return failure(unavailableDelivery(), { deliveryState: "unknown" });
+    }
+  }
+  if (!interrupted) return withBridgeDiagnostic(result, null, { deliveryState: "unknown" });
+  if (context.name === "send_to_codex_thread") return existingDelivery(saved, true);
+  if (!observing) {
+    const err = Object.assign(new Error("The relay is unavailable. The existing task was not recreated."), { code });
+    return creationVerificationFailure({ created: saved.delivered, requestId: saved.requestId, deliveryId: saved.id, err });
+  }
+  const { threadId, deliveryStatus } = saved.delivered;
+  result.content.push({ type: "text", text: `deliveryId: ${saved.id}\ndeliveryStatus: ${deliveryStatus}` });
+  result.structuredContent = { ...result.structuredContent, deliveryId: saved.id, threadId, deliveryStatus,
+    retrySafe: false, nextAction: "wait_codex_reply" };
+  return result;
 }
 
 function sendVerificationFailure({ threadId, deliveryId, err }) {
@@ -621,7 +696,7 @@ function registerTool(name, definition, handler) {
           let completed = false;
           try {
             await assertDesktopOperation(context);
-            const result = await handler(...args);
+            const result = await runDesktopTool(context, handler, args);
             completed = true;
             await assertDesktopOperation(context);
             if (result.isError && !context.dispatched && result.structuredContent?.responseVersion !== 1) {
@@ -921,14 +996,7 @@ registerTool(
       } catch (err) {
         if (acceptedDelivery?.deliveryStatus === "accepted") return acceptedDeliveryFailure({ threadId, deliveryId, phase: "receipt", err, notes });
         if (err.code === "CODEX_DELIVERY_UNAVAILABLE") return failure(err, { deliveryState: "unknown" });
-        if (reservation?.duplicate) {
-          const deliveryStatus = reservation.delivered.deliveryStatus;
-          return {
-            ...textResult(`Existing Codex delivery. No additional prompt was sent. Inspect the original delivery with wait_codex_reply.\nthreadId: ${threadId}\ndeliveryId: ${reservation.id}\ndeliveryStatus: ${deliveryStatus}`),
-            structuredContent: { threadId, deliveryId: reservation.id, deliveryStatus, status: "existing", duplicate: true,
-              sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
-          };
-        }
+        if (reservation?.duplicate) return existingDelivery(reservation);
         if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
         if (reservation) replyReceipts.releaseUnsent(reservation);
         return failure(err);

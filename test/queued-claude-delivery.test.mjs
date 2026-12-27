@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
+import { acquireFileLock } from "../src/file-lock.mjs";
 import { buildFrame } from "../src/peer-protocol.mjs";
+import { bridgeDiagnostic } from "../src/recipient-preflight.mjs";
 import { createQueuedDeliveryDrain, createQueuedDeliveryStore, publicQueueReceipt, QUEUE_LIMITS, QUEUE_STATES, queuedDeliveryEnabled, queuedDeliveryText } from "../src/queued-claude-delivery.mjs";
 
 const ACCOUNT = "a".repeat(64);
@@ -63,6 +65,90 @@ function deliveryInput(root, message = "A repeatable request") {
     recipient: { taskId: TASK, title: "Target", cwd: root, accountFingerprint: ACCOUNT },
   };
 }
+
+test("existing Claude receipts remain readable while another writer owns the queue", t => {
+  const { root, store } = harness(t);
+  const direct = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  const queued = deliveryInput(root, "Queued while closed");
+  const first = store.reserveDirect(direct).entry;
+  store.finishDirect(first, "sent_unconfirmed");
+  const second = store.enqueue(queued).entry;
+  const lock = acquireFileLock(path.join(store.root, "enqueue.lock"));
+  try {
+    for (const reserve of [store.reserveDirect, store.enqueue]) {
+      for (const [input, expected] of [[direct, first], [{ ...direct, idempotencyKey: undefined }, first], [{ ...queued, sessionId: SESSION }, second]]) {
+        const result = reserve(input);
+        assert.equal(result.duplicate, true);
+        assert.equal(result.entry.id, expected.id);
+      }
+      assert.throws(() => reserve({ ...direct, message: "different" }), { code: "CLAUDE_DELIVERY_CONFLICT" });
+    }
+    assert.equal(lock.held(), true);
+    assert.equal(store.list().length, 2);
+  } finally { lock.release(); }
+});
+
+test("a busy queue never reports a fresh attempt as safe to repeat before the writer finishes", t => {
+  const { root, store } = harness(t);
+  const direct = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  fs.mkdirSync(store.root, { recursive: true, mode: 0o700 });
+  const lock = acquireFileLock(path.join(store.root, "enqueue.lock"));
+  try {
+    assert.throws(() => store.reserveDirect(direct), error => {
+      assert.equal(error.code, "CLAUDE_QUEUE_LOCKED");
+      const diagnostic = bridgeDiagnostic(error);
+      assert.equal(diagnostic.retrySafe, false);
+      assert.equal(diagnostic.deliveryState, "unknown");
+      assert.match(diagnostic.nextAction, /do not resend/i);
+      return true;
+    });
+    assert.equal(lock.held(), true);
+    assert.equal(store.list().length, 0);
+  } finally { lock.release(); }
+  assert.equal(store.reserveDirect(direct).duplicate, false);
+  assert.equal(store.reserveDirect(direct).duplicate, true);
+  assert.equal(store.list().length, 1);
+});
+
+test("read-only retries share direct and queued identity checks without reserving another message", t => {
+  const { root, store, clock } = harness(t);
+  const input = { ...deliveryInput(root), sessionId: SESSION, idempotencyKey: crypto.randomUUID() };
+  const withoutPin = { ...input, recipient: { ...input.recipient, taskId: undefined } };
+  const absent = path.join(root, "absent");
+  assert.equal(createQueuedDeliveryStore({ root: absent }).findDuplicate(input), null);
+  assert.equal(fs.existsSync(absent), false);
+  const failed = store.reserveDirect(input).entry;
+  store.finishDirect(failed, "send_failed");
+  assert.equal(store.findDuplicate(input), null);
+  const direct = store.reserveDirect(input).entry;
+  store.finishDirect(direct, "sent_unconfirmed");
+  const queued = store.enqueue({ ...input, message: "Queued", idempotencyKey: undefined }).entry;
+  const snapshot = () => fs.readdirSync(store.root).sort().map(file => [file, fs.statSync(path.join(store.root, file)).mtimeMs]);
+  const original = snapshot();
+  assert.equal(store.findDuplicate({ ...input, idempotencyKey: input.idempotencyKey.toUpperCase() }).id, direct.id);
+  assert.equal(store.findDuplicate(withoutPin).id, direct.id);
+  const implicit = { ...withoutPin, idempotencyKey: undefined };
+  assert.equal(store.findDuplicate(implicit).id, direct.id);
+  assert.equal(store.findDuplicate({ ...implicit, message: "Fresh" }), null);
+  assert.equal(store.findDuplicate({ ...implicit, recipient: { ...implicit.recipient, cwd: "other" } }), null);
+  assert.equal(store.findDuplicate({ ...implicit, sender: { ...implicit.sender, threadId: crypto.randomUUID() } }), null);
+  assert.equal(store.findDuplicate({ ...input, idempotencyKey: undefined }).id, direct.id);
+  assert.equal(store.findDuplicate({ ...input, message: "Queued", idempotencyKey: undefined }).id, queued.id);
+  assert.equal(store.findDuplicate({ ...input, idempotencyKey: crypto.randomUUID() }), null);
+  for (const changes of [{ message: "Other" }, { recipient: { ...input.recipient, taskId: crypto.randomUUID() } },
+    { sender: { ...input.sender, threadId: crypto.randomUUID() } }, { recipient: { ...input.recipient, cwd: "other" } }]) {
+    assert.throws(() => store.findDuplicate({ ...input, ...changes }), { code: "CLAUDE_DELIVERY_CONFLICT" });
+  }
+  clock.now += 3600001;
+  assert.equal(store.findDuplicate({ ...input, idempotencyKey: undefined }), null);
+  assert.equal(store.findDuplicate(implicit), null);
+  assert.equal(store.findDuplicate(input).id, direct.id);
+  clock.now += 7 * 86400000;
+  assert.equal(store.findDuplicate(input), null);
+  assert.deepEqual(snapshot(), original);
+  fs.writeFileSync(path.join(store.root, direct.id + ".json"), "{");
+  assert.throws(() => store.findDuplicate(input), { code: "CLAUDE_DELIVERY_STORE_UNREADABLE" });
+});
 
 test("open and closed routes share the original receipt before, during and after a drain", async t => {
   const { root, store, drain, state, clock } = harness(t);

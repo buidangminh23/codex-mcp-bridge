@@ -374,6 +374,152 @@ function activePublisher(t) {
   return { fixture, snapshot, cache, moved, lock, owner };
 }
 
+function observeStaging(t) {
+  const paths = new Set();
+  const mkdir = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", (file, ...args) => {
+    if (path.basename(file).startsWith(".preparing-")) paths.add(file);
+    return mkdir(file, ...args);
+  });
+  return paths;
+}
+
+it("rejects a stale supervisor revision before enumerating dependencies or staging a runtime", t => {
+  const fixture = installation(t, { dependencies: { leaf: "1" } });
+  dependency(fixture.modules, "leaf", "original");
+  const expectedRevision = sourceRevision(fixture.root);
+  fs.writeFileSync(path.join(fixture.root, "src", "index.mjs"), "export const value = 2;");
+  const copies = observeStaging(t);
+  const readdir = fs.readdirSync;
+  let scans = 0;
+  t.mock.method(fs, "readdirSync", (directory, ...args) => {
+    if (path.basename(directory) === "leaf") scans++;
+    return readdir(directory, ...args);
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache: fixture.cache, expectedRevision, lease: true }), /installation changed/i);
+  assert.equal(copies.size, 0);
+  assert.equal(scans, 0);
+});
+
+it("rechecks the source after waiting for a publication lock and before writing a single file", t => {
+  const { fixture, snapshot, cache, lock } = activePublisher(t);
+  const copies = observeStaging(t);
+  t.mock.method(Atomics, "wait", () => {
+    fs.writeFileSync(path.join(fixture.root, "src", "index.mjs"), "export const value = 2;");
+    fs.unlinkSync(lock);
+    return "ok";
+  });
+  assert.throws(() => createReleaseSnapshot(fixture.root, { cache, lease: true }), /installation changed/i);
+  assert.equal(copies.size, 0);
+  assert.equal(fs.existsSync(snapshot.directory), false);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+it("bounds fallback publishers when the active publisher and its replacement both exceed the wait", t => {
+  const { fixture, snapshot, cache, lock, owner } = activePublisher(t);
+  const start = Date.now();
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", () => {
+    elapsed += 61000;
+    assert.ok(elapsed <= 183000);
+    return "timed-out";
+  });
+  const mkdir = fs.mkdirSync;
+  const copies = new Set();
+  let blocked;
+  t.mock.method(fs, "mkdirSync", (file, ...args) => {
+    if (path.basename(file).startsWith(".preparing-") && !copies.has(file) && copies.add(file).size === 1) {
+      try { createReleaseSnapshot(fixture.root, { cache }); }
+      catch (error) { blocked = error.code; }
+    }
+    return mkdir(file, ...args);
+  });
+  const result = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(copies.size, 1);
+  assert.equal(blocked, "EEXIST");
+  assert.equal(result.key, snapshot.key);
+  assert.equal(sourceRevision(result.directory), snapshot.revision);
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+  assert.equal(createReleaseSnapshot(fixture.root, { cache }).copy, "reused");
+  assert.deepEqual(fs.readdirSync(cache).filter(name => name.startsWith(".prepare-")), [path.basename(lock)]);
+});
+
+it("bounds the first dependency scan when a second process is already recovering it", t => {
+  const { fixture, snapshot, cache } = realCache(t);
+  const root = fs.realpathSync.native(fixture.root);
+  const digest = path.join(cache, ".digests-" + createHash("sha256").update(root).digest("hex") + ".json");
+  fs.unlinkSync(digest);
+  const lock = digest + ".lock";
+  const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  fs.writeFileSync(lock, owner, { flag: "wx" });
+  const start = Date.now();
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => start + elapsed);
+  t.mock.method(Atomics, "wait", () => {
+    elapsed += 61000;
+    assert.ok(elapsed <= 183000);
+    return "timed-out";
+  });
+  const read = fs.readFileSync;
+  let scans = 0;
+  let blocked;
+  t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (file === path.join(root, "package.json") && ++scans === 1) {
+      try { createReleaseSnapshot(root, { cache }); }
+      catch (error) { blocked = error.code; }
+    }
+    return read(file, ...args);
+  });
+  assert.equal(createReleaseSnapshot(root, { cache }).key, snapshot.key);
+  assert.equal(blocked, "EEXIST");
+  assert.equal(fs.readFileSync(lock, "utf8"), owner);
+  assert.ok(fs.existsSync(digest));
+  assert.equal(fs.existsSync(lock + ".fallback"), false);
+});
+
+it("waits for publication before scanning the dependency tree on a release cache miss", t => {
+  const { fixture, snapshot, cache, moved } = activePublisher(t);
+  const manifest = path.join(fs.realpathSync.native(fixture.root), "package.json");
+  const read = fs.readFileSync;
+  let published = false;
+  let early = 0;
+  let verified = 0;
+  t.mock.method(fs, "readFileSync", (file, ...args) => {
+    if (file === manifest) {
+      if (published) verified++;
+      else early++;
+    }
+    return read(file, ...args);
+  });
+  t.mock.method(Atomics, "wait", () => {
+    published = true;
+    fs.renameSync(moved, snapshot.directory);
+    return "ok";
+  });
+  const ready = createReleaseSnapshot(fixture.root, { cache });
+  assert.equal(ready.copy, "reused");
+  assert.equal(early, 0);
+  assert.ok(verified > 0);
+});
+
+it("changes the publication key if dependencies changed while a cached release was missing", t => {
+  const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(modules, "leaf", "original");
+  const first = createReleaseSnapshot(root, { cache });
+  fs.renameSync(first.directory, path.join(path.dirname(cache), "old-release"));
+  fs.writeFileSync(path.join(leaf, "index.cjs"), "module.exports = 'replacement';");
+  const copies = observeStaging(t);
+  const ready = createReleaseSnapshot(root, { cache, lease: true });
+  t.after(() => ready.lease.release());
+  assert.notEqual(ready.key, first.key);
+  assert.equal(runtimeRequire(ready)("leaf"), "replacement");
+  assert.equal(copies.size, 1);
+  assert.equal(fs.existsSync(first.directory), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(ready.lease.file)), [path.basename(ready.lease.file)]);
+  assert.equal(fs.readdirSync(cache).some(name => name.startsWith(".prepare-")), false);
+});
+
 it("waits for a slow live publisher instead of starting a duplicate copy after 15 seconds", t => {
   const { fixture, snapshot, cache, moved, lock, owner } = activePublisher(t);
   let elapsed = 0;

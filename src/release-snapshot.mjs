@@ -644,8 +644,24 @@ function renamePrepared(from, to) {
   }
 }
 
-export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision = sourceRevision(root), lease = false } = {}) {
+function acquirePreparationLock(file, skipIf) {
+  const options = { waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true, skipIf };
+  try { return acquireFileLock(file, options); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    return acquireFileLock(file + ".fallback", options);
+  }
+}
+
+function checkSource(root, expected) {
+  const revision = sourceRevision(root);
+  if (expected !== undefined && revision !== expected) throw new Error("The installation changed while its immutable runtime was being prepared");
+  return revision;
+}
+
+export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
   root = fs.realpathSync.native(root);
+  const revision = checkSource(root, expectedRevision);
   if (fs.existsSync(cache) && fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
   const missing = [];
   let ancestor = path.resolve(cache);
@@ -663,16 +679,9 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   const firstRun = digest + ".lock";
   let owner;
   if (!fs.existsSync(digest) || fs.existsSync(firstRun)) {
-    try {
-      owner = acquireFileLock(firstRun, {
-        waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true,
-        skipIf: () => fs.existsSync(digest) && !fs.existsSync(firstRun),
-      });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
+    owner = acquirePreparationLock(firstRun, () => fs.existsSync(digest) && !fs.existsSync(firstRun));
   }
-  try { return prepareRuntime(root, cache, expectedRevision, lease); }
+  try { return prepareRuntime(root, cache, revision, lease); }
   finally { owner?.release(); }
 }
 
@@ -691,7 +700,6 @@ function prepareRuntime(root, cache, expectedRevision, lease) {
 function prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies) {
   const key = createHash("sha256").update(expectedRevision).update(dependencyRevision).digest("hex");
   const target = path.join(cache, key);
-  if (!dependencies && !isDirectory(target)) return null;
   const validate = (directory) => {
     if (fs.lstatSync(directory).isSymbolicLink()) throw new Error("The release directory cannot be a symbolic link");
     return sourceRevision(directory) === expectedRevision && metadata.digest(directory, inventory(directory, "node_modules").sort((left, right) => left.localeCompare(right, "en"))) === dependencyRevision;
@@ -748,19 +756,17 @@ function prepareCandidate(root, cache, expectedRevision, lease, metadata, depend
   try {
     for (let attempt = 0; ; attempt++) {
       if (!fs.existsSync(target)) {
-        if (!dependencies) return discard();
-        let lock;
+        const lock = acquirePreparationLock(path.join(cache, `.prepare-${key}.lock`), () => fs.existsSync(target));
+        if (!lock) continue;
         try {
-          lock = acquireFileLock(path.join(cache, `.prepare-${key}.lock`), {
-            waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true, skipIf: () => fs.existsSync(target),
-          });
-          if (!lock) continue;
-        } catch (error) {
-          if (error.code !== "EEXIST") throw error;
-        }
-        try {
-          if (!fs.existsSync(target)) return finish(prepare());
-        } finally { lock?.release(); }
+          if (fs.existsSync(target)) continue;
+          checkSource(root, expectedRevision);
+          if (!dependencies) {
+            dependencies = dependencyFiles(root);
+            if (metadata.digest(root, [...dependencies.keys()], dependencies) !== dependencyRevision) return discard();
+          }
+          return finish(prepare());
+        } finally { lock.release(); }
       }
       try {
         if (!validate(target)) {

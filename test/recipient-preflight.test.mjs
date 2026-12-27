@@ -38,6 +38,22 @@ it("keeps uncertain delivery and the original report stable across receipt reads
   assert.equal(bridgeDiagnostic(new Error("Unexpected error")).deliveryState, "unknown");
 });
 
+it("never suggests retrying when a key or prior receipt needs inspection", () => {
+  for (const reason of ["CODEX_DELIVERY_CONFLICT", "CLAUDE_DELIVERY_CONFLICT", "CLAUDE_QUEUE_BINDING_MISMATCH",
+    "CLAUDE_DELIVERY_STORE_UNREADABLE", "CLAUDE_DELIVERY_RESERVATION_CHANGED"]) {
+    const error = preflightFailure(reason, "Check the original action.");
+    const blocked = withBridgeDiagnostic({ content: [] }, error);
+    for (const result of [blocked, withBridgeDiagnostic(blocked, error.preflight)]) {
+      const { diagnostic } = result.structuredContent;
+      assert.equal(diagnostic.sent, false);
+      assert.equal(diagnostic.retrySafe, false, reason);
+      assert.match(diagnostic.nextAction, /original delivery receipt/i);
+      assert.match(diagnostic.nextAction, /do not resend/i);
+    }
+  }
+  assert.equal(bridgeDiagnostic(preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Missing text.")).retrySafe, true);
+});
+
 it("keeps a pending original message inspectable without encouraging a resend", () => {
   const msgId = "94fcf128-7244-4dba-a046-0941c1bc05fa";
   const error = Object.assign(new Error("An earlier message still awaits a reply"), { code: "PEER_REPLY_PENDING", sent: false, msgId });

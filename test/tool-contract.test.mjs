@@ -59,7 +59,7 @@ const NATIVE_RELAY_TOOLS = ["native_relay_status", "remote_codex"];
  * listens on. Listing tools never opens either, but a wrong default here would
  * write peer registry entries into the developer's own ~/.claude.
  */
-const sandboxHome = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-tools-"));
+const sandboxHome = fs.mkdtempSync(path.join(os.tmpdir(), "bt-"));
 const unavailableRelaySocket = (home) => process.platform === "win32"
   ? `\\\\.\\pipe\\codex-bridge-test-${crypto.createHash("sha256").update(home).digest("hex")}`
   : path.join(home, "missing-relay.sock");
@@ -364,7 +364,7 @@ describe("Claude message receipts", () => {
 
 describe("Claude Desktop account switching", () => {
   it("rediscovers the current account over the actual MCP transport without duplicate sends", async () => {
-    const home = fs.mkdtempSync(path.join(sandboxHome, "account-switch-"));
+    const home = fs.mkdtempSync(path.join(sandboxHome, "acct-"));
     const configRoot = process.platform === "darwin" ? path.join(home, "Library", "Application Support") : process.platform === "win32" ? path.join(home, "AppData", "Roaming") : path.join(home, ".config");
     const userData = path.join(configRoot, "Claude");
     const registry = path.join(home, ".claude", "sessions");
@@ -454,6 +454,7 @@ describe("Claude Desktop account switching", () => {
         assert.equal(repeat.structuredContent.receipt.status, "reply_received");
         const changed = await send("auto", destination.taskId, undefined, idempotencyKey, "A different request");
         assert.equal(changed.structuredContent?.preflight?.code, "CLAUDE_DELIVERY_CONFLICT");
+        assert.equal(changed.structuredContent.diagnostic.retrySafe, false);
         assert.equal(result.structuredContent.receipt.sessionId, destination.sessionId);
         assert.equal(result.structuredContent.receipt.taskId, destination.taskId);
       }
@@ -681,7 +682,7 @@ describe("Claude Desktop first contact", () => {
 
   for (const desktopTasks of ["0", "1"]) {
     it(`refuses target new without opening anything or matching a session named new (Desktop tasks ${desktopTasks})`, async () => {
-      const home = fs.mkdtempSync(path.join(sandboxHome, "target-new-"));
+      const home = fs.mkdtempSync(path.join(sandboxHome, "new-"));
       const registryDir = path.join(home, ".claude", "sessions");
       fs.mkdirSync(registryDir, { recursive: true });
       const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\cc-msg-${crypto.randomBytes(16).toString("hex")}` : path.join(home, "named-new.sock");

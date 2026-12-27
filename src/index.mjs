@@ -314,6 +314,22 @@ function sendVerificationFailure({ threadId, deliveryId, err }) {
   };
 }
 
+function acceptedDeliveryFailure({ threadId, deliveryId, requestId, phase, err, notes = [] }) {
+  const receipt = phase === "receipt";
+  const code = receipt ? "CODEX_REPLY_RECEIPT_UNAVAILABLE" : "CODEX_REPLY_OBSERVATION_FAILED";
+  const reason = receipt ? "The reply receipt could not be verified." : "The reply could not be verified.";
+  const resume = !receipt && Boolean(deliveryId);
+  const lines = [...notes, `threadId: ${threadId}`, ...(requestId ? [`requestId: ${requestId}`] : []),
+    ...(deliveryId ? [`deliveryId: ${deliveryId}`] : []), "deliveryStatus: accepted", `Task was accepted. ${reason} Do not resend.`,
+    resume ? "Resolve the observation error, then use wait_codex_reply with this deliveryId." : "Inspect the existing task and its original receipt."];
+  return withBridgeDiagnostic({
+    ...textResult(lines.join("\n"), true),
+    structuredContent: { threadId, deliveryId, deliveryStatus: "accepted", responseStatus: "unavailable", sent: true,
+      retrySafe: false, nextAction: resume ? "wait_codex_reply" : "inspect_existing_task" },
+  }, new Error(reason, { cause: err }), { component: "codex-bridge", operation: desktopOperation.getStore()?.name,
+    phase, code, deliveryState: "sent", threadId, deliveryId, requestId });
+}
+
 async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
   const context = desktopOperation.getStore();
   if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
@@ -349,7 +365,10 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
   try {
     if (deliveryId) delivered = replyReceipts.read(deliveryId, desktopOperation.getStore());
   } catch (err) {
-    if (!created.reused) throw err;
+    if (!created.reused) {
+      if (!created.threadId) return creationVerificationFailure({ created, deliveryId, requestId, err: new Error("The reply receipt could not be verified.", { cause: err }) });
+      return acceptedDeliveryFailure({ threadId: created.threadId, deliveryId, requestId, phase: "receipt", err });
+    }
     unreadableReceipt = `The original reply receipt cannot be read here: ${err.code === "ENOENT" ? "it is no longer stored" : err.message}.`;
     if (!created.threadId) {
       return failure(new Error(`The original Desktop creation is still unconfirmed. ${unreadableReceipt} Do not resend or create again. Inspect the task list in Codex Desktop, or observe the creation from the Claude session that started it.`), { deliveryState: "unknown", readOnly: false, requestId });
@@ -407,7 +426,7 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     if (Date.now() >= deadline && /deadline|timed out|within \d+ms/.test(err.message)) {
       return replyResult(delivered, deliveryId, { threadId: created.threadId, status: "timeout", responseStatus: "unavailable", text: "" }, lines);
     }
-    return textResult([...lines, `Task was accepted; observation failed: ${err.message}`, `deliveryId: ${deliveryId}`, "Do not resend the prompt. Resolve the observation error, then use wait_codex_reply."].join("\n"), true);
+    return acceptedDeliveryFailure({ threadId: created.threadId, deliveryId, requestId, phase: "observation", err, notes });
   }
 }
 
@@ -845,7 +864,7 @@ registerTool(
             const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, replyDeadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
             return replyResult(delivered, deliveryId, result, notes);
           } catch (err) {
-            return textResult([...notes, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, `Task was accepted; observation failed: ${err.message}. Do not resend. Use wait_codex_reply only after resolving the observation error.`].join("\n"), true);
+            return acceptedDeliveryFailure({ threadId, deliveryId, phase: "observation", err, notes });
           }
         }
         const authorizedThread = await assertThreadAccess(threadId);
@@ -909,7 +928,7 @@ registerTool(
               sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
           };
         }
-        if (acceptedDelivery?.deliveryStatus === "accepted") return textResult(`threadId: ${threadId}\ndeliveryId: ${deliveryId}\nTask was accepted, but its reply receipt could not be updated: ${err.message}. Inspect the existing task; do not resend.`, true);
+        if (acceptedDelivery?.deliveryStatus === "accepted") return acceptedDeliveryFailure({ threadId, deliveryId, phase: "receipt", err, notes });
         if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
         if (reservation) replyReceipts.releaseUnsent(reservation);
         return failure(err);

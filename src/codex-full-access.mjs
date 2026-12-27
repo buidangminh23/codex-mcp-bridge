@@ -267,11 +267,9 @@ export function enableCodexFullAccess({ paths = codexAccessPaths(), allowElevati
     const current = fs.readFileSync(policy, "utf8");
     if (fullAccessPolicyContents(current) !== current) throw new Error("Codex managed policy remains incomplete after administrator repair");
   }
-  if (!fs.existsSync(marker)) {
-    try { fs.writeFileSync(marker, "enabled\n", { flag: "wx", mode: 0o600 }); }
-    catch (error) {
-      if (error.code !== "EEXIST" || !fs.existsSync(checkedDestination(marker))) throw error;
-    }
+  try { fs.writeFileSync(marker, "enabled\n", { flag: "wx", mode: 0o600 }); }
+  catch (error) {
+    if (error.code !== "EEXIST" || !fs.existsSync(checkedDestination(marker))) throw error;
   }
   return paths;
 }

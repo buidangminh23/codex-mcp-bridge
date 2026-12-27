@@ -72,6 +72,9 @@ describe("native helper installation", () => {
     fs.mkdirSync(outside);
     const helper = path.join(sandbox, "copy-source.exe");
     fs.writeFileSync(helper, "fixture only");
+    const invalid = [sandbox, "other-helper-root", "..", "outside-parent"].join(path.sep);
+    assert.throws(() => installNativeHelper({ source: helper, root: invalid }), /helper directory/);
+    assert.equal(fs.existsSync(path.join(sandbox, "outside-parent")), false);
     fs.symlinkSync(outside, linked, process.platform === "win32" ? "junction" : "dir");
     assert.throws(() => installNativeHelper({ source: helper, root: linked }), /helper directory/);
     const separate = path.join(sandbox, "separate");

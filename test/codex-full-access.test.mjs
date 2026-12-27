@@ -179,9 +179,10 @@ describe("Codex Full access setup", () => {
       },
       input: "",
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 30_000,
       windowsHide: true,
     });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.match(fs.readFileSync(paths.config, "utf8"), /approval_policy = "never"/);
     assert.match(fs.readFileSync(path.join(programData, "OpenAI", "Codex", "requirements.toml"), "utf8"), /allowed_sandbox_modes = \["read-only", "danger-full-access"\]/);

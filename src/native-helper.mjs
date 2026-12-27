@@ -38,8 +38,12 @@ function helperRoot() {
   return path.resolve(home, "bridge-native");
 }
 
-function helperDirectory(directory, create = false) {
-  if (!path.isAbsolute(directory)) throw new Error("Unsafe native helper directory");
+function helperDirectory(input, create = false, parent = path.dirname(input)) {
+  if (!path.isAbsolute(input) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(input)) throw new Error("Unsafe native helper directory");
+  const root = path.resolve(parent);
+  const directory = path.resolve(root, input);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  if (!directory.startsWith(prefix) || path.dirname(directory) !== root) throw new Error("Unsafe native helper directory");
   if (create) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const info = fs.lstatSync(directory);
   if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("Unsafe native helper directory");
@@ -65,7 +69,7 @@ export function installNativeHelper({ source = packagedHelper(process.arch), roo
   const helper = readHelper(source, { shared: true });
   if (!helper) return null;
   const base = helperDirectory(root, true);
-  const directory = helperDirectory(path.join(base, helper.revision), true);
+  const directory = helperDirectory(path.join(base, helper.revision), true, base);
   if (path.dirname(directory) !== base) throw new Error("Unsafe native helper directory");
   const target = path.join(directory, NAME);
   if (matches(target, helper.revision)) return target;
@@ -91,7 +95,7 @@ function nativeHelperPath() {
     const base = helperDirectory(helperRoot());
     const revision = path.basename(path.dirname(target));
     if (REVISION.test(revision) && target === path.join(base, revision, NAME)) {
-      const directory = helperDirectory(path.dirname(target));
+      const directory = helperDirectory(path.dirname(target), false, base);
       const file = fs.realpathSync.native(target);
       if (directory === path.join(base, revision) && file === target && matches(file, revision)) return file;
     }

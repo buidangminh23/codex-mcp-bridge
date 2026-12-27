@@ -59,8 +59,7 @@ test("a delivery lock cannot be created through a parent segment or reclaimed fr
   const nested = path.join(directory, "nested");
   fs.mkdirSync(nested);
   assert.throws(() => acquireFileLock(nested + path.sep + ".." + path.sep + "settings.lock"), /storage path/);
-  assert.equal(fs.existsSync(file), false);
-  fs.writeFileSync(file, "");
+  fs.writeFileSync(file, "", { flag: "wx" });
   fs.linkSync(file, path.join(directory, "second-name"));
   const old = new Date(Date.now() - 120000);
   fs.utimesSync(file, old, old);

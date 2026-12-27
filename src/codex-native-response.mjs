@@ -168,7 +168,7 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
   const dispatches = [];
   const digest = crypto.createHash("sha256");
   let session, latestContext, retainedBytes = 0, turnBeforeWatermark = false;
-  let turnActive = false, superseded = false;
+  let turnActive = false, superseded = false, interruption, selectedCwd;
   const snapshot = scanRollout(file, {
     maxRecordBytes: maxBytes,
     onChunk(chunk, offset) {
@@ -194,9 +194,24 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
       }
       const selected = turnId && recordBelongsToTurn(entry, threadId, turnId);
       const begins = record.type === "turn_context" || record.type === "event_msg" && STARTED.has(record.payload.type);
-      if (turnActive && !selected && (begins || dispatches[0]?.turnId === turnId &&
-          (userInput(record) || nativeInstruction(record, dispatchOperation)))) superseded = true;
+      if (interruption) {
+        const matches = recordBelongsToTurn(entry, threadId, interruption.id);
+        if (matches && !interruption.context && record.type === "turn_context" && record.payload.cwd === selectedCwd) {
+          interruption.context = true;
+        } else {
+          if (!matches || !interruption.context || record.type !== "event_msg" ||
+              record.payload.type !== "turn_aborted" || record.payload.reason !== "user_cancelled") superseded = true;
+          interruption = undefined;
+        }
+      } else if (turnActive && !selected) {
+        const dispatched = dispatches[0]?.turnId === turnId;
+        if (dispatched && dispatchOperation === "create_thread" && record.type === "event_msg" && STARTED.has(record.payload.type) &&
+            UUID.test(record.payload.turn_id) && recordBelongsToTurn(entry, threadId, record.payload.turn_id) && selectedCwd) {
+          interruption = { id: record.payload.turn_id, context: false };
+        } else if (begins || dispatched && (userInput(record) || nativeInstruction(record, dispatchOperation))) superseded = true;
+      }
       if (selected) {
+        if (record.type === "turn_context") selectedCwd = record.payload.cwd;
         if (begins) turnActive = true;
         if (record.type === "event_msg" && (COMPLETED.has(record.payload.type) || failedEvent(record.payload))) turnActive = false;
         if (start < afterOffset) turnBeforeWatermark = true;
@@ -208,7 +223,7 @@ function scanSegment(file, maxBytes, { threadId, turnId, afterOffset, prefixSize
       }
     },
   });
-  return { ...snapshot, records, dispatches, superseded, retainedBytes, session, latestContext, turnBeforeWatermark, prefixSha256: digest.digest("hex") };
+  return { ...snapshot, records, dispatches, superseded: superseded || Boolean(interruption), retainedBytes, session, latestContext, turnBeforeWatermark, prefixSha256: digest.digest("hex") };
 }
 
 function canonicalDirectory(value, label) {

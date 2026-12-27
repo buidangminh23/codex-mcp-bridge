@@ -417,6 +417,37 @@ describe("native Codex response observation", () => {
     });
   }
 
+  for (const variant of ["cancelled", "twice", "with_input", "with_output", "other_id", "other_cwd", "no_start", "incomplete", "before_dispatch", "send"]) {
+    it(`ignores only a verified empty cancellation while a creation reply is pending: ${variant}`, (t) => {
+      const f = fixture(t);
+      const mark = f.capture();
+      const records = f.turn();
+      if (variant !== "send") records[2].payload.name = "create_thread";
+      const other = f.turn({ turnId: EXECUTOR_ID });
+      const interruption = other.slice(0, 2);
+      if (variant === "with_input") interruption.push({ type: "event_msg", payload: { type: "user_message", turn_id: EXECUTOR_ID } });
+      if (variant === "with_output") interruption.push(other[3]);
+      if (variant === "other_cwd") interruption[1].payload.cwd = f.home;
+      if (variant === "no_start") interruption.shift();
+      if (variant !== "incomplete") interruption.push({ type: "event_msg", payload: {
+        type: "turn_aborted", turn_id: variant === "other_id" ? PREVIOUS_TURN_ID : EXECUTOR_ID, reason: "user_cancelled",
+      } });
+      if (variant === "twice") {
+        interruption.push(...f.turn({ turnId: PREVIOUS_TURN_ID }).slice(0, 2),
+          { type: "event_msg", payload: { type: "turn_aborted", turn_id: PREVIOUS_TURN_ID, reason: "user_cancelled" } });
+      }
+      records.splice(variant === "before_dispatch" ? 2 : 3, 0, ...interruption);
+      f.append(records);
+      const recoverable = variant === "cancelled" || variant === "twice";
+      for (const turnId of variant === "send" ? [TURN_ID] : [TURN_ID, null]) {
+        const result = variant === "send" ? f.resolve(mark)
+          : readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+        assert.equal(result.status, recoverable ? "completed" : "unavailable", result.reason);
+        assert.equal(result.text, recoverable ? "Received safely" : "");
+      }
+    });
+  }
+
   it("resolves a late create_thread turn from the rollout and ignores aborted follow-up turns", (t) => {
     const f = fixture(t);
     const createdTurnId = TURN_ID;

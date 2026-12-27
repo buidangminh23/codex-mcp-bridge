@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { DESKTOP_TOOL_BUDGET_MS, OBSERVATION_UNAVAILABLE_GUIDANCE } from "./thread-delivery.mjs";
 import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { ResponseSnapshots, responsePreferencesSchema, normalizeResponsePreferences, projectHistory, projectReply, assertResponseResultSize } from "./response-preferences.mjs";
+import { ResponseSnapshots, responsePreferencesSchema, normalizeResponsePreferences, projectHistory, projectReply, responseResult, assertResponseResultSize } from "./response-preferences.mjs";
 
 export function registerDesktopReadTools(registerTool, {
   desktopTasksEnabled, desktopTasks, replyReceipts, security, client,
@@ -41,7 +41,7 @@ export function registerDesktopReadTools(registerTool, {
   async function authorize(auth, deliveryId) {
     const context = operationContext();
     await assertOperation(context);
-    const receipt = deliveryId ? verifiedReceipt(auth, deliveryId, context) : undefined;
+    if (deliveryId) verifiedReceipt(auth, deliveryId, context);
     if (auth.projectScope) recheckProjectScope(auth.projectScope);
     if (auth.scopeBinding) security.hardenedRoots.recheck(auth.scopeBinding);
     if (auth.threadId) {
@@ -50,7 +50,16 @@ export function registerDesktopReadTools(registerTool, {
       if (auth.scopeBinding) security.hardenedRoots.recheck(auth.scopeBinding);
     }
     await assertOperation(context);
-    return receipt;
+    return context;
+  }
+
+  async function verifiedResult(result, auth, deliveryId) {
+    const context = await authorize(auth, deliveryId);
+    if (!deliveryId) return result;
+    const receipt = verifiedReceipt(auth, deliveryId, context);
+    const envelope = result.structuredContent;
+    if (envelope.deliveryStatus !== "unconfirmed" || receipt.deliveryStatus !== "accepted") return result;
+    return responseResult({ ...envelope, deliveryStatus: "accepted" });
   }
 
   async function authorization(threadId, cwd, deliveryId, originalReceipt) {
@@ -63,19 +72,20 @@ export function registerDesktopReadTools(registerTool, {
   async function continuation(preferences, owner, selection, deliveryId) {
     const { entry } = snapshots.lookup(preferences, owner, selection);
     const auth = pendingAuthorizations.get(entry) ?? JSON.parse(entry.authorization);
-    if (auth.acknowledgedHash) pendingAuthorizations.set(entry, auth);
     await authorize(auth, deliveryId);
     const result = snapshots.continue({ preferences, binding: owner, selection });
-    await authorize(auth, deliveryId);
-    return result;
+    return verifiedResult(result, auth, deliveryId);
   }
 
   async function respond({ preferences, owner, selection, metadata, items, auth, deliveryId }) {
-    const receipt = await authorize(auth, deliveryId);
-    if (metadata.deliveryStatus === "unconfirmed" && receipt?.deliveryStatus === "accepted") metadata = { ...metadata, deliveryStatus: "accepted" };
-    const result = snapshots.respond({ preferences, binding: owner, selection, metadata, items, authorization: auth });
     await authorize(auth, deliveryId);
-    return result;
+    const result = snapshots.respond({ preferences, binding: owner, selection, metadata, items, authorization: auth });
+    const cursor = result.structuredContent.page.nextCursor;
+    if (auth.acknowledgedHash && cursor) {
+      const { entry } = snapshots.lookup({ delivery: { type: "cursorPagination", options: { cursor } } }, owner, selection);
+      pendingAuthorizations.set(entry, auth);
+    }
+    return verifiedResult(result, auth, deliveryId);
   }
 
   async function preferredRead({ threadId, turnId, limit, responsePreferences }) {

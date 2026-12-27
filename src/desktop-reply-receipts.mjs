@@ -26,6 +26,36 @@ function owner(context) {
   return { sessionId, taskId, claude, codex };
 }
 
+function verifySendIndex(db, marker) {
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+  if (!hasTable.get("sends")) {
+    if (fs.lstatSync(marker, { throwIfNoEntry: false }) || hasTable.get("send_store")) throw unavailable();
+    db.exec(`CREATE TABLE sends (id TEXT PRIMARY KEY, explicit TEXT UNIQUE, implicit TEXT NOT NULL, binding TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX same_prompt ON sends(implicit);
+      CREATE INDEX send_expiry ON sends(at);
+      CREATE TABLE send_store (slot INTEGER PRIMARY KEY CHECK(slot = 1), identity TEXT NOT NULL);`);
+    db.prepare("INSERT INTO send_store VALUES (1, ?)").run(randomUUID());
+    db.exec("COMMIT; BEGIN IMMEDIATE");
+  }
+  if (!hasTable.get("send_store")) throw unavailable();
+  const identity = db.prepare("SELECT identity FROM send_store WHERE slot = 1").get()?.identity;
+  if (typeof identity !== "string" || !ID.test(identity)) throw unavailable();
+  const info = fs.lstatSync(marker, { throwIfNoEntry: false });
+  if (info) {
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size !== identity.length ||
+        process.platform !== "win32" && (info.uid !== process.getuid() || info.mode & 0o077) ||
+        fs.readFileSync(marker, "utf8") !== identity) throw unavailable();
+    return;
+  }
+  const temporary = `${marker}.${randomUUID()}.pending`;
+  try {
+    fs.writeFileSync(temporary, identity, { flag: "wx", mode: 0o600, flush: true });
+    replaceFileSync(temporary, marker);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
 // These are observation bindings, never permission grants. Every continuation
 // still passes the normal live sender, account, workspace and rollout checks.
 export class DesktopReplyReceipts {
@@ -71,6 +101,8 @@ export class DesktopReplyReceipts {
   #withSendIndex(callback) {
     const directory = path.dirname(this.file(randomUUID(), true));
     const file = path.join(directory, "send-index.db");
+    const marker = path.join(directory, "send-index.identity");
+    if (fs.lstatSync(marker, { throwIfNoEntry: false }) && !fs.lstatSync(file, { throwIfNoEntry: false })) throw unavailable();
     try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
     catch (error) { if (error.code !== "EEXIST") throw error; }
     for (const candidate of [file, file + "-journal", file + "-wal", file + "-shm"]) {
@@ -81,12 +113,8 @@ export class DesktopReplyReceipts {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     const db = new DatabaseSync(file);
     try {
-      db.exec(`PRAGMA busy_timeout=2000;
-        PRAGMA synchronous=FULL;
-        BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, explicit TEXT UNIQUE, implicit TEXT NOT NULL, binding TEXT NOT NULL, at INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS same_prompt ON sends(implicit);
-        CREATE INDEX IF NOT EXISTS send_expiry ON sends(at);`);
+      db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
+      verifySendIndex(db, marker);
       const now = Date.now();
       db.prepare("DELETE FROM sends WHERE at < ?").run(now - RETENTION_MS);
       const result = callback(db, now);
@@ -109,10 +137,12 @@ export class DesktopReplyReceipts {
         : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC LIMIT 1").get(implicit);
       if (previous) {
         if (previous.binding !== binding) throw Object.assign(new Error("This delivery key is already bound to a different Codex action. Keep the original sender, accounts, destination, prompt and options."), { code: "CODEX_DELIVERY_CONFLICT", sent: false });
-        let original;
-        try { original = this.read(previous.id, context); } catch { throw unavailable(); }
+        let receipt;
+        try { receipt = this.#readReceipt(previous.id, context); } catch { throw unavailable(); }
+        const original = receipt.delivered;
         if (original.threadId !== delivered.threadId || original.cwd !== delivered.cwd || original.responseObservation?.prompt !== prompt) throw unavailable();
-        if (key || original.deliveryStatus !== "accepted" || now - previous.at < IDENTICAL_SEND_MS) {
+        if (key || original.deliveryStatus !== "accepted" || !Number.isSafeInteger(receipt.acceptedAt) ||
+            now - Math.max(previous.at, receipt.acceptedAt) < IDENTICAL_SEND_MS) {
           return { id: previous.id, delivered: original, duplicate: true };
         }
       }
@@ -154,7 +184,7 @@ export class DesktopReplyReceipts {
     }
     if (previous.deliveryStatus === "accepted") return;
     const file = this.file(id);
-    const bytes = Buffer.from(JSON.stringify({ version: 1, deliveryId: id, owner: owner(context), delivered: acknowledgement }));
+    const bytes = Buffer.from(JSON.stringify({ version: 1, deliveryId: id, owner: owner(context), delivered: acknowledgement, acceptedAt: Date.now() }));
     if (bytes.length > LIMIT) throw new Error("Reply observation binding exceeds the receipt limit");
     const temporary = `${file}.${randomUUID()}.pending`;
     const fd = fs.openSync(temporary, "wx", 0o600);
@@ -172,6 +202,10 @@ export class DesktopReplyReceipts {
   }
 
   read(id, context) {
+    return this.#readReceipt(id, context).delivered;
+  }
+
+  #readReceipt(id, context) {
     const file = this.file(id);
     const before = lstatWithDeviceSync(file, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(LIMIT)) throw new Error("Unsafe reply receipt");
@@ -206,13 +240,13 @@ export class DesktopReplyReceipts {
         if (d.threadId !== null || d.previousTurnId !== null || !path.isAbsolute(d.cwd ?? "") ||
             !creationIdValid(c.receiptId) || !/^[a-f0-9]{64}$/.test(c.receiptKey) || creationRequestHash(c.args) !== c.requestHash ||
             c.accountContext?.claude !== expected.claude || c.accountContext?.codex !== expected.codex) throw new Error("Invalid creation observation binding");
-        return d;
+        return receipt;
       }
       if (!d || typeof d.threadId !== "string" || !path.isAbsolute(d.cwd ?? "") ||
           !d.responseObservation || d.responseObservation.threadId !== d.threadId ||
           d.responseObservation.expectedCwd !== d.cwd || d.previousTurnId !== d.responseObservation.previousTurnId ||
           d.responseObservation.accountContext?.claude !== expected.claude || d.responseObservation.accountContext?.codex !== expected.codex) throw new Error("Invalid reply observation binding");
-      return d;
+      return receipt;
     } finally { fs.closeSync(fd); }
   }
 }

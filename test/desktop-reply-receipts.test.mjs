@@ -33,6 +33,10 @@ it("retains uncertain Codex writes beyond the one-hour accepted delivery window"
   now += 3600001;
   assert.equal(store.reserveSend(prepared, context).id, original.id);
   store.acknowledge(original.id, { ...prepared, deliveryStatus: "accepted" }, context);
+  assert.equal(store.reserveSend(prepared, context).id, original.id);
+  now += 3599999;
+  assert.equal(store.reserveSend(prepared, context).id, original.id);
+  now += 2;
   const later = store.reserveSend(prepared, context);
   assert.notEqual(later.id, original.id);
   const key = randomUUID();
@@ -79,6 +83,36 @@ it("binds a Codex delivery key to the original prompt, thread, sender and accoun
   fs.unlinkSync(path.join(directory, original.id + ".json"));
   assert.throws(() => repeat(delivered, context, options), { code: "CODEX_DELIVERY_UNAVAILABLE" });
 });
+
+for (const damage of ["removed", "truncated", "replaced", "missing_table"]) {
+  it(`blocks another native send if the original send index was ${damage}`, t => {
+    const { directory, store, delivered, context } = fixture(t);
+    const file = path.join(directory, "send-index.db");
+    const options = { idempotencyKey: randomUUID() };
+    const first = store.reserveSend(delivered, context, options);
+    const original = fs.readFileSync(file);
+    if (damage === "removed") fs.unlinkSync(file);
+    if (damage === "truncated") fs.truncateSync(file, 0);
+    if (damage === "replaced") {
+      const other = fixture(t);
+      other.store.reserveSend(other.delivered, other.context);
+      fs.copyFileSync(path.join(other.directory, "send-index.db"), file);
+    }
+    if (damage === "missing_table") {
+      const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+      const db = new DatabaseSync(file);
+      try { db.exec("DROP TABLE sends"); } finally { db.close(); }
+    }
+    const restarted = new DesktopReplyReceipts({ directory });
+    for (const key of [options, {}]) {
+      assert.throws(() => restarted.reserveSend(delivered, context, key), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+    }
+    assert.deepEqual(restarted.read(first.id, context), delivered);
+    assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 1);
+    fs.writeFileSync(file, original, { mode: 0o600 });
+    assert.equal(restarted.reserveSend(delivered, context, options).id, first.id);
+  });
+}
 
 it("releases only the matching unsent action and preserves the preceding and succeeding receipts", t => {
   const { store, delivered, context } = fixture(t);

@@ -58,7 +58,7 @@ function writeAtomic(file, value) {
   try {
     const handle = fs.openSync(temp, "wx", 0o600);
     try {
-      fs.writeFileSync(handle, JSON.stringify(value));
+      fs.writeFileSync(handle, JSON.stringify({ ...value, identityHash: deliveryIdentityHash(value) }));
       fs.fsyncSync(handle);
     } finally {
       fs.closeSync(handle);
@@ -74,11 +74,23 @@ function dedupeKey(entry) {
   return crypto.createHash("sha256").update(JSON.stringify([entry.sender.threadId, entry.recipient.taskId, entry.message])).digest("hex");
 }
 
+function deliveryIdentityHash(entry) {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    entry.id, entry.createdAt, entry.expiresAt, entry.direct, entry.dedupeKey, entry.idempotencyKey,
+    entry.sender.threadId, entry.sender.accountFingerprint, entry.sender.cwd,
+    entry.recipient.taskId, entry.recipient.accountFingerprint, entry.recipient.cwd,
+  ])).digest("hex");
+}
+
 function validEntry(entry) {
   return entry?.schemaVersion === SCHEMA_VERSION
     && typeof entry.id === "string"
     && Object.values(QUEUE_STATES).includes(entry.state)
     && Number.isSafeInteger(entry.createdAt)
+    && Number.isSafeInteger(entry.updatedAt)
+    && typeof entry.dedupeKey === "string" && /^[a-f0-9]{64}$/.test(entry.dedupeKey)
+    && (entry.idempotencyKey === undefined || typeof entry.idempotencyKey === "string" && ENTRY_FILE.test(`${entry.idempotencyKey}.json`))
+    && (entry.failedBeforeWrite === undefined || entry.failedBeforeWrite === true && entry.direct === true && entry.state === QUEUE_STATES.refused)
     && (entry.order === undefined || Number.isSafeInteger(entry.order) && entry.order >= 0)
     && Number.isSafeInteger(entry.expiresAt)
     && typeof entry.recipient?.taskId === "string"
@@ -88,7 +100,7 @@ function validEntry(entry) {
     && typeof entry.sender?.accountFingerprint === "string"
     && (entry.direct === true
       ? entry.state !== QUEUE_STATES.queued && entry.msgId === entry.id && typeof entry.sessionId === "string"
-      : !ACTIVE_STATES.has(entry.state) || typeof entry.message === "string");
+      : !ACTIVE_STATES.has(entry.state) || typeof entry.message === "string" && entry.dedupeKey === dedupeKey(entry));
 }
 
 export function publicQueueReceipt(entry) {
@@ -118,8 +130,10 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
       const stat = fs.fstatSync(handle);
       if (!stat.isFile() || stat.size > QUEUE_LIMITS.maxEntryBytes) return null;
       if (process.platform !== "win32" && stat.uid !== process.getuid()) return null;
-      const entry = JSON.parse(fs.readFileSync(handle, "utf8"));
-      return validEntry(entry) && `${entry.id}.json` === name ? entry : null;
+      const { identityHash, ...entry } = JSON.parse(fs.readFileSync(handle, "utf8"));
+      if (!validEntry(entry) || `${entry.id}.json` !== name) return null;
+      if (identityHash === undefined) return entry.direct || entry.idempotencyKey ? null : entry;
+      return deliveryIdentityHash(entry) === identityHash ? entry : null;
     } catch {
       return null;
     } finally {

@@ -184,6 +184,42 @@ test("a transient directory lookup failure cannot admit a second copy", t => {
   assert.equal(store.reserveDirect(input).entry.id, first.entry.id);
 });
 
+for (const fault of ["digest", "timestamp", "changed_digest", "failed_flag", "key", "queued_body"]) {
+  test(`a damaged Claude delivery cannot be admitted or dispatched again: ${fault}`, t => {
+    const { root, store } = harness(t);
+    const input = { ...deliveryInput(root), sessionId: SESSION, ...(fault === "key" ? { idempotencyKey: crypto.randomUUID() } : {}) };
+    const entry = (fault === "queued_body" ? store.enqueue(input) : store.reserveDirect(input)).entry;
+    if (entry.direct) store.finishDirect(entry, "sent_unconfirmed");
+    const file = path.join(store.root, entry.id + ".json");
+    const saved = fs.readFileSync(file, "utf8");
+    const record = JSON.parse(saved);
+    if (fault === "digest") delete record.dedupeKey;
+    if (fault === "timestamp") delete record.updatedAt;
+    if (fault === "changed_digest") record.dedupeKey = "1".repeat(64);
+    if (fault === "failed_flag") record.failedBeforeWrite = true;
+    if (fault === "key") record.idempotencyKey = crypto.randomUUID();
+    if (fault === "queued_body") record.message += " altered";
+    fs.writeFileSync(file, JSON.stringify(record));
+    const restarted = createQueuedDeliveryStore({ root: store.root });
+    for (const attempt of [
+      () => restarted.enqueue(input),
+      () => restarted.reserveDirect(input),
+      () => restarted.claimNext(TASK, SESSION, () => true, () => false),
+    ]) assert.throws(attempt, { code: "CLAUDE_DELIVERY_STORE_UNREADABLE", sent: false });
+    fs.writeFileSync(file, saved);
+    assert.equal(store.reserveDirect(input).entry.id, entry.id);
+    assert.equal(store.list().length, 1);
+  });
+}
+
+test("a previous release's intact queued delivery still blocks a direct retry", t => {
+  const { root, store } = harness(t);
+  const input = deliveryInput(root);
+  const { entry } = store.enqueue(input);
+  fs.writeFileSync(path.join(store.root, entry.id + ".json"), JSON.stringify(entry));
+  assert.equal(store.reserveDirect({ ...input, sessionId: SESSION }).entry.id, entry.id);
+});
+
 test("a drain cannot overtake an unreadable dispatch", t => {
   const { store, enqueue } = harness(t);
   const head = enqueue("first").entry;

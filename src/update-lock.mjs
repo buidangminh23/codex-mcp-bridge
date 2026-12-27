@@ -16,6 +16,21 @@ function owner(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
 }
 
+function heldByUpdater(file, observed, now) {
+  const age = now() - Number(observed.mtimeMs);
+  if (age >= STALE_MS) return false;
+  const held = owner(file);
+  return held ? running(held.pid) : age < 5000;
+}
+
+export function updateInProgress({ directory = path.join(os.homedir(), ".config", "GptClaudeBridge"), now = Date.now } = {}) {
+  const file = path.join(directory, "update.lock");
+  try {
+    const observed = fs.lstatSync(file, { throwIfNoEntry: false });
+    return Boolean(observed?.isFile() && observed.size <= 4096 && heldByUpdater(file, observed, now));
+  } catch { return false; }
+}
+
 export function acquireUpdateLock({ directory = path.join(os.homedir(), ".config", "GptClaudeBridge"), now = Date.now } = {}) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, "update.lock");
@@ -35,9 +50,7 @@ export function acquireUpdateLock({ directory = path.join(os.homedir(), ".config
     }
     const observed = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
     if (!observed) continue;
-    const held = owner(file);
-    const age = now() - Number(observed.mtimeMs);
-    if (age < STALE_MS && (held ? running(held.pid) : age < 5000)) return null;
+    if (heldByUpdater(file, observed, now)) return null;
     const aside = `${file}.${token}.stale`;
     try { fs.renameSync(file, aside); } catch { continue; }
     const moved = fs.statSync(aside, { bigint: true });

@@ -2,6 +2,23 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.1.4] - 2026-12-27
+
+### Fixed
+
+- The background relay keeps serving requests while the managed updater replaces its package. The installer can still request an orderly switch to the new runtime while it holds the update lock.
+- If the daemon exits during a replacement, the service keeps its ownership lock and waits up to two minutes for missing relay entry points. Invalid runtime metadata and missing Node executables still fail immediately.
+- Managed workers use a leased copy of their MCP entry point while npm replaces the installation. The relay waits for accepted queued work and gives authenticated replies up to one second to finish during shutdown.
+
+### Verification
+
+- Regression tests cover partial package trees, inactive update locks, activation during installation, same-version reinstalls, daemon exits, cancellation, queued jobs and pending responses. An isolated Windows service test also checked the relay before, during and after a package swap.
+
+### Limits
+
+- An older service must load this release before it can use the new recovery behavior. The daemon still drains active work before switching versions.
+- If the runtime cache is unavailable, workers use the installed entry point. A missing entry fails before dispatch.
+
 ## [3.1.3] - 2026-12-27
 
 ### Fixed

@@ -5,13 +5,30 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { acquireUpdateLock } from "../src/update-lock.mjs";
+import { acquireUpdateLock, updateInProgress } from "../src/update-lock.mjs";
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "update-lock-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   return { directory, file: path.join(directory, "update.lock") };
 }
+
+test("the non-mutating update probe recognizes live, interrupted, and stale installs", t => {
+  const { directory, file } = fixture(t);
+  assert.equal(updateInProgress({ directory }), false);
+  const release = acquireUpdateLock({ directory });
+  try {
+    const data = fs.readFileSync(file, "utf8");
+    assert.equal(updateInProgress({ directory }), true);
+    assert.equal(updateInProgress({ directory, now: () => Date.now() + 3600000 }), false);
+    assert.equal(fs.readFileSync(file, "utf8"), data);
+  } finally { release(); }
+  assert.equal(updateInProgress({ directory }), false);
+  const { pid } = spawnSync(process.execPath, ["-e", ""]);
+  fs.writeFileSync(file, JSON.stringify({ pid, token: "stopped" }));
+  assert.equal(updateInProgress({ directory }), false);
+  assert.equal(fs.existsSync(file), true);
+});
 
 test("one update at a time holds the lock", (t) => {
   const { directory, file } = fixture(t);

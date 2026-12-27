@@ -19,6 +19,10 @@ const IDLE_WITHOUT_REPLY_GRACE_MS = 5000;
 const STALE_IN_PROGRESS_STEP_GRACE_MS = 5 * 60 * 1000;
 const IN_PROGRESS_STEP_STATUSES = new Set([2, 8]);
 const LAUNCH_STEP_TYPE = 132;
+const DELIVERABLE_STATUSES = new Set(["CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_RUNNING", "busy"]);
+export function isDeliverableAntigravityStatus(status) {
+  return DELIVERABLE_STATUSES.has(status);
+}
 const SUBAGENT_NOTICE = /^(?:\[BROWSER_HOST_FACTS subagent=|The subagent [^\n]{1,300}? with id ")([a-f0-9-]{36})["\]]/i;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 export const DESKTOP_STOP_CODES = new Set(["ANTIGRAVITY_TRANSCRIPT_UNSUPPORTED", "ANTIGRAVITY_TRANSCRIPT_REPLACED", "ANTIGRAVITY_TRANSCRIPT_LIMIT", "ANTIGRAVITY_REPLY_SCOPE_CHANGED", "ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_REPLY_LIMIT", "ANTIGRAVITY_RECEIPT_ACCOUNT_UNBOUND", "ANTIGRAVITY_TURN_ENDED_WITHOUT_REPLY"]);
@@ -301,7 +305,26 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       }
       return matched;
     };
-    const scanDelivery = (root) => {
+    const readPriorLaunches = (root) => {
+      const priorLaunches = new Set();
+      if (!root.executionId) return priorLaunches;
+      const rows = db.prepare(`SELECT idx, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE idx < ? AND step_type = ${LAUNCH_STEP_TYPE} ORDER BY idx DESC LIMIT ?`).all(root.index, TRANSCRIPT_ROW_LIMIT);
+      const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
+      let scannedBytes = 0;
+      for (const row of rows) {
+        if (row.metadata_bytes > 2 * 1024 * 1024 || row.payload_bytes > 2 * 1024 * 1024) continue;
+        const rowBytes = row.metadata_bytes + row.payload_bytes;
+        if (scannedBytes + rowBytes > TRANSCRIPT_BYTE_LIMIT) break;
+        scannedBytes += rowBytes;
+        const step = decodeNativeStep(fullStmt.get(row.idx));
+        if (step.status === 3 && step.executionId === root.executionId) {
+          priorLaunches.add(`${conversationId}/task-${step.index}`);
+          if (step.subagentId) priorLaunches.add(step.subagentId);
+        }
+      }
+      return priorLaunches;
+    };
+    const scanDelivery = (root, priorLaunches) => {
       const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
       const metaStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata FROM steps WHERE idx = ?");
       const executions = new Set([root.executionId]);
@@ -376,6 +399,11 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
             step = decodeNativeStepMetadata(metaStmt.get(header.idx));
           }
           const notice = backgroundNotice(step, launches, conversationId);
+          if (!notice && !ended && !reply && step.type === 101 && step.message && step.message.recipient === conversationId
+              && priorLaunches.has(step.message.sender) && step.executionId === activeExecutionId) {
+            if (step.createdAt !== null) lastStepAt = Math.max(lastStepAt ?? 0, step.createdAt);
+            continue;
+          }
           if (ended) {
             if (notice?.startsTurn || (notice?.resumesTurn && !reply)) return { interleaved: true };
             continue;
@@ -441,7 +469,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       } else if (findRoot) {
         roots = readRoots(afterStepIndex, findRoot);
         if (roots.length === 1) {
-          delivery = scanDelivery(roots[0]);
+          delivery = scanDelivery(roots[0], readPriorLaunches(roots[0]));
           if (withModels) models = readExecutionModels(db);
         }
       }
@@ -989,13 +1017,14 @@ async function executeAgentApi({ command, conversationId, prompt, model, title, 
     if (records.length !== 1) throw failure("ANTIGRAVITY_RECIPIENT_MISSING", "Exact desktop conversation is unavailable or has an ambiguous workspace");
     const row = records[0];
     if (row.surface !== "desktop" || canonicalCwd(row.cwd) !== cwd) throw failure("ANTIGRAVITY_WORKSPACE_MISMATCH", "Conversation workspace does not match the authorized workspace");
-    if (row.status !== "CASCADE_RUN_STATUS_IDLE") throw failure("ANTIGRAVITY_RECIPIENT_BUSY", "Conversation is busy or its idle state cannot be verified");
+    if (!isDeliverableAntigravityStatus(row.status)) throw failure("ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN", "Conversation state cannot be verified; no message was sent");
     return row;
   };
   const before = await select();
   sanitizeAntigravityMetadata(await invoke(["get-conversation-metadata", conversationId]), conversationId, before);
   const current = await select();
   assertSameWorkspace(before, current);
+  const recipientBusy = current.status !== "CASCADE_RUN_STATUS_IDLE";
   const nativeObservation = await captureAntigravityObservation({ home, conversationId, prompt, projectId: current.projectId, workspacePaths: current.workspacePaths });
   await beforeDispatch?.(nativeObservation);
   const sendArgs = [
@@ -1010,6 +1039,7 @@ async function executeAgentApi({ command, conversationId, prompt, model, title, 
     status: "accepted",
     completed: false,
     surface: "desktop",
+    ...(recipientBusy ? { deliveredWhileBusy: true } : {}),
     ...(validatedTitle ? { title: validatedTitle } : {}),
     nativeObservation,
   };

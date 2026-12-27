@@ -13,7 +13,7 @@ import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { AntigravityDeliveries, antigravityDeliveryError, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
-import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
+import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, isDeliverableAntigravityStatus, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
@@ -466,6 +466,8 @@ async function resolveConversationId(surface, cwd, identity) {
   });
   const idle = scoped.filter((record) => surface === "desktop" ? record.status === "CASCADE_RUN_STATUS_IDLE" : record.status === "idle");
   if (!idle.length) {
+    const deliverable = surface === "desktop" ? scoped.filter((record) => isDeliverableAntigravityStatus(record.status)) : [];
+    if (deliverable.length === 1) return deliverable[0].conversationId;
     throw preflightFailure("ANTIGRAVITY_RECIPIENT_MISSING", scoped.length
       ? `No idle ${surface} Antigravity conversation is available in this project (${scoped.length} busy/unavailable).`
       : `No ${surface} Antigravity conversation exists in this project.`);
@@ -476,7 +478,7 @@ async function resolveConversationId(surface, cwd, identity) {
   return idle[0].conversationId;
 }
 
-const server = new McpServer({ name: "antigravity-bridge", version }, { instructions: "Send authorized work to Antigravity Desktop through its native sidecar or to an explicitly created CLI streaming session. Always select the requested surface; never substitute CLI for Desktop. The destination directory must match the verified sending conversation or another registered Git worktree checkout of the same repository. Use create_antigravity_conversation to create a new Antigravity Desktop conversation in the project (with optional model and title; the receipt reports modelApplied only when the model was read back), or send_to_antigravity_conversation to continue an existing Desktop conversation or bridge-owned CLI session on the model it already uses. Desktop delivery acceptance is not an agent reply. Pass waitSec (e.g. 30-60) on create, send, or read_antigravity_delivery to wait for acceptance and reply in one call, and use read_antigravity_conversation to inspect recent messages without sending. CLI sessions are bridge-owned headless sessions, not attached interactive terminals. Preserve requestId across retries and read_antigravity_delivery after pending or unknown outcomes; never resend automatically. Native tool approvals remain in force. Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and to already-open Claude Desktop Code sessions in the same project through the separate agent-bridge MCP server. From Antigravity, verify agent_bridge_status, discover list_agent_tasks, then use send_to_agent_task or create_agent_task and read_agent_delivery. This inbound server does not initiate those outbound calls, and its status does not verify the outbound server's readiness. Automatic App reply forwarding is not supported; pass waitSec or read_antigravity_delivery to observe replies. An unreachable sidecar does not prove that the Antigravity App is closed; report its diagnostic and inspect sidecar configuration. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay." });
+const server = new McpServer({ name: "antigravity-bridge", version }, { instructions: "Send authorized work to Antigravity Desktop through its native sidecar or to an explicitly created CLI streaming session. Always select the requested surface; never substitute CLI for Desktop. The destination directory must match the verified sending conversation or another registered Git worktree checkout of the same repository. Use create_antigravity_conversation to create a new Antigravity Desktop conversation in the project (with optional model and title; the receipt reports modelApplied only when the model was read back), or send_to_antigravity_conversation to continue an existing Desktop conversation or bridge-owned CLI session on the model it already uses. Existing Desktop conversations accept messages while running: the message is queued into the running turn, receipts carry deliveredWhileBusy: true, and the observed reply is that turn's final response (which may also cover earlier work); CLI sessions still require idle. Desktop delivery acceptance is not an agent reply. Pass waitSec (e.g. 30-60) on create, send, or read_antigravity_delivery to wait for acceptance and reply in one call, and use read_antigravity_conversation to inspect recent messages without sending. CLI sessions are bridge-owned headless sessions, not attached interactive terminals. Preserve requestId across retries and read_antigravity_delivery after pending or unknown outcomes; never resend automatically. Native tool approvals remain in force. Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and to already-open Claude Desktop Code sessions in the same project through the separate agent-bridge MCP server. From Antigravity, verify agent_bridge_status, discover list_agent_tasks, then use send_to_agent_task or create_agent_task and read_agent_delivery. This inbound server does not initiate those outbound calls, and its status does not verify the outbound server's readiness. Automatic App reply forwarding is not supported; pass waitSec or read_antigravity_delivery to observe replies. An unreachable sidecar does not prove that the Antigravity App is closed; report its diagnostic and inspect sidecar configuration. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay." });
 
 function register(name, description, inputSchema, readOnly, handler) {
   server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: !readOnly } }, async (args, extra) => {
@@ -530,7 +532,11 @@ register("antigravity_bridge_status", "Inspect native sidecar connectivity and s
           projectSummary = {
             available: true,
             cwd: identity.cwd,
-            desktop: { total: desktopList.length, idle: desktopList.filter((record) => record.status === "CASCADE_RUN_STATUS_IDLE").length },
+            desktop: {
+              total: desktopList.length,
+              idle: desktopList.filter((record) => record.status === "CASCADE_RUN_STATUS_IDLE").length,
+              busy: desktopList.filter((record) => record.status === "CASCADE_RUN_STATUS_RUNNING" || record.status === "busy").length,
+            },
             cli: cliSummary,
           };
         } catch (cause) {
@@ -697,7 +703,7 @@ register("create_antigravity_conversation", "Create a new Antigravity Desktop co
   }, { waitSec: args.waitSec, extra });
 });
 
-register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Omit conversationId only when a single idle conversation exists in the project. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
+register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Desktop conversations accept messages while running (queued into the active turn, with deliveredWhileBusy: true on the receipt and the observed reply covering that turn's final response); CLI sessions require idle. Omit conversationId only when a single idle conversation exists in the project, or when Desktop has a single matching conversation. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const scope = verifyProjectScope(identity.cwd, args.cwd);
   const cwd = scope.recipient.path;

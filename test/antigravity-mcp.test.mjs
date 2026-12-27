@@ -1693,15 +1693,26 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
   assert.equal(autoSelected.cwd, topo.wtA);
 
   listRows[1].status = "CASCADE_RUN_STATUS_RUNNING";
+  const autoBusy = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "desktop",
+    cwd: topo.wtA,
+    prompt: "Auto select must stay in exact args.cwd when running",
+  }, f.metadata));
+  assert.equal(autoBusy.conversationId, convWtA);
+  assert.equal(autoBusy.cwd, topo.wtA);
+
+  listRows[1].status = "unknown";
   const autoMissing = await f.call("send_to_antigravity_conversation", {
     requestId: crypto.randomUUID(),
     surface: "desktop",
     cwd: topo.wtA,
-    prompt: "Must not pick main checkout when worktree A has no idle conversation",
+    prompt: "Must not pick main checkout when worktree A has no deliverable conversation",
   }, f.metadata);
   assert.equal(autoMissing.isError, true);
   assert.equal(payload(autoMissing).code, "ANTIGRAVITY_RECIPIENT_MISSING");
   assert.equal(payload(autoMissing).deliveryState, "not_sent");
+  listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
 
   const ownReceipt = payload(await f.call("read_antigravity_delivery", { surface: "desktop", requestId: sendMainReqId }, f.metadata));
   assert.equal(ownReceipt.cwd, topo.main);

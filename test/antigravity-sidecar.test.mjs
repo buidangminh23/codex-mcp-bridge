@@ -133,7 +133,10 @@ test("multi-root Desktop conversations support verified senders and automatic de
     await state.handler({ operation: "send", requestId, conversationId, cwd, prompt: "test the native route", sender: { provider: "codex", id: "source" } });
     return settledReceipt(state, { requestId });
   };
-  assert.equal((await send()).status, "failed");
+  const busyDelivery = await send();
+  assert.equal(busyDelivery.status, "accepted");
+  assert.equal(busyDelivery.result.deliveredWhileBusy, true);
+  assert.equal(sent.length, 1);
   db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0");
   assert.equal((await send(paths[1])).status, "failed");
   for (const changed of [[uris[1], uris[0]], [uris[0]], [uris[0], uris[0]], [uris[0], "https://example.invalid/"]]) {
@@ -145,11 +148,15 @@ test("multi-root Desktop conversations support verified senders and automatic de
   metadata.projectId = crypto.randomUUID();
   await assert.rejects(read, { code: "ANTIGRAVITY_METADATA_MISMATCH" });
   metadata.projectId = projectId;
-  assert.equal(sent.length, 0);
+  assert.equal(sent.length, 1);
   const delivered = await send();
   assert.equal(delivered.status, "accepted");
+  assert.equal(delivered.result.deliveredWhileBusy, undefined);
   assert.equal(delivered.nativeObservation.workspaceSha256, crypto.createHash("sha256").update(JSON.stringify(paths)).digest("hex"));
-  assert.deepEqual(sent, [["agentapi", "send-message", conversationId, "test the native route"]]);
+  assert.deepEqual(sent, [
+    ["agentapi", "send-message", conversationId, "test the native route"],
+    ["agentapi", "send-message", conversationId, "test the native route"],
+  ]);
   const inspection = await state.handler({ operation: "human-inspect", conversationId, cwd: paths[0] });
   assert.equal(inspection.cwd, paths[0]);
   assert.equal(inspection.workspacePaths, undefined);

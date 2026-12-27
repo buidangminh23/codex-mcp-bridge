@@ -156,12 +156,13 @@ export class DesktopReplyReceipts {
     const directory = path.dirname(this.file(receiptId ?? randomUUID(), receiptId === undefined));
     const file = path.join(directory, "send-index.db");
     const marker = path.join(directory, "send-index.identity");
-    const established = fs.lstatSync(marker, { throwIfNoEntry: false });
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
-      if (established) throw unavailable();
-      if (receiptId !== undefined) return callback();
-      try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
-      catch (error) { if (error.code !== "EEXIST") throw error; }
+    if (!fs.lstatSync(marker, { throwIfNoEntry: false })) {
+      if (receiptId === undefined) {
+        try { fs.closeSync(fs.openSync(file, "wx", 0o600)); }
+        catch (error) { if (error.code !== "EEXIST") throw error; }
+      } else if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+        return callback();
+      }
     }
     const db = openSendIndex(file);
     try {

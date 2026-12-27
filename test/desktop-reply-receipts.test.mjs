@@ -215,6 +215,34 @@ it("binds a Codex delivery key to the original prompt, thread, sender and accoun
   assert.throws(() => repeat(delivered, context, options), { code: "CODEX_DELIVERY_UNAVAILABLE" });
 });
 
+it("claims a fresh send index atomically and reuses the first concurrent reservation", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const options = { idempotencyKey: randomUUID() };
+  const open = fs.openSync;
+  const stat = fs.lstatSync;
+  let first;
+  let winner;
+  let claims = 0;
+  t.mock.method(fs, "lstatSync", (file, ...args) => {
+    if (path.basename(file) === "send-index.db") first ??= "stat";
+    return stat(file, ...args);
+  });
+  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+    if (path.basename(file) === "send-index.db") {
+      first ??= flags;
+      if (++claims === 1) winner = new DesktopReplyReceipts({ directory }).reserveSend(delivered, context, options);
+    }
+    return open(file, flags, ...args);
+  });
+  const second = store.reserveSend(delivered, context, options);
+  assert.equal(first, "wx");
+  assert.equal(winner.duplicate, false);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.id, winner.id);
+  assert.equal(store.reserveSend(delivered, context).id, winner.id);
+  assert.equal(claims, 2);
+});
+
 for (const damage of ["removed", "truncated", "unreadable", "replaced", "missing_table"]) {
   it(`blocks another native send if the original send index was ${damage}`, t => {
     const { directory, store, delivered, context } = fixture(t);
@@ -238,6 +266,7 @@ for (const damage of ["removed", "truncated", "unreadable", "replaced", "missing
     const restarted = new DesktopReplyReceipts({ directory });
     for (const key of [options, {}]) {
       assert.throws(() => restarted.reserveSend(delivered, context, key), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+      if (damage === "removed") assert.equal(fs.existsSync(file), false);
     }
     assert.deepEqual(restarted.read(first.id, context), delivered);
     assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 1);

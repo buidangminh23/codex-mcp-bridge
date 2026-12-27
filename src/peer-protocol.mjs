@@ -703,7 +703,7 @@ function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissin
     if (!reportMissing) return null;
     return error.code === "ENOENT" ? missing : { status: "unreadable" };
   }
-  if (!records) return null;
+  if (!records) return reportMissing ? { status: "unreadable" } : null;
   const { root, absorbed, entries, entriesById, transcriptIds, ambiguous } = records;
   if (!root) return missing;
   const orderedEntries = ambiguous ? entries : [];
@@ -910,7 +910,7 @@ function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissin
       backgroundTaskIds: [...new Set(interruptions.flatMap((entry) => entry.backgroundTaskIds))],
     };
   }
-  return null;
+  return reportMissing && ambiguous ? { status: "unreadable" } : null;
 }
 
 const RELOAD_DRAIN_MS = 1000;

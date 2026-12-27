@@ -189,7 +189,7 @@ describe("peer process identity compatibility", () => {
 });
 
 describe("session registry", () => {
-  it("lists a live session and skips a dead one", () => {
+  before(() => {
     const liveSocket = path.join(sandbox, "live.sock");
     fs.writeFileSync(liveSocket, "");
     writeSession("live", {
@@ -207,7 +207,9 @@ describe("session registry", () => {
       startedAt: 1,
       messagingSocketPath: path.join(sandbox, "gone.sock"),
     });
+  });
 
+  it("lists a live session and skips a dead one", () => {
     const live = listClaudeSessions();
     assert.deepEqual(
       live.map((s) => s.sessionId),
@@ -657,7 +659,14 @@ describe("peer endpoint", () => {
     }
     write([root, next, unrelated, { ...unrelated, parentUuid: "request" }]);
     assert.equal(read(), null);
+    const observe = () => readTranscriptOutcome("duplicates", "unused", "request", { reportMissing: true });
+    assert.equal(observe()?.status, "unreadable");
     write([root, next]);
+    fs.appendFileSync(file, '{"partial":');
+    assert.equal(read(), null);
+    assert.equal(observe()?.status, "unreadable");
+    fs.appendFileSync(file, 'true}\n');
+    assert.deepEqual(observe()?.interruptedBy, ["next"]);
     const original = fs.readFileSync;
     let partial = true;
     t.mock.method(fs, "readFileSync", (filename, ...args) => {

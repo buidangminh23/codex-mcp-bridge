@@ -70,6 +70,33 @@ it("keeps an earlier uncertain send visible after a newer independent acceptance
   assert.equal(restarted.reserveSend(prepared, context).duplicate, false);
 });
 
+it("finds an uncertain Codex send behind multiple pages of newer accepted actions", t => {
+  const { store, delivered, context, directory } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  const oldest = store.reserveSend(prepared, context);
+  const actions = [];
+  for (let i = 0; i < 128; i++) {
+    const options = { idempotencyKey: randomUUID() };
+    const current = store.reserveSend(prepared, context, options);
+    store.acknowledge(current.id, accepted, context);
+    actions.push({ id: current.id, options });
+  }
+  assert.equal(store.reserveSend(prepared, context).id, actions.at(-1).id);
+  now += 3600001;
+  for (const index of [0, 63, 64, 127]) {
+    const reopened = new DesktopReplyReceipts({ directory });
+    assert.equal(reopened.reserveSend(prepared, context).id, oldest.id);
+    assert.equal(reopened.reserveSend(prepared, context, actions[index].options).id, actions[index].id);
+  }
+  assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 129);
+  store.acknowledge(oldest.id, accepted, context);
+  now += 3600001;
+  assert.equal(store.reserveSend(prepared, context).duplicate, false);
+});
+
 it("reserves one native send per action before writing and keeps the original observation", t => {
   const { directory, store, delivered, context } = fixture(t);
   const other = new DesktopReplyReceipts({ directory });

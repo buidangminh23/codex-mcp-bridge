@@ -32,6 +32,24 @@ function matches(file, revision) {
   try { return readHelper(file)?.revision === revision; } catch { return false; }
 }
 
+function helperRoot() {
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  if (!path.isAbsolute(home) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(home)) throw new Error("Unsafe native helper directory");
+  return path.resolve(home, "bridge-native");
+}
+
+function helperDirectory(input, create = false, parent = path.dirname(input)) {
+  if (!path.isAbsolute(input) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(input)) throw new Error("Unsafe native helper directory");
+  const root = path.resolve(parent);
+  const directory = path.resolve(root, input);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  if (!directory.startsWith(prefix) || path.dirname(directory) !== root) throw new Error("Unsafe native helper directory");
+  if (create) fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const info = fs.lstatSync(directory);
+  if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("Unsafe native helper directory");
+  return fs.realpathSync.native(directory);
+}
+
 function removeStale(directory, current) {
   for (const name of fs.readdirSync(directory)) {
     if (name === current || !REVISION.test(name)) continue;
@@ -39,19 +57,22 @@ function removeStale(directory, current) {
     try {
       const info = fs.lstatSync(old);
       if (!info.isDirectory() || Date.now() - info.mtimeMs < STALE_MS) continue;
-      for (const file of fs.readdirSync(old)) fs.unlinkSync(path.join(old, file));
+      for (const file of fs.readdirSync(old)) {
+        if (file === NAME || /^\.\d+-[a-f0-9-]{36}\.tmp$/.test(file)) fs.unlinkSync(path.join(old, file));
+      }
       fs.rmdirSync(old);
     } catch {}
   }
 }
 
-export function installNativeHelper({ source = packagedHelper(process.arch), root = path.join(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "bridge-native") } = {}) {
+export function installNativeHelper({ source = packagedHelper(process.arch), root = helperRoot() } = {}) {
   const helper = readHelper(source, { shared: true });
   if (!helper) return null;
-  const directory = path.join(root, helper.revision);
+  const base = helperDirectory(root, true);
+  const directory = helperDirectory(path.join(base, helper.revision), true, base);
+  if (path.dirname(directory) !== base) throw new Error("Unsafe native helper directory");
   const target = path.join(directory, NAME);
   if (matches(target, helper.revision)) return target;
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(directory, `.${process.pid}-${randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporary, helper.bytes, { flag: "wx", mode: 0o700 });
@@ -60,19 +81,31 @@ export function installNativeHelper({ source = packagedHelper(process.arch), roo
     if (!matches(target, helper.revision)) throw error;
   } finally { fs.rmSync(temporary, { force: true }); }
   if (!matches(target, helper.revision)) return null;
-  removeStale(root, helper.revision);
+  removeStale(base, helper.revision);
   return target;
 }
 
 function nativeHelperPath() {
   const key = helperKey();
   if (blockedKeys.has(key) || process.platform !== "win32" || process.env.CODEX_BRIDGE_NATIVE === "0") return null;
-  if (!located.has(key)) {
-    let target = null;
-    try { target = installNativeHelper(); } catch {}
-    located.set(key, target);
+  try {
+    if (!located.has(key)) located.set(key, installNativeHelper());
+    const target = located.get(key);
+    if (!target) return null;
+    const base = helperDirectory(helperRoot());
+    const revision = path.basename(path.dirname(target));
+    if (REVISION.test(revision) && target === path.join(base, revision, NAME)) {
+      const directory = helperDirectory(path.dirname(target), false, base);
+      const file = fs.realpathSync.native(target);
+      if (directory === path.join(base, revision) && file === target && matches(file, revision)) return file;
+    }
+  } catch {
+    if (!located.has(key)) located.set(key, null);
+    else located.delete(key);
+    return null;
   }
-  return located.get(key);
+  located.delete(key);
+  return null;
 }
 
 function failed(error, key) {

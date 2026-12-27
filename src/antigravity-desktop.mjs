@@ -236,6 +236,19 @@ function readPublicMessages(db, limit) {
   return { messages: messages.slice(-limit), truncated: false };
 }
 
+function* deliveryHeaders(db, cursor) {
+  const limit = 128;
+  const headers = db.prepare("SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE idx > ? ORDER BY idx LIMIT ?");
+  for (;;) {
+    const page = headers.all(cursor, limit);
+    yield* page;
+    if (page.length < limit) return;
+    const next = page.at(-1).idx;
+    if (!Number.isSafeInteger(next) || next <= cursor) throw transcriptFailure();
+    cursor = next;
+  }
+}
+
 async function readNativeSteps({ home, surface = "desktop", conversationId, boundaryOnly = false, afterStepIndex = -1, findRoot, rootStepType = 101, transcriptLimit, withModels = false }) {
   if (!UUID.test(conversationId ?? "") || !Object.hasOwn(SURFACES, surface)) throw transcriptFailure();
   let directory = fs.realpathSync.native(home);
@@ -289,7 +302,6 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       return matched;
     };
     const scanDelivery = (root) => {
-      const headerStmt = db.prepare("SELECT idx, step_type, status, step_format, length(metadata) AS metadata_bytes, length(step_payload) AS payload_bytes FROM steps WHERE idx > ? ORDER BY idx");
       const fullStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata, step_payload FROM steps WHERE idx = ?");
       const metaStmt = db.prepare("SELECT idx, step_type, status, step_format, metadata FROM steps WHERE idx = ?");
       const executions = new Set([root.executionId]);
@@ -305,7 +317,7 @@ async function readNativeSteps({ home, surface = "desktop", conversationId, boun
       let hasUnfinishedStep = false;
       let lastStepAt = root.createdAt;
       let scannedRows = 0;
-      const iter = headerStmt.iterate(root.index);
+      const iter = deliveryHeaders(db, root.index);
       try {
         for (const header of iter) {
           if (ended) {

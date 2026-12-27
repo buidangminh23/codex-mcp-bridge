@@ -84,6 +84,22 @@ it("rejects a linked Desktop config without changing its target", { skip: proces
   assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { preserved: true });
 });
 
+it("refuses a relative Desktop config that leaves the selected directory", () => {
+  const cwd = path.join(sandbox, "selected");
+  fs.mkdirSync(cwd);
+  const outside = path.join(sandbox, "other-config");
+  assert.throws(() => installOutput({ config: path.join("..", "other-config", "settings.json"), cwd, args: ["--setup"] }), /storage path/);
+  assert.equal(fs.existsSync(outside), false);
+});
+
+it("rejects reserved Desktop server names without editing the existing registration", () => {
+  const script = path.join(root, "src", "index.mjs");
+  const original = { mcpServers: { ["__proto__"]: { command: process.execPath, args: [script] } } };
+  const config = configWith(original);
+  assert.throws(() => installOutput({ config, args: ["--setup"] }), /server name/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), original);
+});
+
 it("keeps relative configuration overrides and their exact backups in the selected directory", () => {
   const directory = path.join(sandbox, "relative configuration");
   fs.mkdirSync(path.join(directory, "nested"), { recursive: true });

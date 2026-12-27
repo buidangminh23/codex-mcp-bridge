@@ -51,14 +51,37 @@ describe("native helper installation", () => {
     const stale = path.join(root, revision("first"));
     const recent = path.join(root, revision("recent"));
     const foreign = path.join(root, "notes");
+    const other = path.join(root, revision("other"));
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, "kept.txt"), "unrelated");
     fs.mkdirSync(recent);
     fs.mkdirSync(foreign);
     const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
     fs.utimesSync(stale, old, old);
     fs.utimesSync(foreign, old, old);
+    fs.utimesSync(other, old, old);
     fs.writeFileSync(source, "second");
     installNativeHelper({ source, root });
-    assert.deepEqual(fs.readdirSync(root).sort(), [revision("second"), revision("recent"), "notes"].sort());
+    assert.deepEqual(fs.readdirSync(root).sort(), [revision("second"), revision("recent"), revision("other"), "notes"].sort());
+    assert.equal(fs.readFileSync(path.join(other, "kept.txt"), "utf8"), "unrelated");
+  });
+
+  it("refuses linked private helper directories before copying a packaged file", () => {
+    const outside = path.join(sandbox, "other-helper-root");
+    const linked = path.join(sandbox, "linked-helpers");
+    fs.mkdirSync(outside);
+    const helper = path.join(sandbox, "copy-source.exe");
+    fs.writeFileSync(helper, "fixture only");
+    const invalid = [sandbox, "other-helper-root", "..", "outside-parent"].join(path.sep);
+    assert.throws(() => installNativeHelper({ source: helper, root: invalid }), /helper directory/);
+    assert.equal(fs.existsSync(path.join(sandbox, "outside-parent")), false);
+    fs.symlinkSync(outside, linked, process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => installNativeHelper({ source: helper, root: linked }), /helper directory/);
+    const separate = path.join(sandbox, "separate");
+    fs.mkdirSync(separate);
+    fs.symlinkSync(outside, path.join(separate, revision("fixture only")), process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => installNativeHelper({ source: helper, root: separate }), /helper directory/);
+    assert.deepEqual(fs.readdirSync(outside), []);
   });
 
   it("reports a missing helper instead of guessing a path", () => {

@@ -120,6 +120,19 @@ test("installer rejects oversized configuration before JSON parsing", (t) => {
 const initialPlan = ({ environment = { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_ALLOWED_ROOTS: path.resolve("test") }, ...options } = {}) =>
   planInitialCodeRegistration({ code: {}, desktop: {}, root: path.resolve("."), node: process.execPath, environment: { CODEX_BRIDGE_SUPERVISOR: "node", ...environment }, ...options });
 
+test("registration plans use explicit server names and preserve unrelated aliases", () => {
+  for (const name of ["", "  ", "__proto__", "constructor", "prototype", "toString", null]) {
+    assert.throws(() => initialPlan({ name }), /server name/);
+    assert.throws(() => planCodeRegistration({ code: {}, desktop: {}, name, policyFile: path.resolve("policy.json") }), /server name/);
+  }
+  const name = "bridge-personal";
+  const other = { command: "other" };
+  const plan = initialPlan({ name, code: { mcpServers: { other } }, desktop: { mcpServers: { [name]: entry(), other } } });
+  assert.deepEqual(plan.code.mcpServers.other, other);
+  assert.deepEqual(plan.desktop.mcpServers, { other, "bridge-personal-desktop": entry() });
+  assert.equal(plan.code.mcpServers[name].args[1], "index.mjs");
+});
+
 test("first-install plan creates the supervised Code bridge without copying permissions or unrelated environment", () => {
   const code = { preferences: { keep: true }, mcpServers: { other: { command: "keep" } } };
   const before = structuredClone(code);

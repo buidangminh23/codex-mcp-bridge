@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { scanTomlStatements } from "./codex-mcp-toml.mjs";
+import { storagePath } from "./file-identity.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 
@@ -152,7 +153,16 @@ function overwriteInPlace(filePath, contents) {
   return true;
 }
 
-function writeIfChanged(filePath, contents, transform, { keepAccess = false, backup = false } = {}) {
+function checkedDestination(input) {
+  const filePath = storagePath(input);
+  const info = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (info?.isSymbolicLink()) throw new Error(`Refusing to rewrite a symbolic-link destination: ${filePath}`);
+  if (info && (!info.isFile() || info.nlink !== 1)) throw new Error(`Refusing to rewrite a directory or shared file: ${filePath}`);
+  return filePath;
+}
+
+function writeIfChanged(input, contents, transform, { keepAccess = false, backup = false } = {}) {
+  const filePath = checkedDestination(input);
   const next = transform(contents);
   if (next === contents) return false;
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -183,10 +193,8 @@ function withUnlockedPolicy(filePath, action) {
   return action();
 }
 
-export function applyFullAccessPolicy(filePath = codexAccessPaths().policy) {
-  if (fs.existsSync(filePath) && fs.lstatSync(filePath).isSymbolicLink()) {
-    throw new Error(`Refusing to rewrite a symbolic-link managed policy: ${filePath}`);
-  }
+export function applyFullAccessPolicy(input = codexAccessPaths().policy) {
+  const filePath = checkedDestination(input);
   const previous = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
   const next = fullAccessPolicyContents(previous);
   const needsReadAccess = process.platform !== "win32" && fs.existsSync(filePath) &&
@@ -246,16 +254,22 @@ export function fullAccessEnabled(paths = codexAccessPaths()) {
 }
 
 export function enableCodexFullAccess({ paths = codexAccessPaths(), allowElevation = true } = {}) {
-  const config = fs.existsSync(paths.config) ? fs.readFileSync(paths.config, "utf8") : "";
-  writeIfChanged(paths.config, config, fullAccessConfigContents, { backup: config !== "" });
+  const configPath = checkedDestination(paths.config);
+  const policy = checkedDestination(paths.policy);
+  const marker = checkedDestination(paths.marker);
+  const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+  writeIfChanged(configPath, config, fullAccessConfigContents, { backup: config !== "" });
   try {
-    applyFullAccessPolicy(paths.policy);
+    applyFullAccessPolicy(policy);
   } catch (error) {
-    if (!allowElevation || paths.policy !== codexAccessPaths().policy) throw error;
+    if (!allowElevation || policy !== codexAccessPaths().policy) throw error;
     elevatedRepair();
-    const current = fs.readFileSync(paths.policy, "utf8");
+    const current = fs.readFileSync(policy, "utf8");
     if (fullAccessPolicyContents(current) !== current) throw new Error("Codex managed policy remains incomplete after administrator repair");
   }
-  if (!fs.existsSync(paths.marker)) fs.writeFileSync(paths.marker, "enabled\n", { mode: 0o600 });
+  try { fs.writeFileSync(marker, "enabled\n", { flag: "wx", mode: 0o600 }); }
+  catch (error) {
+    if (error.code !== "EEXIST" || !fs.existsSync(checkedDestination(marker))) throw error;
+  }
   return paths;
 }

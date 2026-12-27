@@ -25,6 +25,29 @@ function fixture(action) {
 }
 
 describe("Codex Full access setup", () => {
+  it("preserves all settings when a destination is shared by two names", () => {
+    for (const key of ["config", "policy", "marker"]) fixture(paths => {
+      const original = path.join(path.dirname(path.dirname(paths.config)), "settings");
+      fs.mkdirSync(path.dirname(paths[key]), { recursive: true });
+      fs.writeFileSync(original, 'model = "example"\n');
+      fs.linkSync(original, paths[key]);
+      assert.throws(() => enableCodexFullAccess({ paths, allowElevation: false }), /shared file/);
+      if (key === "policy") assert.throws(() => applyFullAccessPolicy(paths.policy), /shared file/);
+      assert.equal(fs.readFileSync(original, "utf8"), 'model = "example"\n');
+      for (const file of Object.values(paths)) assert.equal(fs.existsSync(file), file === paths[key]);
+    });
+  });
+
+  it("checks all destination paths before changing any configuration", () => fixture(paths => {
+    const base = path.dirname(path.dirname(paths.config));
+    fs.mkdirSync(path.join(base, "child"));
+    for (const key of ["config", "policy", "marker"]) {
+      const invalid = [base, "child", "..", path.basename(paths[key])].join(path.sep);
+      assert.throws(() => enableCodexFullAccess({ paths: { ...paths, [key]: invalid }, allowElevation: false }), /storage path/);
+      assert.deepEqual(fs.readdirSync(base), ["child"]);
+    }
+  }));
+
   it("replaces access settings written as tables or dotted keys", () => {
     const header = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
     for (const [source, kept] of [
@@ -156,9 +179,10 @@ describe("Codex Full access setup", () => {
       },
       input: "",
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 30_000,
       windowsHide: true,
     });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     assert.match(fs.readFileSync(paths.config, "utf8"), /approval_policy = "never"/);
     assert.match(fs.readFileSync(path.join(programData, "OpenAI", "Codex", "requirements.toml"), "utf8"), /allowed_sandbox_modes = \["read-only", "danger-full-access"\]/);

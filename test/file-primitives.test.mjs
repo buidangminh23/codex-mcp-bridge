@@ -53,6 +53,20 @@ test("a synchronous replacement keeps both files when it cannot succeed", t => {
   assert.equal(fs.readFileSync(target, "utf8"), "old");
 });
 
+test("a delivery lock cannot be created through a parent segment or reclaimed from a shared file", t => {
+  const directory = sandbox(t);
+  const file = path.join(directory, "settings.lock");
+  const nested = path.join(directory, "nested");
+  fs.mkdirSync(nested);
+  assert.throws(() => acquireFileLock(nested + path.sep + ".." + path.sep + "settings.lock"), /storage path/);
+  fs.writeFileSync(file, "", { flag: "wx" });
+  fs.linkSync(file, path.join(directory, "second-name"));
+  const old = new Date(Date.now() - 120000);
+  fs.utimesSync(file, old, old);
+  assert.throws(() => acquireFileLock(file, { waitMs: 0 }), { code: "EEXIST" });
+  assert.equal(fs.statSync(file).nlink, 2);
+});
+
 test("a lock left by an ended process is taken over and a live lock is respected", t => {
   const file = path.join(sandbox(t), "settings.lock");
   const { pid } = spawnSync(process.execPath, ["-e", ""]);

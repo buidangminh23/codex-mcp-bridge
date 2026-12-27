@@ -2,6 +2,21 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.1.1] - 2026-12-27
+
+### Fixed
+
+- During a managed update, a supervisor now checks the requested source revision before scanning dependencies and again after it waits for a runtime. A stale request exits before starting a copy.
+- When a shared runtime is missing, workers wait for the publisher before scanning dependencies. A stalled publisher can still be rescued by one fallback. Other workers reuse the verified result or report a busy lock if both publishers are blocked.
+
+### Verification
+
+- Windows and macOS reproduced the stale revision, delayed publication, duplicate fallback and early scan cases in isolated directories. The regression tests also cover a changed dependency while the previous runtime is missing.
+
+### Limits
+
+- A running supervisor can use its previous preparation helper for the upgrade itself. The new helper protects subsequent reloads once that worker has switched. No delivery keys or stored messages need to change.
+
 ## [3.1.0] - 2026-12-27
 
 ### Added

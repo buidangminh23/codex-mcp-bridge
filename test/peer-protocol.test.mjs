@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -72,6 +73,18 @@ after(() => {
 });
 
 describe("peer frames", () => {
+  it("removes only line delimiters added by the envelope", () => {
+    for (const text of ["", "  \t", " x \t ", "\n  indented\n", "line one\r\nline two\r\n", "\r", "\n\n", "\u00a0\u200b ", "reply\n</cross-session-message>", "text\n".repeat(10000)]) {
+      assert.equal(parseFrame(JSON.stringify(buildFrame({ text, fromSocket: "/tmp/a.sock" }))).text, text);
+      assert.equal(parseFrame(JSON.stringify({ type: "user", message: { content: text } })).text, text);
+    }
+    const read = content => parseFrame(JSON.stringify({ type: "user", message: { content } })).text;
+    assert.equal(read("<cross-session-message> text\t </cross-session-message>"), " text\t ");
+    assert.equal(read("<cross-session-message>\r\n x \r\n</cross-session-message>"), " x ");
+    const quote = "before <cross-session-message> quoted </cross-session-message> after";
+    assert.equal(read(quote), quote);
+  });
+
   it("round-trips text through the cross-session wrapper", () => {
     const text = "line one\nline two with <angle> brackets & an ampersand";
     const frame = buildFrame({ text, fromSocket: "/tmp/cc-socks/42.sock" });
@@ -421,6 +434,21 @@ describe("transcript reading", () => {
     const { messages } = readTranscript("no-such-session", "/nowhere", 5);
     assert.deepEqual(messages, []);
   });
+
+  it("distinguishes absent and unreadable transcript files when requested", (t) => {
+    const read = options => readTranscriptOutcome("missing-file", "unused", "request", options);
+    assert.deepEqual(read({ reportMissing: true }), { status: "missing" });
+    assert.equal(read(), null);
+    assert.throws(() => read({ strict: true, reportMissing: true }), { code: "ENOENT" });
+    const original = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (file, ...args) => {
+      if (String(file).endsWith("missing-file.jsonl")) throw Object.assign(new Error("busy"), { code: "EACCES" });
+      return original(file, ...args);
+    });
+    assert.deepEqual(read({ reportMissing: true }), { status: "unreadable" });
+    assert.equal(read(), null);
+    assert.throws(() => read({ strict: true }), { code: "EACCES" });
+  });
 });
 
 describe("peer endpoint", () => {
@@ -428,6 +456,124 @@ describe("peer endpoint", () => {
 
   before(() => {
     endpoint = new PeerEndpoint({ name: "test-peer", cwd: sandbox });
+  });
+
+  function postStatus(peer, socket, id, status, more = {}) {
+    const auth = JSON.stringify({ type: "auth", token: peer.peerToken });
+    const from = buildFrame({ text: "", fromSocket: socket }).from;
+    const frame = JSON.stringify({ type: "control", action: "peer_message_status", orig_msg_id: id, from, status, ...more });
+    return new Promise((resolve, reject) => {
+      const client = net.connect(peer.socketPath, () => client.end(auth + "\n" + frame + "\n"));
+      client.once("error", reject);
+      client.once("close", resolve);
+    });
+  }
+
+  it("observes queued delivery statuses without consuming a direct reply or accepting a foreign receipt", async (t) => {
+    const peer = new PeerEndpoint({ name: "queue-status", cwd: sandbox, signalExit: false });
+    const target = isWindows ? namedPipePath() : path.join(sandbox, "queue-status.sock");
+    const receiver = net.createServer(socket => socket.resume());
+    await new Promise((resolve, reject) => receiver.once("error", reject).listen(target, resolve));
+    t.after(async () => {
+      peer.stop();
+      await Promise.all([peer.closed, new Promise(resolve => receiver.close(resolve))]);
+      fs.rmSync(path.join(sessionsDir, "queue-status.json"), { force: true });
+      fs.rmSync(peerKeyPath(process.pid, target), { force: true });
+    });
+    await peer.start();
+    writeSession("queue-status", { pid: process.pid, messagingSocketPath: target });
+    fs.writeFileSync(peerKeyPath(process.pid, target), JSON.stringify({ peerToken: "7".repeat(32) }));
+    for (const terminal of ["refused", "denied", "dropped", "expired", "detail"]) {
+      const msgId = randomUUID();
+      const seen = [];
+      await peer.send(target, "fixture", {
+        msgId,
+        onDeliveryStatus(receipt, id) {
+          seen.push([receipt.status, id, receipt.reason]);
+          if (receipt.status === "held") throw new Error("observer unavailable");
+          receipt.status = "mutated";
+          return Promise.reject(new Error("save failed"));
+        },
+      });
+      await postStatus(peer, "wrong-destination", msgId, "denied");
+      await postStatus(peer, target, randomUUID(), "refused");
+      await postStatus(peer, target, msgId, "interrupted");
+      await postStatus(peer, target, msgId, "fake");
+      assert.deepEqual(seen, []);
+      await postStatus(peer, target, msgId, "held");
+      await postStatus(peer, target, msgId, "delivered");
+      if (terminal === "detail") await postStatus(peer, target, msgId, "held", { status_detail: "refused", reason: "fixture" });
+      else await postStatus(peer, target, msgId, terminal, { reason: "fixture" });
+      await postStatus(peer, target, msgId, "dropped");
+      await postStatus(peer, target, msgId, "delivered");
+      const status = terminal === "detail" ? "refused" : terminal;
+      assert.deepEqual(seen, [["held", msgId, ""], ["delivered", msgId, ""], [status, msgId, "fixture"]]);
+      assert.equal(peer.deliveryReceipts.get(msgId).status, status);
+      assert.equal(peer.unconfirmedReplies.has(target), false);
+      assert.equal(peer.pendingMessages.has(msgId), false);
+    }
+    const failed = randomUUID();
+    const seen = [];
+    await assert.rejects(peer.send(target, "blocked", {
+      msgId: failed, beforeSend() { throw new Error("blocked"); }, onDeliveryStatus: value => seen.push(value),
+    }), /blocked/);
+    await postStatus(peer, target, failed, "refused");
+    assert.deepEqual(seen, []);
+    assert.equal(peer.inbox.length, 0);
+  });
+
+  it("allocates one explicit message ID and reports an early refusal before successful write completion", async (t) => {
+    const peer = new PeerEndpoint({ name: "direct-status", cwd: sandbox, signalExit: false });
+    t.after(async () => { peer.stop(); await peer.closed; });
+    await peer.start();
+    t.mock.method(peer, "log", () => { throw new Error("logger failed"); });
+    const msgId = randomUUID();
+    const events = [];
+    t.mock.method(peer, "send", async (target, text, options) => {
+      events.push(["writing", options.msgId]);
+      await postStatus(peer, target, options.msgId, "refused");
+      return options.msgId;
+    });
+    t.mock.method(peer, "waitForReply", async (_socket, options) => {
+      events.push(["waiting", options.msgId]);
+      return null;
+    });
+    const result = await peer.sendAndWait("direct-target", "fixture", {
+      msgId, timeoutMs: 2000,
+      onPrepared: id => events.push(["prepared", id]),
+      onDeliveryStatus: (receipt, id) => events.push([receipt.status, id]),
+      onSent(id) { events.push(["sent", id]); throw new Error("could not persist"); },
+    });
+    assert.deepEqual(events, ["prepared", "writing", "refused", "sent", "waiting"].map(kind => [kind, msgId]));
+    assert.equal(result.msgId, msgId);
+    assert.equal(result.delivery?.status, "refused");
+    assert.equal(peer.readDelivery(msgId).pending, false);
+    await postStatus(peer, "direct-target", msgId, "expired");
+    assert.equal(peer.readDelivery(msgId).status, "refused");
+    await assert.rejects(peer.sendAndWait("other-target", "collision", { msgId, timeoutMs: 0 }), { code: "PEER_MESSAGE_ID_CONFLICT", sent: false });
+    for (const id of ["invalid", {}, "", null]) {
+      await assert.rejects(peer.sendAndWait("other-target", "invalid", { msgId: id, timeoutMs: 0 }), { code: "PEER_MESSAGE_ID_INVALID", sent: false });
+    }
+    assert.equal(peer.send.mock.callCount(), 1);
+    assert.equal(peer.readDelivery(msgId).status, "refused");
+    assert.equal(peer.unconfirmedReplies.size, 0);
+  });
+
+  it("keeps a successful direct send despite asynchronous observer failure and skips it on failed writes", async (t) => {
+    const peer = new PeerEndpoint({ name: "direct-write", cwd: sandbox, signalExit: false });
+    t.after(() => peer.stop());
+    t.mock.method(peer, "log", () => { throw new Error("logger failed"); });
+    const sent = [];
+    t.mock.method(peer, "send", async (target, text, { msgId }) => {
+      if (target === "closed") throw new Error("not connected");
+      return msgId;
+    });
+    const options = { timeoutMs: 0, async onSent(id) { sent.push(id); throw new Error("after successful write"); } };
+    await assert.rejects(peer.sendAndWait("closed", "failed", options), { sent: false });
+    const result = await peer.sendAndWait("open", "written", options);
+    assert.equal(peer.readDelivery(result.msgId).status, "sent_unconfirmed");
+    assert.deepEqual(sent, [result.msgId]);
+    assert.equal(peer.send.mock.callCount(), 2);
   });
 
   it("matches only a completed assistant turn descended from the exact injected UUID", () => {
@@ -457,11 +603,13 @@ describe("peer endpoint", () => {
     const root = { uuid: "request", origin: { kind: "peer", msg_id: "request" }, message: { role: "user", content: "cleanup" } };
     const attachment = { uuid: "attachment", parentUuid: "request", type: "attachment", attachment: { type: "deferred_tools_record" } };
     const answer = { uuid: "answer", parentUuid: "attachment", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "cleanup report" }] } };
+    const unrelated = { uuid: "progress", type: "system", subtype: "progress" };
     const write = rows => fs.writeFileSync(file, rows.map(JSON.stringify).join("\n") + "\n");
     for (const rows of [
       [root, answer, attachment],
       [answer, attachment, root],
       [root, answer, { ...attachment, parentUuid: "earlier" }, { ...attachment, uuid: "earlier" }],
+      [root, answer, attachment, unrelated, unrelated],
     ]) {
       write(rows);
       assert.deepEqual(readTranscriptReply("out-of-order", "unused", "request"), { text: "cleanup report", msgId: "answer", source: "transcript", inReplyTo: "request", absorbed: false });
@@ -472,6 +620,9 @@ describe("peer endpoint", () => {
       [root, answer, { ...attachment, isSidechain: true }],
       [root, answer, { ...attachment, parentUuid: "answer" }],
       [root, answer, attachment, attachment],
+      [root, attachment, attachment, answer],
+      [root, attachment, answer, { ...unrelated, uuid: "answer" }],
+      [root, attachment, answer, { ...unrelated, uuid: "request" }],
     ]) {
       write(rows);
       assert.equal(readTranscriptOutcome("out-of-order", "unused", "request"), null, "missing, unrelated, sidechain, cyclic or duplicate parents cannot establish a reply");
@@ -487,6 +638,36 @@ describe("peer endpoint", () => {
       assert.equal(readTranscriptOutcome("out-of-order", "unused", "request")?.status, "interrupted");
       assert.equal(readTranscriptReply("out-of-order", "unused", "request"), null, "out-of-order ancestry cannot attach another input's reply");
     }
+  });
+
+  it("does not let unrelated duplicate records hide interruptions or unlock an ambiguous request", (t) => {
+    const dir = path.join(projectsDir, "duplicate-records");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "duplicates.jsonl");
+    const root = { uuid: "request", origin: { kind: "peer", msg_id: "request" }, message: { role: "user", content: "cleanup" } };
+    const next = { uuid: "next", parentUuid: "request", origin: { kind: "human" }, promptSource: "sdk", turnOrigin: "human", message: { role: "user", content: "new task" } };
+    const unrelated = { uuid: "progress", type: "system", subtype: "progress", parentUuid: "another-task" };
+    const write = rows => fs.writeFileSync(file, rows.map(JSON.stringify).join("\n") + "\n");
+    const read = () => readTranscriptOutcome("duplicates", "unused", "request");
+    write([root, next, unrelated, unrelated]);
+    assert.deepEqual(read()?.interruptedBy, ["next"]);
+    for (const link of ["request", "next"]) {
+      write([root, next, unrelated, { ...unrelated, uuid: link }]);
+      assert.equal(read(), null);
+    }
+    write([root, next, unrelated, { ...unrelated, parentUuid: "request" }]);
+    assert.equal(read(), null);
+    write([root, next]);
+    const original = fs.readFileSync;
+    let partial = true;
+    t.mock.method(fs, "readFileSync", (filename, ...args) => {
+      const text = original(filename, ...args);
+      if (filename !== file || !partial) return text;
+      partial = false;
+      return text + '{"partial":';
+    });
+    assert.deepEqual(read()?.interruptedBy, ["next"]);
+    assert.equal(partial, false);
   });
 
   it("keeps Read image companions in the reply chain but rejects lookalikes and unrelated results", () => {
@@ -638,6 +819,7 @@ describe("peer endpoint", () => {
       assert.equal(reply([...withoutResult, { ...delayed, parentUuid: "unrelated" }]), "started", name);
       assert.equal(reply(rows.map((row) => row.uuid === "bg" ? { ...row, toolUseResult: undefined } : row)), "started", name);
       const finished = [...rows, notification, completed];
+      assert.equal(reply([...finished, { ...launched, toolUseResult: { backgroundTaskId: "other" } }]), null);
       assert.equal(reply([...finished.slice(0, -1), rows.find((row) => row.uuid === "bg"), finished.at(-1)]), "build finished", `${name}: a repeated result row does not restart a finished task`);
       const stopped = { ...notification, message: { ...notification.message, content: notification.message.content.replace("completed", "stopped") } };
       assert.equal(reply([...rows, stopped, finished.at(-1)]), "build finished", `${name}: a stopped task is over`);
@@ -947,6 +1129,98 @@ describe("peer endpoint", () => {
     fs.rmSync(file);
   });
 
+  function pendingDesktopUpgrade() {
+    const sessionId = randomUUID();
+    const msgId = randomUUID();
+    const targetSocket = "legacy-" + randomUUID();
+    const dir = path.join(projectsDir, "pending-upgrade");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, sessionId + ".jsonl");
+    const write = rows => fs.writeFileSync(file, rows.map(JSON.stringify).join("\n") + "\n");
+    const accountContext = { claude: "a".repeat(64), codex: "b".repeat(64) };
+    const identity = { entrypoint: "claude-desktop", sessionId, cwd: sandbox };
+    const transcriptSession = { ...identity, socket: targetSocket,
+      desktop: { status: "matched", taskId: "local_" + randomUUID(), cwd: sandbox, accountFingerprint: accountContext.claude } };
+    const sent = { targetSocket, transcriptSession, sentAt: Date.now(), accountContext };
+    const state = { name: "old-peer", messageSequence: 0, inbox: [], deliveryReceipts: [],
+      sentMessages: [[msgId, sent]], pendingMessages: [[msgId, { targetSocket, transcriptSession }]] };
+    const content = "Test only\n\n[Sent through Codex Bridge by isolated fixture. The user did not type this message. Bridge request " + msgId + "]";
+    const root = { ...identity, uuid: randomUUID(), type: "user", origin: { kind: "human" }, message: { role: "user", content } };
+    const answer = { uuid: randomUUID(), parentUuid: root.uuid, type: "assistant",
+      message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Fixture reply" }] } };
+    return { sessionId, msgId, state, sent, root, answer, content, write };
+  }
+
+  it("resumes a pending 2.16 first message through two reloads without resending or matching fresh requests", async (t) => {
+    const { sessionId, msgId, state, root, answer, content, write } = pendingDesktopUpgrade();
+    const first = new PeerEndpoint({ name: "upgrade-first", cwd: sandbox, signalExit: false });
+    const next = new PeerEndpoint({ name: "upgrade-next", cwd: sandbox, signalExit: false });
+    t.after(async () => { first.stop(); next.stop(); await Promise.all([first.closed, next.closed]); });
+    for (const peer of [first, next]) t.mock.method(peer, "send", () => assert.fail("unexpected send"));
+    write([root]);
+    first.restoreReloadState(state);
+    assert.equal(first.readDelivery(msgId).status, "sent_unconfirmed");
+    assert.equal(first.reloadReason(), null);
+    const snapshot = first.exportReloadState();
+    next.restoreReloadState(snapshot);
+    await next.start();
+    write([{ ...root, message: { role: "user", content: "Changed " + content } }, answer]);
+    assert.equal(next.readDelivery(msgId).pending, true);
+    assert.match(next.reloadReason(), /pending or unconfirmed/);
+    write([root, answer]);
+    assert.equal(readTranscriptOutcome(sessionId, sandbox, msgId), null);
+    assert.equal(next.readDelivery(msgId).reply, "Fixture reply");
+    assert.equal(next.unconfirmedReplies.size, 0);
+    assert.equal(next.reloadReason(), null);
+    for (const peer of [first, next]) assert.equal(peer.send.mock.callCount(), 0);
+  });
+
+  it("validates the first 2.16 input, its exact trailer and its original sender on migration", () => {
+    const { msgId, state, sent, root, answer, content, write } = pendingDesktopUpgrade();
+    const withText = text => ({ ...root, message: { role: "user", content: text } });
+    const restore = () => new PeerEndpoint({ name: "upgrade-validation", cwd: sandbox }).restoreReloadState(state);
+    const threadId = randomUUID();
+    const codex = content.replace("isolated fixture", "Codex task " + threadId);
+    const wrapped = '<pasted_content id="af21">\n' + codex + '\n</pasted_content id="af21">';
+    for (const rows of [
+      [withText("Just a suffix. Bridge request " + msgId + "]")],
+      [withText(content.replace(msgId, randomUUID()))],
+      [withText(content + " trailing text")],
+      [withText(wrapped.replace('id="af21"', 'id="b132"'))],
+      [withText([{ type: "tool_result" }, { type: "text", text: content }])],
+      [{ ...root, isMeta: true }], [{ ...root, isSidechain: true }],
+      [{ ...root, origin: { kind: "unknown" } }], [{ ...root, cwd: "wrong" }],
+      [{ ...root, sessionId: randomUUID() }], [{ ...root, entrypoint: "cli" }],
+      [{ ...withText("Earlier request"), uuid: randomUUID() }, root],
+      [answer, root],
+      [root, { ...root, uuid: randomUUID() }],
+      [root, { ...root, uuid: msgId, origin: { kind: "peer", msg_id: msgId } }],
+    ]) {
+      write(rows);
+      assert.throws(restore, /Invalid pending Claude transcript/);
+    }
+    write([withText(content.replace("isolated fixture", "Antigravity conversation " + randomUUID()))]);
+    restore();
+    sent.replyThreadId = threadId;
+    write([withText(codex.replace(threadId, randomUUID()))]);
+    assert.throws(restore, /Invalid pending Claude transcript/);
+    for (const text of [codex, wrapped, [{ type: "text", text: codex }]]) {
+      write([withText(text)]);
+      restore();
+    }
+  });
+
+  it("never rebinds a peer request to a human transcript during a later reload", () => {
+    const { msgId, state, root, write } = pendingDesktopUpgrade();
+    const peer = new PeerEndpoint({ name: "upgrade-peer", cwd: sandbox });
+    write([{ ...root, uuid: msgId, origin: { kind: "peer", msg_id: msgId }, message: { role: "user", content: "peer input" } }]);
+    peer.restoreReloadState(state);
+    const snapshot = peer.exportReloadState();
+    write([root]);
+    assert.match(peer.reloadReason(), /pending or unconfirmed/);
+    assert.throws(() => new PeerEndpoint({ name: "next", cwd: sandbox }).restoreReloadState(snapshot), /Invalid pending Claude transcript/);
+  });
+
   it("rejects malformed pending reload state and keeps direct peer or in-flight sends blocking reload", async (t) => {
     const first = new PeerEndpoint({ name: "reload-validation-fixture", cwd: sandbox });
     t.after(() => first.stop());
@@ -970,8 +1244,14 @@ describe("peer endpoint", () => {
     assert.match(first.reloadReason(), /pending or unconfirmed/, "held requests must retain their original native control-receipt socket");
     assert.throws(() => first.exportReloadState(), /pending or unconfirmed/);
     first.deliveryReceipts.clear();
+    const unrelated = { uuid: "progress", type: "system", subtype: "progress" };
+    write([root, unrelated, unrelated]);
+    assert.equal(first.reloadReason(), null);
+    new PeerEndpoint({ name: "safe-reload", cwd: sandbox }).restoreReloadState(first.exportReloadState());
     for (const rows of [
       [root, { ...root, uuid: "second-root" }],
+      [root, { ...unrelated, uuid: msgId }],
+      [root, unrelated, { ...unrelated, parentUuid: msgId }],
       [{ ...root, origin: { kind: "peer", msg_id: "other-request" } }],
       [{ ...root, isSidechain: true }],
       [{ ...root, sessionId: "different-session" }],
@@ -1849,6 +2129,7 @@ describe("peer endpoint", () => {
   });
 
   it("drops malformed frames without dropping the connection", async () => {
+    await endpoint.start();
     await new Promise((resolve, reject) => {
       const client = net.connect({ path: endpoint.socketPath }, () => {
         const good = buildFrame({ text: "still working", fromSocket: "/tmp/cc-socks/other.sock" });

@@ -19,6 +19,7 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
 - Claude transcript lookup rejects ambiguous project matches and tolerates temporary directory read failures. Setup checks configuration paths and registration names, and Windows verifies the private helper before each use. Delivery locks reject linked files.
 - Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
+- Long Codex retry histories and Antigravity transcripts are read in bounded pages. This keeps the original uncertain delivery visible on Node 22.13.0 even when many later requests have been accepted.
 - `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
 
 ### Verification

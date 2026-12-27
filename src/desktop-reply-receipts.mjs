@@ -28,6 +28,26 @@ function owner(context) {
   return { sessionId, taskId, claude, codex };
 }
 
+function* sendCandidates(db, key, implicit) {
+  if (key) {
+    const match = db.prepare("SELECT id, binding, at FROM sends WHERE explicit = ?").get(key);
+    if (match) yield match;
+    return;
+  }
+  const limit = 64;
+  const newest = db.prepare("SELECT rowid AS seq, id, binding, at FROM sends WHERE implicit = ? ORDER BY rowid DESC LIMIT ?");
+  let rows = newest.all(implicit, limit);
+  yield* rows;
+  if (rows.length < limit) return;
+  const older = db.prepare("SELECT rowid AS seq, id, binding, at FROM sends WHERE implicit = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?");
+  while (rows.length === limit) {
+    const before = rows.at(-1).seq;
+    if (!Number.isSafeInteger(before)) throw unavailable();
+    rows = older.all(implicit, before, limit);
+    yield* rows;
+  }
+}
+
 function verifySendIndex(db, marker) {
   const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
   if (!hasTable.get("sends")) {
@@ -144,9 +164,7 @@ export class DesktopReplyReceipts {
     const key = idempotencyKey ? digest(["uuid", idempotencyKey.toLowerCase()]) : null;
     const binding = digest([implicit, claude, codex, delivered.cwd, name, model, effort]);
     return this.#withSendIndex((db, now) => {
-      const candidates = key ? db.prepare("SELECT * FROM sends WHERE explicit = ?").iterate(key)
-        : db.prepare("SELECT * FROM sends WHERE implicit = ? ORDER BY rowid DESC").iterate(implicit);
-      for (const previous of candidates) {
+      for (const previous of sendCandidates(db, key, implicit)) {
         if (key && previous.binding !== binding) throw conflict();
         const receipt = this.#readReceipt(previous.id, context);
         const original = receipt.delivered;

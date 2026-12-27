@@ -219,6 +219,21 @@ test("native reply observation recovers exact legacy dispatch and exposes only t
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|old unrelated|still working/);
 });
 
+test("native reply observation scans multiple pages of steps without losing a turn boundary", async t => {
+  const f = transcriptFixture(t);
+  f.db.exec("BEGIN");
+  f.insert(nativeStep({ index: 0, type: 101 }));
+  for (let i = 1; i <= 512; i++) f.insert(nativeStep({ index: i * 2, type: 132 }));
+  f.insert(nativeStep({ index: 1026, response: "complete reply" }));
+  f.insert(nativeStep({ index: 1028, type: 14 }));
+  f.insert(nativeStep({ index: 1030, response: "other response" }));
+  f.db.exec("COMMIT");
+  const result = await f.observe();
+  assert.equal(result.status, "reply_received");
+  assert.equal(result.result.response, "complete reply");
+  assert.equal(result.result.replyStepIndex, 1026);
+});
+
 function interruptedDelivery(t) {
   const f = transcriptFixture(t);
   f.insert(nativeStep({ index: 79, type: 101 }));

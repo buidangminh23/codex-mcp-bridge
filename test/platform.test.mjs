@@ -11,6 +11,7 @@ import {
   claudeConfigDir,
   claudeDesktopConfigPath,
   codexDesktopListed,
+  codexHome,
   codexThreadUrl,
   homeDir,
   isCodexDesktopRunning,
@@ -65,6 +66,13 @@ after(() => {
     else process.env[key] = value;
   }
   fs.rmSync(sandbox, { recursive: true, force: true });
+});
+
+it("resolves the default Codex directory inside the supplied home even when the process uses another home", () => {
+  const host = path.join(sandbox, "host");
+  assert.equal(codexHome({ HOME: host, USERPROFILE: host }), path.join(host, ".codex"));
+  assert.equal(codexHome({ CODEX_HOME: host }), host);
+  assert.equal(codexHome({}), path.join(os.homedir(), ".codex"));
 });
 
 describe("Codex Desktop links on Windows", () => {

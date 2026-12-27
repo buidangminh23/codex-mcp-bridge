@@ -11,6 +11,7 @@ import { isSharingViolation, replaceFileSync } from "./file-replace.mjs";
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
 const EMPTY_KEY_MS = 60 * 1000;
+const MAX_DEFERRED_RECEIPTS = 32;
 const KEY_TEMPORARY = /^signing-key\.[a-f0-9-]{36}\.new$/;
 const keyChanged = () => Object.assign(Error("Native creation signing key changed"), { code: "NATIVE_KEY_CHANGED" });
 
@@ -22,6 +23,15 @@ export function creationRequestHash(args) {
   return createHash("sha256").update(JSON.stringify(canonical(args))).digest("hex");
 }
 
+export function persistCreationOutcome(store, row) {
+  try { store.write(row); }
+  catch (error) {
+    process.stderr.write(`Could not persist the ${row.state} native creation receipt: ${error.code ?? "WRITE_FAILED"}\n`);
+    try { store.saveRecovery(row); }
+    catch (cause) { process.stderr.write(`Could not persist a recovery receipt: ${cause.code ?? "WRITE_FAILED"}\n`); }
+  }
+}
+
 // Stores only exact native creation requests and their results. A missing or
 // pending receipt never permits dispatch again, including after a restart.
 export class NativeCreationReceipts {
@@ -29,11 +39,14 @@ export class NativeCreationReceipts {
   #keyBoundary;
   #keyDirectoryBoundary;
   #keyDirectory;
-  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-native-creations"), accountProviders } = {}) {
+  #legacy;
+  #deferred = new Map();
+  constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-native-creations"), accountProviders, legacyDirectory } = {}) {
     if (accountProviders !== undefined && !validProviders(accountProviders)) throw Error("Invalid receipt account providers");
     this.accountProviders = accountProviders ? Object.freeze([...accountProviders]) : null;
     this.directory = path.resolve(directory);
     this.#keyDirectory = path.join(path.dirname(this.directory), "bridge-native-creation-authority");
+    if (legacyDirectory) this.#legacy = new NativeCreationReceipts({ directory: legacyDirectory, accountProviders });
   }
   #checkAccounts(accounts) {
     const providers = Object.keys(accounts ?? {}).sort();
@@ -172,10 +185,12 @@ export class NativeCreationReceipts {
     const { signature, ...payload } = row;
     return createHmac("sha256", this.#signingKey(create)).update("native-creation-receipt-v1\0").update(creationRequestHash(payload)).digest("hex");
   }
-  file(id) {
+  file(id, create = true) {
     if (!creationIdValid(id)) throw Error("Invalid native creation receipt id");
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    const st = fs.lstatSync(this.directory, { bigint: true });
+    if (create) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(this.directory, { bigint: true, throwIfNoEntry: false });
+    if (!st && !create && !this.boundary) return null;
+    if (!st) throw Error("Native creation receipt directory changed");
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error("Unsafe native creation receipt directory");
     const canonical = fs.realpathSync.native(this.directory);
     if (this.boundary && (this.boundary.path !== canonical || !sameFileIdentity(this.boundary, fileIdentity(st)))) throw Error("Native creation receipt directory changed");
@@ -185,7 +200,34 @@ export class NativeCreationReceipts {
   }
   read(id, accounts, hash) {
     this.#checkAccounts(accounts);
-    const file = this.file(id);
+    return this.#readCurrent(id, accounts, hash) ?? this.#readLegacy(id, accounts, hash);
+  }
+  #readLegacy(id, accounts, hash) {
+    if (!this.#legacy) return null;
+    const home = fs.lstatSync(path.dirname(this.#legacy.directory), { throwIfNoEntry: false });
+    if (home && (home.isSymbolicLink() || !home.isDirectory())) throw Error("Unsafe legacy native creation home");
+    return this.#legacy.#readCurrent(id, accounts, hash);
+  }
+  #readCurrent(id, accounts, hash) {
+    const pending = this.#readRecord(id, accounts, hash);
+    if (pending?.state !== "pending") return pending;
+    const recovery = this.#readRecord(id, accounts, hash, ".result");
+    const deferred = this.#deferred.get(id);
+    if (!recovery && !deferred) return pending;
+    if (!recovery && deferred.reservation !== pending.signature) throw Error("Native creation reservation changed");
+    const outcome = recovery ?? JSON.parse(deferred.bytes);
+    if (outcome.state === "pending" && !outcome.workspaceCheck || outcome.executorThreadId !== pending.executorThreadId) throw Error("Native creation recovery binding mismatch");
+    if (recovery?.state === "pending") return recovery;
+    try {
+      this.write(outcome);
+      this.#deferred.delete(id);
+    } catch {}
+    return outcome;
+  }
+  #readRecord(id, accounts, hash, suffix = "") {
+    const base = this.file(id, false);
+    if (!base) return null;
+    const file = base + suffix;
     let fd, receiptFound = false;
     try {
       const before = lstatWithDeviceSync(file, { bigint: true });
@@ -198,7 +240,7 @@ export class NativeCreationReceipts {
       let count = 0, n;
       while ((n = fs.readSync(fd, bytes, count, bytes.length - count, count))) { count += n; if (count > 1024 * 1024) throw Error("Oversized native creation receipt"); }
       const after = fs.fstatSync(fd, { bigint: true });
-      const current = lstatWithDeviceSync(this.file(id), { bigint: true });
+      const current = lstatWithDeviceSync(this.file(id, false) + suffix, { bigint: true });
       if (current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current) || BigInt(count) !== opened.size) throw Error("Native creation receipt changed");
       const row = JSON.parse(bytes.subarray(0, count).toString());
       if (row.version !== 1 || row.id !== id || row.hash !== hash || creationRequestHash(row.args) !== hash ||
@@ -212,17 +254,43 @@ export class NativeCreationReceipts {
   }
   reserve(id, args, accounts, executorThreadId) {
     const row = { version: 1, id, hash: creationRequestHash(args), args, accounts, executorThreadId, state: "pending" };
+    this.#checkAccounts(accounts);
+    if (this.#deferred.has(id) || this.#readLegacy(id, accounts, row.hash) ||
+        fs.lstatSync(this.file(id) + ".result", { throwIfNoEntry: false })) throw Object.assign(Error("Native creation was already reserved"), { code: "EEXIST" });
+    if (this.#deferred.size >= MAX_DEFERRED_RECEIPTS) throw Error("Native creation storage is unavailable");
     this.write(row, true); return row;
+  }
+  saveRecovery(row) {
+    this.#checkAccounts(row.accounts);
+    const pending = this.#readRecord(row.id, row.accounts, row.hash);
+    if (pending?.state !== "pending" || pending.executorThreadId !== row.executorThreadId ||
+        !(["completed", "failed"].includes(row.state) || row.state === "pending" && row.workspaceCheck) ||
+        creationRequestHash(row.args) !== pending.hash) throw Error("Native creation recovery binding mismatch");
+    const bytes = this.#encode(row, false);
+    try { this.#persist(this.file(row.id, false) + ".result", bytes, false); }
+    catch (error) {
+      if (this.#deferred.size < MAX_DEFERRED_RECEIPTS) this.#deferred.set(row.id, { reservation: pending.signature, bytes });
+      throw error;
+    }
+  }
+  #encode(row, exclusive) {
+    const bytes = JSON.stringify({ ...row, signature: this.#signature(row, exclusive) });
+    if (Buffer.byteLength(bytes) > 1024 * 1024) throw Error("Oversized native creation receipt");
+    return bytes;
   }
   write(row, exclusive = false) {
     this.#checkAccounts(row.accounts);
-    const file = this.file(row.id), tmp = exclusive ? file : file + "." + randomUUID() + ".pending";
-    const bytes = JSON.stringify({ ...row, signature: this.#signature(row, exclusive) });
-    if (Buffer.byteLength(bytes) > 1024 * 1024) throw Error("Oversized native creation receipt");
+    this.#persist(this.file(row.id), this.#encode(row, exclusive), exclusive);
+  }
+  #persist(file, bytes, exclusive) {
+    const tmp = exclusive ? file : file + "." + randomUUID() + ".pending";
     const fd = fs.openSync(tmp, "wx", 0o600);
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    if (exclusive) return;
-    try { replaceFileSync(tmp, file); }
-    catch (error) { fs.rmSync(tmp, { force: true }); throw error; }
+    try {
+      try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      if (!exclusive) replaceFileSync(tmp, file);
+    } catch (error) {
+      if (!exclusive) fs.rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 }

@@ -7,10 +7,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { relaySocketPath, resolveRelayThreadId, validateDesktopOperation, decodeNativeToolResult } from "./native-relay.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
-import { NativeCreationReceipts, creationIdValid, creationRequestHash } from "./native-creation-receipts.mjs";
+import { NativeCreationReceipts, creationIdValid, creationRequestHash, persistCreationOutcome } from "./native-creation-receipts.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
-import { homeDir } from "./platform.mjs";
+import { codexHome } from "./platform.mjs";
 import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 const LIMIT = 128 * 1024;
@@ -18,17 +18,20 @@ const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const HASH = /^[a-f0-9]{64}$/;
 const ownObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const cleanPath = (value) => typeof value === "string" && value.length <= 4096 && !/[\0\r\n]/.test(value);
-const home = (env) => env.CODEX_HOME ?? path.join(homeDir(env), ".codex");
 export const remoteCodexSocketPath = (env = process.env) => `${relaySocketPath(env)}-codex-remote-v1`;
 
-export function currentRemoteAccount() {
-  const account = readCodexAccountContext();
+export function remoteDeliveryReceipts(env = process.env) {
+  return new NativeCreationReceipts({ directory: path.join(codexHome(env), "bridge-remote-deliveries"), accountProviders: ["codex"] });
+}
+
+export function currentRemoteAccount(env = process.env) {
+  const account = readCodexAccountContext({ env });
   if (account.status !== "verified") throw remoteFailure("REMOTE_ACCOUNT_UNVERIFIED", account.reason);
   return { codex: account.fingerprint };
 }
 
-export function assertRemoteAccount(expected) {
-  if (currentRemoteAccount().codex !== expected.codex) throw remoteFailure("REMOTE_ACCOUNT_CHANGED", "The receiving Codex account changed during this operation");
+export function assertRemoteAccount(expected, env = process.env) {
+  if (currentRemoteAccount(env).codex !== expected.codex) throw remoteFailure("REMOTE_ACCOUNT_CHANGED", "The receiving Codex account changed during this operation");
 }
 
 export function remoteNativeAdapter(nativeTools, env = process.env) {
@@ -118,7 +121,7 @@ export function repositoryIdentity(cwd) {
 }
 
 export function readRemoteHostsConfig({ env = process.env } = {}) {
-  const root = home(env);
+  const root = codexHome(env);
   if (!cleanPath(root) || !path.isAbsolute(root)) throw remoteFailure("REMOTE_CONFIG_UNSAFE", "Codex configuration directory must be absolute");
   const directory = fs.realpathSync.native(root);
   const file = path.resolve(directory, "bridge-remote-hosts.json");
@@ -217,15 +220,15 @@ export function exchangeRemoteRequest(profile, request, { spawnProcess = spawn, 
 
 export async function handleRemoteRequest(request, {
   env = process.env,
-  readAccounts = currentRemoteAccount,
-  assertAccounts = assertRemoteAccount,
+  readAccounts = () => currentRemoteAccount(env),
+  assertAccounts = expected => assertRemoteAccount(expected, env),
   repository = repositoryIdentity,
   canonical = (value) => fs.realpathSync.native(value),
   captureScope = captureProjectScope,
   recheckScope = recheckProjectScope,
   relay,
   rootPolicy = createHardenedRootPolicy(env),
-  receipts = new NativeCreationReceipts({ directory: path.join(home(env), "bridge-remote-deliveries"), accountProviders: ["codex"] }),
+  receipts = remoteDeliveryReceipts(env),
   executor = () => resolveRelayThreadId(env).threadId,
 } = {}) {
   validateRemoteRequest(request);
@@ -299,10 +302,10 @@ export async function handleRemoteRequest(request, {
     const result = await call("send_message_to_thread", { threadId: request.threadId, prompt }, async () => { await inspect(); check(); });
     if (!isConfirmedDesktopSend(result, request.threadId)) throw remoteFailure("REMOTE_DELIVERY_UNCONFIRMED", "Desktop did not confirm the requested thread and turn");
     await inspect();
-    receipts.write({ ...row, state: "completed", result });
+    persistCreationOutcome(receipts, { ...row, state: "completed", result });
     return { requestId: request.requestId, threadId: request.threadId, status: "submitted", result, duplicate: false };
   } catch (error) {
-    receipts.write({ ...row, state: "failed", error: { code: error.code ?? "REMOTE_FAILED", message: error.message } });
+    persistCreationOutcome(receipts, { ...row, state: "failed", error: { code: error.code ?? "REMOTE_FAILED", message: error.message } });
     throw remoteFailure("REMOTE_DELIVERY_UNCONFIRMED", "The send was reserved but its outcome was not confirmed. Inspect this task with read; reuse the original requestId only to recover its receipt");
   }
 }

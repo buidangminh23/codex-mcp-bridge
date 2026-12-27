@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, codexHome, homeDir } from "./platform.mjs";
-import { assertAccountIdentity } from "./bridge-account-context.mjs";
+import { assertAccountIdentity, readBridgeAccounts } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { nativeCall, nativeProcesses } from "./native-helper.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
@@ -70,6 +70,10 @@ export function responseTooLargeError(boundary, bytes, limit = MAX_RESPONSE_FRAM
 }
 
 export { codexHome };
+
+export function checkRelayAccount(identity, env) {
+  assertAccountIdentity(identity, readBridgeAccounts({ env, identity }));
+}
 
 export function codexAccountName(env = process.env) {
   const home = path.resolve(codexHome(env));
@@ -619,7 +623,7 @@ export async function resolveNativeToolsPipePath({
 }
 
 export class NativeToolsClient {
-  constructor({ env = process.env, socketPath, timeoutMs = DEFAULT_TIMEOUT_MS, resolveSocketPath = () => resolveNativeToolsPipePath({ env: { ...env, CODEX_APP_TOOLS_PIPE_PATH: undefined } }), assertAccount = assertAccountIdentity } = {}) {
+  constructor({ env = process.env, socketPath, timeoutMs = DEFAULT_TIMEOUT_MS, resolveSocketPath = () => resolveNativeToolsPipePath({ env: { ...env, CODEX_APP_TOOLS_PIPE_PATH: undefined } }), assertAccount = identity => checkRelayAccount(identity, env) } = {}) {
     this.env = env;
     this.socketPath = socketPath ?? env.CODEX_APP_TOOLS_PIPE_PATH;
     this.explicitSocketPath = socketPath || null;

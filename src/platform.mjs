@@ -45,7 +45,7 @@ export function homeDir(env = process.env, platform = process.platform) {
 }
 
 export function codexHome(env = process.env) {
-  return env.CODEX_HOME ?? path.join(homeDir(), ".codex");
+  return env.CODEX_HOME ?? path.join(homeDir(env), ".codex");
 }
 
 export function snapshotRoot(env = process.env) {

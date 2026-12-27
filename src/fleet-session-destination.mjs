@@ -30,6 +30,7 @@ const fingerprint = /^[a-f0-9]{64}$/;
 const agents = ["codex", "claude", "antigravity"];
 const REFUSAL_WAIT_MS = 5000;
 const ARRIVAL_WAIT_MS = 60000;
+const IDLE_REPLY_WAIT_MS = 30 * 60 * 1000;
 const SIDECAR_STATUS_TIMEOUT_MS = 5000;
 const PERMANENT_ANTIGRAVITY_STOP_CODES = new Set(["ANTIGRAVITY_REPLY_AMBIGUOUS", "ANTIGRAVITY_REPLY_INTERLEAVED", "ANTIGRAVITY_TRANSCRIPT_REPLACED"]);
 const unavailable = message => Object.assign(new Error(message), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
@@ -325,10 +326,14 @@ function claudeAdapter(cwd, deps, check) {
       await confirm();
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
       const session = await confirm();
-      const awaitingArrival = Number.isFinite(binding.sentAt) && deps.now() - binding.sentAt <= ARRIVAL_WAIT_MS;
-      if (!awaitingArrival && ["missing", "unreadable"].includes(seen?.status) && String(session.activity).toLowerCase() === "idle") {
-        const reason = seen.status === "missing" ? "The request is missing from the Claude transcript" : "The Claude transcript is unreadable";
-        return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
+      if (String(session.activity).toLowerCase() === "idle") {
+        const sentAt = Number.isFinite(binding.sentAt) ? binding.sentAt : input.reservedAt;
+        const age = Number.isFinite(sentAt) ? deps.now() - sentAt : Infinity;
+        let reason;
+        if (age > ARRIVAL_WAIT_MS && seen?.status === "missing") reason = "The request is missing from the Claude transcript";
+        if (age > ARRIVAL_WAIT_MS && seen?.status === "unreadable") reason = "The Claude transcript is unreadable";
+        if (age > IDLE_REPLY_WAIT_MS && !seen) reason = "Claude is idle and the delivered request has no verified reply";
+        if (reason) return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
       }
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
       if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };

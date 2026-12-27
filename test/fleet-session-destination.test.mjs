@@ -136,10 +136,14 @@ test("a Claude message that never reached an idle session stops counting as runn
   assert.equal(await status(), "running");
   Object.assign(controls, { busy: false, arrived: true });
   assert.equal(await status(), "running");
+  const legacy = { ...input, receipt: older, reservedAt: sentAt };
+  assert.equal((await api.readSessionReply(legacy)).status, "running");
+  controls.elapsed = 1800001;
+  assert.equal((await api.readSessionReply(legacy)).status, "uncertain");
 });
 
-test("an idle Claude session with an absent or unreadable transcript releases its slot and recovers a late reply without another write", async t => {
-  const { cwd, api, controls, inputFor } = fixture(t, { claudeReply: readTranscriptOutcome });
+async function claudeReceiver(t, overrides) {
+  const { cwd, api, controls, inputFor } = fixture(t, overrides);
   isolatedEnv(t, "CLAUDE_CONFIG_DIR", cwd);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const input = await inputFor("codex", "claude");
@@ -156,6 +160,36 @@ test("an idle Claude session with an absent or unreadable transcript releases it
     version: 1, nonce: randomUUID(), cwd, repository: "origin/repo", action, agent: "claude",
     sender, target, requestId, prompt, includeFreeBytes: false,
   }, { authorize: () => cwd, identify: () => "origin/repo", adapters, receipts: () => Object.assign(Object.create(store), { close() {} }), env: {} });
+  return { cwd, request, input, controls };
+}
+
+test("a delivered but unanswered message cannot occupy an idle Claude slot forever or cause a second write", async t => {
+  const { request, controls } = await claudeReceiver(t);
+  assert.equal((await request("send")).status, "running");
+  Object.assign(controls, { silent: true, arrived: true });
+  t.mock.timers.tick(1800000);
+  assert.equal((await request("read")).status, "running");
+  controls.busy = true;
+  t.mock.timers.tick(1);
+  assert.equal((await request("read")).status, "running");
+  controls.busy = false;
+  const stalled = await request("read");
+  assert.equal(stalled.status, "uncertain");
+  assert.match(stalled.output, /no verified reply/i);
+  assert.equal((await request("inspect")).targets.length, 0);
+  t.mock.timers.tick(121000);
+  assert.equal((await request("inspect")).targets.length, 1);
+  t.mock.timers.tick(86400000);
+  assert.equal((await request("send")).status, "uncertain");
+  controls.silent = false;
+  const late = await request("read");
+  assert.equal(late.status, "completed");
+  assert.equal(late.output, "native response");
+  assert.equal(controls.writes.length, 1);
+});
+
+test("an idle Claude session with an absent or unreadable transcript releases its slot and recovers a late reply without another write", async t => {
+  const { cwd, controls, input, request } = await claudeReceiver(t, { claudeReply: readTranscriptOutcome });
   const read = () => request("read");
   const visible = async () => (await request("inspect")).targets.length;
   assert.equal((await request("send")).status, "running");

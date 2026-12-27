@@ -83,6 +83,8 @@ Creating a task requires a sender with verified full access, a signed-in desktop
 
 Use `read_fleet_session_delivery` in the sending conversation with the original `requestId`. The receipt identifies the chosen machine and session. Registered Git worktrees can share the project's host mapping. The bridge verifies the shared Git directory and checks the conversation in its actual working directory.
 
+For an idle Claude destination, Fleet reports an uncertain outcome after one minute without a readable request or after 30 minutes with the request but no verified reply. A later availability check can release the idle slot after two minutes of uncertainty. The original ID remains available for a late reply. A busy session continues to report its work as running.
+
 After a timeout, keep reading the same receipt. Reads never restart task creation. If a receipt returns `resumeRequired: true`, repeat the original `send_to_fleet_session` call with the same UUID, prompt and routing arguments. The receiver can start work that never reached the desktop. Once a native send may have started, recovery only checks for the original task. For a final uncertain result, inspect the receiving desktop before starting independent work.
 
 Update both computers together. The sender and receiver treat UUID casing as equivalent and retain the original destination. Each keeps at least the latest 1,000 closed receipts and every receipt closed within the last hour. Older results can expire. The bridge keeps their request IDs to prevent accidental replay. A new UUID starts independent work.

@@ -34,7 +34,7 @@ async function observe(record, native, store, check, deadline) {
     }
     return record.state === "uncertain" ? "uncertain" : undefined;
   }
-  const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, check, deadline }));
+  const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, reservedAt: record.route.reservedAt, check, deadline }));
   check();
   publicResult(record.id, target, undefined, result);
   const updated = store.update(record.id, result.status, storedOutcome(result, record.result.adapterReceipt));

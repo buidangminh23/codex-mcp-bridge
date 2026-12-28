@@ -4,7 +4,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
 import { repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { canReceiveFollowup, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, settled, targetIdentity, targetSlot, validText } from "./fleet-session-protocol.mjs";
+import { canReceiveFollowup, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, settled, targetIdentity, targetSlot, validDigest, validText } from "./fleet-session-protocol.mjs";
 import { launchSessionCreator } from "./fleet-session-creator.mjs";
 
 const byteLimit = 256 * 1024;
@@ -22,7 +22,7 @@ function boundedOutcome(result) {
   return { ...result, output: bytes.toString("utf8", 0, end) + "\n[Reply truncated at 240 KiB]" };
 }
 
-async function observe(record, native, store, check, deadline) {
+async function observe(record, native, store, check, deadline, acceptanceOnly = false) {
   const { target, sender, cwd, repository } = record.route;
   if (hash([sender, repository, cwd, record.route.create ? { create: record.route.create } : target]) !== record.owner) return;
   if (!record.result?.adapterReceipt) {
@@ -37,16 +37,27 @@ async function observe(record, native, store, check, deadline) {
   const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, reservedAt: record.route.reservedAt, check, deadline }));
   check();
   publicResult(record.id, target, undefined, result);
-  const updated = store.update(record.id, result.status, storedOutcome(result, record.result.adapterReceipt, record.result.confirmed),
+  if (acceptanceOnly && (result.status !== "running" || result.confirmed !== true)) return;
+  let confirmed = record.result.confirmed;
+  if (target.agent === "claude" && record.state === "running" && result.status === "running") {
+    if (confirmed || result.confirmed !== true || !validDigest(record.result.adapterReceipt.deliveryProof)) return "running";
+    confirmed = { owner: record.owner, digest: record.digest };
+  }
+  const updated = store.update(record.id, result.status, storedOutcome(result, record.result.adapterReceipt, confirmed),
     result.status === "running" ? record.state : null);
   if (!updated || result.final) return;
   return result.releaseSlot ? "released" : result.status;
 }
 
 function storedOutcome(result, receipt, confirmed) {
+  let adapterReceipt = result.adapterReceipt ?? receipt;
+  if (adapterReceipt?.deliveryProof && result.status !== "running") {
+    const { deliveryProof, targetSocket, ...binding } = adapterReceipt;
+    adapterReceipt = binding;
+  }
   return {
     output: result.output,
-    adapterReceipt: result.adapterReceipt ?? receipt,
+    adapterReceipt,
     ...(result.status === "running" && confirmed ? { confirmed } : {}),
     ...(result.replyAbsorbed === true ? { replyAbsorbed: true } : {}),
     ...(result.responseScope === "same_turn_final" ? { responseScope: result.responseScope } : {}),
@@ -127,6 +138,13 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
   check();
   const native = adapters ?? await import("./fleet-session-destination.mjs");
   const sender = senderIdentity(input.sender);
+  const refreshClaude = async (store, row, owner) => {
+    if (row.agent !== "claude" || row.status !== "running" || now() >= deadline) return;
+    const pending = store.pendingClaudeAcceptance(targetSlot(cwd, row), owner);
+    if (!pending || !validDigest(pending.result?.adapterReceipt?.deliveryProof) || !sameTarget(row, pending.route.target)) return;
+    try { await observe(pending, native, store, check, deadline, true); }
+    catch { check(); }
+  };
   if (input.action === "create" || input.action === "read" && input.create !== undefined) {
     const store = receipts();
     try { return await handleCreation(input, { cwd, sender, check, native, store, launch, deadline }); }
@@ -156,6 +174,10 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
         return observeIdle(record, native, store, verify, deadline, now);
       }));
       check();
+      if (input.sessionId !== undefined) {
+        const named = sessions.filter(row => row.id === input.sessionId && row.agent === "claude");
+        if (named.length === 1) await refreshClaude(store, named[0], hash([sender, input.repository, cwd, targetIdentity(named[0])]));
+      }
       const occupied = store.occupied();
       const targets = sessions.slice(0, 256)
         .filter(row => input.sessionId === undefined || row.id === input.sessionId)
@@ -196,6 +218,7 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       record = store.get(requestId, owner, digest);
       const matched = sessions.filter(row => sameTarget(row, target));
       if (!record && (matched.length !== 1 || !canReceiveFollowup(matched[0].status))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
+      if (!record) await refreshClaude(store, matched[0], owner);
       const fresh = !record && store.reserve(requestId, owner, digest,
         { target, sender, cwd, repository: input.repository, receiverPid: process.pid, reservedAt: Date.now() }, targetSlot(cwd, target), matched[0].status === "running");
       if (fresh) {

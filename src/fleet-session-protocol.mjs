@@ -247,6 +247,12 @@ export class SessionReceipts {
   canFollowUp(destination, owner) {
     return !this.db.prepare(blockingDelivery).get(destination, owner, null);
   }
+  pendingClaudeAcceptance(destination, owner) {
+    const row = this.db.prepare(`SELECT d.id FROM active_slots s JOIN deliveries d ON d.id=s.id
+      WHERE s.slot=? AND d.owner=? AND d.state='running' AND json_type(d.result,'$.confirmed') IS NULL
+        AND json_type(d.result,'$.adapterReceipt.deliveryProof')='text' LIMIT 1`).get(destination, owner);
+    return row ? this.get(row.id, owner) : null;
+  }
   readable(id) {
     const key = this.resolveId(id) ?? id;
     this.db.prepare("DELETE FROM unreadable WHERE id=?").run(key);

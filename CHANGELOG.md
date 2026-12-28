@@ -2,6 +2,18 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.4] - 2026-12-28
+
+### Fixed
+
+- A verified Claude Desktop session can receive a distinct follow-up while it works in a subdirectory of the original project. The bridge checks the exact message, local peer, session and project before accepting a nested transcript entry. Delivery and a final reply remain separate states, including after a transcript compaction or a supervised reload.
+- Fleet rechecks late Claude acknowledgements for a named destination and the original sender. A held delivery, an uncertain write or a changed recipient cannot unlock a follow-up through that check.
+- A resumed Claude queue can recognize a verified transcript acknowledgement. A hold keeps blocking the queue past the normal reply timeout, and a late hold or refusal stops the next write if it arrives during verification.
+
+### Verification
+
+- Added isolated tests for nested workspaces, reversed replies, background work, late acknowledgements, changed identities, duplicate submissions and holds. The macOS npm output tests now invoke the installed PowerShell launcher with its runtime environment.
+
 ## [3.2.3] - 2026-12-28
 
 ### Fixed

@@ -8,6 +8,7 @@ import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { diagnosticText, preflightFailure } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { acquireFileLock } from "./file-lock.mjs";
+import { peerDeliveryProof } from "./peer-protocol.mjs";
 
 const SCHEMA_VERSION = 1;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -429,13 +430,17 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
   let nextProbeAt = 0;
   let peer = null;
   let peerStopTimer = null;
+  const deliveryProofs = new Map();
 
   const refuse = (entry, code, reason) => {
     log(`queued delivery ${entry.id} refused: ${code}`);
     return store.transition(entry, entry.state, { state: QUEUE_STATES.refused, reasonCode: code, reason });
   };
 
-  const liveSession = (context) => listSessions().find((session) => session.pid === context.pid && session.sessionId === context.sessionId && session.alive && session.entrypoint === "claude-desktop") ?? null;
+  const liveSession = (context) => {
+    const matches = listSessions().filter(session => session.sessionId === context.sessionId && session.alive && session.entrypoint === "claude-desktop");
+    return matches.length === 1 && matches[0].pid === context.pid ? matches[0] : null;
+  };
 
   const assertInbound = (cwd) => {
     const inbound = readInbound(cwd);
@@ -500,7 +505,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     return store.transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.queued, msgId: undefined, sessionId: undefined, attempts, lastError: error?.code ?? "QUEUED_SEND_FAILED" });
   };
 
-  const dispatch = async (entry, context, session) => {
+  const dispatch = async (entry, context, session, accepted) => {
     const { msgId } = entry;
     try { assertCwd(session, entry.recipient.cwd); }
     catch { return refuse(entry, "CLAUDE_SESSION_CWD_MISMATCH", "The saved task no longer runs in the directory this message was queued for. It was not delivered."); }
@@ -509,7 +514,9 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     let written = false;
     try {
       const endpoint = await acquirePeer(session.cwd);
-      await endpoint.send(session.socket, queuedDeliveryText(entry), {
+      const text = queuedDeliveryText(entry);
+      const proof = peerDeliveryProof(msgId, endpoint.socketPath, text, entry.sessionId, session.socket);
+      await endpoint.send(session.socket, text, {
         msgId,
         permissionMode: null,
         onDeliveryStatus: (receipt, id) => store.recordStatus(entry, receipt, id),
@@ -522,13 +529,25 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
           assertCwd(current, entry.recipient.cwd);
           assertInbound(current.cwd);
           assertEntryScope(entry);
+          for (const prior of accepted) {
+            const receipt = store.read(prior.id);
+            if (receipt?.msgId !== prior.msgId || receipt.sessionId !== current.sessionId || !sameRecipient(receipt, identity) ||
+                deliveryIdentityHash(receipt) !== deliveryIdentityHash(prior) ||
+                receipt.state !== QUEUE_STATES.sentUnconfirmed || (receipt.controlStatus && receipt.controlStatus !== "delivered")) {
+              throw Object.assign(new Error("The earlier queued delivery changed before the follow-up."), { code: "QUEUED_PREVIOUS_CHANGED" });
+            }
+          }
           const active = store.read(entry.id);
           if (active?.state !== QUEUE_STATES.dispatching || active.msgId !== msgId) throw Object.assign(new Error("The queued dispatch is no longer active."), { code: "QUEUED_DISPATCH_CHANGED" });
           if (active.expiresAt <= now()) throw Object.assign(new Error(EXPIRED_REASON), { code: "CLAUDE_QUEUE_EXPIRED" });
         },
       });
       written = true;
-      store.transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.sentUnconfirmed, sentAt: now(), lastError: undefined });
+      const sent = store.transition(entry, QUEUE_STATES.dispatching, { state: QUEUE_STATES.sentUnconfirmed, sentAt: now(), lastError: undefined });
+      if (sent && proof) {
+        if (deliveryProofs.size >= QUEUE_LIMITS.maxActive) deliveryProofs.delete(deliveryProofs.keys().next().value);
+        deliveryProofs.set(msgId, { identity: deliveryIdentityHash(entry), deliveryProof: proof, targetSocket: session.socket });
+      }
       log(`queued delivery ${entry.id} sent as ${msgId}`);
     } catch (error) {
       if (written) log(`queued delivery ${entry.id} was sent as ${msgId}, but its state could not be saved: ${error?.code ?? "UNKNOWN"}`);
@@ -541,9 +560,25 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     }
   };
 
-  const awaitingReply = (entry) => {
-    if (entry.state !== QUEUE_STATES.sentUnconfirmed || TERMINAL_CONTROLS.has(entry.controlStatus) || now() - entry.sentAt > REPLY_WAIT_MS) return false;
-    const outcome = readOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId);
+  const awaitingReply = (entry, identity, session, accepted) => {
+    if (entry.state === QUEUE_STATES.unknown) return now() - entry.updatedAt <= REPLY_WAIT_MS;
+    if (entry.state !== QUEUE_STATES.sentUnconfirmed || TERMINAL_CONTROLS.has(entry.controlStatus)) return false;
+    if (entry.controlStatus === "held") return true;
+    if (now() - entry.sentAt > REPLY_WAIT_MS) return false;
+    const proof = deliveryProofs.get(entry.msgId);
+    const verified = proof && !entry.controlStatus && proof.targetSocket === session.socket && proof.identity === deliveryIdentityHash(entry) &&
+      entry.sessionId === session.sessionId && sameRecipient(entry, identity);
+    if (verified) {
+      assertCwd(session, entry.recipient.cwd);
+      assertEntryScope(entry);
+    }
+    const outcome = readOutcome(entry.sessionId, entry.recipient.cwd, entry.msgId,
+      verified ? { deliveryProof: proof.deliveryProof, targetSocket: session.socket } : undefined);
+    if (outcome?.status === "delivered") {
+      if (!verified || outcome.source !== "transcript" || outcome.inReplyTo !== entry.msgId) return true;
+      accepted.push(entry);
+      return false;
+    }
     return !outcome?.reply && outcome?.status !== "interrupted";
   };
 
@@ -570,10 +605,12 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     if (!identity || identity.context.taskId !== taskId || stopped) return;
     const session = liveSession(identity.context);
     if (!session) return;
-    const entry = store.claimNext(taskId, session.sessionId, candidate => sameRecipient(candidate, identity), awaitingReply);
+    const accepted = [];
+    const entry = store.claimNext(taskId, session.sessionId, candidate => sameRecipient(candidate, identity),
+      prior => awaitingReply(prior, identity, session, accepted));
     if (!entry) return;
     try {
-      await dispatch(entry, identity.context, session);
+      await dispatch(entry, identity.context, session, accepted);
     } finally {
       store.release(entry.id);
     }
@@ -600,6 +637,7 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
     },
     stop() {
       stopped = true;
+      deliveryProofs.clear();
       globalThis.clearTimeout(timer);
       stopPeer();
     },

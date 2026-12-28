@@ -18,7 +18,7 @@ import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
-import { canReceiveFollowup, fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES, sameRequestId } from "./fleet-session-protocol.mjs";
+import { canReceiveFollowup, fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES, sameRequestId, validDigest } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
@@ -300,19 +300,25 @@ function claudeAdapter(cwd, deps, check) {
     const peer = deps.peer({ name: "fleet-" + input.sender.agent, cwd, signalExit: false, protectSocket: protectCurrentUserPipe });
     try {
       await peer.start();
+      let pendingProof;
       const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: REFUSAL_WAIT_MS, permissionMode: input.sender.mode, transcriptSession: selected,
         allowConcurrentReplies: true, accountContext: { claude: selected.desktop.accountFingerprint,
           ...(input.sender.agent === "codex" ? { codex: input.sender.account } : {}) },
-        onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart, sentAt: deps.now() }),
+        onPrepared: (msgId, deliveryProof) => {
+          if (validDigest(deliveryProof)) pendingProof = { msgId, deliveryProof, targetSocket: selected.socket };
+          return prepare({ msgId, pid: selected.pid, processStart: selected.processStart, sentAt: deps.now() });
+        },
         beforeSend: async () => {
           const now = await inspect(input.target, true);
           if (!sameClaudeDesktopRecipient(selected, now)) throw unavailable("The Claude process or socket changed");
           assertRecipientClass(now, input.sender);
           await check();
         } });
-      return ["refused", "denied", "expired", "dropped"].includes(delivery.delivery?.status)
-        ? ended(delivery.delivery.reason, `Claude reported this message as ${delivery.delivery.status}`)
-        : { status: "running", confirmed: delivery.delivery?.status === "delivered" || delivery.reply?.inReplyTo === delivery.msgId && uuid.test(delivery.msgId) };
+      const control = delivery.delivery;
+      if (["refused", "denied", "expired", "dropped"].includes(control?.status)) return ended(control.reason, `Claude reported this message as ${control.status}`);
+      const confirmed = control?.status === "delivered" || !control && delivery.reply?.inReplyTo === delivery.msgId && uuid.test(delivery.msgId);
+      const keepProof = !delivery.reply && (!control || control.status === "delivered") && pendingProof?.msgId === delivery.msgId;
+      return { status: "running", confirmed, ...(keepProof ? { pendingProof } : {}) };
     } catch (error) {
       throw error.sent === false ? neverSent(error) : error;
     } finally { peer.stop(); await peer.closed; }
@@ -328,22 +334,27 @@ function claudeAdapter(cwd, deps, check) {
     },
     send,
     async read(input, binding) {
+      const proof = validDigest(binding.deliveryProof) && typeof binding.targetSocket === "string" && binding.targetSocket.length > 0;
       const confirm = async () => {
         const session = await inspect(input.target, false);
         if (!uuid.test(binding.msgId) || session.pid !== binding.pid || session.processStart !== binding.processStart) throw unavailable("The receiving Claude process changed");
+        if (proof && session.socket !== binding.targetSocket) throw unavailable("The receiving Claude socket changed");
         assertRecipientClass(session, input.sender);
         return session;
       };
-      await confirm();
-      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
+      const initial = await confirm();
+      const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true,
+        ...(proof ? { deliveryProof: binding.deliveryProof, targetSocket: initial.socket } : {}) });
       const session = await confirm();
+      if (proof && seen?.status === "delivered" && seen.source === "transcript" && seen.inReplyTo === binding.msgId
+          && activityStatus(initial.activity) === "running" && activityStatus(session.activity) === "running") return { status: "running", confirmed: true };
       if (activityStatus(session.activity) === "idle") {
         const sentAt = Number.isFinite(binding.sentAt) ? binding.sentAt : input.reservedAt;
         const age = Number.isFinite(sentAt) ? deps.now() - sentAt : Infinity;
         let reason;
         if (age > ARRIVAL_WAIT_MS && seen?.status === "missing") reason = "The request is missing from the Claude transcript";
         if (age > ARRIVAL_WAIT_MS && seen?.status === "unreadable") reason = "The Claude transcript is unreadable";
-        if (age > IDLE_REPLY_WAIT_MS && !seen) reason = "Claude is idle and the delivered request has no verified reply";
+        if (age > IDLE_REPLY_WAIT_MS && (!seen || seen.status === "delivered")) reason = "Claude is idle and the delivered request has no verified reply";
         if (reason) return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
       }
       if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") {
@@ -499,14 +510,14 @@ export function createSessionDestinations(overrides = {}) {
       const text = messageFor(input);
       const { destination, scope, guard } = await boundDestination(input);
       let adapterReceipt;
-      const result = await destination.send({ ...input, projectScope: scope }, text, async binding => {
+      const { pendingProof, ...result } = await destination.send({ ...input, projectScope: scope }, text, async binding => {
         adapterReceipt = { ...binding, projectScope: scope };
         await guard();
         await input.onPrepared?.(adapterReceipt);
       });
       if (!adapterReceipt) throw new Error("No native observation receipt was prepared");
       await guard();
-      return { ...result, adapterReceipt };
+      return { ...result, adapterReceipt: pendingProof ? { ...adapterReceipt, ...pendingProof } : adapterReceipt };
     },
     async readSessionReply(input) {
       if (!input.receipt || typeof input.receipt !== "object") return { status: "uncertain" };

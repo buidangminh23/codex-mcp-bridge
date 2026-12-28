@@ -42,8 +42,8 @@ async function prepare() {
       }
     } catch { handshake = null; }
   }
-  const { createReleaseSnapshot } = await import("./release-snapshot.mjs");
-  const release = createReleaseSnapshot(root, { cache: snapshotRoot(env), expectedRevision: expected || undefined, lease: true });
+  const { prepareSupervisorSnapshot } = await import("./release-snapshot.mjs");
+  const release = await prepareSupervisorSnapshot(root, { cache: snapshotRoot(env), expectedRevision: expected || undefined, lease: true });
   const { directory, key, revision, copy } = release;
   try {
     const routing = relay || entry.startsWith("antigravity-") ? null : (await import("./native-relay.mjs")).desktopTasksConfigured(env);

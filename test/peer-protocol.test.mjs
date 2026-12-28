@@ -1185,12 +1185,12 @@ describe("peer endpoint", () => {
     assert.equal(isolated.send.mock.callCount(), 2);
   });
 
-  function activeDesktop(t, { record = true } = {}) {
+  function activeDesktop(t, { record = true, pinned = false } = {}) {
     const peer = new PeerEndpoint({ name: "active-desktop", cwd: sandbox, signalExit: false });
     const accountContext = { claude: "a".repeat(64), codex: "b".repeat(64) };
     const sessionId = randomUUID();
     const target = "active-" + sessionId;
-    const directory = path.join(projectsDir, target);
+    const directory = path.join(projectsDir, pinned ? sandbox.replace(/[^a-zA-Z0-9]/g, "-") : target);
     fs.mkdirSync(directory, { recursive: true });
     const file = path.join(directory, sessionId + ".jsonl");
     const append = entry => fs.appendFileSync(file, JSON.stringify({ sessionId, cwd: sandbox, entrypoint: "claude-desktop", ...entry }) + "\n");
@@ -1214,8 +1214,142 @@ describe("peer endpoint", () => {
     });
     const reply = (parentUuid, text) => append({ uuid: randomUUID(), parentUuid, type: "assistant",
       message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] } });
-    return { peer, options, transcriptSession, target, written, acknowledged, reply };
+    return { peer, options, transcriptSession, target, written, acknowledged, reply, file, append };
   }
+
+  async function nestedDesktop(t, { absorbed = false, wrongFile = false } = {}) {
+    const context = activeDesktop(t, { record: false, pinned: !wrongFile });
+    const { peer, target, options, append, file } = context;
+    const { sessionId } = options.transcriptSession;
+    const cwd = path.join(sandbox, "nested", sessionId);
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    append({ uuid: randomUUID(), type: "user", message: { role: "user", content: "initial task" } });
+    const text = "  next step\n✓  ";
+    let proof;
+    const { msgId } = await peer.sendAndWait(target, text, { ...options, onPrepared: (_, value) => { proof = value; } });
+    const origin = { kind: "peer", msg_id: msgId, verifiedLocal: true, from: buildFrame({ text, fromSocket: peer.socketPath }).from, body: text };
+    const identity = { uuid: randomUUID(), cwd, sessionId, entrypoint: "claude-desktop" };
+    const row = absorbed
+      ? { ...identity, type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", origin, prompt: text } }
+      : { ...identity, type: "user", isMeta: true, promptSource: "system", turnOrigin: "peer", origin, message: { role: "user", content: text } };
+    const initial = JSON.parse(fs.readFileSync(file, "utf8"));
+    append(row);
+    const read = (overrides = {}) => readTranscriptOutcome(sessionId, sandbox, msgId, { deliveryProof: proof, targetSocket: target, ...overrides });
+    return { ...context, row, msgId, read, proof, initial };
+  }
+
+  for (const absorbed of [false, true]) {
+    it("verifies a nested Claude acknowledgement during background work and separates late replies for " + (absorbed ? "queued prompts" : "native turns"), async t => {
+      const { peer, options, target, written, row, msgId, read, append, proof, reply } = await nestedDesktop(t, { absorbed });
+      const work = monitorReplyFixture(msgId);
+      for (const item of work.initial.slice(1)) append({ ...item, cwd: row.cwd, parentUuid: item.parentUuid === "absorbed-root" ? row.uuid : item.parentUuid });
+      assert.match(proof, /^[a-f0-9]{64}$/);
+      assert.deepEqual(read(), { status: "delivered", source: "transcript", inReplyTo: msgId });
+      for (const bad of [{ targetSocket: "another" }, { deliveryProof: undefined }, { deliveryProof: "0".repeat(64) }]) assert.equal(read(bad), null);
+      const receipt = peer.readDelivery(msgId);
+      assert.equal(receipt.status, "delivered");
+      assert.equal(receipt.pending, true);
+      assert.equal(receipt.reply, undefined);
+      assert(!JSON.stringify(receipt).includes(proof));
+      const next = await peer.sendAndWait(target, "follow-up", options);
+      assert.deepEqual(written, [msgId, next.msgId]);
+      append({ uuid: next.msgId, type: "user", origin: { kind: "peer", msg_id: next.msgId }, message: { role: "user", content: "follow-up" } });
+      reply(next.msgId, "second first");
+      assert.equal(peer.readDelivery(next.msgId).reply, "second first");
+      assert.equal(peer.readDelivery(msgId).pending, true);
+      for (const entry of [work.notification, work.completion, work.answer]) append({ ...entry, cwd: row.cwd });
+      assert.equal(peer.readDelivery(msgId).reply, "background work completed");
+      assert.equal(Boolean(peer.readDelivery(msgId).replyAbsorbed), absorbed);
+      assert.deepEqual(peer.drainInbox().map(m => m.inReplyTo), [next.msgId, msgId]);
+    });
+  }
+
+  it("distinguishes delivery from the final reply when the wait finishes after a verified acknowledgement", async t => {
+    const { peer, target, options, append, written } = activeDesktop(t, { record: false });
+    const text = "message awaiting an answer";
+    const result = await peer.sendAndWait(target, text, {
+      ...options, timeoutMs: 1,
+      onSent: msgId => {
+        append({ uuid: randomUUID(), type: "user", isMeta: true, promptSource: "system", turnOrigin: "peer",
+          origin: { kind: "peer", msg_id: msgId, verifiedLocal: true, from: buildFrame({ text, fromSocket: peer.socketPath }).from, body: text },
+          message: { role: "user", content: text } });
+        assert.equal(peer.readDelivery(msgId).status, "delivered");
+      },
+    });
+    assert.equal(result.delivery?.status, "delivered");
+    assert.equal(result.reply, null);
+    assert.equal(peer.readDelivery(result.msgId).pending, true);
+    assert.deepEqual(written, [result.msgId]);
+  });
+
+  it("keeps the original nested Claude acknowledgement across reload and verified compaction", async t => {
+    const { peer, msgId, row, append, read, proof } = await nestedDesktop(t);
+    assert.equal(peer.reloadReason(), null);
+    const state = peer.exportReloadState();
+    const replacement = new PeerEndpoint({ name: "replacement", cwd: sandbox, signalExit: false });
+    t.after(async () => { replacement.stop(); await replacement.closed; });
+    replacement.socketPath = peer.socketPath + "-replacement";
+    const altered = structuredClone(state);
+    delete altered.sentMessages[0][1].deliveryProof;
+    assert.throws(() => replacement.restoreReloadState(altered), /Invalid pending/);
+    assert.equal(state.sentMessages[0][1].deliveryProof, proof);
+    replacement.restoreReloadState(state);
+    assert.equal(replacement.readDelivery(msgId).pending, true);
+    append({ uuid: "tail", cwd: row.cwd, type: "attachment", parentUuid: row.uuid, attachment: { type: "skill_listing" } });
+    append({ uuid: "boundary", cwd: row.cwd, type: "system", subtype: "compact_boundary", logicalParentUuid: "tail", parentUuid: null,
+      compactMetadata: { preservedSegment: { headUuid: row.uuid, tailUuid: "tail", anchorUuid: "summary" },
+        preservedMessages: { anchorUuid: "summary", uuids: [row.uuid, "tail"], allUuids: [row.uuid, "tail"] } } });
+    append({ uuid: "summary", cwd: row.cwd, type: "user", parentUuid: "boundary", isCompactSummary: true, isVisibleInTranscriptOnly: true,
+      turnOrigin: "peer", message: { role: "user", content: "summary" } });
+    append({ uuid: "final", cwd: row.cwd, type: "assistant", parentUuid: "summary", message: { role: "assistant", stop_reason: "end_turn", content: "after compaction" } });
+    assert.equal(read({ deliveryProof: undefined }), null);
+    assert.equal(read()?.reply?.text, "after compaction");
+    assert.equal(replacement.readDelivery(msgId).pending, true);
+    await replacement.start();
+    assert.equal(replacement.readDelivery(msgId).reply, "after compaction");
+    assert.equal(replacement.readDelivery(msgId).pending, false);
+  });
+
+  it("rejects mismatched or ambiguous nested Claude acknowledgements and renewed holds", async t => {
+    const { peer, options, target, file, row, msgId, written, initial, read } = await nestedDesktop(t);
+    const write = rows => fs.writeFileSync(file, rows.map(v => JSON.stringify(v)).join("\n") + "\n");
+    const origin = { ...row.origin };
+    const outside = fs.mkdtempSync(sandbox + "-sibling-");
+    t.after(() => fs.rmdirSync(outside));
+    const alias = path.join(sandbox, "escaped-" + msgId);
+    fs.symlinkSync(outside, alias, process.platform === "win32" ? "junction" : "dir");
+    t.after(() => fs.unlinkSync(alias));
+    for (const rows of [
+      [row], [row, initial], [initial, row, row],
+      [{ ...initial, isSidechain: true }, row], [{ ...initial, sessionId: randomUUID() }, row],
+      [{ ...initial, cwd: row.cwd }, row], [{ ...initial, entrypoint: "cli" }, row],
+      ...[{ cwd: outside }, { cwd: alias }, { cwd: path.join(sandbox, "missing") }, { cwd: file }, { entrypoint: "cli" },
+        { isMeta: false }, { turnOrigin: "human" }, { promptSource: "sdk" }, { sessionId: randomUUID() },
+        ...[{ verifiedLocal: false }, { from: "uds:%" }, { from: "uds:/tmp/other" }, { body: origin.body.trim() }, { msg_id: randomUUID() }]
+          .map(change => ({ origin: { ...origin, ...change } }))].map(change => [initial, { ...row, ...change }]),
+    ]) {
+      write(rows);
+      assert.equal(read(), null);
+      assert.match(peer.reloadReason(), /pending or unconfirmed/);
+      await assert.rejects(peer.sendAndWait(target, "not allowed", options), { code: "PEER_REPLY_PENDING", sent: false });
+    }
+    write([initial, row]);
+    fs.appendFileSync(file, '{"partial":');
+    assert.equal(read(), null);
+    assert.match(peer.reloadReason(), /pending or unconfirmed/);
+    write([initial, row]);
+    peer.deliveryReceipts.set(msgId, { status: "held", fromSocket: target });
+    assert.equal(peer.readDelivery(msgId).status, "held");
+    await assert.rejects(peer.sendAndWait(target, "not allowed", options), { code: "PEER_REPLY_PENDING" });
+    assert.deepEqual(written, [msgId]);
+  });
+
+  it("refuses a nested Claude acknowledgement found only under another project", async t => {
+    const { peer, read, target, options } = await nestedDesktop(t, { wrongFile: true });
+    assert.equal(read(), null);
+    assert.match(peer.reloadReason(), /pending or unconfirmed/);
+    await assert.rejects(peer.sendAndWait(target, "not allowed", options), { code: "PEER_REPLY_PENDING" });
+  });
 
   it("delivers a distinct verified Desktop follow-up before the original reply and attributes reversed replies by ID", { timeout: 15000 }, async t => {
     const { peer, options, target, written, acknowledged, reply } = activeDesktop(t);

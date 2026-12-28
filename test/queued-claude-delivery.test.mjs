@@ -32,6 +32,7 @@ function harness(t, overrides = {}) {
     readInbound: () => ({ value: state.inbound, source: "user" }),
     assertCwd: (session, expected) => { if (session.cwd !== expected) throw new Error("cwd mismatch"); },
     createPeer: () => (state.peers += 1, {
+      socketPath: state.senderSocket,
       start: async () => {},
       stop: () => { state.stopped += 1; },
       send: async (socket, text, options) => {
@@ -360,6 +361,9 @@ test("a resumed busy Claude session can accept a distinct queued follow-up after
   options.onDeliveryStatus({ status: "delivered" }, crypto.randomUUID());
   await drain.tick();
   assert.equal(state.sends.length, 1);
+  clock.now += 31 * 60 * 1000;
+  await drain.tick();
+  assert.equal(state.sends.length, 1);
   options.onDeliveryStatus({ status: "delivered" }, options.msgId);
   await drain.tick();
   await drain.tick();
@@ -368,6 +372,95 @@ test("a resumed busy Claude session can accept a distinct queued follow-up after
   assert.notEqual(store.read(next.id).msgId, options.msgId);
   assert.equal(enqueue("first").entry.id, first.id);
 });
+
+test("an exact native transcript acceptance allows one queued follow-up while the first reply is pending", async t => {
+  const observations = [];
+  const { root, store, state, drain, enqueue, makeDrain } = harness(t, {
+    readOutcome(sessionId, cwd, msgId, options) {
+      observations.push({ sessionId, cwd, msgId, options });
+      return { status: "delivered", source: "transcript", inReplyTo: msgId };
+    },
+  });
+  state.senderSocket = "/tmp/cc-socks/101.sock";
+  const first = enqueue("first\n100% tiếng Việt").entry;
+  const next = enqueue("second").entry;
+  await drain.tick();
+  const { socket, text, options: { msgId } } = state.sends[0];
+  const deliveryProof = crypto.createHash("sha256").update(JSON.stringify([msgId, state.senderSocket, text, SESSION, socket])).digest("hex");
+  assert.match(deliveryProof, /^[0-9a-f]{64}$/);
+  assert.equal(text, queuedDeliveryText(first));
+  await makeDrain().tick();
+  assert.equal(state.sends.length, 1);
+  assert.equal(observations[0].options, undefined);
+  await drain.tick();
+  await drain.tick();
+  assert.deepEqual(observations[1], { sessionId: SESSION, cwd: root, msgId, options: { deliveryProof, targetSocket: socket } });
+  assert.deepEqual(state.sends.map(entry => entry.text.split("\n")[0]), ["first", "second"]);
+  assert.notEqual(store.read(next.id).msgId, msgId);
+  assert.equal(enqueue(first.message).entry.id, first.id);
+  const original = store.read(first.id);
+  assert.equal(original.state, QUEUE_STATES.sentUnconfirmed);
+  assert.equal(publicQueueReceipt(original).retrySafe, false);
+  assert.ok(!JSON.stringify(original).includes(deliveryProof));
+  assert.ok(!JSON.stringify(publicQueueReceipt(original)).includes(deliveryProof));
+});
+
+  for (const status of ["held", "refused"]) {
+  test(`a late ${status} control cancels a queued follow-up before its first write`, async t => {
+    const { store, state, drain, enqueue } = harness(t, {
+      readOutcome(sessionId, cwd, msgId) {
+        state.sends[0].options.onDeliveryStatus({ status }, msgId);
+        return { status: "delivered", source: "transcript", inReplyTo: msgId };
+      },
+    });
+    state.senderSocket = "/tmp/cc-socks/101.sock";
+    const first = enqueue("first").entry;
+    const second = enqueue("next").entry;
+    await drain.tick();
+    await drain.tick();
+    assert.equal(store.read(first.id).controlStatus, status);
+    assert.equal(store.read(second.id).state, QUEUE_STATES.queued);
+    assert.equal(state.sends.length, 1);
+    if (status !== "held") return;
+    const { options } = state.sends[0];
+    options.onDeliveryStatus({ status: "delivered" }, options.msgId);
+    await drain.tick();
+    assert.equal(state.sends.length, 2);
+    assert.equal(store.read(second.id).state, QUEUE_STATES.sentUnconfirmed);
+  });
+}
+
+for (const blocked of ["no sender socket", "other socket", "other session", "duplicate endpoint", "other account", "changed binding", "wrong message", "wrong source", "ambiguous", "held", "unknown"]) {
+  test(`a queued transcript cannot confirm a follow-up on ${blocked}`, async t => {
+    let proof;
+    const { store, state, drain, enqueue, root } = harness(t, {
+      readOutcome(sessionId, cwd, msgId, options) {
+        proof = options?.deliveryProof;
+        if (blocked === "ambiguous") return { status: "unreadable" };
+        return { status: "delivered", source: blocked === "wrong source" ? "peer" : "transcript",
+          inReplyTo: blocked === "wrong message" ? crypto.randomUUID() : msgId };
+      },
+    });
+    if (blocked !== "no sender socket") state.senderSocket = "/tmp/cc-socks/101.sock";
+    const first = enqueue("first").entry;
+    await drain.tick();
+    const { options } = state.sends[0];
+    if (blocked === "other socket") state.sessions[0].socket = "/tmp/other.sock";
+    if (blocked === "duplicate endpoint") state.sessions.push({ ...state.sessions[0], socket: "/tmp/other.sock" });
+    if (blocked === "other session") store.update(store.read(first.id), { sessionId: crypto.randomUUID() });
+    if (blocked === "other account") state.codexAccount = "f".repeat(64);
+    if (blocked === "changed binding") store.update(store.read(first.id), { dedupeKey: "e".repeat(64) });
+    if (blocked === "held") options.onDeliveryStatus({ status: "held" }, options.msgId);
+    if (blocked === "unknown") store.update(store.read(first.id), { state: QUEUE_STATES.unknown });
+    const input = deliveryInput(root, "next");
+    input.sender.accountFingerprint = state.codexAccount;
+    const next = store.enqueue(input).entry;
+    await drain.tick();
+    assert.equal(state.sends.length, 1);
+    assert.equal(store.read(next.id).state, QUEUE_STATES.queued);
+    if (!["wrong message", "wrong source", "ambiguous"].includes(blocked)) assert.equal(proof, undefined);
+  });
+}
 
 test("a queued recipient refusal survives a new reader and unblocks the next delivery", async t => {
   const { store, state, drain, enqueue } = harness(t);

@@ -815,6 +815,10 @@ The companion carries no work of its own. Its job is the socket and the dispatch
 | `agent-bridge` | `read_agent_task` | Reads an exact Codex task or Claude session state and bounded recent messages or turn output. | read-only |
 | `agent-bridge` | `plan_work` | Splits a job across the Claude, Codex and Antigravity accounts this conversation can use, by task kind, difficulty, quota and file overlap. It sends nothing. See [Split work across agents](#split-work-across-agents). | read-only |
 
+### Concurrent deliveries
+
+Use one `requestId` per message. When a receipt is still being written, the bridge briefly retries the read. A second sender can reuse a verified receipt for the same request. A partial record that disappears or remains unreadable produces `ANTIGRAVITY_RECEIPT_INVALID` with `retrySafe: false`. Check the original ID with `read_antigravity_delivery` for a message to Antigravity or `read_agent_delivery` for a message from Antigravity. An `unknown` state can mean the original process still has the message. Keep the original ID and wait for a confirmed outcome.
+
 ### Git worktrees and prompt limits
 
 Both `antigravity-bridge` and `agent-bridge` match registered Git worktrees of the same repository (main checkout to worktree, worktree to main checkout, and sibling worktrees) while keeping plain non-git directories matched to themselves:

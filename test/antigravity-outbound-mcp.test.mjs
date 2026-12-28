@@ -117,6 +117,55 @@ test("outbound delivery is idempotent, preserves authorship, and scopes receipt 
   assert.match((await f.call("read_agent_delivery", { requestId: f.request.requestId })).error, /does not belong/);
 });
 
+test("outbound receipt publication keeps automatic retries on the original task without replay", async (t) => {
+  const f = await fixture(t);
+  const { requestId, conversationId, ...args } = f.request;
+  await f.call("send_to_agent_task", f.request);
+  await new Promise(setImmediate);
+  const file = path.join(f.directory, "receipts", `${requestId}.json`);
+  const saved = fs.readFileSync(file);
+  const open = fs.openSync;
+  let publish = false;
+  let changeSender = false;
+  t.mock.method(fs, "openSync", (target, ...rest) => {
+    const descriptor = open(target, ...rest);
+    if (publish && target === file) {
+      publish = false;
+      queueMicrotask(() => {
+        fs.writeFileSync(file, saved);
+        if (changeSender) f.change({ ...f.identity, id: crypto.randomUUID() });
+      });
+    }
+    return descriptor;
+  });
+  for (const [tool, input] of [["read_agent_delivery", { requestId }], ["send_to_agent_task", { requestId, ...args }]]) {
+    fs.writeFileSync(file, saved.subarray(0, 12));
+    publish = true;
+    const receipt = await f.call(tool, input);
+    assert.equal(publish, false);
+    assert.equal(receipt.status, "accepted");
+    assert.equal(receipt.conversationId, conversationId);
+  }
+  changeSender = true;
+  for (const [tool, input] of [["read_agent_delivery", { requestId }], ["send_to_agent_task", { requestId, ...args }], ["send_to_agent_task", f.request]]) {
+    f.change(f.identity);
+    fs.writeFileSync(file, "");
+    publish = true;
+    const denied = await f.call(tool, input);
+    assert.equal(denied.isError, true);
+    assert.equal(denied.structuredContent.diagnostic.code, "ANTIGRAVITY_SENDER_CHANGED");
+    assert.equal(denied.structuredContent.diagnostic.retrySafe, false);
+  }
+  f.change(f.identity);
+  fs.writeFileSync(file, '{"private":"sensitive fragment');
+  const failed = await f.call("send_to_agent_task", { requestId, ...args });
+  assert.equal(failed.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_INVALID");
+  assert.equal(failed.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(failed.structuredContent.diagnostic.retrySafe, false);
+  assert.doesNotMatch(JSON.stringify(failed), /sensitive fragment/);
+  assert.equal(f.calls.length, 1);
+});
+
 test("Claude replies stay bound to the original account across retries, previews and account changes", async (t) => {
   for (const tool of ["send_to_agent_task"]) {
     await t.test(tool, async (t) => {

@@ -2,6 +2,7 @@ import { lstatWithDeviceSync } from "./file-identity.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
@@ -62,6 +63,23 @@ function sameReceiptFile(stat, opened) {
     && opened.size === stat.size && opened.mtimeNs === stat.mtimeNs && opened.ctimeNs === stat.ctimeNs;
 }
 
+class ReceiptReadError extends Error {
+  code = "ANTIGRAVITY_RECEIPT_INVALID";
+  phase = "receipt";
+  deliveryState = "unknown";
+  retrySafe = false;
+}
+
+async function recoveredReceipt(record, recheck) {
+  try { await recheck?.(); }
+  catch (cause) {
+    throw Object.assign(new Error("The original receipt owner could not be verified after waiting for the record.", { cause }), {
+      code: cause?.code ?? "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", phase: "receipt", deliveryState: "unknown", retrySafe: false,
+    });
+  }
+  return record;
+}
+
 function readDeliveryFile(file, maxBytes) {
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   let record, stat;
@@ -69,7 +87,7 @@ function readDeliveryFile(file, maxBytes) {
     stat = lstatWithDeviceSync(file, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n || stat.size > BigInt(maxBytes)) throw new Error("Invalid delivery record");
     const opened = fs.fstatSync(descriptor, { bigint: true });
-    if (!sameReceiptFile(stat, opened)) throw new Error("Delivery record changed before reading");
+    if (!sameReceiptFile(stat, opened)) throw new ReceiptReadError("Delivery record changed before reading");
     const buffer = Buffer.alloc(Number(opened.size) + 1);
     let bytes = 0;
     while (bytes < buffer.length) {
@@ -78,14 +96,19 @@ function readDeliveryFile(file, maxBytes) {
       bytes += count;
     }
     const after = fs.fstatSync(descriptor, { bigint: true });
-    if (bytes !== Number(opened.size) || !sameReceiptFile(opened, after)) throw new Error("Delivery record changed while reading");
+    if (bytes !== Number(opened.size) || !sameReceiptFile(opened, after)) throw new ReceiptReadError("Delivery record changed while reading");
     record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
   } finally { fs.closeSync(descriptor); }
   return { record, stat };
 }
 
 function readReceipt(file, normalized) {
-  const { record, stat } = readDeliveryFile(file, MAX_DELIVERY_BYTES);
+  let record, stat;
+  try { ({ record, stat } = readDeliveryFile(file, MAX_DELIVERY_BYTES)); }
+  catch (error) {
+    if (!(error instanceof SyntaxError) && error.code !== "ENOENT") throw error;
+    throw new ReceiptReadError("Delivery record is incomplete or unavailable. Inspect the original requestId and do not resend.");
+  }
   if (typeof record?.requestId !== "string" || record.requestId.toLowerCase() !== normalized) throw new Error("Delivery identity mismatch");
   record.requestId = normalized;
   return { record: restoreReply(record), stat };
@@ -340,6 +363,26 @@ export class AntigravityDeliveries {
     return this.#materialize(this.#readRaw(normalizeRequestId(requestId)));
   }
 
+  async #waitForReceipt(requestId, error, recheck) {
+    if (!(error instanceof ReceiptReadError)) throw error;
+    for (const ms of [2, 8, 25]) {
+      await delay(ms);
+      try {
+        const record = this.#readRaw(requestId);
+        if (record) return recoveredReceipt(record, recheck);
+        break;
+      } catch (next) {
+        if (!(next instanceof ReceiptReadError)) throw next;
+      }
+    }
+    throw error;
+  }
+
+  async readStable(requestId, recheck) {
+    try { return this.read(requestId); }
+    catch (error) { return this.#materialize(await this.#waitForReceipt(requestId, error, recheck)); }
+  }
+
   identify(requestId, conversationId) {
     const normalized = normalizeRequestId(requestId);
     if (!UUID.test(conversationId) || !this.active.has(normalized)) throw new Error("Cannot bind inactive delivery");
@@ -362,9 +405,11 @@ export class AntigravityDeliveries {
     this.write(record);
   }
 
-  async refresh(requestId, observe) {
+  async refresh(requestId, observe, recheck) {
     const normalized = normalizeRequestId(requestId);
-    const beforeRaw = this.#readRaw(normalized);
+    let beforeRaw;
+    try { beforeRaw = this.#readRaw(normalized); }
+    catch (error) { beforeRaw = await this.#waitForReceipt(normalized, error, recheck); }
     if (!beforeRaw || beforeRaw.pruned === true || this.active.has(normalized)) return this.#materialize(beforeRaw);
     const record = this.#materialize(beforeRaw);
     const observed = await observe(record);
@@ -377,7 +422,9 @@ export class AntigravityDeliveries {
       const { reason: _reason, diagnostic: _diagnostic, ...clean } = observed;
       refreshed = clean;
     }
-    const afterRaw = this.#readRaw(normalized);
+    let afterRaw;
+    try { afterRaw = this.#readRaw(normalized); }
+    catch (error) { return this.#materialize(await this.#waitForReceipt(normalized, error, recheck)); }
     if (!afterRaw || this.active.has(normalized) || JSON.stringify(afterRaw) !== JSON.stringify(beforeRaw)) return this.#materialize(afterRaw);
     const persistable = ["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"].includes(refreshed.status);
     if (persistable && (refreshed.status === "reply_received" || ["pending", "accepted", "sent_unconfirmed", "unknown"].includes(afterRaw.status))) {
@@ -534,15 +581,14 @@ export class AntigravityDeliveries {
     } finally { lock.release(); }
   }
 
-  async dispatch(request, operation, diagnosticOptions = {}, { retryCodes = [] } = {}) {
+  async dispatch(request, operation, diagnosticOptions = {}, { retryCodes = [], recheckReceipt } = {}) {
     const { requestId: rawRequestId, ...identity } = request;
     const requestId = normalizeRequestId(rawRequestId);
     const digest = crypto.createHash("sha256").update(JSON.stringify(identity)).digest("hex");
     const { account, accountFingerprint, ...unbound } = identity;
     const outboundCodex = identity.target === "codex" && identity.surface === "codex" && identity.sender?.provider === "antigravity";
     const baseDigest = outboundCodex ? crypto.createHash("sha256").update(JSON.stringify(unbound)).digest("hex") : digest;
-    const existing = this.read(requestId);
-    if (existing) {
+    const verifyExisting = (existing) => {
       if (outboundCodex && (existing.digest === digest || existing.digest === baseDigest || existing.baseDigest === baseDigest)) {
         const sameOperation = existing.operation === (diagnosticOptions.operation ?? "send") || existing.pruned === true && existing.operation === undefined;
         const sameRequest = existing.surface === "codex" && sameOperation
@@ -558,7 +604,14 @@ export class AntigravityDeliveries {
           || identity.conversationId !== undefined && existing.conversationId?.toLowerCase() !== identity.conversationId.toLowerCase())) {
         throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "unknown" });
       }
-      if (!this.#canRetry(existing, retryCodes)) return existing;
+      return existing;
+    };
+    let existing;
+    try { existing = this.read(requestId); }
+    catch (error) { return verifyExisting(this.#materialize(await this.#waitForReceipt(requestId, error, recheckReceipt))); }
+    if (existing) {
+      verifyExisting(existing);
+      if (outboundCodex || !this.#canRetry(existing, retryCodes)) return existing;
     }
     const record = {
       requestId,
@@ -587,6 +640,10 @@ export class AntigravityDeliveries {
         error.deliveryState ??= "not_sent";
         error.phase = "receipt";
         throw error;
+      }
+      if (!existing) {
+        const winner = await this.readStable(requestId);
+        if (winner && !winner.pruned) return recoveredReceipt(verifyExisting(winner), recheckReceipt);
       }
       throw Object.assign(new Error("Delivery is owned by another process. Inspect requestId; do not resend."), { code: "ANTIGRAVITY_DELIVERY_IN_PROGRESS", phase: "receipt", deliveryState: "unknown" });
     }

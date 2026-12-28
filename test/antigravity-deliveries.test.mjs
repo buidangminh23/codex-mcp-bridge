@@ -31,6 +31,150 @@ test("duplicate pending requests execute once and completed receipts survive res
   assert.equal(calls, 1);
 });
 
+for (const surface of ["desktop", "cli", "claude", "codex"]) {
+  test(`an incomplete ${surface} reservation settles once for senders and readers`, async (t) => {
+    const { store, request, directory } = fixture(t);
+    const other = new AntigravityDeliveries(directory);
+    const outbound = surface === "claude" || surface === "codex";
+    const input = {
+      ...request, surface, conversationId: crypto.randomUUID(),
+      ...(outbound ? { target: surface, sender: { provider: "antigravity", id: crypto.randomUUID() } } : {}),
+      ...(surface === "codex" ? { account: "primary", accountFingerprint: "original" } : {}),
+    };
+    const write = fs.writeFileSync;
+    let sends = 0;
+    let unexpected = 0;
+    const duplicate = () => { unexpected++; };
+    let inspecting;
+    t.mock.method(fs, "writeFileSync", (file, body, ...options) => {
+      if (typeof file !== "number" || inspecting) return write(file, body, ...options);
+      const repeated = { ...input, requestId: input.requestId.toUpperCase() };
+      const empty = other.dispatch(repeated, duplicate);
+      write(file, body.slice(0, 12), ...options);
+      inspecting = Promise.allSettled([
+        empty,
+        other.dispatch(repeated, duplicate),
+        other.dispatch({ ...repeated, prompt: "different" }, duplicate),
+        other.dispatch({ ...repeated, sender: { ...input.sender, id: "other" } }, duplicate),
+        other.refresh(repeated.requestId, (record) => record),
+        ...(surface === "codex" ? [other.dispatch({ ...repeated, accountFingerprint: "another" }, duplicate)] : []),
+      ]);
+      write(file, body.slice(12), ...options);
+    });
+    await store.dispatch(input, async () => {
+      sends++;
+      return { status: "accepted", conversationId: input.conversationId, deliveredWhileBusy: true };
+    });
+    const outcomes = await inspecting;
+    for (const index of [0, 1, 4]) {
+      assert.equal(outcomes[index].status, "fulfilled", outcomes[index].reason?.message);
+      assert.equal(outcomes[index].value.requestId, input.requestId);
+      assert.equal(outcomes[index].value.status, "accepted");
+      assert.equal(outcomes[index].value.result.deliveredWhileBusy, true);
+    }
+    for (const index of surface === "codex" ? [2, 3, 5] : [2, 3]) {
+      assert.equal(outcomes[index].reason?.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+    }
+    assert.equal(sends, 1);
+    assert.equal(unexpected, 0);
+  });
+}
+
+test("an unreadable or disappearing reservation never becomes permission to send", async (t) => {
+  const { store, request } = fixture(t);
+  const file = store.file(request.requestId);
+  const blocked = { code: "ANTIGRAVITY_RECEIPT_INVALID", phase: "receipt", deliveryState: "unknown", retrySafe: false };
+  const invalid = '{"private":"sensitive fragment';
+  fs.writeFileSync(file, invalid);
+  let sends = 0;
+  const send = () => store.dispatch(request, () => { sends++; });
+  assert.throws(() => store.read(request.requestId), blocked);
+  const inspect = store.readStable(request.requestId);
+  await Promise.all([assert.rejects(send(), blocked), assert.rejects(inspect, (error) => {
+    assert.equal(error.code, blocked.code);
+    assert.doesNotMatch(error.message, /sensitive fragment/);
+    return true;
+  })]);
+  assert.equal(fs.readFileSync(file, "utf8"), invalid);
+  const pending = send();
+  fs.unlinkSync(file);
+  await assert.rejects(pending, blocked);
+  assert.equal(sends, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("reading a reservation while it settles cannot restart an otherwise retryable failure", async (t) => {
+  const { store, request } = fixture(t);
+  const options = { retryCodes: ["FIXTURE_PENDING"] };
+  const file = store.file(request.requestId);
+  await store.dispatch(request, async () => {
+    throw Object.assign(new Error("fixture"), { code: options.retryCodes[0], deliveryState: "not_sent" });
+  });
+  await new Promise(setImmediate);
+  const original = fs.readFileSync(file);
+  fs.writeFileSync(file, "");
+  let calls = 0;
+  const duplicate = store.dispatch(request, () => { calls++; }, {}, options);
+  fs.writeFileSync(file, original);
+  assert.equal((await duplicate).status, "failed");
+  assert.equal(calls, 0);
+  assert.deepEqual(fs.readFileSync(file), original);
+});
+
+test("losing an exclusive reservation reads the winner and still verifies the full request", async (t) => {
+  const { store, request, directory } = fixture(t);
+  const other = new AntigravityDeliveries(directory);
+  const open = fs.openSync;
+  let expected;
+  let winner;
+  let sends = 0;
+  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+    if (flags === "wx" && file === expected) {
+      expected = undefined;
+      winner = store.dispatch(request, () => { sends++; return { status: "accepted" }; });
+    }
+    return open(file, flags, ...args);
+  });
+  for (const changed of [false, true]) {
+    request.requestId = crypto.randomUUID();
+    expected = store.file(request.requestId);
+    const attempt = other.dispatch({ ...request, prompt: changed ? "other" : request.prompt }, () => { sends++; });
+    if (changed) await assert.rejects(attempt, { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT" });
+    else {
+      const reused = await attempt;
+      assert.equal(reused.requestId, request.requestId);
+      assert.ok(["accepted", "unknown"].includes(reused.status));
+    }
+    await winner;
+    await new Promise(setImmediate);
+    assert.equal(other.read(request.requestId).status, "accepted");
+  }
+  assert.equal(sends, 2);
+});
+
+test("a receipt that grows during a read is rechecked without sending again", async (t) => {
+  const { store, request } = fixture(t);
+  await store.dispatch(request, () => ({ status: "accepted" }));
+  await new Promise(setImmediate);
+  const file = store.file(request.requestId);
+  const body = fs.readFileSync(file);
+  fs.writeFileSync(file, body.subarray(0, 8));
+  const read = fs.readSync;
+  let changed = false;
+  t.mock.method(fs, "readSync", (...args) => {
+    const bytes = read(...args);
+    if (!changed && args[1].length === 9 && bytes === 8) {
+      changed = true;
+      fs.appendFileSync(file, body.subarray(8));
+    }
+    return bytes;
+  });
+  let calls = 0;
+  assert.equal((await store.dispatch(request, () => { calls++; })).status, "accepted");
+  assert.equal(changed, true);
+  assert.equal(calls, 0);
+});
+
 test("a queued CLI turn can proceed only after a successful durable result", async (t) => {
   const { store, request } = fixture(t);
   for (const outcome of ["success", "error", "timeout", "replaced"]) {

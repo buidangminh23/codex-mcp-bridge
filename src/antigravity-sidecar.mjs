@@ -171,7 +171,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
     if (["human-inspect", "human-send", "human-receipt"].includes(request.operation)) {
       const operation = request.operation.slice("human-".length);
       const target = humanDeliveryInput(request, operation);
-      if (operation === "receipt") return humanReceipt(deliveries.read(target.requestId), target);
+      if (operation === "receipt") return humanReceipt(await deliveries.readStable(target.requestId, checkParent), target);
       const inspect = async () => {
         await checkParent();
         const records = (await list({ surface: "desktop", conversationId: target.conversationId })).filter((record) => record.conversationId === target.conversationId);
@@ -187,7 +187,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         const verify = await prepareTurn(beginTurn, target.conversationId);
         await inspect();
         return runNative({ command: "send", conversationId: target.conversationId, expectedCwd: target.cwd, prompt: target.prompt, env, beforeDispatch: verify });
-      });
+      }, {}, { recheckReceipt: checkParent });
     }
     if (request.operation === "list") {
       const records = await list({ surface: "desktop" });
@@ -206,7 +206,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       await checkParent();
       return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages, ...(transcript.truncated ? { truncated: true } : {}) } : { transcriptUnavailable: transcript.code, messages: [] }) };
     }
-    if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
+    if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery, checkParent);
     if (request.operation === "list-receipts") {
       return deliveries.list({
         limit: request.limit ?? 50,
@@ -265,7 +265,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
             return deliveries.captureObservation(request.requestId, observation);
           },
         });
-      }, { operation: "create" });
+      }, { operation: "create" }, { recheckReceipt: checkParent });
     }
     if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")
       || typeof request.cwd !== "string" || !path.isAbsolute(request.cwd) || !request.sender || !["codex", "claude", "antigravity"].includes(request.sender.provider)
@@ -291,7 +291,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
           assertSidecarProjectScope(request);
           return deliveries.captureObservation(request.requestId, observation);
         } });
-    });
+    }, {}, { recheckReceipt: checkParent });
   }, { directory });
   try { await checkParent(); } catch (error) { if (error?.parentOutcome !== "failed") { await close(); throw error; } }
   const schedule = () => {

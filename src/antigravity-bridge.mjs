@@ -194,6 +194,14 @@ function sameSender(left, right) {
   return left?.provider === right?.provider && left?.id === right?.id && left?.accountFingerprint === right?.accountFingerprint;
 }
 
+function recheckCliReceipt(identity, extra) {
+  return async () => {
+    const current = await sender(extra);
+    if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed while reading the CLI receipt");
+    exactCwd(identity.cwd, current.cwd);
+  };
+}
+
 function accountUnboundReceipt(record) {
   const recovered = record.status === "reply_received" || record.result?.status === "reply_received" || record.replyObservation?.status === "reply_received";
   const status = recovered ? "unknown" : record.status;
@@ -315,9 +323,9 @@ function assertDesktopReceipt(record, requestId, requireDigest) {
   }
 }
 
-function storedDesktopReceipt(requestId) {
+async function storedDesktopReceipt(requestId) {
   let record;
-  try { record = desktopDeliveries.read(requestId); }
+  try { record = await desktopDeliveries.readStable(requestId); }
   catch (cause) {
     if (cause.code === "ANTIGRAVITY_TOMBSTONE_INVALID") throw cause;
     throw invalidDesktopReceipt(cause);
@@ -342,7 +350,7 @@ async function verifyDesktopReceipt(record, identity, extra) {
 }
 
 async function readDiskDesktopReceipt(requestId, identity, extra, expectedDigests, consultActive = false) {
-  const local = storedDesktopReceipt(requestId);
+  const local = await storedDesktopReceipt(requestId);
   if (!local) return null;
   owns(local, identity);
   assertDesktopDigest(local, expectedDigests);
@@ -412,7 +420,7 @@ async function dispatchDesktop(request, { waitSec, extra, prior }) {
 async function readOwnedReceipt(surface, requestId, identity, extra, { optional = false } = {}) {
   let record;
   if (surface === "cli") {
-    record = deliveries.read(requestId);
+    record = await deliveries.readStable(requestId, recheckCliReceipt(identity, extra));
   } else {
     try {
       record = await callAntigravityDesktop({ operation: "receipt", requestId });
@@ -761,12 +769,13 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
   }
   const entry = sessions.get(conversationId);
   const owned = entry && sameSender(entry.sender, identity);
-  if (!owned && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender and bridge process");
+  const recheckReceipt = recheckCliReceipt(identity, extra);
+  if (!owned && !await deliveries.readStable(args.requestId, recheckReceipt)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender and bridge process");
   if (owned) exactCwd(cwd, entry.session.read().cwd);
   const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async (turn) => {
     if (!owned) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
     return sendCliTurn(entry, prompt, identity, scope, extra, turn);
-  }, { component: "antigravity-bridge", operation: "send_to_antigravity_conversation" });
+  }, { component: "antigravity-bridge", operation: "send_to_antigravity_conversation" }, { recheckReceipt });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 
@@ -798,7 +807,8 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
       throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "Resuming a CLI session requires an earlier CLI delivery receipt for that conversationId from the same sender and workspace");
     }
   };
-  if (!deliveries.read(args.requestId)) {
+  const recheckReceipt = recheckCliReceipt(identity, extra);
+  if (!await deliveries.readStable(args.requestId, recheckReceipt)) {
     assertValidCliResume();
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
   }
@@ -849,7 +859,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
         else session.child.once("close", releaseLease);
       }
     }
-  }, { component: "antigravity-bridge", operation: "start_antigravity_cli_session" });
+  }, { component: "antigravity-bridge", operation: "start_antigravity_cli_session" }, { recheckReceipt });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
 

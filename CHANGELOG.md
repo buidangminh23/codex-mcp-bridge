@@ -2,6 +2,17 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.5] - 2026-12-28
+
+### Fixed
+
+- Antigravity now checks the original receipt when two processes try to send the same request at once. A sender or reader that encounters an incomplete record briefly waits for it to finish. Only the process that reserved the request can send the message.
+- Both directions recheck the caller after waiting. A changed sender or payload, a missing record after a partial read, or a persistently damaged receipt blocks a new send. Errors omit partial file contents.
+
+### Verification
+
+- Isolated tests cover inbound Desktop and CLI deliveries, outbound Claude and Codex tasks, concurrent reservations, changes during a read, account and sender switches, and recovery without replay.
+
 ## [3.2.4] - 2026-12-28
 
 ### Fixed

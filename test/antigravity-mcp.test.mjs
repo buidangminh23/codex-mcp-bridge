@@ -1194,6 +1194,25 @@ test("older sidecar misses cannot reopen damaged or conflicting legacy receipt f
   assert.equal(f.sidecarRequests.every((item) => item.operation === "receipt"), true);
 });
 
+test("an incomplete CLI receipt prevents sending and hides partial content on read", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, { caller: "codex", verified: true });
+  const requestId = crypto.randomUUID();
+  const shared = { requestId, surface: "cli" };
+  const file = path.join(f.bridgeDirectory, "cli-deliveries", `${requestId}.json`);
+  const fragment = '{"private":"sensitive fragment';
+  fs.writeFileSync(file, fragment);
+  const send = { ...shared, conversationId: crypto.randomUUID(), cwd: f.cwd, prompt: "existing turn" };
+  for (const [name, args] of [["send_to_antigravity_conversation", send], ["read_antigravity_delivery", shared]]) {
+    const response = await f.call(name, args, f.metadata);
+    assert.equal(response.isError, true);
+    assert.equal(response.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_INVALID");
+    assert.equal(response.structuredContent.diagnostic.retrySafe, false);
+    assert.doesNotMatch(JSON.stringify(response), /sensitive fragment/);
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), fragment);
+  assert.equal(f.sidecarRequests.length, 0);
+});
+
 test("duplicate Desktop requests read live pending status and preserve uppercase receipts without resending", { timeout: 20000 }, async (t) => {
   let pending;
   const f = await fixture(t, { caller: "codex", verified: true, sidecarResponse: (request) => {

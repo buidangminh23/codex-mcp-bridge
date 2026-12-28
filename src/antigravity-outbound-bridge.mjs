@@ -236,7 +236,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       if (verifySender && !senderVerified) await check();
       return value;
     };
-    const record = deliveries.read(requestId);
+    const record = await deliveries.readStable(requestId, check);
     if (!record || record.sender?.provider !== "antigravity" || record.sender.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
     const senderOwnedLocalState = (record.status === "failed" && record.diagnostic?.deliveryState === "not_sent")
       || (record.status === "pending" && deliveries.active.has(requestId));
@@ -460,7 +460,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await beforeSend();
       const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend });
       return { ...created, completed: false };
-    }, { component: "agent-bridge", operation: "create_agent_task" });
+    }, { component: "agent-bridge", operation: "create_agent_task" }, { recheckReceipt: recheck(identity, extra, accountInfo) });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 
@@ -472,7 +472,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     if (args.conversationId) {
       resolved = { conversationId: args.conversationId, taskId: args.taskId };
     } else {
-      const existing = deliveries.read(args.requestId);
+      const existing = await deliveries.readStable(args.requestId, recheck(identity, extra));
       if (existing) {
         if (existing.sender?.provider !== "antigravity" || existing.sender.id !== identity.id) {
           throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
@@ -501,7 +501,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await beforeSend();
       const sent = await targets.send({ target: args.target, automatic: !args.conversationId, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend });
       return { ...sent, completed: false };
-    }, { component: "agent-bridge", operation: "send_to_agent_task" });
+    }, { component: "agent-bridge", operation: "send_to_agent_task" }, { recheckReceipt: recheck(identity, extra, accountInfo) });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 

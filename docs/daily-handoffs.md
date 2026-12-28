@@ -77,6 +77,12 @@ without a reply. Use `read_claude_delivery` with the original ID. If the exact
 destination is uncertain, the diagnostic reports `retrySafe: false`. A failed
 attempt to reconnect does not establish that the first send failed.
 
+For Antigravity and background workers, keep the original `requestId`.
+After an ID conflict, inspect `read_antigravity_delivery` or
+`read_worker_delivery` with that ID from the original account. A
+`not_sent` result describes only the latest attempt. If `retrySafe` is
+false, do not resubmit automatically or switch to a new ID.
+
 ## Continue an existing Claude task
 
 Use `list_claude_sessions` to verify the account, directory, task title,

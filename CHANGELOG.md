@@ -2,6 +2,17 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.1] - 2026-12-28
+
+### Fixed
+
+- Antigravity and background worker requests now report `retrySafe: false` when an ID conflicts with an earlier delivery. A rejected attempt can still report `not_sent` without authorizing a replay. Antigravity no longer advises switching IDs when the original request created a conversation.
+- Delivery diagnostics retain retry restrictions across nested transport errors, older reports and receipts. Peer message ID conflicts, existing Codex deliveries, mismatched Antigravity receipt owners and missing, invalid or expired worker receipts require inspection before further action.
+
+### Verification
+
+- Added regression coverage for conflicting Desktop sends, conversation creation IDs, missing worker receipts and retry decisions carried through multiple error layers. The tests use isolated accounts and simulated transports.
+
 ## [3.2.0] - 2026-12-27
 
 ### Added

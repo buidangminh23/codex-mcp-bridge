@@ -31,6 +31,18 @@ test("background MCP preserves the original request ID and returns a queued rece
   assert.equal(result.structuredContent.requestId, requestId);
 });
 
+test("background conflicts keep the original request ID and veto automatic retries", async () => {
+  const requestId = randomUUID();
+  const handlers = tools(async () => { throw relayFailure("WORKER_REQUEST_CONFLICT", "Request ID in use"); });
+  const result = await handlers.get("send_to_worker")({ requestId });
+  assert.equal(result.isError, true);
+  const { diagnostic } = result.structuredContent;
+  assert.equal(diagnostic.ids.requestId, requestId);
+  assert.equal(diagnostic.deliveryState, "not_sent");
+  assert.equal(diagnostic.retrySafe, false);
+  assert.match(result.content.at(-1).text, /Do not resend automatically/);
+});
+
 test("failed background reads display the durable report unchanged in the calling chat", async () => {
   const requestId = randomUUID();
   const diagnostic = bridgeDiagnostic(relayFailure("WORKER_INTERRUPTED", "Worker delivery is unconfirmed", "unknown"),
@@ -47,6 +59,15 @@ test("failed background reads display the durable report unchanged in the callin
   assert.match(result.content.at(-1).text, /WORKER_INTERRUPTED/);
   assert.match(result.content.at(-1).text, new RegExp(requestId));
   assert.match(result.content.at(-1).text, /Do not resend automatically/);
+});
+
+test("a missing background receipt does not authorize resending the work", async () => {
+  const requestId = randomUUID();
+  const handlers = tools(async () => { throw relayFailure("WORKER_RECEIPT_NOT_FOUND", "Receipt unavailable"); });
+  const result = await handlers.get("read_worker_delivery")({ requestId });
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+  assert.match(result.structuredContent.diagnostic.nextAction, /original delivery receipt/i);
 });
 
 test("background tool failures carry precise codes and sanitized screenshot reports", async () => {

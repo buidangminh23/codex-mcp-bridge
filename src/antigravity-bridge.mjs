@@ -723,7 +723,7 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
   if (!conversationId) {
     prior = await readOwnedReceipt(args.surface, args.requestId, identity, extra, { optional: true });
     if (prior && (!prior.conversationId || prior.operation === "create")) {
-      throw preflightFailure("ANTIGRAVITY_REQUEST_ID_CONFLICT", "requestId already belongs to a conversation creation; read that receipt, and use a fresh requestId for this message. Nothing was sent.");
+      throw preflightFailure("ANTIGRAVITY_REQUEST_ID_CONFLICT", "This requestId already belongs to a conversation creation. Inspect the original receipt before any further action.");
     }
     conversationId = prior ? prior.conversationId : await resolveConversationId(args.surface, cwd, identity);
   }

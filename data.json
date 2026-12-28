@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-28T04:17:26.889Z",
+  "updatedAt": "2026-12-28T07:37:32.366Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -58824,7 +58824,7 @@
       }
     },
     {
-      "collectedAt": "2026-12-28T04:17:26.889Z",
+      "collectedAt": "2026-12-28T07:37:32.366Z",
       "views": {
         "count": 378,
         "uniques": 149,
@@ -58978,18 +58978,14 @@
         ]
       },
       "repository": {
-        "stars": 48,
+        "stars": 49,
         "forks": 13,
         "subscribers": 0
       },
       "npm": {
-        "start": "2026-11-27",
-        "end": "2026-12-26",
+        "start": "2026-11-28",
+        "end": "2026-12-27",
         "downloads": [
-          {
-            "day": "2026-11-27",
-            "downloads": 250
-          },
           {
             "day": "2026-11-28",
             "downloads": 144
@@ -59105,17 +59101,25 @@
           {
             "day": "2026-12-26",
             "downloads": 2367
+          },
+          {
+            "day": "2026-12-27",
+            "downloads": 2569
           }
         ]
       },
       "npmMetadata": {
-        "version": "3.2.1",
+        "version": "3.2.2",
         "license": "MIT"
       },
       "dependents": {
         "dependentRepos": 0
       },
       "releases": [
+        {
+          "tag": "v3.2.3",
+          "assets": []
+        },
         {
           "tag": "v3.2.2",
           "assets": []
@@ -59877,13 +59881,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2026-12-28T04:17:26.889Z",
-        "clones": "2026-12-28T04:17:26.889Z",
-        "npm": "2026-12-28T04:17:26.889Z",
-        "npmMetadata": "2026-12-28T04:17:26.889Z",
-        "dependents": "2026-12-28T04:17:26.889Z",
-        "repository": "2026-12-28T04:17:26.889Z",
-        "releases": "2026-12-28T04:17:26.889Z"
+        "views": "2026-12-28T07:37:32.366Z",
+        "clones": "2026-12-28T07:37:32.366Z",
+        "npm": "2026-12-28T07:37:32.366Z",
+        "npmMetadata": "2026-12-28T07:37:32.366Z",
+        "dependents": "2026-12-28T07:37:32.366Z",
+        "repository": "2026-12-28T07:37:32.366Z",
+        "releases": "2026-12-28T07:37:32.366Z"
       }
     }
   ],
@@ -61270,11 +61274,14 @@
       },
       "2026-12-26": {
         "downloads": 2367
+      },
+      "2026-12-27": {
+        "downloads": 2569
       }
     }
   },
   "usage": {
-    "collectedAt": "2026-12-28T04:17:27Z",
+    "collectedAt": "2026-12-28T07:37:33Z",
     "active": {
       "day": 0,
       "week": 0,

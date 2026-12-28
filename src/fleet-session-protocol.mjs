@@ -16,6 +16,7 @@ export const hash = value => createHash("sha256").update(JSON.stringify(value)).
 export const validName = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id);
 export const validDigest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 export const sameRequestId = (actual, expected) => typeof actual === "string" && typeof expected === "string" && actual.toLowerCase() === expected.toLowerCase();
+export const canReceiveFollowup = status => status === "idle" || status === "running";
 export const validText = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max && !/[\0\r\n]/.test(value);
 export const terminal = status => status === "completed" || status === "failed";
 export const settled = row => terminal(row.state) || row.state === "uncertain" && row.result?.final === true;
@@ -58,6 +59,9 @@ export const targetSlot = (_cwd, target) => {
 
 const nativeSlot = "json_array(json_extract(route,'$.target.agent'),lower(json_extract(route,'$.target.id')),json_extract(route,'$.target.accountFingerprint'),json_extract(route,'$.target.taskId'))";
 const occupied = "destination IS NOT NULL AND state NOT IN ('completed','failed') AND closedAt IS NULL";
+const blockingDelivery = `SELECT 1 FROM active_slots s JOIN deliveries d ON d.id=s.id WHERE s.slot=?
+  AND (d.state!='running' OR json_extract(d.result,'$.confirmed.owner') IS NOT ?
+    OR length(json_extract(d.result,'$.confirmed.digest')) IS NOT 64 OR json_extract(d.result,'$.confirmed.digest') IS ?)`;
 
 function withoutPrompt(result) {
   if (result?.adapterReceipt?.prompt === undefined) return result;
@@ -100,6 +104,8 @@ export function publicResult(requestId, target, host, result) {
   return { requestId, host, target: { agent: target.agent, id: target.id }, status: result.status,
     ...(result.status === "uncertain" && result.final === true ? { final: true } : {}),
     ...(result.status === "uncertain" && result.resumeRequired === true && !result.final ? { resumeRequired: true } : {}),
+    ...(result.status === "completed" && target.agent === "claude" && result.replyAbsorbed === true ? { replyAbsorbed: true } : {}),
+    ...(result.status === "completed" && target.agent === "codex" && result.responseScope === "same_turn_final" ? { responseScope: result.responseScope } : {}),
     ...(result.output === undefined ? {} : { output: result.output }) };
 }
 
@@ -238,6 +244,9 @@ export class SessionReceipts {
   occupied() {
     return new Set(this.db.prepare("SELECT slot FROM active_slots").all().map(row => row.slot));
   }
+  canFollowUp(destination, owner) {
+    return !this.db.prepare(blockingDelivery).get(destination, owner, null);
+  }
   readable(id) {
     const key = this.resolveId(id) ?? id;
     this.db.prepare("DELETE FROM unreadable WHERE id=?").run(key);
@@ -258,13 +267,18 @@ export class SessionReceipts {
     const claim = this.db.prepare("INSERT INTO recovery VALUES(?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked WHERE recovery.checked<?");
     return due.filter(row => claim.run(row.id, now, now - 15000).changes).map(row => this.get(row.id, row.owner));
   }
-  reserve(id, owner, digest, route, destination = null) {
-    const guard = destination === null ? "" : " AND NOT EXISTS (SELECT 1 FROM active_slots WHERE slot=?)";
+  reserve(id, owner, digest, route, destination = null, running = false) {
+    const sharing = running && destination !== null;
+    const blockers = sharing ? blockingDelivery : "SELECT 1 FROM active_slots WHERE slot=?";
+    const guard = destination === null ? "" : ` AND NOT EXISTS (${blockers})`;
+    const lease = sharing ? JSON.stringify([destination, id.toLowerCase()]) : destination;
+    const params = destination === null ? [] : sharing ? [destination, owner, digest] : [destination];
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO deliveries(id,owner,digest,route,destination,state) SELECT ?,?,?,?,?,'reserved'
       WHERE NOT EXISTS (SELECT 1 FROM deliveries WHERE id=? COLLATE NOCASE) AND NOT EXISTS (SELECT 1 FROM retired WHERE id=?)${guard}`)
-      .run(id.toLowerCase(), owner, digest, JSON.stringify(route), destination, id, id, ...destination === null ? [] : [destination]);
+      .run(id.toLowerCase(), owner, digest, JSON.stringify(route), lease, id, id, ...params);
     if (!inserted.changes && !this.get(id, owner, digest)) {
       if (this.db.prepare("SELECT 1 FROM retired WHERE id=?").get(id)) throw fail("EXPIRED", "This receipt has expired. The original request will not be replayed.");
+      if (sharing) throw fail("BUSY", "An identical or unconfirmed handoff, or another sender, still owns this session. Inspect the earlier receipt.");
       throw fail("BUSY", "Another outstanding handoff already owns this receiving AI session");
     }
     return Boolean(inserted.changes);

@@ -61,7 +61,7 @@ On Windows, add `.cmd` to terminal commands. Provider quotas and tool permission
 
 ### Manage work across computers
 
-Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to start new work in a Codex Desktop task on another computer, or to continue an existing idle session by its `sessionId`. The dashboard's memory setting applies only to queued worker jobs.
+Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to start new work in a Codex Desktop task on another computer, or to continue an idle or running session by its `sessionId`. Keep the original `requestId` for retries. An active session can receive a distinct follow-up from its verified sender once the previous delivery is confirmed. The dashboard's memory setting applies only to queued worker jobs.
 
 Run `worker-relay dashboard` inside the local project to open the operator dashboard. Add an existing macOS/Linux remote Codex profile with `worker-relay dashboard --host mac`. Run the same command again to reopen the dashboard. From a source checkout use `node scripts/worker-relay.mjs dashboard`. The dashboard listens on loopback, and the coordinator keeps scheduling when its browser windows close.
 

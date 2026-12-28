@@ -143,7 +143,7 @@ export function registerDesktopReadTools(registerTool, {
     const result = await desktopTasks.withThread(delivered.threadId, () => desktopTasks.wait(delivered.threadId, {
       timeoutMs: Math.max(0, observationDeadline - Date.now()), previousTurnId: delivered.previousTurnId,
       responseObservation: delivered.responseObservation,
-    }), { deadline: observationDeadline, onDeadline: timeout });
+    }), { deadline: observationDeadline, onDeadline: timeout, readOnly: true });
     return finish(result);
   }
 registerTool(
@@ -181,7 +181,7 @@ registerTool(
       await desktopTasks.inspect(threadId, delivered.cwd, { deadline: context.deadline });
       const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, context.deadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
       return finish(result);
-    }, { deadline: context.deadline, onDeadline: expired });
+    }, { deadline: context.deadline, onDeadline: expired, readOnly: true });
   },
 );
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
-import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { bridgeDiagnostic, preflightFailure } from "./recipient-preflight.mjs";
 import { replaceFileSync } from "./file-replace.mjs";
 import { acquireFileLock } from "./file-lock.mjs";
 
@@ -13,6 +13,7 @@ const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DELIVERY_TMP_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DELIVERY_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_DELIVERY_BYTES = 8 * 1024 * 1024;
+export const MAX_QUEUED_TURNS = 8;
 const PRESERVED_STATUSES = new Set(["accepted", "sent_unconfirmed", "held", "refused", "denied", "expired", "dropped", "interrupted", "reply_received"]);
 const TERMINAL_FAILURE_STATUSES = new Set(["denied", "expired", "dropped", "interrupted"]);
 const TERMINAL_PRUNABLE = new Set(["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"]);
@@ -265,6 +266,8 @@ export function antigravityDeliveryError(record) {
 }
 
 export class AntigravityDeliveries {
+  #turns = new Map();
+
   constructor(directory, { now = Date.now, retentionMs = DELIVERY_RETENTION_MS, tmpRetentionMs = DELIVERY_TMP_RETENTION_MS, pruneIntervalMs = DELIVERY_PRUNE_INTERVAL_MS } = {}) {
     this.directory = ensureBridgeDirectory(directory);
     this.active = new Set();
@@ -277,6 +280,38 @@ export class AntigravityDeliveries {
 
   file(requestId) {
     return antigravityReceiptFile(this.directory, requestId);
+  }
+
+  turnCount(conversationId) {
+    return this.#turns.get(conversationId.toLowerCase())?.length ?? 0;
+  }
+
+  async #joinTurn(conversationId, settled, maxWaitMs) {
+    const key = conversationId.toLowerCase();
+    const turns = this.#turns.get(key) ?? [];
+    if (turns.length > MAX_QUEUED_TURNS) throw preflightFailure("ANTIGRAVITY_QUEUE_FULL", "The conversation queue is full.");
+    const waiting = turns.length > 0;
+    const slot = Promise.withResolvers();
+    turns.push(slot);
+    this.#turns.set(key, turns);
+    settled.then((accepted) => {
+      const index = turns.indexOf(slot);
+      turns.splice(index, 1);
+      if (!turns.length) this.#turns.delete(key);
+      else if (index === 0) turns[0].resolve(accepted);
+    });
+    if (!waiting) return Infinity;
+    const deadline = Date.now() + maxWaitMs;
+    const timer = setTimeout(() => slot.reject(preflightFailure("ANTIGRAVITY_QUEUE_TIMEOUT", "The queue deadline expired before delivery.")), maxWaitMs);
+    timer.unref?.();
+    try {
+      if (!await slot.promise) {
+        throw Object.assign(preflightFailure("ANTIGRAVITY_PREVIOUS_UNCONFIRMED", "The preceding delivery did not finish successfully. Inspect its original receipt."), { retrySafe: false });
+      }
+      return deadline;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   tombstoneFile(requestId) {
@@ -585,8 +620,27 @@ export class AntigravityDeliveries {
         this.write(updated);
       }).catch(reportWriteError);
     };
+    const completion = record.surface === "cli" || record.surface === "desktop" && record.operation === "send" ? Promise.withResolvers() : null;
+    const matchesReservation = (pending, conversationId) => pending?.status === "pending" && pending.surface === record.surface && pending.digest === digest
+      && pending.cwd === record.cwd && pending.createdAt === record.createdAt && pending.operation === record.operation
+      && isDeepStrictEqual(pending.sender, record.sender)
+      && (!conversationId || typeof pending.conversationId === "string" && pending.conversationId.toLowerCase() === conversationId.toLowerCase());
+    let selected;
+    const beginTurn = async (conversationId, maxWaitMs = 60000) => {
+      if (selected || !UUID.test(conversationId)) throw preflightFailure("ANTIGRAVITY_RECIPIENT_MISSING", "An exact conversation is required.");
+      selected = conversationId;
+      const deadline = await this.#joinTurn(conversationId, completion.promise, maxWaitMs);
+      const recheck = () => {
+        if (Date.now() >= deadline) throw preflightFailure("ANTIGRAVITY_QUEUE_TIMEOUT", "The queue deadline expired before delivery.");
+        if (!this.active.has(requestId) || !matchesReservation(this.#readRaw(requestId), selected)) {
+          throw preflightFailure("ANTIGRAVITY_RESERVATION_CHANGED", "The original delivery reservation cannot be verified.");
+        }
+      };
+      recheck();
+      return recheck;
+    };
     this.active.add(requestId);
-    const finalized = Promise.resolve().then(() => operation(record.surface === "cli" ? { onLateResult } : undefined)).then((result) => complete(record, result), (error) => {
+    const finalized = Promise.resolve().then(() => operation(completion ? { onLateResult, beginTurn } : undefined)).then((result) => complete(record, result), (error) => {
       record.diagnostic = diagnose(error);
       record.status = record.diagnostic.deliveryState === "not_sent" ? "failed" : "unknown";
       record.reason = record.diagnostic.reason;
@@ -595,21 +649,24 @@ export class AntigravityDeliveries {
       if (error.accountContext) record.result = { ...record.result, accountContext: error.accountContext };
     }).finally(() => {
       record.finishedAt = new Date().toISOString();
+      let saved = false;
       try {
         const previous = this.read(requestId);
         const timedOut = record.surface === "cli" && record.status === "unknown" && record.diagnostic?.code === "TURN_TIMEOUT";
-        if (timedOut) {
-          if (previous?.status !== "pending" || previous.surface !== "cli" || previous.digest !== digest || previous.cwd !== record.cwd
-              || previous.createdAt !== record.createdAt || previous.operation !== record.operation || !isDeepStrictEqual(previous.sender, record.sender)
-              || record.conversationId && previous.conversationId?.toLowerCase() !== record.conversationId.toLowerCase()) return;
-          record.conversationId = previous.conversationId;
-        }
+        if (completion && !matchesReservation(previous, selected ?? (timedOut ? record.conversationId : request.conversationId))) return;
+        if (timedOut) record.conversationId = previous.conversationId;
         record.conversationId ??= previous?.conversationId;
         record.nativeObservation ??= previous?.nativeObservation;
         this.write(record);
+        saved = true;
         if (timedOut) timeout = JSON.parse(JSON.stringify(record));
       } catch (error) { reportWriteError(error); }
-      finally { this.active.delete(requestId); }
+      finally {
+        this.active.delete(requestId);
+        completion?.resolve(saved && (record.surface === "cli"
+          ? record.status === "completed" && record.result?.status === "SUCCESS" && record.result.conversation_id === selected
+          : record.status === "accepted" && record.result?.conversationId === selected));
+      }
     });
     return record;
   }

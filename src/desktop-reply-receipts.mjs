@@ -11,6 +11,7 @@ import { readRegularConfigFile } from "./project-policy.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LIMIT = 256 * 1024;
+const SQLITE_BUSY = 5;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PENDING_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
@@ -160,15 +161,15 @@ export class DesktopReplyReceipts {
     return id;
   }
 
-  #withSendIndex(callback) {
-    try { return this.#transactSendIndex(callback); }
+  #withSendIndex(callback, lookup) {
+    try { return this.#transactSendIndex(callback, { lookup }); }
     catch (error) {
       if (error?.code === "CODEX_DELIVERY_CONFLICT" || error?.code === "CODEX_DELIVERY_UNAVAILABLE") throw error;
       throw unavailable();
     }
   }
 
-  #transactSendIndex(callback, receiptId) {
+  #transactSendIndex(callback, { receiptId, lookup } = {}) {
     const directory = path.dirname(this.file(receiptId ?? randomUUID(), receiptId === undefined));
     const file = path.join(directory, "send-index.db");
     const marker = path.join(directory, "send-index.identity");
@@ -182,8 +183,17 @@ export class DesktopReplyReceipts {
     }
     const db = openSendIndex(file);
     try {
-      db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL");
-      db.exec(receiptId === undefined ? "BEGIN IMMEDIATE" : "BEGIN EXCLUSIVE");
+      try {
+        db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=FULL");
+        db.exec(receiptId === undefined ? "BEGIN IMMEDIATE" : "BEGIN EXCLUSIVE");
+      } catch (error) {
+        if (!lookup || error?.code !== "ERR_SQLITE_ERROR" || error.errcode !== SQLITE_BUSY) throw error;
+        db.exec("BEGIN IMMEDIATE");
+        verifySendIndex(db, marker, true);
+        const previous = lookup(db, Date.now());
+        if (!previous) throw unavailable();
+        return previous;
+      }
       verifySendIndex(db, marker);
       const now = Date.now();
       db.prepare("DELETE FROM sends WHERE at < ?").run(now - RETENTION_MS);
@@ -263,13 +273,14 @@ export class DesktopReplyReceipts {
     const identity = sendIdentity(context, delivered.threadId, delivered.responseObservation?.prompt, options);
     const { key, implicit } = identity;
     const binding = identity.bind(delivered.cwd);
+    const lookup = (db, now) => this.#existingSend(db, now, context, identity, delivered.cwd, binding);
     return this.#withSendIndex((db, now) => {
-      const previous = this.#existingSend(db, now, context, identity, delivered.cwd, binding);
+      const previous = lookup(db, now);
       if (previous) return previous;
       const id = this.create(delivered, context);
       db.prepare("INSERT INTO sends(id, explicit, implicit, binding, at) VALUES (?, ?, ?, ?, ?)").run(id, key, implicit, binding, now);
       return { id, duplicate: false };
-    });
+    }, lookup);
   }
 
   releaseUnsent(reservation) {
@@ -295,7 +306,7 @@ export class DesktopReplyReceipts {
   }
 
   acknowledge(id, delivered, context) {
-    return this.#transactSendIndex(() => this.#publishAcknowledgement(id, delivered, context), id);
+    return this.#transactSendIndex(() => this.#publishAcknowledgement(id, delivered, context), { receiptId: id });
   }
 
   #publishAcknowledgement(id, delivered, context) {

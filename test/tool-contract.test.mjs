@@ -86,7 +86,7 @@ const PROCESS_IDENTITY_TIMEOUT_MS = 30000;
 const REPLY_WAIT_SEC = 30;
 
 describe("Claude message receipts", () => {
-  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "denied", "dropped", "diagnostic"]) {
+  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-followup", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "denied", "dropped", "diagnostic"]) {
     it(`reports ${scenario} from the actual MCP transport`, async () => {
       const desktop = scenario.startsWith("desktop");
       const relocated = scenario.endsWith("-relocated");
@@ -110,7 +110,9 @@ describe("Claude message receipts", () => {
       fs.mkdirSync(registryDir, { recursive: true });
       const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\cc-msg-${crypto.randomBytes(16).toString("hex")}` : path.join(home, "mock.sock");
       const token = crypto.randomBytes(16).toString("hex");
-      fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, name: "receipt-target", sessionId: "receipt-session", cwd: home, messagingSocketPath: socketPath, entrypoint: desktop ? "claude-desktop" : "cli" }));
+      const followUp = scenario === "desktop-followup";
+      const sessionId = followUp ? crypto.randomUUID() : "receipt-session";
+      fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, name: "receipt-target", sessionId, cwd: home, messagingSocketPath: socketPath, entrypoint: desktop ? "claude-desktop" : "cli", ...(followUp ? { status: "running" } : {}) }));
       fs.writeFileSync(path.join(registryDir, path.basename(peerKeyPath(process.pid, socketPath))), JSON.stringify({ peerToken: token }));
       const desktopTaskId = "local_11111111-1111-4111-8111-111111111111";
       const callerId = "22222222-2222-4222-8222-222222222222";
@@ -136,7 +138,7 @@ describe("Claude message receipts", () => {
         const tasks = path.join(configRoot, "Claude", "claude-code-sessions", "44444444-4444-4444-8444-444444444444", "55555555-5555-4555-8555-555555555555");
         fs.mkdirSync(tasks, { recursive: true });
         fs.writeFileSync(path.join(configRoot, "Claude", "config.json"), JSON.stringify({ lastKnownAccountUuid: "44444444-4444-4444-8444-444444444444", windowSizeWasSignedIn: true }));
-        fs.writeFileSync(path.join(tasks, desktopTaskId + ".json"), JSON.stringify({ sessionId: desktopTaskId, cliSessionId: "receipt-session", title: "Receipt test", cwd: home, isArchived: false, ...(recipientMode ? { permissionMode: recipientMode } : {}) }));
+        fs.writeFileSync(path.join(tasks, desktopTaskId + ".json"), JSON.stringify({ sessionId: desktopTaskId, cliSessionId: sessionId, title: "Receipt test", cwd: home, isArchived: false, ...(recipientMode ? { permissionMode: recipientMode } : {}) }));
         const rollouts = path.join(home, ".codex", "sessions", "2026", "09", "06");
         fs.mkdirSync(rollouts, { recursive: true });
         const idToken = `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "fixture-user" })).toString("base64url")}.fixture`;
@@ -155,6 +157,11 @@ describe("Claude message receipts", () => {
       let count = 0;
       let received;
       const receipt = new Promise((resolve) => { received = resolve; });
+      const incoming = [];
+      const transcript = path.join(claudeConfig, "projects", "fixture", sessionId + ".jsonl");
+      const record = entry => fs.appendFileSync(transcript, JSON.stringify({ sessionId, cwd: home, entrypoint: "claude-desktop", ...entry }) + "\n");
+      const answerFollowUp = (parentUuid, text) => record({ uuid: crypto.randomUUID(), parentUuid, type: "assistant",
+        message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] } });
       let handlerError;
       const receiver = net.createServer((socket) => {
         let buffer = "";
@@ -178,6 +185,12 @@ describe("Claude message receipts", () => {
               if (desktop && !controlStatus) {
                 const dir = path.join(claudeConfig, "projects", "fixture");
                 fs.mkdirSync(dir, { recursive: true });
+                if (followUp) {
+                  incoming.push(raw.msg_id);
+                  record({ uuid: raw.uuid, type: "user", origin: { kind: "peer", msg_id: raw.msg_id }, message: raw.message });
+                  if (count === 2) answerFollowUp(raw.msg_id, "second verified");
+                  continue;
+                }
                 const answer = { uuid: "desktop-answer", parentUuid: busy ? "busy-absorbed" : raw.uuid, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "desktop verified" }] } };
                 const rows = busy ? [
                   { uuid: "busy-prompt", message: { role: "user", content: "keep working" } },
@@ -216,6 +229,30 @@ describe("Claude message receipts", () => {
       const client = new Client({ name: "receipt-test", version: "1" });
       try {
         await client.connect(transport);
+        if (followUp) {
+          const send = (message, idempotencyKey, waitSec = REPLY_WAIT_SEC) => client.callTool({ name: "send_to_claude_session",
+            arguments: { target: sessionId, message, idempotencyKey, expectedCwd: home, expectedTaskId: desktopTaskId, waitSec }, _meta: meta });
+          const key = crypto.randomUUID();
+          const first = send("Original work", key);
+          await Promise.race([receipt, first.then(result => assert.fail(JSON.stringify(result)))]);
+          assert.ifError(handlerError);
+          const repeated = await send("Original work", key.toUpperCase(), 0);
+          assert.equal(repeated.structuredContent?.receipt?.msgId, incoming[0], JSON.stringify(repeated));
+          assert.equal(incoming.length, 1);
+          const second = await send("Additional detail", crypto.randomUUID());
+          assert.ifError(handlerError);
+          assert.match(second.content[0].text, /second verified$/);
+          assert.doesNotMatch(second.content[0].text, /first verified/);
+          assert.equal(second.structuredContent.receipt.msgId, incoming[1]);
+          answerFollowUp(incoming[0], "first verified");
+          const initial = await first;
+          assert.match(initial.content[0].text, /first verified$/);
+          assert.doesNotMatch(initial.content[0].text, /second verified/);
+          assert.equal(initial.structuredContent.receipt.msgId, incoming[0]);
+          assert.equal(incoming.length, 2);
+          assert.notEqual(incoming[0], incoming[1]);
+          return;
+        }
         if (desktop) {
           const listing = await client.callTool({ name: "list_claude_sessions", arguments: { expectedCwd: home } });
           assert.equal(listing.structuredContent.sessions[0]?.desktop.title, "Receipt test", listing.content[0].text);

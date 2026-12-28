@@ -53,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.2.2";
+const VERSION = "3.2.3";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
@@ -617,6 +617,7 @@ function formatTurn(result, { desktop = false } = {}) {
     lines.push(`errors: ${result.errors.map((e) => e.message ?? JSON.stringify(e)).join(" | ")}`);
   }
   if (result.responseStatus) lines.push(`response: ${result.responseStatus}`);
+  if (result.responseScope === "same_turn_final") lines.push("Codex received this message during an active turn. The final reply may cover other work in that turn.");
   if (result.assistantItems?.length) lines.push(`assistant item IDs: ${result.assistantItems.map((item) => item.id).join(", ")}`);
   if (result.replySha256) lines.push(`reply sha256: ${result.replySha256}`);
   if (result.observationStatus === "unavailable") lines.push(`response observation: unavailable${result.observationReason ? ` - ${result.observationReason}` : ""}`);
@@ -849,7 +850,7 @@ registerTool(
       "Send a prompt as a new user turn inside an existing Codex thread and wait for Codex to answer. " +
       "Use only for the same unfinished task, including follow-up fixes, clarifications, or results; independent new work belongs in a new conversation when authorized. " +
       "The thread keeps its full history, cwd and model. Use list_codex_threads first if you do not know the threadId. " +
-      "Desktop-owned tasks must use Desktop native delivery; an open task is a valid destination. " +
+      "Desktop-owned tasks must use Desktop native delivery. An active task can receive a distinct follow-up while the original reply is pending. A same_turn_final reply can cover other work in that turn. " +
       "A Desktop send prepares a durable deliveryId before dispatch. An ambiguous acknowledgement is marked unconfirmed, never accepted without evidence. If it times out, continue automatically with wait_codex_reply using that ID; never resend to obtain the answer. " +
       "Reuse the same idempotencyKey for one Desktop action across retries. Identical prompts without a key reuse the original receipt for an hour after acceptance and while delivery is uncertain. " +
       "If legacy delivery reports an active writer, inspect codex_bridge_status and repair the native relay/configuration. " +
@@ -900,7 +901,7 @@ registerTool(
     const assertActive = () => {
       if (sendExpired || Date.now() >= deadline) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
     };
-    return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async () => {
+    return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async releaseWrite => {
       const notes = [];
       const shouldOpen = openInApp ?? DEFAULT_OPEN_IN_APP;
       const shouldRelease = releaseAfterTurn ?? DEFAULT_RELEASE_AFTER_TURN;
@@ -935,6 +936,7 @@ registerTool(
               notes.push(`task was accepted; opening its page failed: ${err.message}`);
             }
           }
+          releaseWrite();
           try {
             const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, replyDeadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
             return replyResult(delivered, deliveryId, result, notes);

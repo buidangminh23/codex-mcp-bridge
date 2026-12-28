@@ -175,6 +175,7 @@ export class DesktopTaskDelivery {
     this.wakeRelay = wakeRelay;
     this.openProject = openProject;
     this.threadOperations = new Map();
+    this.threadWriters = new Map();
   }
 
   #unassignedSince = new Map();
@@ -262,17 +263,26 @@ export class DesktopTaskDelivery {
     }
   }
 
-  async withThread(threadId, operation, { deadline, onDeadline } = {}) {
-    const held = this.threadOperations.has(threadId);
-    const previous = this.threadOperations.get(threadId) ?? Promise.resolve();
+  async withThread(threadId, operation, { deadline, onDeadline, readOnly = false } = {}) {
+    const previous = readOnly ? null : this.threadWriters.get(threadId);
+    const writer = readOnly ? null : Promise.withResolvers();
+    const releaseWrite = () => {
+      if (!writer) return;
+      if (this.threadWriters.get(threadId) === writer.promise) this.threadWriters.delete(threadId);
+      writer.resolve();
+    };
+    if (writer) this.threadWriters.set(threadId, writer.promise);
     let expired = false;
-    const current = previous.catch(() => {}).then(() => {
+    const current = (previous ?? Promise.resolve()).then(() => {
       if (deadline !== undefined && this.now() >= deadline) expired = true;
-      if (expired) throw new Error(`The response deadline elapsed ${held ? "while another operation held this thread" : "before the operation started"}. No new prompt was sent.`);
-      return operation();
+      if (expired) throw new Error(`The response deadline elapsed ${previous ? "while another operation held this thread" : "before the operation started"}. No new prompt was sent.`);
+      return operation(releaseWrite);
     });
-    this.threadOperations.set(threadId, current);
-    const cleanup = () => { if (this.threadOperations.get(threadId) === current) this.threadOperations.delete(threadId); };
+    this.threadOperations.set(current, threadId);
+    const cleanup = () => {
+      releaseWrite();
+      this.threadOperations.delete(current);
+    };
     current.then(cleanup, cleanup);
     if (deadline === undefined) return current;
     let timer;
@@ -733,18 +743,23 @@ export class DesktopTaskDelivery {
       if (realpathSync.native(expectedCwd) !== expectedCwd) throw new Error("The selected native task workspace changed while its response was being observed");
     };
     await recheck();
-    const initial = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
+    let initial = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
     if (!resolveDispatch && initial.latestTurnId !== turnId) throw new Error("The selected native task changed before its response could be read; reply content was withheld");
     const read = responseObservation.operation === "create_thread" ? observeCreation : resolveDispatch ? this.resolveResponse : this.readResponse;
-    const observed = read({ ...responseObservation, threadId, turnId, desktopEvidence: initial });
-    await recheck();
-    const inspected = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
-    await recheck();
-    if (inspected.latestTurnId !== (resolveDispatch ? initial.latestTurnId : turnId)) {
+    for (let attempt = 0; ; attempt++) {
+      const observed = read({ ...responseObservation, threadId, turnId, desktopEvidence: initial });
+      await recheck();
+      const inspected = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
+      await recheck();
+      if (inspected.latestTurnId === initial.latestTurnId && inspected.executorThreadId === initial.executorThreadId) return observed;
       if (responseObservation.operation === "create_thread") return unavailableObservation("The latest native turn changed while reading the creation reply");
-      throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
+      if (attempt || !resolveDispatch || responseObservation.watermark?.status !== "available" ||
+          !initial.executorThreadId || inspected.executorThreadId !== initial.executorThreadId ||
+          inspected.executorThreadId !== responseObservation.executorThreadId || this.now() >= deadline) {
+        throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
+      }
+      initial = inspected;
     }
-    return observed;
   }
 
   async inspectNativeTurn(threadId, turnId, cwd, { deadline } = {}) {

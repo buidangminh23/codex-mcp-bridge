@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
-import { fail, SessionReceipts } from "./fleet-session-protocol.mjs";
+import { fail, hash, SessionReceipts, targetIdentity } from "./fleet-session-protocol.mjs";
 import { windowsPowerShell } from "./platform.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { diagnosticText } from "./recipient-preflight.mjs";
@@ -73,7 +73,7 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
     const resumed = store.creatorAttempts(requestId) > 1;
     const recoverOnly = record.route.nativeAttempted ?? resumed;
     let attempted = recoverOnly;
-    let prepared = false;
+    let prepared;
     try {
       const cwd = authorize(record.route.cwd);
       const scope = capture(cwd, cwd);
@@ -92,11 +92,13 @@ export async function runSessionCreator({ requestId, token }, { authorize = auth
         beforeWrite, recoverOnly, onPrepared(target, adapterReceipt) {
         check();
         store.bindCreation(requestId, target, { adapterReceipt }, token);
-        prepared = true;
+        const owner = hash([sender, repository, cwd, targetIdentity(target)]);
+        prepared = { owner, digest: hash([owner, prompt]) };
       } });
-      store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt }, null, token);
+      store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt,
+        ...(result.status === "running" && result.confirmed === true ? { confirmed: prepared } : {}) }, null, token);
     } catch (error) {
-      const uncertain = attempted || prepared || error.deliveryState === "unknown" || resumed;
+      const uncertain = attempted || Boolean(prepared) || error.deliveryState === "unknown" || resumed;
       const output = (diagnosticText(error.message) + (uncertain ? "" : " The work was not delivered. After fixing the cause, send it again with a new requestId.")).slice(0, 1024);
       if (!prepared && !error.creationFinal && (attempted && !recoverOnly || error.deliveryState === "unknown")
           && store.deferCreation(requestId, token, output)) return;

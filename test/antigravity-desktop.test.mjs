@@ -48,6 +48,27 @@ test("inventory excludes mirrored records, killed conversations, and multiple wo
   assert.equal((await listAntigravityConversations({ home: f.home, surface: "cli" })).length, 0);
 });
 
+test("background work cannot turn a waiting or unknown conversation into a running target", async (t) => {
+  const f = fixture(t);
+  const directory = path.join(f.home, ".gemini", "antigravity");
+  fs.mkdirSync(directory, { recursive: true });
+  const db = new DatabaseSync(path.join(directory, "conversation_summaries.db"));
+  const states = ["CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_WAITING_FOR_APPROVAL", "unknown"];
+  try {
+    db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT, last_modified_time TEXT, source TEXT)");
+    const add = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, 'project', ?, 1, 0, 'antigravity', '2026-10-28', '')");
+    for (const state of states) add.run(crypto.randomUUID(), state, JSON.stringify([f.uri]), state);
+  } finally { db.close(); }
+  const rows = await listAntigravityConversations({ home: f.home, surface: "desktop" });
+  assert.deepEqual(states.map((state) => rows.find(({ title }) => title === state).status), ["busy", "busy", states[2], "unknown"]);
+  for (const row of rows.filter(({ status }) => status !== "busy")) {
+    await assert.rejects(runAgentApi({
+      command: "send", conversationId: row.conversationId, prompt: "Wait", expectedCwd: f.cwd, env: f.env,
+      list: async () => [row], run: async () => assert.fail("No native action expected"),
+    }), { code: "ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN" });
+  }
+});
+
 test("inventory keeps older project conversations behind newer rows from other projects", async (t) => {
   const f = fixture(t);
   const other = path.join(f.home, "other");
@@ -119,6 +140,22 @@ test("native send accepts a recipient that becomes busy after metadata lookup", 
   assert.equal(result.status, "accepted");
   assert.equal(result.deliveredWhileBusy, true);
   assert.deepEqual(commands, ["get-conversation-metadata", "send-message"]);
+});
+
+test("a busy conversation that starts waiting during the receipt check receives no write", async (t) => {
+  const f = fixture(t);
+  const calls = [];
+  let status = "busy";
+  await assert.rejects(runAgentApi({
+    command: "send", conversationId: ID, prompt: "Wait", expectedCwd: f.cwd, env: f.env, home: f.home,
+    list: async () => [{ ...f.row, status }],
+    beforeDispatch: () => { status = "CASCADE_RUN_STATUS_WAITING_FOR_APPROVAL"; },
+    run: async (_exe, args) => {
+      calls.push(args[1]);
+      return { stdout: JSON.stringify({ metadata: { workspaceUris: [f.uri], projectId: "project" } }) };
+    },
+  }), { code: "ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN", deliveryState: "not_sent" });
+  assert.deepEqual(calls, ["get-conversation-metadata"]);
 });
 
 test("native API requires managed sidecar context and rejects shell shims", async (t) => {

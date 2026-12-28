@@ -18,6 +18,109 @@ function fixture(t) {
   return { directory, store, context, delivered };
 }
 
+function failIndexStatement(t, match, { errcode = 5, times = 1 } = {}) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const exec = DatabaseSync.prototype.exec;
+  const statements = [];
+  let failures = 0;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    statements.push(sql);
+    if (match(sql) && failures++ < times) throw Object.assign(new Error("SQLite contention"), { code: "ERR_SQLITE_ERROR", errcode });
+    return exec.call(this, sql);
+  });
+  return statements;
+}
+
+for (const step of ["BEGIN IMMEDIATE", "synchronous=FULL"]) {
+  it(`recovers only the original committed send after a busy ${step}`, t => {
+    const { store, directory, delivered, context } = fixture(t);
+    const options = { idempotencyKey: randomUUID() };
+    const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+    const original = store.reserveSend(prepared, context, options);
+    const accepted = { ...prepared, deliveryStatus: "accepted" };
+    store.acknowledge(original.id, accepted, context);
+    const before = fs.readdirSync(directory).sort();
+    const statements = failIndexStatement(t, sql => sql.includes(step));
+    const create = t.mock.method(store, "create");
+    const existing = store.reserveSend(prepared, context, { idempotencyKey: options.idempotencyKey.toUpperCase() });
+    assert.deepEqual(existing, { id: original.id, delivered: accepted, duplicate: true });
+    assert.equal(create.mock.callCount(), 0);
+    assert.deepEqual(fs.readdirSync(directory).sort(), before);
+    assert.ok(!statements.includes("COMMIT"));
+  });
+}
+
+it("rechecks an implicit unconfirmed receipt after the original writer releases the index", t => {
+  const { store, delivered, context } = fixture(t);
+  const original = store.reserveSend(delivered, context);
+  failIndexStatement(t, sql => sql === "BEGIN IMMEDIATE");
+  assert.deepEqual(store.reserveSend(delivered, context), { id: original.id, delivered, duplicate: true });
+});
+
+it("keeps delivery key conflicts visible when the first reservation lock is busy", t => {
+  const { store, context, delivered } = fixture(t);
+  const options = { idempotencyKey: randomUUID() };
+  store.reserveSend(delivered, context, options);
+  failIndexStatement(t, sql => sql === "BEGIN IMMEDIATE");
+  assert.throws(() => store.reserveSend(delivered, context, { ...options, model: "other" }), { code: "CODEX_DELIVERY_CONFLICT" });
+});
+
+it("does not create a send or repair an empty index after a busy reservation", t => {
+  const { store, directory, context, delivered } = fixture(t);
+  const statements = failIndexStatement(t, sql => sql === "BEGIN IMMEDIATE");
+  const create = t.mock.method(store, "create");
+  assert.throws(() => store.reserveSend(delivered, context), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+  assert.equal(create.mock.callCount(), 0);
+  assert.deepEqual(fs.readdirSync(directory), ["send-index.db"]);
+  assert.ok(!statements.some(sql => /CREATE|COMMIT/.test(sql)));
+});
+
+for (const variant of ["released", "missing marker", "missing receipt", "expired", "different caller"]) {
+  it(`never reserves or repairs a ${variant} delivery during contention recovery`, t => {
+    const { store, directory, context, delivered } = fixture(t);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const original = store.reserveSend({ ...delivered, deliveryStatus: "unconfirmed" }, context);
+    if (variant === "released") store.releaseUnsent(original);
+    if (variant === "missing marker") fs.unlinkSync(path.join(directory, "send-index.identity"));
+    if (variant === "missing receipt") fs.unlinkSync(store.file(original.id));
+    if (variant === "expired") {
+      store.acknowledge(original.id, { ...delivered, deliveryStatus: "accepted" }, context);
+      now += 3600000;
+    }
+    const sender = variant === "different caller" ? { ...context, caller: { ...context.caller, sessionId: "other" } } : context;
+    const before = fs.readdirSync(directory).sort();
+    const statements = failIndexStatement(t, sql => sql === "BEGIN IMMEDIATE");
+    const create = t.mock.method(store, "create");
+    assert.throws(() => store.reserveSend(delivered, sender), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal(statements.filter(sql => sql === "BEGIN IMMEDIATE").length, 2);
+    assert.ok(!statements.some(sql => /CREATE|COMMIT/.test(sql)));
+    assert.deepEqual(fs.readdirSync(directory).sort(), before);
+  });
+}
+
+for (const [reason, errcode, times] of [["a busy peer", 5, 2], ["an I/O error", 10, 1]]) {
+  it(`stops a contended send lookup on ${reason}`, t => {
+    const { store, context, delivered } = fixture(t);
+    store.reserveSend(delivered, context);
+    const statements = failIndexStatement(t, sql => sql === "BEGIN IMMEDIATE", { errcode, times });
+    assert.throws(() => store.reserveSend(delivered, context), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+    assert.equal(statements.filter(sql => sql === "BEGIN IMMEDIATE").length, times);
+  });
+}
+
+it("never repeats a mutation or reports a duplicate when commit itself is busy", t => {
+  const { store, context, delivered } = fixture(t);
+  const original = store.reserveSend(delivered, context, { idempotencyKey: randomUUID() });
+  const create = t.mock.method(store, "create");
+  const statements = failIndexStatement(t, sql => sql === "COMMIT");
+  assert.throws(() => store.reserveSend(delivered, context, { idempotencyKey: randomUUID() }), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.equal(create.mock.callCount(), 1);
+  assert.equal(statements.filter(sql => sql === "BEGIN IMMEDIATE").length, 1);
+  assert.equal(store.findSend({ threadId: delivered.threadId, prompt: delivered.responseObservation.prompt }, context).id, original.id);
+});
+
 it("preserves the exact response binding across a fresh store instance", (t) => {
   const f = fixture(t);
   const id = f.store.create(f.delivered, f.context);

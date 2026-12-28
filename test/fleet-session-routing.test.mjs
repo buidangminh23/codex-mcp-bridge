@@ -80,7 +80,7 @@ function fixture(t) {
       state.sends.push([input.sender.agent, input.target.agent, input.requestId]);
       state.onDispatch?.();
       if (state.delay) await state.delay;
-      return { status: "running" };
+      return { status: "running", confirmed: !state.unconfirmed };
     },
     readSessionReply: async input => {
       assert.equal(input.receipt.turn, input.requestId);
@@ -159,6 +159,139 @@ test("every native sender can address every native destination and only that sou
   }
   assert.equal(f.sends.length, 9);
   assert.equal(f.reads.length, 9);
+});
+
+test("an explicit running target receives one handoff for each provider pair, including after a lost response", async t => {
+  const f = fixture(t);
+  for (const to of agents) f.rows[to].status = "running";
+  f.adapters.readSessionReply = async ({ requestId, target, receipt }) => {
+    assert.equal(receipt.turn, requestId);
+    const scope = target.agent === "codex" ? { responseScope: "same_turn_final" } : target.agent === "claude" ? { replyAbsorbed: true } : {};
+    return { status: "completed", output: requestId, ...scope };
+  };
+  for (const from of agents) for (const to of agents) {
+    const args = newWork(to, { sender: source(from), sessionId: f.rows[to].id });
+    f.lost = true;
+    assert.equal((await f.router.send(args)).status, "uncertain");
+    f.lost = false;
+    f.restart();
+    const done = await f.router.send(args);
+    assert.equal(done.status, "completed");
+    assert.equal(done.output, args.requestId);
+    assert.equal(done.replyAbsorbed, to === "claude" ? true : undefined);
+    assert.equal(done.responseScope, to === "codex" ? "same_turn_final" : undefined);
+    assert.deepEqual(await f.router.read(args), done);
+  }
+  assert.equal(f.sends.length, 9);
+  assert.equal(f.launches.length, 0);
+});
+
+test("only the original sender can follow up while its confirmed delivery awaits a reply", async t => {
+  const f = fixture(t);
+  const args = newWork("claude", { sender: source("codex"), sessionId: f.rows.claude.id });
+  const next = { ...args, requestId: randomUUID(), prompt: "a separate clarification" };
+  assert.equal((await f.router.send(args)).status, "running");
+  f.rows.claude.status = "running";
+  f.restart();
+  for (const change of [{ id: randomUUID() }, { account: "f".repeat(64) }, { mode: "prompting" }, { host: "other" }]) {
+    await assert.rejects(f.router.send({ ...next, sender: { ...args.sender, ...change } }), { code: "FLEET_SESSION_UNAVAILABLE" });
+  }
+  const duplicate = await f.router.send({ ...args, requestId: randomUUID() });
+  assert.equal(duplicate.status, "failed");
+  assert.equal(f.sends.length, 1);
+  await assert.rejects(f.router.send({ ...next, requestId: args.requestId }), { code: "FLEET_SESSION_OWNER" });
+  assert.equal((await f.router.send(next)).status, "running");
+  assert.equal(f.remoteStore.occupied().size, 1);
+  const second = await f.router.read(next);
+  assert.equal(second.output, "receipt " + next.requestId);
+  assert.equal(f.remoteStore.occupied().size, 1);
+  assert.equal((await f.router.send(args)).output, "receipt " + args.requestId);
+  assert.equal(f.remoteStore.occupied().size, 0);
+  assert.deepEqual(await f.router.send(next), second);
+  assert.equal(f.sends.length, 2);
+});
+
+test("running delivery checks serialize writes and never bypass unconfirmed receipts", async t => {
+  const f = fixture(t);
+  const args = newWork("antigravity", { sessionId: f.rows.antigravity.id });
+  const follow = { ...args, requestId: randomUUID(), prompt: "something else" };
+  f.rows.antigravity.status = "running";
+  const gate = Promise.withResolvers();
+  f.delay = gate.promise;
+  f.unconfirmed = true;
+  const started = Promise.withResolvers();
+  f.onDispatch = started.resolve;
+  const first = f.router.send(args);
+  try {
+    await Promise.race([started.promise, first]);
+    await assert.rejects(f.router.send(follow), { code: "FLEET_SESSION_UNAVAILABLE" });
+  } finally { gate.resolve(); await first; }
+  f.restart();
+  assert.equal((await f.router.read(args)).status, "running");
+  await assert.rejects(f.router.send(follow), { code: "FLEET_SESSION_UNAVAILABLE" });
+  assert.equal(f.sends.length, 1);
+});
+
+test("one of two competing follow-ups can reserve a confirmed running session and stale inspection cannot steal it", async t => {
+  const f = fixture(t);
+  const args = newWork("codex", { sessionId: f.rows.codex.id });
+  const row = f.rows.codex;
+  row.status = "running";
+  assert.equal((await f.router.send(args)).status, "running");
+  const send = (sender, prompt) => f.receive(f.settings.hosts[0], { version: 1, nonce: randomUUID(), cwd, repository: origin, sender,
+    action: "send", target: row, requestId: randomUUID(), prompt });
+  await assert.rejects(send({ ...args.sender, id: randomUUID() }, "not my task"), { code: "FLEET_SESSION_BUSY" });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  f.delay = gate.promise;
+  f.onDispatch = started.resolve;
+  const next = send(args.sender, "follow-up A");
+  try {
+    await Promise.race([started.promise, next]);
+    await assert.rejects(send(args.sender, "follow-up B"), { code: "FLEET_SESSION_BUSY" });
+  } finally { gate.resolve(); await next; }
+  assert.equal(f.sends.length, 2);
+});
+
+test("a rejected follow-up frees only its own reservation and leaves the first receipt readable", async t => {
+  const f = fixture(t);
+  const first = newWork("claude", { sender: source("codex"), sessionId: f.rows.claude.id });
+  f.rows.claude.status = "running";
+  assert.equal((await f.router.send(first)).status, "running");
+  const dispatch = f.adapters.dispatchSession;
+  f.adapters.dispatchSession = async input => {
+    input.onPrepared({ turn: input.requestId });
+    throw Object.assign(new Error("Approval required"), { nativeWriteStarted: false, deliveryState: "not_sent" });
+  };
+  const follow = { ...first, requestId: randomUUID(), prompt: "additional detail" };
+  const declined = await f.router.send(follow);
+  assert.equal(declined.status, "failed");
+  f.adapters.dispatchSession = dispatch;
+  assert.equal(f.remoteStore.occupied().size, 1);
+  assert.deepEqual(await f.router.send(follow), declined);
+  await assert.rejects(f.router.send({ ...follow, sender: source("codex"), requestId: randomUUID() }), { code: "FLEET_SESSION_UNAVAILABLE" });
+  const accepted = { ...follow, requestId: randomUUID() };
+  assert.equal((await f.router.send(accepted)).status, "running");
+  assert.equal((await f.router.read(first)).output, "receipt " + first.requestId);
+  assert.equal(f.remoteStore.occupied().size, 1);
+  assert.equal((await f.router.read(accepted)).output, "receipt " + accepted.requestId);
+  assert.equal(f.remoteStore.occupied().size, 0);
+  assert.equal(f.sends.length, 2);
+});
+
+test("a running destination that starts waiting during the handoff never receives a write", async t => {
+  const f = fixture(t);
+  const args = newWork("codex", { sessionId: f.rows.codex.id });
+  f.rows.codex.status = "running";
+  f.beforeSend = () => { f.rows.codex.status = "waiting"; };
+  const result = await f.router.send(args);
+  assert.equal(result.status, "failed");
+  assert.equal(f.sends.length, 0);
+  for (const status of ["waiting", "unknown", "connected"]) {
+    f.rows.codex.status = status;
+    await assert.rejects(f.router.send({ ...args, requestId: randomUUID() }), { code: "FLEET_SESSION_UNAVAILABLE" });
+  }
+  assert.equal(f.launches.length, 0);
 });
 
 test("an ambiguous SSH result pins the destination and a duplicate only reads the original receipt", async t => {
@@ -534,7 +667,7 @@ function creating(f) {
     await f.beforeBind?.();
     input.onPrepared(made, { turn: input.requestId });
     await f.afterBind?.();
-    return { status: "running", adapterReceipt: { turn: input.requestId } };
+    return { status: "running", confirmed: true, adapterReceipt: { turn: input.requestId } };
   };
   return created;
 }
@@ -559,6 +692,24 @@ test("independent work never enters an idle session and creates a Codex task", a
   assert.equal(f.sends.length, 0);
   assert.equal(created[0].prompt, "independent work");
   assert.doesNotMatch(JSON.stringify(f.remoteStore.db.prepare("SELECT route FROM deliveries").all()), /independent work/);
+});
+
+test("an accepted creation can receive a follow-up before the first answer", async t => {
+  const f = fixture(t);
+  const created = creating(f);
+  f.onLaunch = job => f.creator(job);
+  const initial = newWork();
+  const first = await f.router.send(initial);
+  f.rows.codex = { ...created[0].made, status: "running" };
+  const next = { ...initial, requestId: randomUUID(), prompt: "follow-up", sessionId: first.target.id };
+  const second = await f.router.send(next);
+  assert.equal(first.target.id, f.rows.codex.id);
+  assert.equal(second.target.id, first.target.id);
+  assert.equal(second.newSession, undefined);
+  assert.equal(created.length, 1);
+  assert.equal(f.sends.length, 1);
+  assert.equal((await f.router.read(initial)).output, "receipt " + initial.requestId);
+  assert.equal((await f.router.read(next)).output, "receipt " + next.requestId);
 });
 
 test("new work is refused before any contact when it is ambiguous, restricted or needs a Claude window", async t => {
@@ -1012,6 +1163,9 @@ test("related work continues its session until it is too long, and that choice s
   assert.equal(sent.sessionLength, "within_limit");
   length = { status: "too_long" };
   assert.equal((await f.router.send(first)).target.id, f.rows.codex.id);
+  f.rows.codex.status = "running";
+  await assert.rejects(f.router.send(related()), { code: "FLEET_SESSION_LENGTH" });
+  f.rows.codex.status = "idle";
   assert.equal(created.length, 0);
   const next = related();
   const moved = await f.router.send(next);

@@ -761,7 +761,8 @@ export async function listAntigravityConversations({ home = os.homedir(), surfac
           }
         } catch { continue; }
         if (targetCwd !== undefined && workspace.cwd !== targetCwd && !(workspace.workspacePaths ?? []).includes(targetCwd)) continue;
-        rows.push({ conversationId: row.conversation_id, ...workspace, projectId: row.project_id, title: row.title, status: row.not_fully_idle ? "busy" : row.status || "unknown", surface: kind });
+        const status = row.not_fully_idle && isDeliverableAntigravityStatus(row.status) ? "busy" : row.status || "unknown";
+        rows.push({ conversationId: row.conversation_id, ...workspace, projectId: row.project_id, title: row.title, status, surface: kind });
       }
     } finally { db.close(); }
   }
@@ -1022,11 +1023,11 @@ async function executeAgentApi({ command, conversationId, prompt, model, title, 
   };
   const before = await select();
   sanitizeAntigravityMetadata(await invoke(["get-conversation-metadata", conversationId]), conversationId, before);
+  const nativeObservation = await captureAntigravityObservation({ home, conversationId, prompt, projectId: before.projectId, workspacePaths: before.workspacePaths });
+  await beforeDispatch?.(nativeObservation);
   const current = await select();
   assertSameWorkspace(before, current);
   const recipientBusy = current.status !== "CASCADE_RUN_STATUS_IDLE";
-  const nativeObservation = await captureAntigravityObservation({ home, conversationId, prompt, projectId: current.projectId, workspacePaths: current.workspacePaths });
-  await beforeDispatch?.(nativeObservation);
   const sendArgs = [
     "send-message",
     ...(validatedTitle ? [`--title=${validatedTitle}`] : []),

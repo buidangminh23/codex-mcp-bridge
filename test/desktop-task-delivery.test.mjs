@@ -415,10 +415,53 @@ describe("Desktop creation receipts and deadlines", () => {
     });
   }
 
-  for (const variant of ["completed", "pending", "account_changed", "latest_changed", "workspace_changed", "unavailable"]) {
+  it("lets new writers pass a committed send and read-only continuations without dropping active observations", async t => {
+    const { delivery } = fixture(t);
+    const firstWrite = Promise.withResolvers();
+    const firstRead = Promise.withResolvers();
+    const secondWrite = Promise.withResolvers();
+    const order = [];
+    const first = delivery.withThread("task", async releaseWrite => {
+      order.push("first");
+      await firstWrite.promise;
+      order.push("committed");
+      releaseWrite();
+      await firstRead.promise;
+    });
+    const second = delivery.withThread("task", async () => {
+      order.push("second");
+      await secondWrite.promise;
+    });
+    const read = delivery.withThread("task", async () => {
+      order.push("read");
+      await firstRead.promise;
+    }, { readOnly: true });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(order, ["first", "read"]);
+      firstWrite.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(order, ["first", "read", "committed", "second"]);
+      secondWrite.resolve();
+      await second;
+      assert.equal(delivery.threadOperations.size, 2);
+      await delivery.withThread("task", () => order.push("third"));
+      assert.equal(order.at(-1), "third");
+    } finally {
+      firstWrite.resolve();
+      secondWrite.resolve();
+      firstRead.resolve();
+      await Promise.all([first, read, second]);
+    }
+    assert.equal(delivery.threadOperations.size, 0);
+  });
+
+  for (const variant of ["completed", "pending", "account_changed", "latest_changed", "continually_changed", "workspace_changed", "unavailable"]) {
     it(`observes a receipt's exact historic turn while a later native turn is active: ${variant}`, async (t) => {
       let time = 0;
       let resolved = false;
+      let resolutions = 0;
+      let inspections = 0;
       let accounts = { claude: "a".repeat(64), codex: "b".repeat(64) };
       const f = fixture(t, {
         now: () => time,
@@ -428,24 +471,29 @@ describe("Desktop creation receipts and deadlines", () => {
           assert.equal(binding.turnId, null);
           assert.equal(binding.prompt, "exact historic request");
           resolved = true;
+          if (++resolutions === 1 && variant === "latest_changed") return { status: "completed", text: "discard raced content", turnId: "wrong-turn" };
           if (variant === "account_changed") accounts = { ...accounts, codex: "c".repeat(64) };
           return variant === "pending" ? { status: "pending", turnId: null } : variant === "unavailable" ? { status: "unavailable", reason: "Ambiguous dispatch", turnId: null }
             : { status: "completed", text: "Historic final", turnId: "historic-turn", assistantItems: [{ id: "historic-item", text: "Historic final" }], replySha256: "e".repeat(64) };
         },
         dispatch({ operation, cwd }) {
           if (operation === "wait_threads") return { polls: [{ thread: { id: "task", hostId: "local", status: "active" }, latestTurn: { id: "latest-turn", status: "inProgress" } }] };
-          if (operation === "read_thread") return { thread: { id: "task", hostId: "local", cwd: resolved && variant === "workspace_changed" ? f.directory : cwd }, turns: [{ id: resolved && variant === "latest_changed" ? "another-turn" : "latest-turn" }] };
+          if (operation === "read_thread") return { thread: { id: "task", hostId: "local", cwd: resolved && variant === "workspace_changed" ? f.directory : cwd }, turns: [{ id: variant === "continually_changed" ? "turn-" + ++inspections : resolved && variant === "latest_changed" ? "another-turn" : "latest-turn" }] };
         },
       });
       const pending = f.delivery.wait("task", { timeoutMs: 1000, previousTurnId: "old-turn", responseObservation: {
         threadId: "task", previousTurnId: "old-turn", expectedCwd: f.cwd, executorThreadId: "executor-thread", prompt: "exact historic request", accountContext: { ...accounts }, watermark: { status: "available" },
       } });
-      if (variant.endsWith("changed")) await assert.rejects(pending, /account changed|task changed|workspace/i);
+      if (variant.endsWith("changed") && variant !== "latest_changed") {
+        await assert.rejects(pending, /account changed|task changed|workspace/i);
+        if (variant === "continually_changed") assert.equal(resolutions, 2);
+      }
       else {
         const result = await pending;
         assert.equal(result.status, variant === "pending" ? "timeout" : variant === "unavailable" ? "observation_unavailable" : "completed");
-        assert.equal(result.turnId, variant === "completed" ? "historic-turn" : null);
-        assert.equal(result.text, variant === "completed" ? "Historic final" : "");
+        if (variant === "latest_changed") assert.equal(resolutions, 2);
+        assert.equal(result.turnId, result.status === "completed" ? "historic-turn" : null);
+        assert.equal(result.text, result.status === "completed" ? "Historic final" : "");
       }
       assert.equal(f.calls.some(({ operation }) => ["send_message_to_thread", "create_thread"].includes(operation)), false);
     });

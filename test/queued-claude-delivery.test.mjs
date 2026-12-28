@@ -346,6 +346,29 @@ test("the receiver can refuse a held delivery after the first five seconds", asy
   assert.equal(state.stopped, 1);
 });
 
+test("a resumed busy Claude session can accept a distinct queued follow-up after confirmed delivery", async t => {
+  const { store, state, drain, enqueue, clock } = harness(t);
+  state.outcome = null;
+  const first = enqueue("first").entry;
+  clock.now++;
+  const next = enqueue("second").entry;
+  await drain.tick();
+  const { options } = state.sends[0];
+  options.onDeliveryStatus({ status: "held" }, options.msgId);
+  await drain.tick();
+  assert.equal(state.sends.length, 1);
+  options.onDeliveryStatus({ status: "delivered" }, crypto.randomUUID());
+  await drain.tick();
+  assert.equal(state.sends.length, 1);
+  options.onDeliveryStatus({ status: "delivered" }, options.msgId);
+  await drain.tick();
+  await drain.tick();
+  assert.deepEqual(state.sends.map(entry => entry.text.split("\n")[0]), ["first", "second"]);
+  assert.equal(store.read(first.id).controlStatus, "delivered");
+  assert.notEqual(store.read(next.id).msgId, options.msgId);
+  assert.equal(enqueue("first").entry.id, first.id);
+});
+
 test("a queued recipient refusal survives a new reader and unblocks the next delivery", async t => {
   const { store, state, drain, enqueue } = harness(t);
   state.outcome = null;

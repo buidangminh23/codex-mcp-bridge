@@ -5,7 +5,7 @@ import { BACKGROUND_AGENTS, RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject, fleetSshArgs } from "./fleet-host.mjs";
 import { readRemoteHostsConfig, readRemoteProfile, repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, unconfirmedDelivery, validName, validText } from "./fleet-session-protocol.mjs";
+import { canReceiveFollowup, CREATABLE_AGENTS, CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, RESEND_MS, sameRequestId, senderIdentity, SessionReceipts, settled, targetIdentity, unconfirmedDelivery, validName, validText } from "./fleet-session-protocol.mjs";
 
 const exactMapping = host => host.sourceScope && path.relative(host.sourceScope.sender.path, host.sourceScope.recipient.path) === "";
 
@@ -80,14 +80,14 @@ function choose(inspections, { agent, sessionId, sender }) {
   for (const { host, sample } of inspections) {
     if (!Array.isArray(sample?.targets) || sample.targets.length > 100) continue;
     for (const row of sample.targets) {
-      if (row?.status !== "idle" || row.id !== sessionId || row.id === sender.id && row.agent === sender.agent || agent !== "auto" && row.agent !== agent) continue;
-      options.push({ host, target: targetIdentity(row), title: typeof row.title === "string" ? row.title.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256) : "",
+      if (!canReceiveFollowup(row?.status) || row.id !== sessionId || row.id === sender.id && row.agent === sender.agent || agent !== "auto" && row.agent !== agent) continue;
+      options.push({ host, target: targetIdentity(row), running: row.status === "running", title: typeof row.title === "string" ? row.title.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256) : "",
         length: ["too_long", "within_limit"].includes(row.length?.status) ? row.length.status : "unknown",
         canCreate: supportsCreation(sample), requiresMinFreeBytes: sample.requiresMinFreeBytes !== false });
     }
   }
   if (options.length > 1) throw fail("AMBIGUOUS", "This session ID matches multiple destinations; specify the exact host and assistant");
-  if (!options.length) throw fail("UNAVAILABLE", "The selected session is missing, busy, waiting for user input or already handling another handoff on " + inspections.map(({ host }) => host.id).join(", ") + ". Omit sessionId only when this is independent work for a new session");
+  if (!options.length) throw fail("UNAVAILABLE", "The selected session is missing, unverified, waiting for user input or reserved by another handoff on " + inspections.map(({ host }) => host.id).join(", ") + ". Omit sessionId only when this is independent work for a new session");
   return options[0];
 }
 
@@ -177,6 +177,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
         if (createAgent) route = creationRoute(viable[0].host, { agent: createAgent }, supportsCreation(viable[0].sample));
         else {
           const choice = choose(viable, { agent, sessionId, sender });
+          if (choice.length === "too_long" && choice.running) throw fail("LENGTH", "The selected session is still running and has reached the length limit. Nothing was sent or created.");
           if (choice.length === "too_long" && !CREATABLE_AGENTS.includes(choice.target.agent)) throw fail("LENGTH", "The selected session is too long to continue. Start a new " + choice.target.agent + " session on " + choice.host.id + ", then pass its sessionId, or choose agent codex without sessionId. Nothing was sent");
           if (choice.length === "too_long") route = creationRoute(choice.host, { agent: choice.target.agent, previous: { id: choice.target.id, title: choice.title } }, choice.canCreate);
           else {

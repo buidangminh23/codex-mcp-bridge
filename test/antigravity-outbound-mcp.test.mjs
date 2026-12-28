@@ -479,6 +479,55 @@ test("outbound auto-routing, create_agent_task, and waitSec reply elevation work
   assert.deepEqual(readyStatus.creatableTargets, ["codex-desktop"]);
 });
 
+for (const target of ["codex", "claude"]) {
+  test(`automatic ${target} delivery prefers idle, accepts one running task and pins retries to the original`, async (t) => {
+    const f = await fixture(t);
+    const busy = { target, conversationId: crypto.randomUUID(), cwd: f.directory, state: "running", ready: false, compatible: true, ...(target === "claude" ? { taskId: "local_busy" } : {}) };
+    const idle = { ...busy, conversationId: crypto.randomUUID(), state: "idle", ready: true, ...(target === "claude" ? { taskId: "local_idle" } : {}) };
+    const waiting = { ...busy, conversationId: crypto.randomUUID(), state: "waiting" };
+    const incompatible = { ...busy, conversationId: crypto.randomUUID(), compatible: false };
+    const rows = [busy, waiting, incompatible];
+    f.targets.list = async () => rows;
+    const send = (id) => f.call("send_to_agent_task", { target, cwd: f.directory, requestId: id, prompt: "Current work" });
+    const requestId = crypto.randomUUID();
+    assert.equal((await send(requestId)).conversationId, busy.conversationId);
+    await new Promise(setImmediate);
+    rows.push(idle);
+    assert.equal((await send(requestId.toUpperCase())).conversationId, busy.conversationId);
+    assert.equal((await send(crypto.randomUUID())).conversationId, idle.conversationId);
+    await new Promise(setImmediate);
+    assert.deepEqual(f.calls.map(({ conversationId, automatic, taskId }) => [conversationId, automatic, taskId]), [
+      [busy.conversationId, true, busy.taskId],
+      [idle.conversationId, true, idle.taskId],
+    ]);
+    rows.pop();
+    rows.push({ ...busy, conversationId: crypto.randomUUID() });
+    assert.equal((await send(crypto.randomUUID())).code, "ANTIGRAVITY_RECIPIENT_AMBIGUOUS");
+    rows.pop();
+    rows.shift();
+    assert.equal((await send(crypto.randomUUID())).code, "ANTIGRAVITY_RECIPIENT_MISSING");
+    assert.equal(f.calls.length, 2);
+  });
+}
+
+test("a Claude turn that absorbed a message remains marked on subsequent delivery reads", async (t) => {
+  const msgId = crypto.randomUUID();
+  const f = await fixture(t, {
+    send: () => ({ msgId, status: "sent_unconfirmed", accountContext: claudeContext, deliveredWhileBusy: true }),
+    read: () => ({ msgId, status: "reply_received", reply: "Closing text", replyAbsorbed: true }),
+  });
+  const request = { ...f.request, target: "claude", waitSec: 2 };
+  const first = await f.call("send_to_agent_task", request);
+  const later = await f.call("read_agent_delivery", { requestId: request.requestId });
+  for (const record of [first, later]) {
+    assert.equal(record.status, "reply_received");
+    assert.equal(record.reply, "Closing text");
+    assert.equal(record.result.deliveredWhileBusy, true);
+    assert.equal(record.result.replyAbsorbed, true);
+  }
+  assert.equal(f.calls.filter(({ prompt }) => prompt).length, 1);
+});
+
 test("auto-routed send retries remain idempotent after recipient turns busy and terminal API errors preserve exact diagnostic codes", async (t) => {
   const f = await fixture(t);
   const codexId = crypto.randomUUID();

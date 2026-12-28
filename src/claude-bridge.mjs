@@ -30,7 +30,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "3.2.2";
+const VERSION = "3.2.3";
 void import("./telemetry.mjs").then(({ startUsageReporting }) => startUsageReporting({ version: VERSION })).catch(() => {});
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
@@ -470,8 +470,8 @@ registerTool(
       NO_UI_DELIVERY_FALLBACK +
       OPEN_SESSION_REQUIRED +
       "A socket write alone does not confirm that Claude received the message. Set waitSec to 0 to send without confirmation. Keep the same idempotencyKey for the same Desktop action across retries and restarts. Repeated identical messages without an ID reuse the existing receipt while queued, dispatching or uncertain and for an hour after a write. " +
-      "Every send to a running session is refused while earlier messages to that session still await replies, including waitSec 0; " +
-      "wait for those replies and read_claude_inbox before trying again. Desktop-only mode refuses CLI or unknown " +
+      "A verified Desktop session can receive distinct follow-ups during a turn once prior delivery is confirmed. Held and uncertain messages still block further sends. " +
+      "Read each reply by its original msgId. An absorbed turn may also cover other work. Desktop-only mode refuses CLI or unknown " +
       "entrypoints, partial names, ambiguous targets, and a missing or mismatched expectedCwd or expectedTaskId before sending. Use target auto and expectedCwd for automatic current-account discovery; expectedTaskId is optional only when auto finds exactly one matching task. " +
       "An exact identity or expectedTaskId never creates a replacement session. With target auto, expectedTaskId and crossSessionInbound accept, a dormant task returns status queued with sent false. Delivery waits for that session to reopen and expires after 7 days. Inspect read_claude_delivery and do not resend.",
     inputSchema: {
@@ -569,6 +569,7 @@ registerTool(
       const { msgId, reply, delivery } = await peer.sendAndWait(session.socket, text, {
         timeoutMs: wait * 1000,
         ...(entry ? {
+          allowConcurrentReplies: true,
           msgId: entry.id,
           onSent: () => {
             written = true;

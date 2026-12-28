@@ -654,6 +654,10 @@ test("list filtering, conversation reading, auto-selection and waitSec work clea
   const retriedBusy = payload(await f.call("send_to_antigravity_conversation", { requestId: retryReqId, cwd: f.cwd, prompt: "Idempotent auto", surface: "desktop" }, f.metadata));
   assert.equal(retriedBusy.conversationId, convA);
   assert.equal(f.sidecarRequests.filter((request) => request.operation === "send" && request.requestId === retryReqId).length, 1);
+  const busyRequestId = crypto.randomUUID();
+  const ambiguousBusy = await f.call("send_to_antigravity_conversation", { requestId: busyRequestId, cwd: f.cwd, prompt: "Ambiguous", surface: "desktop" }, f.metadata);
+  assert.equal(payload(ambiguousBusy).code, "ANTIGRAVITY_RECIPIENT_AMBIGUOUS");
+  assert.equal(f.sidecarRequests.some((request) => request.operation === "send" && request.requestId === busyRequestId), false);
   listRows[0].status = "CASCADE_RUN_STATUS_IDLE";
 
   listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
@@ -865,6 +869,140 @@ test("a transient sidecar parent check does not discard an accepted Desktop send
   const persistent = await send(1);
   assert.equal(persistent.isError, undefined, JSON.stringify(persistent));
   assert.equal(payload(persistent).status, "accepted");
+});
+
+async function busyCliFixture(t, options = {}) {
+  const f = await fixture(t, { caller: "codex", verified: true, ...options, cliScript: `import crypto from "node:crypto";
+import fs from "node:fs";
+import readline from "node:readline";
+const conversation_id = crypto.randomUUID();
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ event: "init", conversation_id, init: { cwd: process.cwd(), permission_mode: "default" } });
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const value = JSON.parse(line).message.content.slice(-1);
+  fs.appendFileSync("frames", value);
+  const answer = () => emit({ event: "result", result: { conversation_id, status: "SUCCESS", response: value } });
+  if (value !== "A") return answer();
+  const timer = setInterval(() => {
+    if (!fs.existsSync("released")) return;
+    clearInterval(timer);
+    answer();
+  }, 10);
+  timer.unref();
+});
+` });
+  const start = { requestId: crypto.randomUUID(), cwd: f.cwd, prompt: "A" };
+  const file = path.join(f.cwd, "frames");
+  const release = () => fs.writeFileSync(path.join(f.cwd, "released"), "");
+  teardown(t, release);
+  const delivery = (requestId, waitSec = 0) => f.call("read_antigravity_delivery", { requestId, surface: "cli", waitSec }, f.metadata).then(payload);
+  await f.call("start_antigravity_cli_session", start, f.metadata);
+  const deadline = Date.now() + 10000;
+  while (!fs.existsSync(file) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(fs.readFileSync(file, "utf8"), "A");
+  const { conversationId } = await delivery(start.requestId);
+  assert.ok(conversationId);
+  const args = (prompt) => ({ requestId: crypto.randomUUID(), surface: "cli", cwd: f.cwd, conversationId, prompt });
+  const send = (request) => f.call("send_to_antigravity_conversation", request, f.metadata).then(payload);
+  return { ...f, args, send, delivery, start, conversationId, release, frames: () => fs.readFileSync(file, "utf8") };
+}
+
+test("busy CLI follow-ups run in order once each and keep separate receipts", { timeout: 30000 }, async (t) => {
+  const f = await busyCliFixture(t);
+  const second = { ...f.args("B"), conversationId: undefined };
+  const third = f.args("C");
+  for (const request of [second, third, { ...second, requestId: second.requestId.toUpperCase() }]) {
+    const receipt = await f.send(request);
+    assert.equal(receipt.status, "pending");
+    assert.equal(receipt.conversationId, f.conversationId);
+  }
+  const read = () => f.call("read_antigravity_conversation", { surface: "cli", conversationId: f.conversationId }, f.metadata).then(payload);
+  assert.equal((await read()).queuedTurns, 2);
+  const close = await f.call("close_antigravity_cli_session", { conversationId: f.conversationId }, f.metadata);
+  assert.equal(payload(close).code, "ANTIGRAVITY_SESSION_BUSY");
+  assert.equal(f.frames(), "A");
+  f.release();
+  for (const request of [f.start, second, third]) {
+    const receipt = await f.delivery(request.requestId, 5);
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.result.response, request.prompt);
+  }
+  assert.equal((await f.send(second)).status, "completed");
+  assert.equal((await read()).queuedTurns, 0);
+  assert.equal(f.frames(), "ABC");
+});
+
+test("busy CLI bounds the queue and never sends an overflow request", { timeout: 30000 }, async (t) => {
+  const f = await busyCliFixture(t);
+  const limit = payload(await f.call("antigravity_bridge_status", {})).cli.maxQueuedTurns;
+  assert.equal(limit, 8);
+  const queue = Array.from("BCDEFGHI", f.args);
+  for (const request of queue) assert.equal((await f.send(request)).status, "pending");
+  const overflow = f.args("J");
+  const rejected = await f.send({ ...overflow, waitSec: 2 });
+  assert.equal(rejected.diagnostic.code, "ANTIGRAVITY_QUEUE_FULL");
+  assert.equal(rejected.diagnostic.deliveryState, "not_sent");
+  f.release();
+  assert.equal((await f.delivery(queue.at(-1).requestId, 8)).status, "completed");
+  assert.equal((await f.send(overflow)).status, "failed");
+  assert.equal(f.frames(), "ABCDEFGHI");
+});
+
+test("cancelling a waiting CLI request prevents a later write", { timeout: 30000 }, async (t) => {
+  const f = await busyCliFixture(t);
+  const follow = f.args("B");
+  const controller = new AbortController();
+  const call = f.client.callTool({
+    name: "send_to_antigravity_conversation", arguments: { ...follow, waitSec: 30 }, _meta: f.metadata,
+  }, undefined, { signal: controller.signal });
+  const state = () => f.call("read_antigravity_conversation", { surface: "cli", conversationId: f.conversationId }, f.metadata).then(payload);
+  const deadline = Date.now() + 5000;
+  while ((await state()).queuedTurns !== 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await state()).queuedTurns, 1);
+  controller.abort();
+  await assert.rejects(call);
+  await state();
+  f.release();
+  const blocked = await f.delivery(follow.requestId, 5);
+  assert.equal(blocked.status, "failed");
+  assert.equal(blocked.diagnostic.deliveryState, "not_sent");
+  assert.equal(f.frames(), "A");
+});
+
+test("queued CLI turns stop on a sender account change without replaying when it returns", { timeout: 30000 }, async (t) => {
+  const f = await busyCliFixture(t);
+  const queued = [f.args("B"), f.args("C")];
+  for (const request of queued) assert.equal((await f.send(request)).status, "pending");
+  const store = new AntigravityDeliveries(path.join(f.bridgeDirectory, "cli-deliveries"));
+  f.writeAccount("other-account");
+  f.release();
+  const deadline = Date.now() + 8000;
+  while (!store.read(queued[1].requestId)?.finishedAt && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  f.writeAccount();
+  for (const request of queued) {
+    const receipt = await f.delivery(request.requestId);
+    assert.equal(receipt.status, "failed");
+    assert.equal(receipt.diagnostic.deliveryState, "not_sent");
+    assert.equal((await f.send(request)).status, "failed");
+  }
+  assert.equal(f.frames(), "A");
+});
+
+test("an uncertain CLI turn never releases queued messages, even after a late result", { timeout: 30000 }, async (t) => {
+  const f = await busyCliFixture(t, { cliTurnTimeoutMs: 3000 });
+  const follow = f.args("B");
+  assert.equal((await f.send(follow)).status, "pending");
+  const original = await f.delivery(f.start.requestId, 6);
+  assert.equal(original.status, "unknown");
+  const blocked = await f.delivery(follow.requestId, 5);
+  assert.equal(blocked.status, "failed");
+  assert.equal(blocked.diagnostic.deliveryState, "not_sent");
+  f.release();
+  const deadline = Date.now() + 5000;
+  while ((await f.delivery(f.start.requestId)).status === "unknown" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal((await f.delivery(f.start.requestId)).status, "completed");
+  assert.equal((await f.send(follow)).status, "failed");
+  assert.equal(f.frames(), "A");
 });
 
 test("CLI start and follow-up receipts persist late answers only for the original account", { timeout: 30000 }, async (t) => {

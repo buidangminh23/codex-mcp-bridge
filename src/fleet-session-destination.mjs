@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { DESKTOP_STOP_CODES } from "./antigravity-desktop.mjs";
+import { DESKTOP_STOP_CODES, isDeliverableAntigravityStatus } from "./antigravity-desktop.mjs";
 import { ANTIGRAVITY_IPC_TIMEOUT_MS, callAntigravityDesktop } from "./antigravity-ipc.mjs";
 import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
@@ -12,12 +12,13 @@ import { sameClaudeDesktopRecipient } from "./claude-session-router.mjs";
 import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { captureCodexRolloutWatermark, replyHash, resolveCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { readClaudeAccountContext, readClaudeAccountProfiles } from "./desktop-account-context.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { creationRequestHash } from "./native-creation-receipts.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { openCodexDesktopProject } from "./platform.mjs";
 import { sessionLength } from "./fleet-session-length.mjs";
-import { fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES, sameRequestId } from "./fleet-session-protocol.mjs";
+import { canReceiveFollowup, fleetHandoffHeader, MAX_FLEET_PROMPT_CHARS, MAX_PROMPT_BYTES, sameRequestId } from "./fleet-session-protocol.mjs";
 import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions, PeerEndpoint, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
@@ -52,10 +53,10 @@ function sessionRow(agent, id, title, status, accountFingerprint, taskId, scope)
   return { agent, id, title: String(title || id).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256), status, accountFingerprint, taskId, cwd, scopeFingerprint };
 }
 
-function matchTarget(rows, target, requireIdle = false, { matchAccount = true } = {}) {
+function matchTarget(rows, target, forDelivery = false, { matchAccount = true } = {}) {
   const found = rows.filter(row => row.id === target.id && (!matchAccount || row.accountFingerprint === target.accountFingerprint) && row.taskId === target.taskId
     && (!target.scopeFingerprint || row.scopeFingerprint === target.scopeFingerprint));
-  if (found.length !== 1 || requireIdle && found[0].status !== "idle") throw unavailable("The selected native session is missing, changed, busy or waiting for user input");
+  if (found.length !== 1 || forDelivery && !canReceiveFollowup(found[0].status)) throw unavailable("The selected native session is missing, changed, unverified or waiting for user input");
   return found[0];
 }
 
@@ -75,10 +76,18 @@ function creationText(input) {
 
 const creationTitle = prompt => prompt.replace(/^\s*\[From [^\]\r\n]*\]\s*/, "").replace(/[\s\u0000-\u001f\u007f]+/g, " ").replace(/^#+ (?:Goal )?/, "").trim().slice(0, 80) || "Cross-machine work";
 
+function activityStatus(activity) {
+  const value = typeof activity === "string" ? activity.toLowerCase().replace(/[_\s-]+/g, "") : "";
+  if (value === "idle") return "idle";
+  if (["running", "busy", "working", "active", "inprogress"].includes(value)) return "running";
+  if (["waiting", "waitingforinput", "waitingforuserinput", "waitingonuserinput", "waitingforapproval", "waitingonapproval", "needsinput", "blocked"].includes(value)) return "waiting";
+  return null;
+}
+
 function codexStatus(thread) {
-  const type = thread.status?.type ?? thread.status;
-  if (thread.status?.activeFlags?.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag))) return "waiting";
-  return type === "idle" ? "idle" : type === "active" ? "running" : null;
+  const flags = thread?.status?.activeFlags;
+  if (flags != null && (!Array.isArray(flags) || flags.some(flag => typeof flag !== "string" || activityStatus(flag) === "waiting"))) return "waiting";
+  return activityStatus(thread?.status?.type ?? thread?.status);
 }
 
 function codexAdapter(cwd, deps, check, storedIdentity) {
@@ -125,13 +134,15 @@ function codexAdapter(cwd, deps, check, storedIdentity) {
     }
     return [...rows.values()];
   }
-  async function inspect(target, idle, { deadline } = {}) {
-    matchTarget(await list(undefined, { deadline }), target, idle);
+  async function inspect(target, forDelivery, { deadline } = {}) {
+    matchTarget(await list(undefined, { deadline }), target, forDelivery);
     const { result, executorThreadId } = await call("read_thread", { threadId: target.id, hostId: "local", turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, guard, { deadline });
     const thread = result.thread;
     if (!uuid.test(executorThreadId) || executorThreadId === target.id || thread?.id !== target.id || thread.kind !== "codex"
         || thread.hostId !== "local" || thread.projectId !== undefined && thread.projectId !== target.taskId || !sameProject(thread.cwd, cwd)
-        || idle && thread.status !== undefined && codexStatus(thread) !== "idle") throw unavailable("Codex Desktop no longer confirms the selected session");
+        || forDelivery && (thread.status !== undefined && !canReceiveFollowup(codexStatus(thread)) || codexStatus(result.turns?.[0]) === "waiting")) {
+      throw unavailable("Codex Desktop no longer confirms the selected session");
+    }
     return { thread, latestTurnId: result.turns?.[0]?.id ?? null, executorThreadId };
   }
   async function savedProject(deadline, recoverOnly) {
@@ -191,7 +202,7 @@ function codexAdapter(cwd, deps, check, storedIdentity) {
         if (evidence?.latestTurnId) {
           const binding = { operation: "create_thread", threadId: row.id, turnId: evidence.latestTurnId, expectedCwd: cwd, executorThreadId: receipt.executorThreadId, prompt: text, accountContext: identity };
           await prepare(row, binding);
-          return { status: "running", adapterReceipt: binding };
+          return { status: "running", confirmed: isConfirmedDesktopSend(created, row.id), adapterReceipt: binding };
         }
       } catch (error) { last = error; }
       await deps.pause(1000);
@@ -224,9 +235,8 @@ function codexAdapter(cwd, deps, check, storedIdentity) {
       } catch (error) { throw !cleared || error.sent === false ? neverSent(error) : error; }
       await guard();
       const { result, executorThreadId } = envelope;
-      if (executorThreadId !== evidence.executorThreadId || result?.threadId !== input.target.id || result.success === false || result.isError
-          || result.status !== undefined && !["accepted", "sent"].includes(result.status) || result.firstTurn && result.firstTurn.status !== "accepted") return { status: "uncertain" };
-      return { status: "running" };
+      if (executorThreadId !== evidence.executorThreadId || !isConfirmedDesktopSend(result, input.target.id)) return { status: "uncertain" };
+      return { status: "running", confirmed: true };
     },
     async read(input, binding) {
       if (!isDeepStrictEqual(binding.accountContext, identity) || binding.threadId !== input.target.id || binding.expectedCwd !== cwd) throw unavailable("The receiving Codex account or task changed");
@@ -240,7 +250,7 @@ function codexAdapter(cwd, deps, check, storedIdentity) {
       const final = await inspect(input.target, false, { deadline });
       if (final.executorThreadId !== initial.executorThreadId || final.latestTurnId !== initial.latestTurnId) return { status: "running" };
       if (seen.status === "completed" && seen.threadId === input.target.id && uuid.test(seen.turnId) && typeof seen.text === "string"
-          && replyHash(seen.text) === seen.replySha256) return { status: "completed", output: seen.text };
+          && replyHash(seen.text) === seen.replySha256) return { status: "completed", output: seen.text, ...(seen.responseScope === "same_turn_final" ? { responseScope: seen.responseScope } : {}) };
       if (seen.status === "completed_no_reply") return { status: "completed", output: "" };
       const settling = creation && (/check=lifecycle_completion_count; count=0;/.test(seen.reason) || isTransientRolloutRead(seen.reason) || isRolloutChangedDuringRead(seen.reason));
       return { status: seen.status === "pending" || settling ? "running" : "uncertain" };
@@ -269,8 +279,7 @@ function claudeAdapter(cwd, deps, check) {
         if (!match) continue;
         const { account, context: desktop } = match;
         if (desktop.accountFingerprint !== account.fingerprint || !desktop.taskId || !sameProject(desktop.cwd, scope.recipient.path)) continue;
-        const activity = String(session.activity || "").toLowerCase();
-        const status = activity === "idle" ? "idle" : ["running", "busy", "working", "active"].includes(activity) ? "running" : "connected";
+        const status = activityStatus(session.activity) ?? "connected";
         list.push({ row: sessionRow("claude", session.sessionId, desktop.title, status, account.fingerprint, desktop.taskId, scope),
           session: { ...session, desktop, inbound: deps.inbound(scope.recipient.path) } });
       } catch {}
@@ -280,9 +289,9 @@ function claudeAdapter(cwd, deps, check) {
     await check();
     return list;
   }
-  async function inspect(target, idle) {
+  async function inspect(target, forDelivery) {
     const candidatesNow = await candidates();
-    const row = matchTarget(candidatesNow.map(item => item.row), target, idle);
+    const row = matchTarget(candidatesNow.map(item => item.row), target, forDelivery);
     return candidatesNow.find(item => item.row === row).session;
   }
   async function send(input, text, prepare) {
@@ -292,6 +301,8 @@ function claudeAdapter(cwd, deps, check) {
     try {
       await peer.start();
       const delivery = await peer.sendAndWait(selected.socket, text, { timeoutMs: REFUSAL_WAIT_MS, permissionMode: input.sender.mode, transcriptSession: selected,
+        allowConcurrentReplies: true, accountContext: { claude: selected.desktop.accountFingerprint,
+          ...(input.sender.agent === "codex" ? { codex: input.sender.account } : {}) },
         onPrepared: msgId => prepare({ msgId, pid: selected.pid, processStart: selected.processStart, sentAt: deps.now() }),
         beforeSend: async () => {
           const now = await inspect(input.target, true);
@@ -301,7 +312,7 @@ function claudeAdapter(cwd, deps, check) {
         } });
       return ["refused", "denied", "expired", "dropped"].includes(delivery.delivery?.status)
         ? ended(delivery.delivery.reason, `Claude reported this message as ${delivery.delivery.status}`)
-        : { status: "running" };
+        : { status: "running", confirmed: delivery.delivery?.status === "delivered" || delivery.reply?.inReplyTo === delivery.msgId && uuid.test(delivery.msgId) };
     } catch (error) {
       throw error.sent === false ? neverSent(error) : error;
     } finally { peer.stop(); await peer.closed; }
@@ -326,7 +337,7 @@ function claudeAdapter(cwd, deps, check) {
       await confirm();
       const seen = deps.claudeReply(input.target.id, cwd, binding.msgId, { reportMissing: true });
       const session = await confirm();
-      if (String(session.activity).toLowerCase() === "idle") {
+      if (activityStatus(session.activity) === "idle") {
         const sentAt = Number.isFinite(binding.sentAt) ? binding.sentAt : input.reservedAt;
         const age = Number.isFinite(sentAt) ? deps.now() - sentAt : Infinity;
         let reason;
@@ -335,7 +346,9 @@ function claudeAdapter(cwd, deps, check) {
         if (age > IDLE_REPLY_WAIT_MS && !seen) reason = "Claude is idle and the delivered request has no verified reply";
         if (reason) return { status: "uncertain", output: reason + ". Read this receipt again. Do not resend while the outcome is unknown." };
       }
-      if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") return { status: "completed", output: seen.reply.text };
+      if (seen?.status === "reply_received" && seen.reply?.inReplyTo === binding.msgId && typeof seen.reply.text === "string") {
+        return { status: "completed", output: seen.reply.text, ...(seen.reply.absorbed ? { replyAbsorbed: true } : {}) };
+      }
       if (seen?.reasonCode === "CLAUDE_RECIPIENT_API_ERROR" && seen.inReplyTo === binding.msgId) return { status: "failed", output: seen.reason };
       return { status: seen?.status === "interrupted" ? "uncertain" : "running" };
     },
@@ -365,15 +378,15 @@ function antigravityAdapter(cwd, { antigravity, now }, check) {
     if (row.surface !== "desktop" || !uuid.test(row.conversationId) || typeof row.projectId !== "string" || !row.projectId) return null;
     const scope = checkoutScope(cwd, row.cwd);
     if (!scope) return null;
-    const status = row.status === "CASCADE_RUN_STATUS_IDLE" ? "idle" : "running";
+    const status = row.status === "CASCADE_RUN_STATUS_IDLE" ? "idle" : isDeliverableAntigravityStatus(row.status) ? "running" : "unknown";
     const binding = createHash("sha256").update(JSON.stringify(["antigravity", row.projectId])).digest("hex");
     return sessionRow("antigravity", row.conversationId, row.title, status, binding, row.projectId, scope);
   }
-  async function inspect(target, idle, deadline, { matchAccount = true } = {}) {
+  async function inspect(target, forDelivery, deadline, { matchAccount = true } = {}) {
     const instanceId = await instance(deadline);
     const native = await call({ operation: "read", instanceId, conversationId: target.id }, deadline);
     const row = rowFor(native);
-    matchTarget(row ? [row] : [], target, idle, { matchAccount });
+    matchTarget(row ? [row] : [], target, forDelivery, { matchAccount });
     return instanceId;
   }
   return {
@@ -396,8 +409,11 @@ function antigravityAdapter(cwd, { antigravity, now }, check) {
       try { receipt = await antigravity({ operation: "send", instanceId, conversationId: input.target.id, cwd, prompt: text, requestId: input.requestId, expectedProjectId: input.target.taskId, projectScope: input.projectScope, sender }, { timeoutMs: sendTimeout }); }
       catch (error) { throw error.deliveryState === "not_sent" ? neverSent(error) : error; }
       await check();
-      if (!sameRequestId(receipt?.requestId, input.requestId) || receipt.conversationId !== input.target.id || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
-      return receipt.status === "failed" ? ended(receipt.reason, ANTIGRAVITY_FAILED) : { status: "running" };
+      if (!sameRequestId(receipt?.requestId, input.requestId) || receipt.conversationId !== input.target.id || !sameProject(receipt.cwd, cwd)
+          || !isDeepStrictEqual(receipt.sender, sender)) return { status: "uncertain" };
+      if (["failed", "refused"].includes(receipt.status)) return ended(receipt.reason, ANTIGRAVITY_FAILED);
+      if (receipt.status === "unknown") return { status: "uncertain" };
+      return { status: "running", confirmed: ["accepted", "reply_received"].includes(receipt.status) };
     },
     async read(input, binding) {
       const deadline = input.deadline ?? (now() + ANTIGRAVITY_IPC_TIMEOUT_MS);

@@ -31,6 +31,80 @@ test("duplicate pending requests execute once and completed receipts survive res
   assert.equal(calls, 1);
 });
 
+test("a queued CLI turn can proceed only after a successful durable result", async (t) => {
+  const { store, request } = fixture(t);
+  for (const outcome of ["success", "error", "timeout", "replaced"]) {
+    const turn = { ...request, requestId: crypto.randomUUID(), conversationId: crypto.randomUUID() };
+    const release = Promise.withResolvers();
+    const next = { ...turn, requestId: crypto.randomUUID(), prompt: "follow up" };
+    await store.dispatch(turn, async ({ beginTurn }) => {
+      const recheck = await beginTurn(turn.conversationId);
+      await release.promise;
+      if (outcome === "timeout") throw Object.assign(new Error("Timeout"), { code: "TURN_TIMEOUT", deliveryState: "unknown" });
+      if (outcome === "replaced") {
+        store.write({ ...store.read(turn.requestId), status: "failed", reason: "replacement" });
+      }
+      recheck();
+      return { status: outcome === "error" ? "ERROR" : "SUCCESS", conversation_id: turn.conversationId, response: "answer" };
+    });
+    let observed;
+    await store.dispatch(next, async ({ beginTurn }) => {
+      await beginTurn(next.conversationId);
+      observed = store.read(turn.requestId).status;
+      return { status: "SUCCESS", conversation_id: next.conversationId, response: "next answer" };
+    });
+    assert.equal(store.turnCount(turn.conversationId), 2);
+    release.resolve();
+    await new Promise(setImmediate);
+    assert.equal(observed, outcome === "success" ? "completed" : undefined);
+    assert.equal(store.read(next.requestId).status, outcome === "success" ? "completed" : "failed");
+    assert.equal(store.turnCount(turn.conversationId), 0);
+    assert.equal(store.active.has(turn.requestId), false);
+    if (outcome === "replaced") assert.equal(store.read(turn.requestId).reason, "replacement");
+  }
+});
+
+test("queued turns expire independently without releasing a live writer or skipping its receipt", async (t) => {
+  const { store, request } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  for (const confirmed of [true, false]) {
+    const conversationId = crypto.randomUUID();
+    const release = Promise.withResolvers();
+    const writes = [];
+    const enqueue = async (prompt, timeout = 1000) => {
+      const req = { ...request, conversationId, requestId: crypto.randomUUID(), prompt };
+      await store.dispatch(req, async ({ beginTurn }) => {
+        await beginTurn(conversationId, timeout);
+        writes.push(prompt);
+        if (prompt === "first") await release.promise;
+        return { conversation_id: conversationId, status: confirmed ? "SUCCESS" : "ERROR", response: "answer" };
+      });
+      return () => store.read(req.requestId);
+    };
+    await enqueue("first");
+    const short = await enqueue("short", 10);
+    const long = await enqueue("long");
+    const medium = await enqueue("medium", 15);
+    t.mock.timers.tick(10);
+    await new Promise(setImmediate);
+    assert.equal(short().diagnostic.code, "ANTIGRAVITY_QUEUE_TIMEOUT");
+    assert.equal(short().diagnostic.deliveryState, "not_sent");
+    assert.equal(medium().status, "pending");
+    assert.equal(store.turnCount(conversationId), 3);
+    t.mock.timers.tick(5);
+    await new Promise(setImmediate);
+    assert.equal(medium().diagnostic.code, "ANTIGRAVITY_QUEUE_TIMEOUT");
+    assert.equal(store.turnCount(conversationId), 2);
+    const tail = await enqueue("tail");
+    assert.deepEqual(writes, ["first"]);
+    release.resolve();
+    await new Promise(setImmediate);
+    assert.deepEqual(writes, confirmed ? ["first", "long", "tail"] : ["first"]);
+    for (const read of [long, tail]) assert.equal(read().status, confirmed ? "completed" : "failed");
+    assert.equal(store.turnCount(conversationId), 0);
+  }
+});
+
 test("reused request identity cannot change prompt or sender", async (t) => {
   const { store, request } = fixture(t);
   await store.dispatch(request, async () => ({}));

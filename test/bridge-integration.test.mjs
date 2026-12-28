@@ -1482,9 +1482,11 @@ describe("Desktop task MCP integration", () => {
     }, (home) => ({ CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_RELAY_WAKE: "0", CODEX_NATIVE_RELAY_SOCKET: process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-missing-${randomUUID()}` : path.join(home, "absent.sock"), CODEX_BRIDGE_AUTOSTART: "1", CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint" }));
   });
 
-  it("serializes overlapping Desktop sends to one thread while another thread can finish", async () => {
+  it("keeps Desktop writes ordered and allows a follow-up during both live and receipt waits", async () => {
     const sends = [];
     const turns = new Map();
+    const continuation = Promise.withResolvers();
+    let observations = 0;
     let release;
     let observed;
     const firstWaiting = new Promise((resolve) => { observed = resolve; });
@@ -1494,17 +1496,28 @@ describe("Desktop task MCP integration", () => {
     const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-concurrency-${randomUUID()}` : path.join(socketRoot, "d.sock");
     try {
       await withBridge(() => { throw new Error("Desktop sends must not reach the app-server"); }, async ({ client, server }) => {
-        const send = (threadId) => client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt: "Task", openInApp: false, idempotencyKey: randomUUID() } });
-        const first = send("same");
+        const send = (threadId, prompt, idempotencyKey = randomUUID()) => client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt, openInApp: false, idempotencyKey } });
+        const key = randomUUID();
+        const first = send("same", "First", key);
         await Promise.race([firstWaiting, first.then((response) => assert.fail(`Desktop send returned before observation: ${JSON.stringify(response)}`))]);
-        const second = send("same");
-        const other = await send("other");
+        const original = await send("same", "First", key.toUpperCase());
+        assert.equal(original.structuredContent.duplicate, true);
+        const deliveryId = original.structuredContent.deliveryId;
+        const read = client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 15 } });
+        await Promise.race([continuation.promise, read.then(result => assert.fail(JSON.stringify(result)))]);
+        const second = await send("same", "Follow-up");
+        assert.notEqual(second.structuredContent.deliveryId, deliveryId);
+        assert.equal(second.isError, undefined, JSON.stringify(second.content));
+        const other = await send("other", "Independent");
         assert.equal(other.isError, undefined, JSON.stringify(other.content));
-        assert.deepEqual(sends, ["same:1", "other:1"]);
+        assert.deepEqual(sends, ["same:1", "same:2", "other:1"]);
         release();
-        const results = await Promise.all([first, second]);
-        assert.ok(results.every((result) => !result.isError));
-        assert.deepEqual(sends, ["same:1", "other:1", "same:2"]);
+        const results = await Promise.all([first, read]);
+        for (const result of results) {
+          assert.equal(result.structuredContent.deliveryId, deliveryId);
+          assert.doesNotMatch(result.content[0].text, /OTHER REPLY/);
+        }
+        assert.equal(sends.length, 3);
         assert.equal(server.connections, 0);
       }, async (home) => {
         relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async ({ operation, arguments: args }) => {
@@ -1516,9 +1529,13 @@ describe("Desktop task MCP integration", () => {
             sends.push(`${threadId}:${turns.get(threadId)}`);
             result = { threadId, status: "accepted" };
           } else if (operation === "wait_threads") {
+            if (threadId === "same" && turns.get(threadId) === 1) {
+              if (++observations === 1) observed();
+              else continuation.resolve();
+              await gate;
+            }
             const turnId = `${threadId}:${turns.get(threadId)}`;
-            if (turnId === "same:1") { observed(); await gate; }
-            result = { polls: [{ thread: { id: threadId, hostId: "local", status: { type: "idle" } }, latestTurn: { id: turnId, status: "completed" }, latestAssistantMessage: { turnId, phase: "final_answer", text: "COMPLETE" } }] };
+            result = { polls: [{ thread: { id: threadId, hostId: "local", status: { type: "idle" } }, latestTurn: { id: turnId, status: "completed" }, latestAssistantMessage: { turnId, phase: "final_answer", text: "OTHER REPLY" } }] };
           } else throw new Error(`Unexpected operation ${operation}`);
           return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
         } });

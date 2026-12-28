@@ -2,6 +2,20 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.3] - 2026-12-28
+
+### Fixed
+
+- Claude can send a distinct follow-up to an active Codex Desktop task while earlier replies are pending. Receipt reads no longer occupy the writer slot. A turn change during a verified reply read triggers one fresh observation and discards the raced result.
+- Codex and Antigravity can send another message to the same verified Claude Desktop session after delivery is confirmed. Replies stay bound to their individual message IDs. Pending approval, an uncertain write and stale identities still block further delivery. The bridge recognizes canonical workspace aliases on macOS.
+- Antigravity prefers an idle match and can choose a single compatible running conversation in the exact checkout. The sidecar serializes writes. Owned CLI sessions process follow-ups in order. Both queues are bounded and stop queued sends after an uncertain result.
+- A named running Fleet session accepts distinct follow-ups from the same verified sender once prior delivery is confirmed. Receipts identify replies that belong to a turn already in progress.
+- If SQLite is busy before a Codex reservation starts, the bridge can recover a matching committed receipt. It never repeats a write during recovery or treats a missing receipt as permission to send.
+
+### Verification
+
+- Added isolated tests for overlapping sends and reads, replies arriving in reverse order, changed accounts and directories, duplicate IDs, delayed or lost acknowledgements, queue limits and approval waits. Fleet coverage includes all nine sender and recipient pairs.
+
 ## [3.2.2] - 2026-12-28
 
 ### Fixed

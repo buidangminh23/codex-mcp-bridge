@@ -1185,6 +1185,97 @@ describe("peer endpoint", () => {
     assert.equal(isolated.send.mock.callCount(), 2);
   });
 
+  function activeDesktop(t, { record = true } = {}) {
+    const peer = new PeerEndpoint({ name: "active-desktop", cwd: sandbox, signalExit: false });
+    const accountContext = { claude: "a".repeat(64), codex: "b".repeat(64) };
+    const sessionId = randomUUID();
+    const target = "active-" + sessionId;
+    const directory = path.join(projectsDir, target);
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, sessionId + ".jsonl");
+    const append = entry => fs.appendFileSync(file, JSON.stringify({ sessionId, cwd: sandbox, entrypoint: "claude-desktop", ...entry }) + "\n");
+    t.after(async () => {
+      peer.stop();
+      await peer.closed;
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+    const transcriptSession = { sessionId, cwd: sandbox, socket: target, entrypoint: "claude-desktop",
+      desktop: { status: "matched", taskId: "local_" + randomUUID(), cwd: sandbox, accountFingerprint: accountContext.claude } };
+    const options = { timeoutMs: 0, transcriptSession, accountContext, replyThreadId: randomUUID(), allowConcurrentReplies: true };
+    const written = [];
+    const acknowledged = Promise.withResolvers();
+    t.mock.method(peer, "send", async (socket, text, { msgId, beforeSend }) => {
+      await beforeSend?.();
+      assert.equal(socket, target);
+      written.push(msgId);
+      if (record) append({ uuid: msgId, type: "user", origin: { kind: "peer", msg_id: msgId }, message: { role: "user", content: text } });
+      acknowledged.resolve(msgId);
+      return msgId;
+    });
+    const reply = (parentUuid, text) => append({ uuid: randomUUID(), parentUuid, type: "assistant",
+      message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] } });
+    return { peer, options, transcriptSession, target, written, acknowledged, reply };
+  }
+
+  it("delivers a distinct verified Desktop follow-up before the original reply and attributes reversed replies by ID", { timeout: 15000 }, async t => {
+    const { peer, options, target, written, acknowledged, reply } = activeDesktop(t);
+    const first = peer.sendAndWait(target, "first", { ...options, timeoutMs: 4000 });
+    const original = await acknowledged.promise;
+    const second = await peer.sendAndWait(target, "next", options);
+    assert.notEqual(original, second.msgId);
+    assert.deepEqual(written, [original, second.msgId]);
+    assert.equal(peer.unconfirmedReplies.get(target), 2);
+    reply(second.msgId, "second answer");
+    assert.equal(peer.readDelivery(second.msgId).reply, "second answer");
+    assert.equal(peer.readDelivery(original).pending, true);
+    reply(original, "first answer");
+    assert.equal(peer.readDelivery(original).reply, "first answer");
+    assert.equal((await first).reply?.text, "first answer");
+    assert.equal(peer.unconfirmedReplies.has(target), false);
+    assert.deepEqual(peer.drainInbox(4).map(item => item.inReplyTo), [second.msgId, original]);
+  });
+
+  it("matches a verified busy peer across alternate spellings of the same directory only", async t => {
+    const { peer, options, target, written } = activeDesktop(t);
+    const alternate = { ...options.transcriptSession, cwd: sandbox + path.sep + "." };
+    const initial = await peer.sendAndWait(target, "first", { ...options, transcriptSession: alternate });
+    const changed = { ...alternate, desktop: { ...alternate.desktop, cwd: projectsDir } };
+    await assert.rejects(peer.sendAndWait(target, "wrong", { ...options, transcriptSession: changed }), { code: "PEER_REPLY_PENDING" });
+    const next = await peer.sendAndWait(target, "follow-up", options);
+    assert.deepEqual(written, [initial.msgId, next.msgId]);
+  });
+
+  it("accepts a matching delivery control during a busy turn before the transcript catches up", async t => {
+    const { peer, options, target, written } = activeDesktop(t, { record: false });
+    const first = await peer.sendAndWait(target, "first", options);
+    peer.deliveryReceipts.set(first.msgId, { status: "delivered", fromSocket: target });
+    const second = await peer.sendAndWait(target, "new task detail", options);
+    assert.deepEqual(written, [first.msgId, second.msgId]);
+    await assert.rejects(peer.sendAndWait(target, "repeat", { ...options, msgId: second.msgId }), { code: "PEER_MESSAGE_ID_CONFLICT" });
+    assert.equal(written.length, 2);
+  });
+
+  for (const block of ["unconfirmed", "held", "changed account", "changed task", "changed session", "unverified source", "legacy", "held before write"]) {
+    it(`keeps a busy Claude recipient protected on ${block}`, async t => {
+      const { peer, options, target, written, transcriptSession } = activeDesktop(t, { record: block !== "unconfirmed" });
+      const first = await peer.sendAndWait(target, "first", { ...options, allowConcurrentReplies: block !== "legacy" });
+      const next = { ...options };
+      const hold = () => peer.deliveryReceipts.set(first.msgId, { status: "held", fromSocket: target });
+      if (block === "held") hold();
+      if (block === "changed account") next.accountContext = { ...options.accountContext, codex: "d".repeat(64) };
+      if (block === "changed task") next.transcriptSession = { ...transcriptSession, desktop: { ...transcriptSession.desktop, taskId: "local_" + randomUUID() } };
+      if (block === "changed session") next.transcriptSession = { ...transcriptSession, sessionId: randomUUID() };
+      if (block === "unverified source") next.transcriptSession = null;
+      if (block === "held before write") {
+        let checks = 0;
+        next.beforeSend = () => { if (++checks === 2) hold(); };
+      }
+      await assert.rejects(peer.sendAndWait(target, "next", next), { code: "PEER_REPLY_PENDING", sent: false });
+      assert.deepEqual(written, [first.msgId]);
+      assert.equal(peer.unconfirmedReplies.get(target), 1);
+    });
+  }
+
   for (const status of ["sent_unconfirmed", "uncertain"]) it(`transfers accepted pending Desktop transcript observations through hot reload: ${status}`, { timeout: 7000 }, async (t) => {
     const first = new PeerEndpoint({ name: "transcript-reload-fixture", cwd: sandbox, signalExit: false });
     const second = new PeerEndpoint({ name: "transcript-reload-replacement", cwd: sandbox, signalExit: false });
@@ -2397,7 +2488,7 @@ describe("peer endpoint", () => {
   });
 
   for (const expire of [false, true]) it(`separates connected sender verification from transport timeouts (expire=${expire})`, async (t) => {
-    const destination = isWindows ? namedPipePath() : path.join(sandbox, `slow-verification-${expire}.sock`);
+    const destination = isWindows ? namedPipePath() : path.join(sandbox, expire ? "slow1.sock" : "slow0.sock");
     const received = [];
     let closed;
     const disconnected = new Promise((resolve) => { closed = resolve; });

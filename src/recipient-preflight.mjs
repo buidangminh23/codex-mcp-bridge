@@ -52,6 +52,10 @@ export function bridgeDiagnostic(error, options = {}) {
     if (id) ids[key] = id;
   }
   const timestamp = previous?.timestamp;
+  const component = name(previous?.component ?? options.component, "bridge");
+  const pendingLookup = component === "agent-bridge" ? "read_agent_delivery with the original requestId"
+    : component === "fleet-session" ? "read_fleet_session_delivery with the original requestId"
+    : "read_claude_delivery with the original msgId";
   const retrySafe = deliveryState === "not_sent" && !excludesRetry(options)
     && !codes.some(value => INSPECT_ORIGINAL.has(value))
     && !chain.some(cause => excludesRetry(cause) || excludesRetry(cause.diagnostic));
@@ -59,7 +63,7 @@ export function bridgeDiagnostic(error, options = {}) {
     schemaVersion: 1,
     reportId: diagnosticId(previous?.reportId) ?? randomUUID(),
     timestamp: typeof timestamp === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(timestamp) ? timestamp : new Date().toISOString(),
-    component: name(previous?.component ?? options.component, "bridge"),
+    component,
     operation: name(previous?.operation === "unknown" ? options.operation : previous?.operation ?? options.operation, "unknown"),
     version: typeof previous?.version === "string" && /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(previous.version) ? previous.version : version,
     platform: process.platform,
@@ -70,7 +74,7 @@ export function bridgeDiagnostic(error, options = {}) {
     deliveryState,
     sent: deliveryState === "not_sent" ? false : deliveryState === "sent" ? true : null,
     retrySafe,
-    nextAction: code === "PEER_REPLY_PENDING" ? "Read read_claude_delivery with the original msgId. Wait for its correlated outcome; do not resend or start another bridge to bypass pending work."
+    nextAction: code === "PEER_REPLY_PENDING" ? `Use ${pendingLookup}. Wait for its correlated outcome and do not resend or start another bridge to bypass pending work.`
       : retrySafe ? "Inspect the reported cause and bridge status before retrying. Do not open or create chats to load a relay."
       : deliveryState === "not_applicable" ? "Inspect bridge status and include this diagnostic in the report."
       : "Inspect the original delivery receipt. Do not resend automatically or create a replacement chat.",

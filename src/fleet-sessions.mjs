@@ -10,11 +10,13 @@ import { captureProjectScope } from "./project-scope.mjs";
 
 const liveStatus = new Map([
   ["active", "running"], ["running", "running"], ["working", "running"], ["busy", "running"],
-  ["inprogress", "running"], ["cascade_run_status_running", "running"],
-  ["idle", "idle"], ["cascade_run_status_idle", "idle"],
+  ["inprogress", "running"], ["cascaderunstatusrunning", "running"],
+  ["idle", "idle"], ["cascaderunstatusidle", "idle"],
   ["waiting", "waiting"], ["waitingforinput", "waiting"], ["waitingforapproval", "waiting"],
+  ["waitingforuserinput", "waiting"], ["waitingonuserinput", "waiting"], ["waitingonapproval", "waiting"],
   ["needsinput", "waiting"], ["blocked", "waiting"],
 ]);
+const activityStatus = value => typeof value === "string" ? liveStatus.get(value.toLowerCase().replace(/[_\s-]+/g, "")) : undefined;
 const MAX_IDLE_ANTIGRAVITY_DESKTOP = 20;
 const MAX_IDLE_ANTIGRAVITY_CLI = 20;
 
@@ -110,12 +112,13 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
       if (!match) continue;
       if (index === 0 && row.kind === "codex" && row.hostId === "local") {
         const status = row.status?.type ?? row.status;
-        const waiting = Array.isArray(row.status?.activeFlags) && row.status.activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag));
-        add("codex", row.id, row.title, waiting ? "waiting" : liveStatus.get(String(status).toLowerCase()));
+        const flags = row.status?.activeFlags;
+        const waiting = flags != null && (!Array.isArray(flags) || flags.some(flag => typeof flag !== "string" || activityStatus(flag) === "waiting"));
+        add("codex", row.id, row.title, waiting ? "waiting" : activityStatus(status));
       } else if (index === 1) {
-        add("claude", row.id, row.title, liveStatus.get(String(row.activity).toLowerCase()) || "connected");
+        add("claude", row.id, row.title, activityStatus(row.activity) || "connected");
       } else if (index === 2) {
-        const status = liveStatus.get(String(row.status).toLowerCase());
+        const status = activityStatus(row.status);
         const surface = row.surface === "cli" ? "cli" : "desktop";
         if (status === "idle") {
           if (surface === "cli") {

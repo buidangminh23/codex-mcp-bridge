@@ -12,7 +12,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
 import { captureCheckoutScope, recheckCheckoutScope } from "./project-scope.mjs";
 import { antigravityBridgeDirectory, callAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries, antigravityDeliveryError, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, MAX_QUEUED_TURNS, antigravityDeliveryError, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryDigest, DESKTOP_STOP_CODES, isDeliverableAntigravityStatus, observeAntigravityDelivery, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { AntigravityCliSession } from "./antigravity-cli.mjs";
 import { acquireCliSessionLease } from "./antigravity-cli-lease.mjs";
@@ -30,6 +30,7 @@ const directory = antigravityBridgeDirectory();
 const deliveries = new AntigravityDeliveries(path.join(directory, "cli-deliveries"));
 const desktopDeliveries = new AntigravityDeliveries(path.join(directory, "desktop-deliveries"));
 const sessions = new Map();
+let draining = false;
 let startingSessions = 0;
 const resumingSessions = new Set();
 const caller = process.env.ANTIGRAVITY_BRIDGE_CALLER;
@@ -223,7 +224,30 @@ function desktopDeliverySummary(record) {
   return inboundDeliverySummary(Object.hasOwn(record.sender, "accountFingerprint") ? record : accountUnboundReceipt(record));
 }
 
-function sendCliTurn(session, prompt, identity, onLateResult) {
+function cliState(entry) {
+  const state = entry.session.read();
+  const turns = deliveries.turnCount(state.conversationId);
+  if (turns && state.status === "idle") state.status = "running";
+  return { ...state, queuedTurns: Math.max(0, turns - 1) };
+}
+
+async function sendCliTurn(entry, prompt, identity, scope, extra, { onLateResult, beginTurn }) {
+  const { session } = entry;
+  const { conversationId, cwd } = session.read();
+  const recheck = await beginTurn(conversationId, session.turnTimeoutMs);
+  const assertOpen = () => {
+    if (draining || extra?.signal?.aborted || session.exited || sessions.get(conversationId) !== entry) {
+      throw preflightFailure("ANTIGRAVITY_CLI_TURN_CANCELLED", "The CLI session or pending request is no longer available.");
+    }
+  };
+  assertOpen();
+  const current = await sender(extra);
+  if (!sameSender(current, identity) || !sameSender(entry.sender, current)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
+  exactCwd(identity.cwd, current.cwd);
+  exactCwd(scope.recipient.path, cwd);
+  recheckScope(scope);
+  assertOpen();
+  recheck();
   return session.send(prompt, { onLateResult: (result) => {
     const current = sessions.get(result.conversation_id);
     if (!session.exited && current?.session === session && sameSender(current.sender, identity)) onLateResult(result);
@@ -459,26 +483,25 @@ async function listDesktopRecipients() {
 async function resolveConversationId(surface, cwd, identity) {
   const records = surface === "desktop"
     ? await listDesktopRecipients()
-    : [...sessions.values()].map((entry) => ({ ...entry.session.read(), sender: entry.sender }));
+    : [...sessions.values()].map((entry) => ({ ...cliState(entry), sender: entry.sender }));
   const scoped = records.filter((record) => {
     try { exactCwd(cwd, record.cwd); return surface !== "cli" || sameSender(record.sender, identity); }
     catch { return false; }
   });
   const idle = scoped.filter((record) => surface === "desktop" ? record.status === "CASCADE_RUN_STATUS_IDLE" : record.status === "idle");
-  if (!idle.length) {
-    const deliverable = surface === "desktop" ? scoped.filter((record) => isDeliverableAntigravityStatus(record.status)) : [];
-    if (deliverable.length === 1) return deliverable[0].conversationId;
+  const candidates = idle.length ? idle : scoped.filter((record) => surface === "desktop" ? isDeliverableAntigravityStatus(record.status) : record.status === "running");
+  if (!candidates.length) {
     throw preflightFailure("ANTIGRAVITY_RECIPIENT_MISSING", scoped.length
-      ? `No idle ${surface} Antigravity conversation is available in this project (${scoped.length} busy/unavailable).`
+      ? `No eligible ${surface} Antigravity conversation is available in this project.`
       : `No ${surface} Antigravity conversation exists in this project.`);
   }
-  if (idle.length > 1) {
-    throw preflightFailure("ANTIGRAVITY_RECIPIENT_AMBIGUOUS", `Multiple idle ${surface} Antigravity conversations match this project (${idle.map((item) => item.conversationId).join(", ")}); pass an exact conversationId.`);
+  if (candidates.length > 1) {
+    throw preflightFailure("ANTIGRAVITY_RECIPIENT_AMBIGUOUS", `Multiple ${idle.length ? "idle" : "running"} ${surface} Antigravity conversations match this project (${candidates.map((item) => item.conversationId).join(", ")}). Pass an exact conversationId.`);
   }
-  return idle[0].conversationId;
+  return candidates[0].conversationId;
 }
 
-const server = new McpServer({ name: "antigravity-bridge", version }, { instructions: "Send authorized work to Antigravity Desktop through its native sidecar or to an explicitly created CLI streaming session. Always select the requested surface; never substitute CLI for Desktop. The destination directory must match the verified sending conversation or another registered Git worktree checkout of the same repository. Use create_antigravity_conversation to create a new Antigravity Desktop conversation in the project (with optional model and title; the receipt reports modelApplied only when the model was read back), or send_to_antigravity_conversation to continue an existing Desktop conversation or bridge-owned CLI session on the model it already uses. Existing Desktop conversations accept messages while running: the message is queued into the running turn, receipts carry deliveredWhileBusy: true, and the observed reply is that turn's final response (which may also cover earlier work); CLI sessions still require idle. Desktop delivery acceptance is not an agent reply. Pass waitSec (e.g. 30-60) on create, send, or read_antigravity_delivery to wait for acceptance and reply in one call, and use read_antigravity_conversation to inspect recent messages without sending. CLI sessions are bridge-owned headless sessions, not attached interactive terminals. Preserve requestId across retries and read_antigravity_delivery after pending or unknown outcomes; never resend automatically. Native tool approvals remain in force. Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and to already-open Claude Desktop Code sessions in the same project through the separate agent-bridge MCP server. From Antigravity, verify agent_bridge_status, discover list_agent_tasks, then use send_to_agent_task or create_agent_task and read_agent_delivery. This inbound server does not initiate those outbound calls, and its status does not verify the outbound server's readiness. Automatic App reply forwarding is not supported; pass waitSec or read_antigravity_delivery to observe replies. An unreachable sidecar does not prove that the Antigravity App is closed; report its diagnostic and inspect sidecar configuration. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay." });
+const server = new McpServer({ name: "antigravity-bridge", version }, { instructions: "Send authorized work to Antigravity Desktop through its native sidecar or to an explicitly created CLI streaming session. Always select the requested surface; never substitute CLI for Desktop. The destination directory must match the verified sending conversation or another registered Git worktree checkout of the same repository. Use create_antigravity_conversation to create a new Antigravity Desktop conversation in the project (with optional model and title; the receipt reports modelApplied only when the model was read back), or send_to_antigravity_conversation to continue an existing Desktop conversation or bridge-owned CLI session on the model it already uses. Existing Desktop conversations accept messages while running: the message is queued into the running turn, receipts carry deliveredWhileBusy: true, and the observed reply is that turn's final response (which may also cover earlier work). Bridge-owned CLI sessions queue up to eight follow-ups in order. Each waits for the preceding result to be saved successfully and the sender and session to be verified again. Desktop delivery acceptance is not an agent reply. Pass waitSec (e.g. 30-60) on create, send, or read_antigravity_delivery to wait for acceptance and reply in one call, and use read_antigravity_conversation to inspect recent messages without sending. CLI sessions are bridge-owned headless sessions, not attached interactive terminals. Preserve requestId across retries and read_antigravity_delivery after pending or unknown outcomes; never resend automatically. Native tool approvals remain in force. Antigravity Desktop and Antigravity CLI can send authorized handoffs back to existing or newly created Codex Desktop tasks and to already-open Claude Desktop Code sessions in the same project through the separate agent-bridge MCP server. From Antigravity, verify agent_bridge_status, discover list_agent_tasks, then use send_to_agent_task or create_agent_task and read_agent_delivery. This inbound server does not initiate those outbound calls, and its status does not verify the outbound server's readiness. Automatic App reply forwarding is not supported; pass waitSec or read_antigravity_delivery to observe replies. An unreachable sidecar does not prove that the Antigravity App is closed; report its diagnostic and inspect sidecar configuration. Never use Computer Use, open an old chat, or create an empty, new, or error chat to load or recover a relay." });
 
 function register(name, description, inputSchema, readOnly, handler) {
   server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: true, openWorldHint: !readOnly } }, async (args, extra) => {
@@ -523,7 +546,7 @@ register("antigravity_bridge_status", "Inspect native sidecar connectivity and s
       const cliList = [...sessions.values()].filter((entry) => {
         try { return sameSender(entry.sender, identity) && matchesProject(entry.session.read().cwd); } catch { return false; }
       });
-      const cliSummary = { total: cliList.length, idle: cliList.filter((entry) => entry.session.read().status === "idle").length };
+      const cliSummary = { total: cliList.length, idle: cliList.filter((entry) => cliState(entry).status === "idle").length };
       if (!desktop?.available) {
         projectSummary = { available: false, cwd: identity.cwd, desktop: { available: false, code: desktop.code, reason: desktop.reason }, cli: cliSummary };
       } else {
@@ -550,7 +573,7 @@ register("antigravity_bridge_status", "Inspect native sidecar connectivity and s
     version,
     caller: caller ?? "unconfigured",
     desktop,
-    cli: { transport: "stream-json", activeSessions: openSessionCount(), permissionPolicy: "native-unchanged", interactiveTerminalAttachment: false, modelSelectionSupported: true },
+    cli: { transport: "stream-json", activeSessions: openSessionCount(), maxQueuedTurns: MAX_QUEUED_TURNS, permissionPolicy: "native-unchanged", interactiveTerminalAttachment: false, modelSelectionSupported: true },
     ...(projectSummary ? { projectSummary } : {}),
     outbound: {
       supported: true,
@@ -633,7 +656,7 @@ register("list_antigravity_deliveries", "List recent inbound deliveries owned by
 
 register("list_antigravity_conversations", "List native Desktop conversations and bridge-owned CLI sessions in the sending project.", { surface: z.enum(["all", "desktop", "cli"]).optional(), searchTerm: z.string().max(200).optional(), idleOnly: z.boolean().optional(), limit: z.number().int().min(1).max(100).optional() }, true, async ({ surface = "all", searchTerm, idleOnly, limit } = {}, extra) => {
   const identity = await sender(extra);
-  const cliRecords = () => [...sessions.values()].map((entry) => ({ ...entry.session.read(), surface: "cli", sender: entry.sender }));
+  const cliRecords = () => [...sessions.values()].map((entry) => ({ ...cliState(entry), surface: "cli", sender: entry.sender }));
   const records = [];
   const unavailable = [];
   const requestedCount = surface === "all" ? 2 : 1;
@@ -683,7 +706,7 @@ register("read_antigravity_conversation", "Read an Antigravity Desktop conversat
   const entry = sessions.get(conversationId);
   if (!entry || !sameSender(entry.sender, identity)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender");
   verifyProjectScope(identity.cwd, entry.session.read().cwd);
-  const state = entry.session.read();
+  const state = cliState(entry);
   return { ...state, surface: "cli", ...(includeMessages ? { messages: entry.session.readTranscript(limit).messages } : {}) };
 });
 
@@ -703,7 +726,7 @@ register("create_antigravity_conversation", "Create a new Antigravity Desktop co
   }, { waitSec: args.waitSec, extra });
 });
 
-register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Desktop conversations accept messages while running (queued into the active turn, with deliveredWhileBusy: true on the receipt and the observed reply covering that turn's final response); CLI sessions require idle. Omit conversationId only when a single idle conversation exists in the project, or when Desktop has a single matching conversation. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
+register("send_to_antigravity_conversation", "Send one authorized prompt to an existing Desktop conversation or a bridge-owned CLI session. Desktop conversations accept messages while running (queued into the active turn, with deliveredWhileBusy: true on the receipt and the observed reply covering that turn's final response). A busy CLI queues follow-ups for separate turns in the same session. Without conversationId, select a single idle conversation or, if none is idle, a single running conversation in the same checkout. The conversation keeps its own model; only create_antigravity_conversation accepts one. Pass waitSec to wait for acceptance and reply; otherwise retain requestId and poll read_antigravity_delivery.", { ...baseSchema, prompt: sendPromptSchema, surface: z.enum(["desktop", "cli"]), conversationId: z.string().uuid().optional(), model: modelSchema.describe("Accepted only by create_antigravity_conversation."), title: titleSchema.describe("Desktop only; refused for CLI sessions."), waitSec: waitSecSchema }, false, async (args, extra) => {
   const identity = await sender(extra);
   const scope = verifyProjectScope(identity.cwd, args.cwd);
   const cwd = scope.recipient.path;
@@ -740,13 +763,9 @@ register("send_to_antigravity_conversation", "Send one authorized prompt to an e
   const owned = entry && sameSender(entry.sender, identity);
   if (!owned && !deliveries.read(args.requestId)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender and bridge process");
   if (owned) exactCwd(cwd, entry.session.read().cwd);
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async ({ onLateResult }) => {
-    const current = await sender(extra);
-    if (!owned || !sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
-    exactCwd(identity.cwd, current.cwd);
-    exactCwd(cwd, entry.session.read().cwd);
-    recheckScope(scope);
-    return sendCliTurn(entry.session, prompt, identity, onLateResult);
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt, surface: args.surface, conversationId, sender: identity }, async (turn) => {
+    if (!owned) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
+    return sendCliTurn(entry, prompt, identity, scope, extra, turn);
   }, { component: "antigravity-bridge", operation: "send_to_antigravity_conversation" });
   return waitForDelivery(dispatched, { surface: "cli", requestId: args.requestId, identity, waitSec: args.waitSec, extra });
 });
@@ -783,7 +802,7 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
     assertValidCliResume();
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "At most four CLI sessions may be open in one bridge");
   }
-  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async ({ onLateResult }) => {
+  const dispatched = await deliveries.dispatch({ requestId: args.requestId, cwd, prompt: args.prompt, ...(model !== undefined ? { model } : {}), ...(args.effort !== undefined ? { effort: args.effort } : {}), ...(args.conversationId !== undefined ? { conversationId: args.conversationId } : {}), sender: identity, surface: "cli" }, async (turn) => {
     assertValidCliResume();
     recheckScope(scope);
     if (openSessionCount() + startingSessions >= 4) throw preflightFailure("ANTIGRAVITY_SESSION_CAPACITY", "CLI session capacity reached");
@@ -805,15 +824,12 @@ register("start_antigravity_cli_session", "Create or resume a bridge-owned Antig
       if (previous && !previous.session.exited) throw preflightFailure("ANTIGRAVITY_SESSION_ALREADY_OPEN", "CLI session is already open; use send_to_antigravity_conversation to continue it");
       sessions.delete(started.conversationId);
       for (const [id, entry] of sessions) if (sessions.size >= 4 && entry.session.exited) sessions.delete(id);
-      sessions.set(started.conversationId, { session, sender: identity });
+      const entry = { session, sender: identity };
+      sessions.set(started.conversationId, entry);
       startingSessions--;
       reserved = false;
-      const current = await sender(extra);
-      if (!sameSender(current, identity)) throw preflightFailure("ANTIGRAVITY_SENDER_CHANGED", "Sender changed before delivery");
-      exactCwd(identity.cwd, current.cwd);
-      recheckScope(scope);
       sending = true;
-      return await sendCliTurn(session, handoff(args.prompt, identity), identity, onLateResult);
+      return await sendCliTurn(entry, handoff(args.prompt, identity), identity, scope, extra, turn);
     } catch (error) {
       if (!sending) {
         error.code ??= "ANTIGRAVITY_CLI_START_FAILED";
@@ -848,7 +864,7 @@ register("close_antigravity_cli_session", "Close an idle bridge-owned CLI sessio
   const entry = sessions.get(conversationId);
   if (!entry || !sameSender(entry.sender, identity)) throw preflightFailure("ANTIGRAVITY_SESSION_OWNER_MISMATCH", "CLI session is not owned by this sender");
   verifyProjectScope(identity.cwd, entry.session.read().cwd);
-  if (["running", "starting"].includes(entry.session.read().status)) throw preflightFailure("ANTIGRAVITY_SESSION_BUSY", "Wait for the active CLI delivery before closing");
+  if (deliveries.turnCount(conversationId) || ["running", "starting"].includes(entry.session.read().status)) throw preflightFailure("ANTIGRAVITY_SESSION_BUSY", "Wait for active and queued CLI deliveries before closing");
   const closed = await entry.session.close();
   if (closed.status !== "closing") sessions.delete(conversationId);
   return { closed: closed.status !== "closing", conversationId, status: closed.status };
@@ -863,6 +879,6 @@ async function stop() {
   await server.close();
 }
 await server.connect(new StdioServerTransport());
-const shutdown = exitWhenClientCloses({ busy: () => startingSessions || deliveries.active.size ? "Antigravity deliveries are still active" : null, stop });
+const shutdown = exitWhenClientCloses({ prepare: () => { draining = true; }, busy: () => startingSessions || deliveries.active.size ? "Antigravity deliveries are still active" : null, stop });
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void shutdown.close(signal); });
 reload.listen();

@@ -106,6 +106,13 @@ it("keeps a pending original message inspectable without encouraging a resend", 
   assert.equal(diagnostic.ids.msgId, msgId);
   assert.match(diagnostic.nextAction, /read_claude_delivery/);
   assert.match(diagnostic.nextAction, /do not resend/);
+  for (const [component, tool] of [["agent-bridge", "read_agent_delivery"], ["fleet-session", "read_fleet_session_delivery"]]) {
+    const report = bridgeDiagnostic(error, { component });
+    assert.equal(report.retrySafe, false);
+    assert.match(report.nextAction, new RegExp(tool + ".*original requestId"));
+    assert.doesNotMatch(report.nextAction, /read_claude_delivery/);
+    assert.match(report.nextAction, /do not resend/i);
+  }
   const reread = withBridgeDiagnostic({ content: [], structuredContent: { diagnostic } }, null, { readOnly: true });
   assert.equal(reread.structuredContent.diagnostic.retrySafe, false);
   assert.equal(reread.structuredContent.diagnostic.ids.msgId, msgId);

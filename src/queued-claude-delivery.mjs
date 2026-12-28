@@ -362,7 +362,8 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     const key = crypto.createHash("sha256").update(taskId).digest("hex");
     return exclusively(`task-${key}`, () => {
       const entries = list({ strict: true }).filter(entry => !entry.direct && entry.recipient.taskId === taskId);
-      if (entries.some(entry => entry.state === QUEUE_STATES.dispatching || awaitingReply(entry))) return null;
+      if (entries.some(entry => entry.state === QUEUE_STATES.dispatching ||
+        !(entry.controlStatus === "delivered" && entry.sessionId === sessionId && matches(entry)) && awaitingReply(entry))) return null;
       const head = entries.find(entry => entry.state === QUEUE_STATES.queued && entry.expiresAt > now() && matches(entry));
       if (!head || !claim(head.id)) return null;
       let selected;

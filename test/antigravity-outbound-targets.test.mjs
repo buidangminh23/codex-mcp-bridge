@@ -58,13 +58,16 @@ function fixture(t, { observationDirectory, captureWatermark, observeDispatch } 
       if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
-    listSessions: () => { state.onListSessions?.(); return state.sessions; },
+    listSessions: ({ includeActivity } = {}) => {
+      state.onListSessions?.();
+      return includeActivity ? state.sessions : state.sessions.map(({ activity, ...session }) => session);
+    },
     listTasks: (account) => state.listTasks?.(account) ?? state.tasks ?? [],
     openTask: async () => assert.fail("must not open an app or chat to load a relay"),
     readContext: (session, account) => state.readContext ? state.readContext(session, account) : desktop,
     readInbound: () => inbound,
     assertProcess(candidate) { assert.equal(candidate.processStart, "fixture-start"); },
-    peerFactory(settings) { state.peerSettings = settings; return peer; },
+    peerFactory(settings) { state.peerSettings = settings; return state.peer ?? peer; },
     relay: {
       async requestDesktop(name, args, options) {
         if (name === "send_message_to_thread") await state.beforeNative?.();
@@ -77,7 +80,7 @@ function fixture(t, { observationDirectory, captureWatermark, observeDispatch } 
           const record = state.threads.find((row) => row.id === args.threadId);
           const native = record ? { ...record, status: { type: "idle", activeFlags: [] } } : null;
           if (native) delete native.projectId;
-          result = { thread: state.readThread ? state.readThread(native) : native, turns: [{ text: "fixture turn" }] };
+          result = { thread: state.readThread ? state.readThread(native) : native, turns: [{ id: state.turnId, text: "fixture turn" }] };
         }
         else if (name === "send_message_to_thread") { result = state.nativeResult ? state.nativeResult(args) : { threadId: args.threadId, success: true }; await state.afterNative?.(); }
         else assert.fail(`Unexpected operation ${name}`);
@@ -150,17 +153,117 @@ test("unconfirmed Codex responses retain the original thread and never claim acc
   assert.equal(f.state.nativeCalls.filter((call) => call.name === "send_message_to_thread").length, outcomes.length);
 });
 
-test("automatic sends recheck the selected session is idle before native delivery", async (t) => {
+test("automatic and explicit sends accept running sessions and keep the native reply binding", async (t) => {
+  const turnId = crypto.randomUUID();
+  let binding;
+  const f = fixture(t, {
+    captureWatermark: ({ threadId }) => ({ status: "available", threadId, size: 100 }),
+    observeDispatch: (request) => {
+      binding = request;
+      return { status: "completed", turnId, responseScope: "same_turn_final", text: "Closing text" };
+    },
+  });
+  f.state.turnId = turnId;
+  f.thread.status = { type: "active", activeFlags: [] };
+  f.state.readThread = (thread) => ({ ...thread, status: f.thread.status });
+  f.session.activity = "busy";
+  for (const automatic of [true, false]) {
+    const requestId = crypto.randomUUID();
+    const sent = await f.codexSend({ automatic, requestId });
+    assert.equal(sent.deliveredWhileBusy, true);
+    assert.equal(sent.completed, false);
+    const read = await f.backend.read({ target: "codex", requestId, threadId: f.thread.id, sender: f.sender });
+    assert.equal(read.responseScope, "same_turn_final");
+    assert.equal(read.turnId, turnId);
+    assert.equal(binding.previousTurnId, turnId);
+    assert.equal(binding.prompt, f.state.nativeCalls.filter(({ name }) => name === "send_message_to_thread").at(-1).args.prompt);
+    assert.equal(binding.watermark.size, 100);
+    const claude = await f.claudeSend({ automatic, requestId: crypto.randomUUID() });
+    assert.equal(claude.deliveredWhileBusy, true);
+    const { options } = f.state.peerCalls.at(-1);
+    assert.equal(options.allowConcurrentReplies, true);
+    assert.equal(options.transcriptSession.desktop.taskId, f.desktop.taskId);
+    assert.equal(options.transcriptSession.socket, f.session.socket);
+  }
+  assert.equal(f.state.nativeCalls.filter(({ name }) => name === "send_message_to_thread").length, 2);
+  assert.equal(f.state.peerCalls.length, 2);
+  await f.claudeSend();
+  assert.notEqual(f.state.peerCalls.at(-1).options.allowConcurrentReplies, true);
+});
+
+test("a verified Antigravity handoff can follow a delivered Claude message while its answer is pending", async (t) => {
+  const f = fixture(t);
+  f.session.activity = "working";
+  f.desktop.taskId = "local_" + crypto.randomUUID();
+  f.desktop.cwd = f.cwd + path.sep;
+  const peer = f.state.peer = new PeerEndpoint({ cwd: f.cwd, signalExit: false });
+  peer.transcriptPollingPaused = true;
+  t.mock.method(peer, "start", async () => {});
+  const sent = [];
+  t.mock.method(peer, "send", async (socket, text, { msgId, beforeSend }) => {
+    await beforeSend();
+    sent.push({ socket, msgId, text });
+    return msgId;
+  });
+  const send = (prompt) => f.claudeSend({ requestId: crypto.randomUUID(), prompt });
+  const first = await send("first");
+  peer.deliveryReceipts.set(first.msgId, { status: "held", fromSocket: f.session.socket });
+  await assert.rejects(send("held"), (error) => error.code === "PEER_REPLY_PENDING" && error.msgId === undefined && error.deliveryState === "not_sent");
+  peer.deliveryReceipts.set(first.msgId, { status: "delivered", fromSocket: f.session.socket });
+  const second = await send("second");
+  assert.notEqual(first.msgId, second.msgId);
+  assert.deepEqual(sent.map(({ msgId }) => msgId), [first.msgId, second.msgId]);
+  assert.equal(peer.unconfirmedReplies.get(f.session.socket), 2);
+  assert.equal((await f.backend.read({ target: "claude", msgId: first.msgId, sender: f.sender })).pending, true);
+});
+
+test("a selected idle target can become busy before the native write", async (t) => {
   const f = fixture(t);
   f.thread.status = "idle";
   f.session.activity = "idle";
   f.state.beforeNative = () => { f.state.readThread = (thread) => ({ ...thread, status: "active" }); };
+  f.state.beforePeer = () => { f.session.activity = "working"; };
+  assert.equal((await f.codexSend({ automatic: true })).deliveredWhileBusy, true);
+  assert.equal((await f.claudeSend({ automatic: true })).deliveredWhileBusy, true);
+  assert.equal(f.state.nativeCalls.filter(({ name }) => name === "send_message_to_thread").length, 1);
+  assert.equal(f.state.peerCalls.length, 1);
+});
+
+test("running targets awaiting approval or user input stay readable but cannot receive new work", async (t) => {
+  const f = fixture(t);
+  f.thread.status = "active";
+  f.session.activity = "running";
+  for (const automatic of [true, false]) {
+    for (const flag of ["waitingOnApproval", "waitingOnUserInput"]) {
+      f.state.readThread = null;
+      f.session.activity = "busy";
+      f.state.beforeNative = () => { f.state.readThread = (thread) => ({ ...thread, status: { type: "active", activeFlags: [flag] } }); };
+      f.state.beforePeer = () => { f.session.activity = flag; };
+      for (const stage of ["final recheck", "initial check"]) {
+        await assert.rejects(f.codexSend({ automatic }), { deliveryState: "not_sent" }, stage);
+        await assert.rejects(f.claudeSend({ automatic }), { deliveryState: "not_sent" }, stage);
+      }
+      const read = await f.backend.read({ target: "codex", threadId: f.thread.id, sender: f.sender });
+      assert.equal(read.threadStatus, "waiting");
+      const session = await f.backend.read({ target: "claude", sessionId: f.session.sessionId, sender: f.sender });
+      assert.equal(session.taskId, f.desktop.taskId);
+    }
+  }
+  assert.equal(f.state.nativeCalls.some(({ name }) => name === "send_message_to_thread"), false);
+  assert.equal(f.state.peerCalls.length, 0);
+});
+
+test("automatic sends refuse an unknown or waiting session before native delivery", async (t) => {
+  const f = fixture(t);
+  f.thread.status = "idle";
+  f.session.activity = "idle";
+  f.state.beforeNative = () => { f.state.readThread = (thread) => ({ ...thread, status: "unknown" }); };
   f.state.beforePeer = () => { f.session.activity = "waiting"; };
   await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
   await assert.rejects(f.claudeSend({ automatic: true }), { deliveryState: "not_sent" });
   f.state.beforeNative = null;
   f.state.readThread = null;
-  f.thread.status = "active";
+  f.thread.status = "unknown";
   await assert.rejects(f.codexSend({ automatic: true }), { deliveryState: "not_sent" });
   assert.equal(f.state.nativeCalls.some(({ name }) => name === "send_message_to_thread"), false);
   assert.equal(f.state.peerCalls.length, 0);
@@ -664,7 +767,7 @@ test("durable Codex observations and Claude transcript recovery survive full pro
     listSessions: () => [],
     listTasks: () => [{ taskId: claudeTaskId, fileTaskId: claudeTaskId, cliSessionId: claudeSessionId, cwd, title: "Dormant Claude", isArchived: false }],
     readClaudeTranscript: () => ({ messages: [{ role: "assistant", text: "previous dormant answer" }] }),
-    readClaudeOutcome: (sid, _cwd, mid) => sid === claudeSessionId && mid === msgId ? { status: "reply_received", reply: { inReplyTo: msgId, text: "recovered after crash" } } : { status: "missing" },
+    readClaudeOutcome: (sid, _cwd, mid) => sid === claudeSessionId && mid === msgId ? { status: "reply_received", reply: { inReplyTo: msgId, text: "recovered after crash", absorbed: true } } : { status: "missing" },
     captureWatermark: ({ threadId: tid }) => ({ status: "available", threadId: tid, size: 10, prefixSha256: "0".repeat(64) }),
     observeDispatch: (binding) => ({ status: "completed", threadId: binding.threadId, turnId, text: "Codex survived restart", source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [{ id: "a1", text: "Codex survived restart" }] }),
     relay,
@@ -686,6 +789,7 @@ test("durable Codex observations and Claude transcript recovery survive full pro
   assert.equal(claudeRecovered.status, "reply_received");
   assert.equal(claudeRecovered.reply, "recovered after crash");
   assert.equal(claudeRecovered.source, "transcript-recovery");
+  assert.equal(claudeRecovered.replyAbsorbed, true);
 
   await assert.rejects(
     restarted.read({ target: "claude", msgId, sessionId: crypto.randomUUID(), cwd, sender }),

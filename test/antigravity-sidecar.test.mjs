@@ -223,6 +223,60 @@ test("sidecar lists bounded reply previews after ownership filtering and preserv
   assert.deepEqual(await state.handler({ operation: "receipt", requestId }), record);
 });
 
+for (const outcome of ["accepted", "unknown", "closed", "project changed"]) {
+  test(`overlapping sidecar writes preserve order and stop safely when the first delivery is ${outcome}`, { timeout: 20000 }, async (t) => {
+    const { state, options } = fixture(t);
+    const conversationId = crypto.randomUUID();
+    const opened = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const writes = [];
+    let projectId = "initial";
+    options.observeDelivery = (record) => record;
+    options.list = async () => [{ conversationId, cwd: options.directory, surface: "desktop", status: "busy", projectId }];
+    options.runNative = async (args) => {
+      if (args.command === "metadata") return { metadata: { workspaceUris: [pathToFileURL(options.directory).href], projectId } };
+      await args.beforeDispatch?.({ version: 1, status: "unavailable", projectId, promptSha256: "b".repeat(64) });
+      writes.push(args.prompt);
+      if (args.prompt === "first") {
+        opened.resolve();
+        await release.promise;
+        if (outcome === "unknown") throw Object.assign(new Error("Lost acknowledgement"), { deliveryState: "unknown" });
+      }
+      return { conversationId: args.conversationId, status: "accepted", completed: false, deliveredWhileBusy: true };
+    };
+    const sidecar = await startAntigravitySidecar(options);
+    t.after(async () => { release.resolve(); await sidecar.close(); });
+    const request = (prompt, provider) => ({ operation: "send", requestId: crypto.randomUUID(), conversationId, cwd: options.directory,
+      sender: { provider, id: crypto.randomUUID() }, prompt, expectedProjectId: projectId });
+    const first = request("first", "codex");
+    const second = request("second", "claude");
+    const human = { operation: "human-send", requestId: crypto.randomUUID(), conversationId, cwd: options.directory, prompt: "third" };
+    const other = { ...request("separate", "codex"), conversationId: crypto.randomUUID() };
+    const receipt = ({ requestId }) => settledReceipt(state, { requestId });
+    await state.handler(first);
+    await opened.promise;
+    await state.handler(second);
+    await state.handler({ ...second, requestId: second.requestId.toUpperCase() });
+    await state.handler(human);
+    await state.handler(other);
+    assert.equal((await receipt(other)).status, "accepted");
+    assert.deepEqual(writes, ["first", "separate"]);
+    if (outcome === "closed") await sidecar.close();
+    if (outcome === "project changed") projectId = "changed";
+    release.resolve();
+    assert.equal((await receipt(first)).status, outcome === "unknown" ? "unknown" : "accepted");
+    for (const target of [second, human]) {
+      const result = await receipt(target);
+      if (outcome === "accepted") assert.equal(result.status, "accepted");
+      else {
+        assert.equal(result.status, "failed");
+        assert.equal(result.diagnostic.deliveryState, "not_sent");
+      }
+    }
+    assert.deepEqual(writes, outcome === "accepted" ? ["first", "separate", "second", "third"] : ["first", "separate"]);
+  });
+}
+
 test("sidecar persists the pre-send boundary and refreshes native replies without resending", async (t) => {
   const { state, options } = fixture(t);
   const requestId = crypto.randomUUID();

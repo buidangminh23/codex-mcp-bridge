@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
 import { it } from "node:test";
 import { statWithDeviceSync } from "../src/file-identity.mjs";
-import { createReleaseSnapshot, monitorSourceRevision, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
+import { createReleaseSnapshot, monitorSourceRevision, prepareReleaseSnapshot, prepareSupervisorSnapshot, pruneReleaseSnapshots, runningCommandLines, sourceRevision } from "../src/release-snapshot.mjs";
 
 function installation(t, manifest = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-hoisted-"));
@@ -30,6 +30,101 @@ function dependency(modules, name, value, manifest = {}, code) {
 }
 
 const runtimeRequire = (snapshot) => createRequire(path.join(snapshot.directory, "src", "index.mjs"));
+
+function largeInstallation(t) {
+  const fixture = installation(t, { dependencies: { leaf: "*" } });
+  const leaf = dependency(fixture.modules, "leaf", "original");
+  for (let i = 0; i < 130; i++) fs.writeFileSync(path.join(leaf, String(i)), "file-" + i);
+  return fixture;
+}
+
+it("shares one verified cold runtime across supervisor workers and matches the synchronous installer", async t => {
+  const { root, cache, directory } = largeInstallation(t);
+  const sync = createReleaseSnapshot(root, { cache: path.join(directory, "sync") });
+  const results = await Promise.all([1, 2].map(async () => {
+    const result = await prepareReleaseSnapshot(root, { cache, lease: true });
+    t.after(() => result.lease.release());
+    return result;
+  }));
+  assert.equal(results.filter(result => result.copy === "reused").length, 1);
+  for (const result of results) {
+    assert.equal(result.key, sync.key);
+    assert.equal(runtimeRequire(result)("leaf"), "original");
+    assert.ok(fs.existsSync(result.lease.file));
+  }
+  assert.notEqual(results[0].lease.file, results[1].lease.file);
+  assert.equal(createReleaseSnapshot(root, { cache }).copy, "reused");
+  assert.equal(fs.readdirSync(cache).some(file => /\.lock$|\.tmp$|^\.preparing-/.test(file)), false);
+});
+
+it("bounds cold Windows opens, preserves digest order and keeps the warm path synchronous", { skip: process.platform !== "win32" }, async t => {
+  const { root, cache, directory } = largeInstallation(t);
+  const sync = createReleaseSnapshot(root, { cache: path.join(directory, "sync") });
+  let count = 0;
+  let peak = 0;
+  const pending = [];
+  t.mock.method(fs, "open", (file, flags, done) => {
+    count++;
+    const fd = fs.openSync(file, flags);
+    pending.push(() => done(null, fd));
+    peak = Math.max(peak, pending.length);
+    if (pending.length === 1) queueMicrotask(() => {
+      while (pending.length) pending.pop()();
+    });
+  });
+  const cold = await prepareSupervisorSnapshot(root, { cache });
+  assert.equal(peak, 4);
+  assert.equal(count, 132);
+  assert.equal(cold.key, sync.key);
+  const warm = await prepareSupervisorSnapshot(root, { cache });
+  assert.equal(warm.key, cold.key);
+  assert.equal(warm.copy, "reused");
+  assert.equal(count, 132);
+});
+
+it("keeps the first-run lock until outstanding Windows opens drain on error", { skip: process.platform !== "win32" }, async t => {
+  const { root, cache } = largeInstallation(t);
+  let count = 0;
+  const outstanding = new Set();
+  const locked = [];
+  const close = fs.closeSync;
+  t.mock.method(fs, "closeSync", fd => {
+    outstanding.delete(fd);
+    return close(fd);
+  });
+  t.mock.method(fs, "open", (file, flags, done) => {
+    if (++count === 1) return queueMicrotask(() => done(Object.assign(new Error("disk error"), { code: "EIO" })));
+    const fd = fs.openSync(file, flags);
+    outstanding.add(fd);
+    setImmediate(() => {
+      locked.push(fs.readdirSync(cache).some(name => name.endsWith(".json.lock")));
+      done(null, fd);
+    });
+  });
+  await assert.rejects(prepareSupervisorSnapshot(root, { cache, lease: true }), { code: "EIO" });
+  assert.equal(count, 4);
+  assert.deepEqual(locked, [true, true, true]);
+  assert.equal(outstanding.size, 0);
+  assert.deepEqual(fs.readdirSync(cache), []);
+  t.mock.restoreAll();
+  assert.equal((await prepareSupervisorSnapshot(root, { cache })).copy, "copyfile");
+});
+
+it("rejects changes between Windows dependency inspection and async open completion", { skip: process.platform !== "win32" }, async t => {
+  const { root, cache } = largeInstallation(t);
+  const open = fs.open;
+  let changed = false;
+  t.mock.method(fs, "open", (file, flags, done) => {
+    if (!changed) {
+      changed = true;
+      fs.appendFileSync(file, "changed");
+    }
+    open(file, flags, done);
+  });
+  await assert.rejects(prepareSupervisorSnapshot(root, { cache, lease: true }), /changed during integrity verification/);
+  assert.equal(changed, true);
+  assert.deepEqual(fs.readdirSync(cache), []);
+});
 
 it("rechecks every dependency on each side once when a verified runtime can be reused", t => {
   const { root, modules, cache } = installation(t, { dependencies: { leaf: "*" } });

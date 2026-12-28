@@ -45,6 +45,37 @@ function digestMetadata(cache) {
   let buffer;
   const signature = (stat) => Object.fromEntries(DIGEST_FIELDS.map((field) => [field, String(stat[field])]));
   const matches = (left, right) => left && DIGEST_FIELDS.every((field) => left[field] === right[field]);
+  const inspect = (file, fullPath) => {
+    if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
+    const before = statWithDeviceSync(fullPath, { bigint: true });
+    if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
+    return before;
+  };
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const verify = (fullPath, canonical, current, descriptor) => {
+    try {
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
+      const content = createHash("sha256");
+      buffer ??= Buffer.alloc(64 * 1024);
+      let remaining = opened.size;
+      while (remaining > 0n) {
+        const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
+        if (!count) throw new Error("A release file changed during integrity verification");
+        content.update(buffer.subarray(0, count));
+        remaining -= BigInt(count);
+      }
+      const after = fs.fstatSync(descriptor, { bigint: true });
+      const resolved = statWithDeviceSync(fullPath, { bigint: true });
+      if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
+      return { ...current, hash: content.digest("hex") };
+    } finally { fs.closeSync(descriptor); }
+  };
+  const revision = (records) => {
+    const hash = createHash("sha256");
+    for (const [file, record] of records) hash.update(file).update("\0").update(record.hash).update("\0");
+    return hash.digest("hex");
+  };
   const load = (directory) => {
     dirty.add(directory);
     let descriptor;
@@ -84,9 +115,30 @@ function digestMetadata(cache) {
       const records = load(directory);
       directories.set(directory, records);
       if (dirty.has(directory)) return null;
-      const hash = createHash("sha256");
-      for (const [file, record] of records) hash.update(file).update("\0").update(record.hash).update("\0");
-      return hash.digest("hex");
+      return revision(records);
+    },
+    async firstDigest(directory, sources) {
+      const records = new Map(sources);
+      const entries = sources.entries();
+      const open = promisify(fs.open);
+      let failure;
+      const read = async () => {
+        try {
+          for (const [file, fullPath] of entries) {
+            if (failure) return;
+            const current = signature(inspect(file, fullPath));
+            const canonical = fs.realpathSync.native(fullPath);
+            const descriptor = await open(canonical, flags);
+            if (failure) { fs.closeSync(descriptor); return; }
+            records.set(file, verify(fullPath, canonical, current, descriptor));
+          }
+        } catch (error) { failure ??= error; }
+      };
+      await Promise.all(Array.from({ length: 4 }, read));
+      if (failure) throw failure;
+      directories.set(directory, records);
+      dirty.add(directory);
+      return revision(records);
     },
     digest(directory, files, sources) {
       const previous = directories.get(directory) ?? load(directory);
@@ -94,33 +146,14 @@ function digestMetadata(cache) {
       const hash = createHash("sha256");
       if (previous.size !== files.length) dirty.add(directory);
       for (const file of files) {
-        if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
         const fullPath = sources?.get(file) ?? path.join(directory, file);
-        const before = statWithDeviceSync(fullPath, { bigint: true });
-        if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
+        const before = inspect(file, fullPath);
         let record = previous.get(file);
         if (!record || !DIGEST_FIELDS.every(field => record[field] === String(before[field]))) {
           const current = signature(before);
           dirty.add(directory);
           const canonical = fs.realpathSync.native(fullPath);
-          const descriptor = fs.openSync(canonical, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-          try {
-            const opened = fs.fstatSync(descriptor, { bigint: true });
-            if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
-            const content = createHash("sha256");
-            buffer ??= Buffer.alloc(64 * 1024);
-            let remaining = opened.size;
-            while (remaining > 0n) {
-              const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
-              if (!count) throw new Error("A release file changed during integrity verification");
-              content.update(buffer.subarray(0, count));
-              remaining -= BigInt(count);
-            }
-            const after = fs.fstatSync(descriptor, { bigint: true });
-            const resolved = statWithDeviceSync(fullPath, { bigint: true });
-            if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
-            record = { ...current, hash: content.digest("hex") };
-          } finally { fs.closeSync(descriptor); }
+          record = verify(fullPath, canonical, current, fs.openSync(canonical, flags));
         }
         records.set(file, record);
         hash.update(file).update("\0").update(record.hash).update("\0");
@@ -659,7 +692,7 @@ function checkSource(root, expected) {
   return revision;
 }
 
-export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
+function beginSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
   root = fs.realpathSync.native(root);
   const revision = checkSource(root, expectedRevision);
   if (fs.existsSync(cache) && fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
@@ -681,11 +714,22 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   if (!fs.existsSync(digest) || fs.existsSync(firstRun)) {
     owner = acquirePreparationLock(firstRun, () => fs.existsSync(digest) && !fs.existsSync(firstRun));
   }
-  try { return prepareRuntime(root, cache, revision, lease); }
-  finally { owner?.release(); }
+  return { root, cache, expectedRevision: revision, lease, owner };
 }
 
-function prepareRuntime(root, cache, expectedRevision, lease) {
+export function createReleaseSnapshot(root, options) {
+  const state = beginSnapshot(root, options);
+  try { return prepareRuntime(state, false); }
+  finally { state.owner?.release(); }
+}
+
+export async function prepareSupervisorSnapshot(root, options) {
+  const state = beginSnapshot(root, options);
+  try { return await prepareRuntime(state, process.platform === "win32"); }
+  finally { state.owner?.release(); }
+}
+
+function prepareRuntime({ root, cache, expectedRevision, lease, owner }, parallel) {
   const metadata = digestMetadata(cache);
   const previous = metadata.previous(root);
   if (previous) {
@@ -693,8 +737,9 @@ function prepareRuntime(root, cache, expectedRevision, lease) {
     if (verified) return verified;
   }
   const dependencies = dependencyFiles(root);
-  const dependencyRevision = metadata.digest(root, [...dependencies.keys()], dependencies);
-  return prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies);
+  const finish = revision => prepareCandidate(root, cache, expectedRevision, lease, metadata, revision, dependencies);
+  if (parallel && owner && !previous && dependencies.size >= 128) return metadata.firstDigest(root, dependencies).then(finish);
+  return finish(metadata.digest(root, [...dependencies.keys()], dependencies));
 }
 
 function prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies) {
@@ -824,5 +869,5 @@ export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedR
 
 if (!isMainThread && workerData?.[PREPARATION_THREAD]) {
   const { root, cache, expectedRevision } = workerData[PREPARATION_THREAD];
-  parentPort.postMessage(createReleaseSnapshot(root, { cache, ...(expectedRevision ? { expectedRevision } : {}) }));
+  parentPort.postMessage(await prepareSupervisorSnapshot(root, { cache, ...(expectedRevision ? { expectedRevision } : {}) }));
 }

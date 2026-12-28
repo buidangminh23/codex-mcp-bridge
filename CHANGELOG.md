@@ -2,6 +2,17 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.2] - 2026-12-28
+
+### Fixed
+
+- On Windows, preparing the first runtime for a large installation could delay the MCP handshake until the client timed out. Both supervisors can now open up to four dependency files at once during initial verification. The installer and cached startup path retain their existing behavior.
+- A failed verification keeps the preparation lock until all outstanding opens finish and their handles close. No partial runtime is published.
+
+### Verification
+
+- Added tests for concurrent supervisors sharing one runtime, out-of-order reads, failures with pending opens, and file changes during verification. These run against temporary installations.
+
 ## [3.2.1] - 2026-12-28
 
 ### Fixed

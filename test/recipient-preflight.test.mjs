@@ -40,7 +40,9 @@ it("keeps uncertain delivery and the original report stable across receipt reads
 
 it("never suggests retrying when a key or prior receipt needs inspection", () => {
   for (const reason of ["CODEX_DELIVERY_CONFLICT", "CLAUDE_DELIVERY_CONFLICT", "CLAUDE_QUEUE_BINDING_MISMATCH",
-    "CLAUDE_DELIVERY_STORE_UNREADABLE", "CLAUDE_DELIVERY_RESERVATION_CHANGED"]) {
+    "CLAUDE_DELIVERY_STORE_UNREADABLE", "CLAUDE_DELIVERY_RESERVATION_CHANGED", "CODEX_DELIVERY_DUPLICATE", "PEER_MESSAGE_ID_CONFLICT",
+    "ANTIGRAVITY_REQUEST_ID_CONFLICT", "ANTIGRAVITY_RECEIPT_ACCOUNT_MISMATCH", "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH",
+    "WORKER_REQUEST_CONFLICT", "WORKER_RECEIPT_CONFLICT", "WORKER_RECEIPT_INVALID", "WORKER_RECEIPT_EXPIRED", "WORKER_RECEIPT_NOT_FOUND"]) {
     const error = preflightFailure(reason, "Check the original action.");
     const blocked = withBridgeDiagnostic({ content: [] }, error);
     for (const result of [blocked, withBridgeDiagnostic(blocked, error.preflight)]) {
@@ -52,6 +54,30 @@ it("never suggests retrying when a key or prior receipt needs inspection", () =>
     }
   }
   assert.equal(bridgeDiagnostic(preflightFailure("CLAUDE_MESSAGE_REQUIRED", "Missing text.")).retrySafe, true);
+});
+
+it("keeps retry vetoes across transport wrappers and older diagnostic reports", () => {
+  const report = { schemaVersion: 1, code: "RELAY_UNREACHABLE", deliveryState: "not_sent", retrySafe: true };
+  const wrapped = (cause) => Object.assign(new Error("Request blocked", { cause }), { code: "RELAY_UNREACHABLE", sent: false });
+  for (const cause of [
+    preflightFailure("CLAUDE_DELIVERY_CONFLICT", "Check the original action."),
+    { code: "PEER_REPLY_PENDING", sent: false },
+    { retrySafe: false },
+    { diagnostic: { ...report, retrySafe: false } },
+    { diagnostic: { ...report, causeCodes: ["WORKER_REQUEST_CONFLICT"] } },
+  ]) {
+    const error = wrapped(cause);
+    const diagnostic = bridgeDiagnostic(error);
+    assert.equal(diagnostic.retrySafe, false, JSON.stringify(cause));
+    assert.match(diagnostic.nextAction, /do not resend/i);
+    assert.equal(bridgeDiagnostic({ diagnostic }).retrySafe, false);
+  }
+  const original = { ...report, causeCodes: ["ANTIGRAVITY_REQUEST_ID_CONFLICT"] };
+  assert.equal(bridgeDiagnostic({ diagnostic: original }).retrySafe, false);
+  const result = withBridgeDiagnostic({ content: [], structuredContent: { diagnostic: report } }, { diagnostic: original });
+  assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+  assert.equal(bridgeDiagnostic({ sent: false }, { code: "PEER_MESSAGE_ID_CONFLICT" }).retrySafe, false);
+  assert.equal(bridgeDiagnostic(wrapped({ code: "ECONNREFUSED" })).retrySafe, true);
 });
 
 it("respects a retry veto when the original receipt excludes retries", () => {
@@ -67,6 +93,7 @@ it("respects a retry veto when the original receipt excludes retries", () => {
     }
     const previous = blocked.structuredContent.diagnostic;
     assert.equal(bridgeDiagnostic({ diagnostic: previous }).retrySafe, false);
+    assert.equal(withBridgeDiagnostic({ content: [], structuredContent: receipt }, error, { deliveryState: "not_sent" }).structuredContent.diagnostic.retrySafe, false);
   }
 });
 

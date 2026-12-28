@@ -993,6 +993,7 @@ test("older sidecars cannot replay archived sends or creations when they miss th
   assert.equal(f.sidecarRequests.some((request) => request.operation === "list"), false);
   const conflict = await f.call("create_antigravity_conversation", { ...create, title: "Changed" }, f.metadata);
   assert.equal(payload(conflict).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(conflict.structuredContent.diagnostic.retrySafe, false);
   assert.equal(sends, 0);
   const fresh = await f.call("send_to_antigravity_conversation", { ...send, requestId: crypto.randomUUID() }, f.metadata);
   assert.equal(payload(fresh).status, "accepted");
@@ -1173,6 +1174,8 @@ test("retrying or reading a Desktop delivery after the sidecar dies recovers the
   assert.equal(conflict.isError, true);
   assert.equal(conflict.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(conflict.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(conflict.structuredContent.diagnostic.retrySafe, false);
+  assert.match(conflict.structuredContent.diagnostic.nextAction, /inspect the original delivery receipt/i);
 
   const readResp = await f.call("read_antigravity_delivery", { surface: "desktop", requestId }, f.metadata);
   assert.equal(readResp.isError, true);
@@ -1464,6 +1467,9 @@ test("a failed capability check and a reused creation requestId both report that
   assert.equal(reused.isError, true, JSON.stringify(reused));
   assert.equal(reused.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(reused.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(reused.structuredContent.diagnostic.retrySafe, false);
+  assert.doesNotMatch(reused.structuredContent.diagnostic.reason, /use a fresh requestId/);
+  assert.deepEqual(f.sidecarRequests.map((request) => request.operation), ["status", "receipt"]);
 });
 
 test("list_antigravity_deliveries with surface desktop returns partial fallback rows when the sidecar is unreachable", { timeout: 20000 }, async (t) => {

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-31T10:59:17.917Z",
+  "updatedAt": "2026-12-31T18:47:52.923Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -62049,7 +62049,7 @@
       }
     },
     {
-      "collectedAt": "2026-12-31T10:59:17.917Z",
+      "collectedAt": "2026-12-31T18:47:52.923Z",
       "views": {
         "count": 405,
         "uniques": 165,
@@ -63114,13 +63114,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2026-12-31T10:59:17.917Z",
-        "clones": "2026-12-31T10:59:17.917Z",
-        "npm": "2026-12-31T10:59:17.917Z",
-        "npmMetadata": "2026-12-31T10:59:17.917Z",
-        "dependents": "2026-12-31T10:59:17.917Z",
-        "repository": "2026-12-31T10:59:17.917Z",
-        "releases": "2026-12-31T10:59:17.917Z"
+        "views": "2026-12-31T18:47:52.923Z",
+        "clones": "2026-12-31T18:47:52.923Z",
+        "npm": "2026-12-31T18:47:52.923Z",
+        "npmMetadata": "2026-12-31T18:47:52.923Z",
+        "dependents": "2026-12-31T18:47:52.923Z",
+        "repository": "2026-12-31T18:47:52.923Z",
+        "releases": "2026-12-31T18:47:52.923Z"
       }
     }
   ],
@@ -64555,7 +64555,7 @@
     }
   },
   "usage": {
-    "collectedAt": "2026-12-31T10:59:19Z",
+    "collectedAt": "2026-12-31T18:47:54Z",
     "active": {
       "day": 0,
       "week": 0,

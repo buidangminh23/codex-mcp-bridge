@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2026-12-31T02:44:28.920Z",
+  "updatedAt": "2026-12-31T10:59:17.917Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -62049,16 +62049,11 @@
       }
     },
     {
-      "collectedAt": "2026-12-31T02:44:28.920Z",
+      "collectedAt": "2026-12-31T10:59:17.917Z",
       "views": {
-        "count": 415,
-        "uniques": 172,
+        "count": 405,
+        "uniques": 165,
         "views": [
-          {
-            "timestamp": "2026-12-16T00:00:00Z",
-            "count": 28,
-            "uniques": 16
-          },
           {
             "timestamp": "2026-12-17T00:00:00Z",
             "count": 12,
@@ -62123,18 +62118,18 @@
             "timestamp": "2026-12-29T00:00:00Z",
             "count": 22,
             "uniques": 13
+          },
+          {
+            "timestamp": "2026-12-30T00:00:00Z",
+            "count": 18,
+            "uniques": 12
           }
         ]
       },
       "clones": {
-        "count": 6656,
-        "uniques": 1076,
+        "count": 6702,
+        "uniques": 1096,
         "clones": [
-          {
-            "timestamp": "2026-12-16T00:00:00Z",
-            "count": 66,
-            "uniques": 38
-          },
           {
             "timestamp": "2026-12-17T00:00:00Z",
             "count": 66,
@@ -62199,22 +62194,23 @@
             "timestamp": "2026-12-29T00:00:00Z",
             "count": 192,
             "uniques": 89
+          },
+          {
+            "timestamp": "2026-12-30T00:00:00Z",
+            "count": 112,
+            "uniques": 62
           }
         ]
       },
       "repository": {
-        "stars": 49,
+        "stars": 50,
         "forks": 13,
         "subscribers": 0
       },
       "npm": {
-        "start": "2026-11-30",
-        "end": "2026-12-29",
+        "start": "2026-12-01",
+        "end": "2026-12-30",
         "downloads": [
-          {
-            "day": "2026-11-30",
-            "downloads": 829
-          },
           {
             "day": "2026-12-01",
             "downloads": 254
@@ -62330,6 +62326,10 @@
           {
             "day": "2026-12-29",
             "downloads": 395
+          },
+          {
+            "day": "2026-12-30",
+            "downloads": 213
           }
         ]
       },
@@ -63114,13 +63114,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2026-12-31T02:44:28.920Z",
-        "clones": "2026-12-31T02:44:28.920Z",
-        "npm": "2026-12-31T02:44:28.920Z",
-        "npmMetadata": "2026-12-31T02:44:28.920Z",
-        "dependents": "2026-12-31T02:44:28.920Z",
-        "repository": "2026-12-31T02:44:28.920Z",
-        "releases": "2026-12-31T02:44:28.920Z"
+        "views": "2026-12-31T10:59:17.917Z",
+        "clones": "2026-12-31T10:59:17.917Z",
+        "npm": "2026-12-31T10:59:17.917Z",
+        "npmMetadata": "2026-12-31T10:59:17.917Z",
+        "dependents": "2026-12-31T10:59:17.917Z",
+        "repository": "2026-12-31T10:59:17.917Z",
+        "releases": "2026-12-31T10:59:17.917Z"
       }
     }
   ],
@@ -63577,6 +63577,10 @@
       "2026-12-29": {
         "count": 22,
         "uniques": 13
+      },
+      "2026-12-30": {
+        "count": 18,
+        "uniques": 12
       }
     },
     "clones": {
@@ -64031,6 +64035,10 @@
       "2026-12-29": {
         "count": 192,
         "uniques": 89
+      },
+      "2026-12-30": {
+        "count": 112,
+        "uniques": 62
       }
     },
     "npm": {
@@ -64540,11 +64548,14 @@
       },
       "2026-12-29": {
         "downloads": 395
+      },
+      "2026-12-30": {
+        "downloads": 213
       }
     }
   },
   "usage": {
-    "collectedAt": "2026-12-31T02:44:30Z",
+    "collectedAt": "2026-12-31T10:59:19Z",
     "active": {
       "day": 0,
       "week": 0,

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2027-01-01T08:23:29.199Z",
+  "updatedAt": "2027-01-01T17:27:22.666Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -63124,7 +63124,7 @@
       }
     },
     {
-      "collectedAt": "2027-01-01T08:23:29.199Z",
+      "collectedAt": "2027-01-01T17:27:22.666Z",
       "views": {
         "count": 404,
         "uniques": 163,
@@ -63913,7 +63913,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.21.4.zip",
-              "downloads": 4
+              "downloads": 5
             },
             {
               "name": "codex-mcp-bridge-plugin-1.21.4.zip.sha256",
@@ -63926,7 +63926,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.21.3.zip",
-              "downloads": 6
+              "downloads": 7
             },
             {
               "name": "codex-mcp-bridge-plugin-1.21.3.zip.sha256",
@@ -63939,7 +63939,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.21.2.zip",
-              "downloads": 5
+              "downloads": 6
             },
             {
               "name": "codex-mcp-bridge-plugin-1.21.2.zip.sha256",
@@ -63952,7 +63952,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.21.1.zip",
-              "downloads": 5
+              "downloads": 6
             },
             {
               "name": "codex-mcp-bridge-plugin-1.21.1.zip.sha256",
@@ -63965,7 +63965,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.21.0.zip",
-              "downloads": 6
+              "downloads": 7
             },
             {
               "name": "codex-mcp-bridge-plugin-1.21.0.zip.sha256",
@@ -63978,7 +63978,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.20.1.zip",
-              "downloads": 8
+              "downloads": 9
             },
             {
               "name": "codex-mcp-bridge-plugin-1.20.1.zip.sha256",
@@ -63991,7 +63991,7 @@
           "assets": [
             {
               "name": "codex-mcp-bridge-plugin-1.20.0.zip",
-              "downloads": 7
+              "downloads": 8
             },
             {
               "name": "codex-mcp-bridge-plugin-1.20.0.zip.sha256",
@@ -64036,11 +64036,11 @@
           "assets": [
             {
               "name": "minhspark-codex-mcp-bridge-1.18.2.tgz",
-              "downloads": 4
+              "downloads": 5
             },
             {
               "name": "SHA256SUMS.txt",
-              "downloads": 8
+              "downloads": 9
             }
           ]
         },
@@ -64049,7 +64049,7 @@
           "assets": [
             {
               "name": "minhspark-codex-mcp-bridge-1.18.1.tgz",
-              "downloads": 4
+              "downloads": 5
             },
             {
               "name": "SHA256SUMS.txt",
@@ -64066,7 +64066,7 @@
           "assets": [
             {
               "name": "minhspark-codex-mcp-bridge-1.17.0.tgz",
-              "downloads": 5
+              "downloads": 6
             },
             {
               "name": "SHA256SUMS.txt",
@@ -64189,13 +64189,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2027-01-01T08:23:29.199Z",
-        "clones": "2027-01-01T08:23:29.199Z",
-        "npm": "2027-01-01T08:23:29.199Z",
-        "npmMetadata": "2027-01-01T08:23:29.199Z",
-        "dependents": "2027-01-01T08:23:29.199Z",
-        "repository": "2027-01-01T08:23:29.199Z",
-        "releases": "2027-01-01T08:23:29.199Z"
+        "views": "2027-01-01T17:27:22.666Z",
+        "clones": "2027-01-01T17:27:22.666Z",
+        "npm": "2027-01-01T17:27:22.666Z",
+        "npmMetadata": "2027-01-01T17:27:22.666Z",
+        "dependents": "2027-01-01T17:27:22.666Z",
+        "repository": "2027-01-01T17:27:22.666Z",
+        "releases": "2027-01-01T17:27:22.666Z"
       }
     }
   ],
@@ -65641,7 +65641,7 @@
     }
   },
   "usage": {
-    "collectedAt": "2027-01-01T08:23:30Z",
+    "collectedAt": "2027-01-01T17:27:23Z",
     "active": {
       "day": 0,
       "week": 0,

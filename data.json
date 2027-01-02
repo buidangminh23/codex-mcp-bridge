@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "repo": "buidangminh23/codex-mcp-bridge",
   "package": "@minhspark/codex-mcp-bridge",
-  "updatedAt": "2027-01-02T06:22:41.234Z",
+  "updatedAt": "2027-01-02T14:30:24.464Z",
   "snapshots": [
     {
       "collectedAt": "2026-09-15T23:53:55.817Z",
@@ -64199,7 +64199,7 @@
       }
     },
     {
-      "collectedAt": "2027-01-02T06:22:41.234Z",
+      "collectedAt": "2027-01-02T14:30:24.464Z",
       "views": {
         "count": 420,
         "uniques": 169,
@@ -64358,13 +64358,9 @@
         "subscribers": 0
       },
       "npm": {
-        "start": "2026-12-02",
-        "end": "2026-12-31",
+        "start": "2026-12-03",
+        "end": "2027-01-01",
         "downloads": [
-          {
-            "day": "2026-12-02",
-            "downloads": 107
-          },
           {
             "day": "2026-12-03",
             "downloads": 92
@@ -64480,6 +64476,10 @@
           {
             "day": "2026-12-31",
             "downloads": 254
+          },
+          {
+            "day": "2027-01-01",
+            "downloads": 644
           }
         ]
       },
@@ -65264,13 +65264,13 @@
         }
       ],
       "sourceCollectedAt": {
-        "views": "2027-01-02T06:22:41.234Z",
-        "clones": "2027-01-02T06:22:41.234Z",
-        "npm": "2027-01-02T06:22:41.234Z",
-        "npmMetadata": "2027-01-02T06:22:41.234Z",
-        "dependents": "2027-01-02T06:22:41.234Z",
-        "repository": "2027-01-02T06:22:41.234Z",
-        "releases": "2027-01-02T06:22:41.234Z"
+        "views": "2027-01-02T14:30:24.464Z",
+        "clones": "2027-01-02T14:30:24.464Z",
+        "npm": "2027-01-02T14:30:24.464Z",
+        "npmMetadata": "2027-01-02T14:30:24.464Z",
+        "dependents": "2027-01-02T14:30:24.464Z",
+        "repository": "2027-01-02T14:30:24.464Z",
+        "releases": "2027-01-02T14:30:24.464Z"
       }
     }
   ],
@@ -66720,11 +66720,14 @@
       },
       "2026-12-31": {
         "downloads": 254
+      },
+      "2027-01-01": {
+        "downloads": 644
       }
     }
   },
   "usage": {
-    "collectedAt": "2027-01-02T06:22:42Z",
+    "collectedAt": "2027-01-02T14:30:26Z",
     "active": {
       "day": 0,
       "week": 0,
